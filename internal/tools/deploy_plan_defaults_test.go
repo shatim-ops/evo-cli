@@ -59,7 +59,13 @@ func (planCloud) ListImagesInProject(context.Context, string) ([]*provision.Imag
 }
 func (planCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
 	name := map[string]string{"img-u": "Ubuntu-24.04", "img-d": "Debian-12"}[id]
-	return &provision.ImageDetail{ID: id, Name: name}, nil
+	return &provision.ImageDetail{
+		ID:   id,
+		Name: name,
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "public_key", FieldType: "public_key"},
+		},
+	}, nil
 }
 func (planCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
 	return nil, nil
@@ -84,6 +90,7 @@ func planRegistry(t *testing.T, cfg config.Config) (*Registry, string) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg.ProjectID, cfg.KeyID, cfg.Secret = "proj-1", "k", "s"
+	deployKey := testPubKey(t, "test")
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
@@ -93,7 +100,7 @@ func planRegistry(t *testing.T, cfg config.Config) (*Registry, string) {
 			Printer:   output.NewWithWriter(&buf, output.ModeText, false),
 			StateDir:  dir,
 			SSHKeyPEM: []byte("key"),
-			SSHPubKey: "ssh-ed25519 AAAA test",
+			SSHPubKey: deployKey,
 		}, nil
 	})
 	r.SetStateDir(dir)
@@ -162,5 +169,10 @@ func TestDeployPlan_DefaultsFromConfig(t *testing.T) {
 
 // ListVMsInProject: no VM has the plan's name (D73 checks it).
 func (planCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return nil, nil
+}
+
+// ListFloatingIPs: no floating IP occupies the plan's name before CreateVM.
+func (planCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
 	return nil, nil
 }

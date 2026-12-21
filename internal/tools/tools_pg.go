@@ -6,11 +6,15 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -19,6 +23,8 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/postgresql"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // specMenuCap caps how many specifications the need_specification menu returns.
@@ -83,11 +89,19 @@ func (s *Registry) pgClientEng(ctx context.Context) (*postgresql.Client, *engine
 	if err != nil {
 		return nil, nil, err
 	}
-	tok, err := eng.Auth.Token(ctx)
+	cli, err := pgClientForEngine(ctx, eng)
 	if err != nil {
 		return nil, nil, err
 	}
-	return postgresql.New(tok.Value, eng.Config.ProjectID, ""), eng, nil
+	return cli, eng, nil
+}
+
+func pgClientForEngine(ctx context.Context, eng *engine.Engine) (*postgresql.Client, error) {
+	tok, err := eng.Auth.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return postgresql.New(tok.Value, eng.Config.ProjectID, ""), nil
 }
 
 func pgInt(args map[string]any, key string, def int) int {
@@ -102,6 +116,32 @@ func pgInt(args map[string]any, key string, def int) int {
 		}
 	}
 	return def
+}
+
+// checkPositiveIntArgs refuses explicitly passed integer arguments whose value
+// is below 1 before any cloud call, while allowing omitted keys (or nil) to
+// keep their defaults. Never echoes the caller's number.
+func checkPositiveIntArgs(args map[string]any, keys ...string) error {
+	return checkPositiveIntArgsAt("", args, keys...)
+}
+
+// checkPositiveIntArgsAt is the shared positive-integer validator used by both
+// direct create tools and stack_plan manifest validation (with section prefix).
+func checkPositiveIntArgsAt(prefix string, args map[string]any, keys ...string) error {
+	for _, k := range keys {
+		v, ok := args[k]
+		if !ok || v == nil {
+			continue
+		}
+		if n, ok := numberValue(v); ok && n < 1 {
+			name := k
+			if prefix != "" {
+				name = prefix + "." + k
+			}
+			return usageErr("%s is below the minimum 1", "%s меньше минимума 1", name)
+		}
+	}
+	return nil
 }
 
 func toF(v any) float64 {
@@ -306,10 +346,81 @@ func pgMaxHosts(spec map[string]any) int {
 	return 0
 }
 
+// The selector and the preview use the same project subnet and zone lists.
+// In particular, a fallback zone chosen by the DBaaS selector is not evidence
+// of the location of an explicit subnet whose metadata could not be read.
+type pgNetwork struct {
+	provision.CloudAPI
+	subnets func() ([]*provision.Subnet, error)
+	zones   func() ([]*provision.AvailabilityZone, error)
+}
+
+func pgProjectNetwork(ctx context.Context, cloud provision.CloudAPI, project string) pgNetwork {
+	return pgNetwork{CloudAPI: cloud,
+		subnets: sync.OnceValues(func() ([]*provision.Subnet, error) { return cloud.ListSubnets(ctx, project) }),
+		zones:   sync.OnceValues(func() ([]*provision.AvailabilityZone, error) { return cloud.ListAvailabilityZones(ctx) }),
+	}
+}
+
+func (n pgNetwork) ListSubnets(context.Context, string) ([]*provision.Subnet, error) {
+	return n.subnets()
+}
+
+func (n pgNetwork) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {
+	return n.zones()
+}
+
+type pgSubnetPlacement struct {
+	ID   string              `json:"id"`
+	Name string              `json:"name,omitempty"`
+	Zone *deployplan.RefSpec `json:"zone,omitempty"`
+	Note string              `json:"note,omitempty"`
+}
+
+func (n pgNetwork) placement(id string) pgSubnetPlacement {
+	p := pgSubnetPlacement{ID: id}
+	subnets, err := n.subnets()
+	if err != nil {
+		p.Note = i18n.T("Could not read the project's subnets to identify the subnet name and zone.",
+			"Не удалось прочитать подсети проекта, чтобы определить имя подсети и зону.")
+		return p
+	}
+	for _, subnet := range subnets {
+		if subnet.ID != id {
+			continue
+		}
+		p.Name = subnet.Name
+		z := deployplan.RefSpec{ID: subnet.AvailabilityZoneID, Name: subnet.AvailabilityZoneName}
+		if (z.ID == "") != (z.Name == "") {
+			zones, _ := n.zones()
+			for _, az := range zones {
+				if z.ID != "" && z.ID == az.ID || z.ID == "" && z.Name == az.Name {
+					z = deployplan.RefSpec{ID: az.ID, Name: az.Name}
+					break
+				}
+			}
+		}
+		if z.ID != "" || z.Name != "" {
+			p.Zone = &z
+		}
+		if p.Name == "" || z.ID == "" || z.Name == "" {
+			p.Note = i18n.T("The network catalogue returned incomplete names or IDs for this subnet and its zone.",
+				"Сетевой каталог вернул неполные имена или ID для этой подсети и её зоны.")
+		}
+		return p
+	}
+	p.Note = i18n.T("The project subnet list did not include this subnet, so its name and zone are unknown.",
+		"В списке подсетей проекта нет этой подсети, поэтому её имя и зона неизвестны.")
+	return p
+}
+
 func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	name := stringArg(args, "name")
 	if name == "" {
 		return nil, usageErr("'name' is required", "нужен 'name'")
+	}
+	if err := checkPositiveIntArgs(args, "cpu", "ram", "instances", "storage_gb"); err != nil {
+		return nil, err
 	}
 	instances := pgInt(args, "instances", 1)
 	cli, eng, err := s.pgClientEng(ctx)
@@ -321,7 +432,7 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 		return nil, fmt.Errorf(i18n.T("check the name is free: list clusters: %w", "проверка, что имя свободно: список кластеров: %w"), err)
 	}
 	if id, st, ok := takenName(existing, name); ok {
-		return answered(nameTakenResult(i18n.T("PostgreSQL cluster", "кластер PostgreSQL"), name, id, st, "pg_get id="+id)), nil
+		return answered(nameTakenResult(i18n.T("PostgreSQL cluster", "кластер PostgreSQL"), name, id, st, "pg_get id="+quoteCloud(id))), nil
 	}
 
 	// Resolve version (default: latest available).
@@ -361,7 +472,7 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 	}
 	specID, _ := spec["id"].(string)
 	if maxHosts := pgMaxHosts(spec); maxHosts > 0 && instances > maxHosts {
-		return answered(usageResult(fmt.Errorf("instances %d: specification %s (%s) takes 1-%d nodes", instances, quoteCloud(specID), quoteCloud(fmt.Sprint(firstNonNil(spec["deployment_mode"], spec["display_name"]))), maxHosts)), true), nil
+		return answered(usageResult(fmt.Errorf(i18n.T("instances: specification %s (%s) takes 1-%d nodes", "instances: спецификация %s (%s) принимает 1–%d узл."), quoteCloud(specID), quoteCloud(fmt.Sprint(firstNonNil(spec["deployment_mode"], spec["display_name"]))), maxHosts)), true), nil
 	}
 
 	storageGB, err := specStorage(args, "storage_gb", spec, 50)
@@ -396,10 +507,12 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 	// region's, else a subnet of an open zone (ru.AZ-2 first) — as Kafka
 	// and Redis. It was the project's first subnet of any zone, a closed
 	// one included (final audit, N-06).
-	subnetID, subnetName, _, zone, err := dbaasSubnet(ctx, eng, stringArg(args, "subnet_id"))
+	network := pgProjectNetwork(ctx, eng.Cloud, eng.Config.ProjectID)
+	subnetID, _, _, _, err := dbaasSubnet(ctx, &engine.Engine{Config: eng.Config, Cloud: network}, stringArg(args, "subnet_id"))
 	if err != nil {
 		return dbaasSubnetErr(err)
 	}
+	placement := network.placement(subnetID)
 
 	willCreate := map[string]any{
 		"name":             name,
@@ -411,12 +524,14 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 		"storage_gb":       storageGB,
 		"instances":        instances,
 		"subnet_id":        subnetID,
-		"zone":             zone,
 		"initial_database": initialDB,
 		"backup_enabled":   backupEnabled,
 	}
-	if subnetName != "" {
-		willCreate["subnet_name"] = subnetName
+	if placement.Name != "" {
+		willCreate["subnet_name"] = placement.Name
+	}
+	if z := placement.Zone; z != nil {
+		willCreate["zone"] = firstNonEmptyStr(z.Name, z.ID)
 	}
 	// What is kept and how long is billed (FB15-32): the schedule and the
 	// retention evo sends, defaults included.
@@ -424,16 +539,25 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 		willCreate["backup_schedule"] = backupSpec["schedule"]
 		willCreate["backup_retention_days"] = backupSpec["retention_policy_days"]
 	}
-	priced, err := s.completePreview(ctx, eng, pgCreatePreview(eng.Config, willCreate))
-	if err != nil {
-		return nil, err
+	priced := pgCreatePreview(eng.Config, willCreate)
+	priced.Zone = placement.Zone
+	if placement.Note != "" {
+		priced.Warnings = append(priced.Warnings, placement.Note)
 	}
 	preview := map[string]any{"message": i18n.T("pg_create provisions a BILLABLE Managed PostgreSQL cluster (~minutes).",
 		"pg_create создаёт ПЛАТНЫЙ кластер Managed PostgreSQL (несколько минут)."),
 		"will_create": willCreate,
 		"preview":     priced,
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	// Stack estimates use the priced preview directly. Only the consent
+	// question also needs the project's current quota usage.
+	previewOf := func(ctx context.Context) (map[string]any, error) {
+		p := priced
+		p.Quota = s.pgQuota(ctx, p.ProjectID, p.PG)
+		preview["preview"] = p
+		return preview, nil
+	}
+	return &Plan{Preview: preview, PreviewOf: previewOf, Execute: func(ctx context.Context) (string, bool) {
 		body := map[string]any{
 			"name":             name,
 			"project_id":       cli.ProjectID(),
@@ -462,13 +586,13 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 			"operation_id": op.ID,
 			"created":      willCreate,
 			"note": i18n.T("Cluster creation is async (~minutes). Poll pg_operation(operation_id) until done=true; then pg_list/pg_get for status READY.",
-				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). Ход: evo pg operation %s — до done=true; затем evo pg list или evo pg get — до статуса READY.", quoteCloud(op.ID))),
+				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). %s — до done=true; затем evo pg list или evo pg get — до статуса READY.", cliOpHintRU("pg", op.ID))),
 		}
 		if op.ResourceID != "" {
 			out["cluster_id"] = op.ResourceID // release audit re-run, N-07
 		} else {
 			out["note"] = i18n.T("Cluster creation is async (~minutes). Poll pg_operation(operation_id) until done=true; pg_list shows the cluster's id by its name, then pg_get for status READY.",
-				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). Ход: evo pg operation %s — до done=true; id кластера по имени покажет evo pg list, затем evo pg get <id> — до статуса READY.", quoteCloud(op.ID)))
+				fmt.Sprintf("Кластер создаётся асинхронно (несколько минут). %s — до done=true; id кластера по имени покажет evo pg list, затем evo pg get <id> — до статуса READY.", cliOpHintRU("pg", op.ID)))
 		}
 		s.goingOn(ctx, out, "pg_operation", op.ID, op.ResourceID, nil)
 		return toJSON(out), false
@@ -484,24 +608,24 @@ func (s *Registry) planPgDelete(ctx context.Context, args map[string]any) (*Plan
 	if id == "" {
 		return nil, usageErr("'id' is required (from pg_list)", "нужен 'id' (из pg_list)")
 	}
-	cli, err := s.pgClient(ctx)
+	cli, eng, err := s.pgClientEng(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.deletePlan("pg_delete", "pg_delete PERMANENTLY deletes PostgreSQL cluster %s, its databases and all its backups.",
+	cluster, readErr := cli.GetCluster(ctx, id)
+	plan := s.deletePlan("pg_delete", "pg_delete PERMANENTLY deletes PostgreSQL cluster %s, its databases and all its backups.",
 		"pg_delete БЕЗВОЗВРАТНО удаляет кластер PostgreSQL %s, его базы данных и все резервные копии.",
-		id, func() (map[string]any, error) { return cli.GetCluster(ctx, id) },
+		id, func() (map[string]any, error) { return cluster, readErr },
 		func(ctx context.Context) (string, bool) {
 			op, err := cli.DeleteCluster(ctx, id)
 			if err != nil {
-				msg := fmt.Sprintf("delete cluster: %v", err)
+				msg := i18n.Tf("delete cluster: %v", "удаление кластера: %v", err)
 				switch {
-				case strings.Contains(msg, "force flag"):
-					// A FAILED cluster: the public API takes no force (`?force=true`
-					// is 415 at the gateway, register CRD-19; release audit re-run,
-					// N-13).
-					return errResult(clierrors.New(clierrors.CodeAPIError, msg,
-						i18n.T("Cloud.ru deletes a FAILED cluster only with force, which its public API does not accept: delete it in the Cloud.ru console or ask support.", "Кластер в FAILED Cloud.ru удаляет только с force, а публичный API его не принимает: удалите кластер в консоли Cloud.ru или обратитесь в поддержку."))), true
+				case errors.Is(err, postgresql.ErrDeleteRequiresForce):
+					return errAnswer(clierrors.New(clierrors.CodeAPIError,
+						i18n.T("Cloud.ru refused to delete the FAILED PostgreSQL cluster (HTTP 500).", "Cloud.ru отказал в удалении кластера PostgreSQL в состоянии FAILED (HTTP 500)."),
+						i18n.T("Delete it in the Cloud.ru console or contact support.", "Удалите кластер в консоли Cloud.ru или обратитесь в поддержку.")),
+						map[string]any{apiStatusField: http.StatusInternalServerError, apiRefusedField: true}), true
 				case strings.Contains(msg, "FailedPrecondition"):
 					return errResult(clierrors.New(clierrors.CodeAPIError, msg,
 						i18n.T("The cluster is still being created (DEPLOYING): Cloud.ru deletes it through the API once it is READY. Check it with pg_get, then call pg_delete again; a cluster that ends FAILED is deleted only in the Cloud.ru console.", "Кластер ещё создаётся (DEPLOYING): через API Cloud.ru удалит его, когда он станет READY. Проверьте его через pg_get и повторите pg_delete; кластер, оказавшийся в FAILED, удаляется только в консоли Cloud.ru."))), true
@@ -509,7 +633,32 @@ func (s *Registry) planPgDelete(ctx context.Context, args map[string]any) (*Plan
 				return s.deleteFailed("pg_delete", id, fmt.Errorf(i18n.T("delete cluster: %w", "удаление кластера: %w"), err))
 			}
 			return deleteOutcome(ctx, args, opWatch("pg_delete", id, map[string]any{"id": id}, op.ID, "pg_operation", cli.GetOperation))
-		}), nil
+		})
+	if plan.Execute != nil {
+		plan.PreviewOf = func(ctx context.Context) (map[string]any, error) {
+			target := plan.Preview["target"].(map[string]any)
+			ids := stringSliceArg(cluster, "subnet_ids")
+			if len(ids) == 0 {
+				ids = stringSliceArg(cluster, "subnet_id")
+			}
+			if len(ids) == 0 {
+				target["placement_note"] = i18n.T("The cluster did not report a subnet ID, so its subnet and zone could not be identified.",
+					"Кластер не вернул ID подсети, поэтому определить подсеть и зону не удалось.")
+			} else {
+				ctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
+				defer cancel()
+				project := firstNonEmptyStr(stringArg(cluster, "project_id"), eng.Config.ProjectID)
+				network := pgProjectNetwork(ctx, eng.Cloud, project)
+				subnets := make([]pgSubnetPlacement, 0, len(ids))
+				for _, subnetID := range ids {
+					subnets = append(subnets, network.placement(subnetID))
+				}
+				target["subnets"] = subnets
+			}
+			return plan.Preview, nil
+		}
+	}
+	return plan, nil
 }
 
 // --- Databases ---
@@ -876,7 +1025,7 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 	}
 	// A backup of the name in the cluster: a repeat after a lost answer
 	// made a second one (fault matrix, process audit 1.2.1).
-	list := func(ctx context.Context) ([]map[string]any, error) { return cli.ListBackups(ctx, cid) }
+	list := func(ctx context.Context) ([]map[string]any, error) { return namedResources(cli.ListBackups(ctx, cid)) }
 	existing, err := list(ctx)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("check the name is free: list backups: %w", "проверка, что имя свободно: список резервных копий: %w"), err)
@@ -884,30 +1033,120 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 	if id, st, ok := takenName(existing, name); ok {
 		return answered(nameTakenResult(i18n.T("backup", "резервная копия"), name, id, st, "pg_backups cluster_id="+cid)), nil
 	}
+	// ListBackups reads every page. An ID that was already present before
+	// the POST cannot identify the new copy, even if its name changes.
+	previous := make(map[string]bool, len(existing))
+	for _, item := range existing {
+		previous[strings.ToLower(stringArg(item, "id"))] = true
+	}
 	preview := map[string]any{"message": i18n.Tf("pg_backup_create starts a manual backup %q of cluster %s.",
 		"pg_backup_create запускает ручное резервное копирование %q кластера %s.", name, cid),
 		"preview": willPreview(engine.ResourcePGBackup, name, "", map[string]any{"cluster_id": cid}, []string{"cluster_id"})}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		op, err := cli.CreateBackup(ctx, cid, name)
-		if err != nil || op.ID == "" {
+		var rawOpID, rawResID string
+		if op != nil {
+			rawOpID, rawResID = op.ID, op.ResourceID
+		}
+		validOpID, hasOpID := validCloudID(rawOpID)
+		_, hasCloudOpID := nonPlaceholderCloudID(rawOpID)
+		resID, _ := validCloudID(rawResID)
+		// Backup IDs are opaque. An unusable operation ID does not invalidate
+		// a fresh backup ID, but it does rule out polling the operation.
+		hasAcceptedBackupID := pgBackupID(resID, cid, validOpID) && !previous[strings.ToLower(resID)]
+		var readBackupFailed bool
+		readBackup := func(ctx context.Context) ([]map[string]any, error) {
+			items, err := list(ctx)
+			if err != nil {
+				readBackupFailed = true
+				return nil, err
+			}
+			var match []map[string]any
+			for _, item := range items {
+				id := stringArg(item, "id")
+				if item["name"] != name || previous[strings.ToLower(id)] || statusGone(stringArg(item, "status")) {
+					continue
+				}
+				if len(match) != 0 || !pgBackupID(id, cid, validOpID) {
+					readBackupFailed = true
+					return nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the backup list does not identify a unique new backup", "по списку нельзя однозначно определить новую копию"), "")
+				}
+				match = append(match, item)
+			}
+			return match, nil
+		}
+		if err != nil || !hasCloudOpID {
 			if err == nil {
 				err = noID("operation")
 			}
-			return lostCreate(ctx, "pg_backup_create", list, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), err))
+			return lostCreate(ctx, "pg_backup_create", readBackup, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), err))
 		}
-		// The read of the operation knows only its id and reads no backup:
-		// the note names the read after it ends (#1816; a convention of the
-		// step after an operation — the backlog of 1.10).
-		out := map[string]any{"status": "backing_up", "operation_id": op.ID,
-			"note": i18n.T(fmt.Sprintf("Async — poll pg_operation(operation_id). The read of the operation does not read a backup: once it is done, pg_backups cluster_id=%s names the backup and its state.", cid),
-				fmt.Sprintf("Асинхронно — ход: evo pg operation %s. Чтение операции резервную копию не читает: когда операция кончится, копию и её состояние покажет evo pg backups %s.", quoteCloud(op.ID), cid))}
-		if op.ResourceID != "" {
-			out["backup_id"] = op.ResourceID
+		if !hasOpID && !hasAcceptedBackupID {
+			lostText, lostErr := lostCreate(ctx, "pg_backup_create", readBackup, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), noID("operation")))
+			if !lostErr || readBackupFailed {
+				return lostText, lostErr
+			}
+			out := map[string]any{
+				"status":       "backing_up",
+				"operation_id": rawOpID,
+				"note": i18n.T(fmt.Sprintf("Async — check backups with pg_backups cluster_id=%s.", cid),
+					fmt.Sprintf("Асинхронно — копию и её состояние покажет evo pg backups %s.", cid)),
+			}
+			nextStep(out, "pg_backups", map[string]any{"cluster_id": cid})
+			return toJSON(out), false
 		}
-		// A backup has no read of its own: the cluster's list names it.
-		s.goingOn(ctx, out, "pg_operation", op.ID, op.ResourceID, listedBy(list, op.ResourceID, name))
+		if opID, ok := validCloudUUID(validOpID); ok {
+			// The read of the operation knows only its id and reads no backup:
+			// the note names the read after it ends (#1816; a convention of the
+			// step after an operation — the backlog of 1.10).
+			out := map[string]any{"status": "backing_up", "operation_id": opID,
+				"note": i18n.T(fmt.Sprintf("Async — poll pg_operation(operation_id). The read of the operation does not read a backup: once it is done, pg_backups cluster_id=%s names the backup and its state.", cid),
+					fmt.Sprintf("Асинхронно — ход: evo pg operation %s. Чтение операции резервную копию не читает: когда операция кончится, копию и её состояние покажет evo pg backups %s.", quoteCloud(opID), cid))}
+			// The operation can identify the cluster. In that case only the
+			// cluster's backup list can supply the ID of the new backup.
+			if hasAcceptedBackupID {
+				out["backup_id"] = resID
+				s.goingOn(ctx, out, "pg_operation", opID, resID, listedBy(list, resID, name))
+			} else {
+				s.goingOn(ctx, out, "pg_operation", opID, "", func(ctx context.Context) (map[string]any, error) {
+					items, err := readBackup(ctx)
+					if len(items) == 0 {
+						return nil, err
+					}
+					out["backup_id"] = items[0]["id"]
+					return items[0], nil
+				})
+			}
+			return toJSON(out), false
+		}
+		out := map[string]any{"status": "backing_up",
+			"note": i18n.T(fmt.Sprintf("Async — check backups with pg_backups cluster_id=%s.", cid),
+				fmt.Sprintf("Асинхронно — копию и её состояние покажет evo pg backups %s.", cid))}
+		nextStep(out, "pg_backups", map[string]any{"cluster_id": cid})
+		if hasAcceptedBackupID {
+			out["backup_id"] = resID
+			s.goingOnResourceStatus(ctx, out, "", resID, listedBy(list, resID, name))
+		} else {
+			s.goingOnResourceStatus(ctx, out, "", "", func(ctx context.Context) (map[string]any, error) {
+				items, err := readBackup(ctx)
+				if len(items) == 0 {
+					return nil, err
+				}
+				if id := stringArg(items[0], "id"); pgBackupID(id, cid, validOpID) {
+					if _, ok := nonPlaceholderCloudID(id); ok {
+						out["backup_id"] = id
+					}
+				}
+				return items[0], nil
+			})
+		}
 		return toJSON(out), false
 	}}, nil
+}
+
+func pgBackupID(id, clusterID, operationID string) bool {
+	id = strings.TrimSpace(id)
+	return id != "" && !projectscope.SameResourceID(id, clusterID) && !projectscope.SameResourceID(id, operationID)
 }
 
 // pgCreatePreview is the preview of pg_create: the cluster as resolved,
@@ -916,12 +1155,7 @@ func pgCreatePreview(cfg config.Config, will map[string]any) engine.CreatePrevie
 	name, _ := will["name"].(string)
 	p := engine.CreatePreview{Resource: engine.ResourcePGCluster, Name: name,
 		ProjectID: cfg.ProjectID, ProjectFrom: cfg.ProjectOrigin}
-	// The zone evo picked with the subnet, as kafka_create and redis_create
-	// name theirs.
-	if z, _ := will["zone"].(string); z != "" {
-		p.Zone = &deployplan.RefSpec{Name: z}
-	}
-	for _, k := range []string{"version", "cpu", "memory_gb", "storage_gb", "instances", "deployment_mode",
+	for _, k := range []string{"version", "specification_id", "cpu", "memory_gb", "storage_gb", "instances", "deployment_mode",
 		"subnet_id", "subnet_name", "initial_database", "backup_enabled", "backup_schedule", "backup_retention_days"} {
 		p.Add(k, will[k])
 	}
@@ -931,4 +1165,112 @@ func pgCreatePreview(cfg config.Config, will map[string]any) engine.CreatePrevie
 	}
 	p.Price()
 	return p
+}
+
+// pgQuota uses the same paginated project usages and resource catalogue as org_quotas.
+func (s *Registry) pgQuota(ctx context.Context, project string, size *pricing.PGSize) *engine.QuotaCheck {
+	if project == "" {
+		return &engine.QuotaCheck{Reason: engine.QuotaNotRead, Note: i18n.T("Quota not checked: the project is unknown.", "Квота не проверена: проект неизвестен.")}
+	}
+	ctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
+	defer cancel()
+	text, failed := s.handleOrgQuotas(ctx, map[string]any{"project_id": project})
+	var result struct {
+		Status string
+		Rows   []pgQuotaRow `json:"quota_usages"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	if failed || decoder.Decode(&result) != nil {
+		return &engine.QuotaCheck{Reason: engine.QuotaNotRead, Note: i18n.T("Quota not checked: could not read project quotas.", "Квота не проверена: не удалось прочитать квоты проекта.")}
+	}
+	if result.Status == "unavailable" {
+		return &engine.QuotaCheck{Reason: engine.QuotaProjectKey, Note: i18n.T("Quota not checked: this key cannot read project quotas.", "Квота не проверена: у ключа нет доступа к квотам проекта.")}
+	}
+	return pgQuotaResult(result.Rows, size)
+}
+
+type pgQuotaRow struct {
+	Product, Name, Unit string
+	Limit, Usage        any
+}
+
+// The catalogue supplies the display names and units for the opaque resource codes.
+func (r pgQuotaRow) dimension() string {
+	product := strings.TrimSuffix(strings.TrimSpace(r.Product), "®")
+	if !strings.EqualFold(product, "Evolution Managed PostgreSQL") && !strings.EqualFold(product, "Managed PostgreSQL") {
+		return ""
+	}
+	switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(r.Name)), "ё", "е") {
+	case "инстансы", "instances", "clusters":
+		return "clusters"
+	case "vcpu":
+		return "vCPU"
+	case "ram", "объем ram":
+		return "RAM"
+	case "объем дисков", "disk capacity", "disk storage":
+		return "storage"
+	}
+	return ""
+}
+
+func pgQuotaResult(rows []pgQuotaRow, size *pricing.PGSize) *engine.QuotaCheck {
+	byDimension := make(map[string][]pgQuotaRow)
+	for _, row := range rows {
+		key := row.dimension()
+		if key != "" {
+			byDimension[key] = append(byDimension[key], row)
+		}
+	}
+	if size == nil {
+		size = &pricing.PGSize{}
+	}
+	count := []string{"шт", "ед", "pcs", "units"}
+	gb := []string{"гб", "gb"}
+	var missing, short []string
+	// One cluster consumes one instance quota. Estimate disk use on every node, as for its price.
+	for _, need := range []struct {
+		key, label     string
+		units          []string
+		perNode, nodes int
+	}{
+		{"clusters", i18n.T("clusters", "кластеры"), count, 1, 1},
+		{"vCPU", "vCPU", count, size.CPU, size.Instances},
+		{"RAM", "RAM", gb, size.RAMGB, size.Instances},
+		{"storage", i18n.T("storage", "диски"), gb, size.StorageGB, size.Instances},
+	} {
+		match := byDimension[need.key]
+		if len(match) != 1 || need.perNode <= 0 || need.nodes <= 0 {
+			missing = append(missing, need.label)
+			continue
+		}
+		row := match[0]
+		limit, le := strconv.ParseInt(fmt.Sprint(row.Limit), 10, 64)
+		usage, ue := strconv.ParseInt(fmt.Sprint(row.Usage), 10, 64)
+		unit := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(row.Unit)), ".")
+		if le != nil || ue != nil || limit < 0 || usage < 0 || !slices.Contains(need.units, unit) {
+			missing = append(missing, need.label)
+			continue
+		}
+		if (limit-usage)/int64(need.nodes) < int64(need.perNode) {
+			short = append(short, fmt.Sprintf("%s (%d/%d)", need.label, usage, limit))
+		}
+	}
+	q := &engine.QuotaCheck{Checked: true, Reason: "sufficient", Note: i18n.T(
+		"The project quotas for clusters, vCPU, RAM and storage are sufficient for this estimate (storage counted per node).",
+		"Квот проекта на кластеры, vCPU, RAM и диски хватает для расчётной потребности (диски учтены на каждом узле).")}
+	if len(short) > 0 {
+		q.Reason = "insufficient"
+		q.Note = i18n.Tf("Insufficient project quota for the estimated demand (storage per node), used/limit: %s.",
+			"Квоты проекта недостаточно для расчётной потребности (диски на каждом узле), занято/лимит: %s.", strings.Join(short, ", "))
+	}
+	if len(missing) > 0 {
+		note := i18n.Tf("Quota not checked for %s: missing or ambiguous project limits, units, usage or cluster size.",
+			"Квота не проверена для %s: неполные или неоднозначные данные о лимите проекта, единицах, использовании или размере кластера.", strings.Join(missing, ", "))
+		if len(short) == 0 {
+			return &engine.QuotaCheck{Reason: engine.QuotaNotMapped, Note: note}
+		}
+		q.Note += " " + note
+	}
+	return q
 }

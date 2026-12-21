@@ -32,7 +32,6 @@ internal/config	create %s: %w
 internal/config	create %s: %w
 internal/config	current user: %w
 internal/config	flag %s: %w
-internal/config	invalid integer: %w
 internal/config	lock %s: %w
 internal/config	lock %s: %w
 internal/config	read %s: %w
@@ -108,7 +107,6 @@ internal/stack	job %s not found: %w
 internal/stack	lock job %s: %w
 internal/stack	parse job %s: %w
 internal/tools	%w (VM %s is not in the state either: %v)
-internal/tools	%w; the floating IP %s (%s) made for this VM was NOT released (%v) and is billed — ask the person whether to release it (release_floating_ip)
 internal/tools	add version: %w
 internal/tools	attach disk: %w
 internal/tools	attach disk: %w (waited for the new disk: %v)
@@ -132,7 +130,6 @@ internal/tools	close port %d: %w
 internal/tools	closed %s, not closed %s: %w
 internal/tools	config: %w
 internal/tools	create SNAT gateway: %w
-internal/tools	create VM: %w
 internal/tools	create VM: %w
 internal/tools	create backup: %w
 internal/tools	create cluster: %w
@@ -175,7 +172,6 @@ internal/tools	get vm detail: %w
 internal/tools	image_metadata must be an array of field objects: %w
 internal/tools	import certificate: %w
 internal/tools	invalid content_base64: %w
-internal/tools	invalid manifest: %w
 internal/tools	invalid manifest: %w
 internal/tools	issue certificate: %w
 internal/tools	kube token exchange: %w

@@ -59,9 +59,14 @@ with_keep() {
 
 live_re() {
 	local cache="${RUNNER_TEMP:-/tmp}/e2e-live-runs" ttl=${E2E_LIVE_TTL:-60} s nums='' n re
-	if [ -s "$cache" ] && [ $(($(date +%s) - $(stat -c %Y "$cache"))) -lt "$ttl" ]; then
-		cat "$cache"
-		return 0
+	if [[ $ttl =~ ^[0-9]+$ && $ttl != 0 && -s $cache ]] && [ $(($(date +%s) - $(stat -c %Y "$cache"))) -lt "$ttl" ]; then
+		# В кэше только выражение, собранное live_re. Повреждение не
+		# превращается в «нет живых прогонов» перед чтением или изменением.
+		re=$(cat "$cache") || return 1
+		local cache_re='^\(\^\|-\)r\(0(\|[0-9]+)*\)a\[0-9\]\+\(\[\^0-9\]\|\$\)$'
+		if [[ $re =~ $cache_re ]]; then printf '%s\n' "$re"; return 0; fi
+		echo "::error::список живых запусков в кэше повреждён" >&2
+		return 1
 	fi
 	: "${GITHUB_REPOSITORY:?}"
 	for s in $STATES; do

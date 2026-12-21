@@ -327,7 +327,7 @@ func TestStackStep_AnOperationsEndChecksTheStepsResourceIsThere(t *testing.T) {
 					t.Errorf("%s: шаг %s, выход %q; want done с res-A", name, got.Status, loaded.Outputs[kind.key])
 				}
 			case "gone":
-				if got.Status != "error" || got.Reason != "NOT_FOUND" || loaded.Outputs[kind.key] != "" || !strings.Contains(loaded.Error, kind.read+" id=res-A") {
+				if got.Status != "error" || got.Reason != "NOT_FOUND" || loaded.Outputs[kind.key] != "" || !strings.Contains(loaded.Error, kind.read+` id="res-A"`) {
 					t.Errorf("%s: шаг %s %s, выход %q, %q; want NOT_FOUND без выхода, с адресным чтением", name, got.Status, got.Reason, loaded.Outputs[kind.key], loaded.Error)
 				}
 			case "unreadable":
@@ -386,7 +386,7 @@ func TestStackStep_AReadThatKeepsFailingEndsTheStepWithItsReason(t *testing.T) {
 	}
 	got := loaded.Steps[0]
 	if got.Status != "error" || got.Reason != "AUTH_FAILED" || loaded.Outputs["tg"] != "" ||
-		!strings.Contains(loaded.Error, "tg_get id=res-A") || !strings.Contains(loaded.Error, "stack_destroy") {
+		!strings.Contains(loaded.Error, `tg_get id="res-A"`) || !strings.Contains(loaded.Error, "stack_destroy") {
 		t.Errorf("по сроку: шаг %s %s, выход %q, %q; want ошибку AUTH_FAILED с чтением и stack_destroy", got.Status, got.Reason, loaded.Outputs["tg"], loaded.Error)
 	}
 }

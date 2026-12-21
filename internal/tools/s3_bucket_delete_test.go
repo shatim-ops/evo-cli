@@ -7,6 +7,7 @@ package tools
 import (
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -37,5 +38,52 @@ func TestS3BucketDelete_NotEmptyBeforeTheQuestion(t *testing.T) {
 	}}
 	if m, text, _ := callNamed(t, apiFakeS3Registry(t, empty), "s3_bucket_delete", map[string]any{"bucket": liveName}); m["status"] != "confirmation_required" {
 		t.Errorf("an empty bucket: %s", text)
+	}
+}
+
+func TestS3BucketDeleteRequiresBucket404(t *testing.T) {
+	for _, method := range []string{"GET", "DELETE"} {
+		for _, tc := range []struct {
+			code int
+			body string
+			gone bool
+		}{
+			{400, "subnet not found", false},
+			{400, `<Error><Code>BadRequest</Code><Message>upstream service not found</Message></Error>`, false},
+			{400, `<Error><Code>NoSuchBucket</Code><Message>not found</Message></Error>`, false},
+			{404, `<Error><Code>NoSuchKey</Code><Message>not found</Message></Error>`, false},
+			{404, "not found", false},
+			{404, `<Error><Code>NoSuchBucket</Code><Message>missing</Message></Error>`, true},
+		} {
+			writes := 0
+			f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == "DELETE" {
+					writes++
+				}
+				if r.Method != method {
+					return goneWorld(w, r)
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(tc.code)
+				_, _ = io.WriteString(w, tc.body)
+				return true
+			}}
+			m, text, failed := callNamed(t, apiFakeS3Registry(t, f), "s3_bucket_delete", map[string]any{"bucket": liveName, "confirmed": true})
+			if failed == tc.gone || (m["status"] == "already_deleted") != tc.gone || method == "GET" && writes != 0 || method == "DELETE" && writes != 1 {
+				t.Errorf("%s %d %q writes=%d: %s", method, tc.code, tc.body, writes, text)
+			}
+		}
+	}
+}
+
+func TestS3BucketsMarksNames(t *testing.T) {
+	f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<ListAllMyBucketsResult><Buckets><Bucket><Name>cloud-bucket</Name></Bucket></Buckets></ListAllMyBucketsResult>`)
+		return true
+	}}
+	m, text, failed := callNamed(t, apiFakeS3Registry(t, f), "s3_buckets", nil)
+	if failed || !strings.Contains(text, "cloud-bucket") || !slices.Contains(marked(m), "buckets") {
+		t.Fatal(text)
 	}
 }

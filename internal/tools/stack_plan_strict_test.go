@@ -6,6 +6,8 @@ package tools
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -244,5 +246,34 @@ func TestStackJob_OfAnEarlierFormatIsStillRead(t *testing.T) {
 	m, text, isErr := callNamed(t, r, "stack_status", map[string]any{"job_id": j.ID})
 	if isErr || m["status"] != "planned" {
 		t.Errorf("a job of an earlier format: want it read: %s", text)
+	}
+}
+
+func TestLocalRefusalsBeforeCloudAndPlanSave(t *testing.T) {
+	home := stackHome(t)
+	r := waitingRegistry(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+		return nil, fmt.Errorf("unexpected HTTP request")
+	}))
+	check := func(tool string, args map[string]any, want string) {
+		t.Helper()
+		m, text, failed := callNamed(t, r, tool, args)
+		if !failed || m["reason"] != "USAGE" || !strings.Contains(text, want) {
+			t.Errorf("%s: want local USAGE naming %q, got %s", tool, want, text)
+		}
+	}
+	for _, tool := range []string{"k8s_plan", "k8s_create"} {
+		check(tool, map[string]any{"subnet_id": "by-name", "master_count": float64(2)}, "master_count")
+	}
+	check("s3_put", map[string]any{"bucket": "test-bucket", "key": "key", "content": "test", "content_base64": "dGVzdA=="}, "content_base64")
+	check("subnet_create", map[string]any{"name": "test", "vpc_id": raProject, "zone": "ru.AZ-1", "availability_zone_id": raAZ1, "cidr": "10.0.0.0/24"}, "availability_zone_id")
+	for _, section := range []string{"kafka", "postgres", "redis"} {
+		for _, sec := range []map[string]any{{}, {"name": " "}, {"name": "bad\nname"}} {
+			check("stack_plan", map[string]any{"manifest": map[string]any{"name": "test", section: sec, "vm": map[string]any{"flavor": "expensive"}}}, "manifest."+section+".name")
+		}
+	}
+	check("stack_plan", map[string]any{"manifest": map[string]any{"name": "test", "dns": map[string]any{"name": "www"}, "vm": map[string]any{"flavor": "expensive"}}}, "depends on")
+	if entries, err := os.ReadDir(filepath.Join(home, ".evo", "stack-jobs")); len(entries) != 0 || err != nil && !os.IsNotExist(err) {
+		t.Fatalf("refused plans must not persist: %v, %v", entries, err)
 	}
 }

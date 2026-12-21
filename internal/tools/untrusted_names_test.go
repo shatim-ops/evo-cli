@@ -108,7 +108,7 @@ func TestUntrustedNames_OneLineInText(t *testing.T) {
 	faultToolsIsolate(t)
 	api := &oddAPI{status: http.StatusOK, body: hostileBody()}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	for _, tl := range r.Tools() {
 		name := tl.Name
@@ -254,6 +254,8 @@ func meaningfulString(a string) string {
 		return "80"
 	case a == "start" || a == "end" || a == "from" || a == "to" || strings.HasSuffix(a, "_date"):
 		return "2026-11-01"
+	case a == "domain":
+		return "example.com."
 	case a == "name" || strings.HasSuffix(a, "_name"):
 		return "web"
 	}
@@ -299,7 +301,7 @@ func TestUntrustedNames_PgGetMarksTheName(t *testing.T) {
 	faultToolsIsolate(t)
 	api := &oddAPI{status: http.StatusOK, body: hostileBody()}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	m, text, isErr := callNamed(t, r, "pg_get", map[string]any{"id": "00000000-0000-4000-8000-0000000000f1"})
 	if isErr || !strings.Contains(text, hostileMarker) {
@@ -327,7 +329,7 @@ func TestUntrustedNames_Marked(t *testing.T) {
 	faultToolsIsolate(t)
 	api := &oddAPI{status: http.StatusOK, body: hostileBody()}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	for _, tl := range r.Tools() {
 		_, text, _ := callNamed(t, r, tl.Name, requiredArgs(tl))
@@ -373,7 +375,7 @@ func TestUntrustedNames_CopiedStatusMarked(t *testing.T) {
 			}
 			api := &oddAPI{status: http.StatusOK, body: hostileBodyIn(status, status)}
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-			cloud.SetToken("t")
+			cloud.SetToken("fixture-test-token")
 			r := raRegistry(t, api, cloud, nil)
 			for _, tl := range r.Tools() {
 				if !tl.Mutating {

@@ -19,9 +19,18 @@ import (
 // LockFile takes an exclusive OS lock of f without waiting: ErrLocked when
 // another holder has it. The lock goes away with the process.
 func LockFile(f *os.File) error {
+	return lockFile(f, windows.LOCKFILE_EXCLUSIVE_LOCK)
+}
+
+// LockFileShared allows concurrent readers and returns ErrLocked if a writer holds f.
+func LockFileShared(f *os.File) error {
+	return lockFile(f, 0)
+}
+
+func lockFile(f *os.File, mode uint32) error {
 	ol := new(windows.Overlapped)
 	err := windows.LockFileEx(windows.Handle(f.Fd()),
-		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ol)
+		mode|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ol)
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
 		return ErrLocked
 	}

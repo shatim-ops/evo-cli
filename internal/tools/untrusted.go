@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/shatim-ops/evo-cli/internal/engine"
 )
 
 // quoteCloud is a value the cloud gave — a resource's name — as evo's own
@@ -21,6 +23,10 @@ import (
 // the agent. Data fields keep the value as the cloud has it (process audit
 // 1.2.1, П9; TestUntrustedNames_OneLineInText).
 func quoteCloud(s string) string { return strconv.Quote(s) }
+
+// shellQuoteCLI delegates to engine.ShellQuoteCLI so CLI command hints share
+// one quoting implementation across engine and tools.
+func shellQuoteCLI(s string) (string, bool) { return engine.ShellQuoteCLI(s) }
 
 // untrustedAnswer declares what of a tool's answer evo did not write.
 // Fields are the answer fields with that text: the answer lists those it
@@ -122,12 +128,15 @@ func serviceText(err error) bool {
 // the object a write or a read answers as the service gave it: its node
 // pools, its certificate, its operation, its database, its user (#2406,
 // #2463). repeat_of names the id the cloud gave an earlier call of the same
-// create. project_id is the project of a resource as the service names it
-// in a delete's preview or a create's answer; marked wherever it stands,
-// the profile's own too, by the one point (release audit rc.1, A19-31).
+// create; existing_id names the cloud id of an existing resource in a
+// repeat create refusal; rule_id and security_group_id name the cloud ids
+// of a security group rule and its group. project_id is the project of a
+// resource as the service names it in a delete's preview or a create's
+// answer; marked wherever it stands, the profile's own too, by the one
+// point (release audit rc.1, A19-31).
 var alwaysUntrusted = []string{"error", "warning", "warnings", "failures", "failed", "preview", "hint", "operation_id",
-	"registry_id", "vpc_id", "zone_id", "record_id", "route_id", "backup_id", "vm_id", "certificate_id", "tg_id", "repeat_of",
-	"node_pools", "certificate", "operation", "database", "user", "disk_id", "project_id"}
+	"registry_id", "vpc_id", "zone_id", "record_id", "route_id", "backup_id", "vm_id", "certificate_id", "tg_id", "repeat_of", "existing_id",
+	"node_pools", "certificate", "operation", "database", "user", "disk_id", "image_id", "rule_id", "security_group_id", "project_id", "filters", "cluster_id", "nodepool_id"}
 
 // markAlways adds to "_untrusted" of every answer the fields of
 // alwaysUntrusted it has. It stands outside every policy of the call

@@ -11,3 +11,7 @@
 | `snat_delete` | `evo snat delete` | deletes; a repeat answers `already_deleted` | `id` ← `snat_list` |
 
 Filters of the lists (the rule of the `evo` skill): `snat_list` — zone, status, name, ids, statuses.
+
+## Notes
+
+- After an interrupted `snat_create`, check the gateway name, Public sNAT type and zone ID with `snat_list`. An empty list immediately after an interruption does not prove that creation failed. Send `retry_confirmation` only after the person explicitly approves one additional send.

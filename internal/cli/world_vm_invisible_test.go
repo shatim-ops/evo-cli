@@ -73,6 +73,9 @@ func TestParityWorld_VMInvisibleToAnotherKeyKeepsTheRecord(t *testing.T) {
 				// not an advice to destroy (conclusion 43, (2)).
 				_, done := recordByAnotherKeyDeployment(t, w)
 				fake.reset()
+				fake.mu.Lock()
+				fake.vmGone = true
+				fake.mu.Unlock()
 				newProcess()
 				_, so, se := runCLI(t, "", "--json", "status")
 				done()
@@ -87,6 +90,9 @@ func TestParityWorld_VMInvisibleToAnotherKeyKeepsTheRecord(t *testing.T) {
 					recordByAnotherKey(t, w)
 				}
 				fake.reset()
+				fake.mu.Lock()
+				fake.vmGone = true
+				fake.mu.Unlock()
 				newProcess()
 				var out string
 				var failed bool

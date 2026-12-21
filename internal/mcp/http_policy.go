@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/kubetools"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
@@ -97,10 +98,12 @@ var HTTPRestrictions = []Restriction{
 		Summary: "by default the MCP cloud wait budget is ~45 s (MCPCallBudget). Continue with next_tool and next_args. wait_seconds takes at most 45. For async deletes (including dns_zone_delete and k8s_nodepool_delete), wait=false skips the outcome read and wait=true waits at most 45 s. On deleting, follow the read tool in next_tool with next_args. For ca_delete, use ca_get for the same app. An interrupted wait keeps the started operation ID. The CLI has no MCP budget; evo ca delete --wait waits up to 2 minutes"},
 	{ID: "H15", StdioToo: true,
 		Where: "internal/tools/tools.go", Symbol: "recordedTarget(eng.StateDir)",
-		Summary: "destroy confirmed without vm_id or name, with a deployment recorded in the server's folder, deletes nothing: USAGE with the recorded vm_id; the preview names the target as before; evo destroy in a terminal is as before"},
+		Summary: "destroy confirmed without vm_id or name, with a deployment recorded in the server's folder, deletes nothing: USAGE with the recorded vm_id; untargeted preview advises fetching a targeted preview by vm_id (UUID) for explicit approval and confirming by that same vm_id; direct confirmed destroy by name without vm_id for an existing VM in MCP returns USAGE (for a missing target, already_deleted or NOT_FOUND with no DELETE); in CLI, evo tools call destroy --yes without vm_id/name also returns USAGE while with name it automatically carries target.id (UUID) from the preview; evo destroy in a terminal is as before"},
 	{ID: "H16", StdioToo: true,
 		Where: "internal/cli/mcp.go", Symbol: "targets.keep(&eng.Config, named)",
 		Summary: "the project and the zone are the server's from its start (or from the first call with a key, when it started without one): a config edited later does not move the session (a call's own project_id or zone does), every answer then carries config_changed, and the key is read anew on each call; a CLI call reads the config it runs with"},
+	{ID: "H17", Where: "internal/mcp/http_policy.go", Symbol: "tools.VMAccessHTTP",
+		Summary: "VM creation requires an explicit owner SSH key or other caller-supplied login credentials when the server holds the only means of access"},
 }
 
 // wording words the refusals (and the mask of H7) of a restriction a
@@ -179,6 +182,7 @@ func (s *Server) restrict(id, tool string, wrap func(next tools.Handler) tools.H
 // Wrapping the handlers (not the tools/call dispatch) also covers calls the
 // stack orchestrator makes in-process.
 func (s *Server) restrictForHTTP(allowSecretExport bool) {
+	s.vmAccessMode = tools.VMAccessHTTP
 	// H1: kubectl/helm must be installed on the server.
 	needsBinary := map[string]string{
 		"k8s_kubectl": "kubectl",
@@ -205,7 +209,10 @@ func (s *Server) restrictForHTTP(allowSecretExport bool) {
 		return func(ctx context.Context, args map[string]any) (string, bool) {
 			if p, _ := args["compose_file"].(string); p != "" {
 				if err := insideWorkDir(p); err != nil {
-					return refused(fmt.Errorf("compose_file over HTTP: %w", err)), true
+					if s.reg.ProjectBound() {
+						return refused(fmt.Errorf("compose_file must resolve inside the server's working directory")), true
+					}
+					return refused(fmt.Errorf(i18n.T("compose_file over HTTP: %w", "compose_file по HTTP: %w"), err)), true
 				}
 			}
 			return next(ctx, args)

@@ -54,6 +54,12 @@ func TestUncodedReason(t *testing.T) {
 		{"API returned status", errors.New("VM v1 was created, but the create call failed (API_ERROR: API returned status 500: x)"), nil, clierrors.CodeAPIError, 5},
 		{"Organization API", &adminHTTPError{Status: 503, Msg: "down"}, nil, clierrors.CodeAPIError, 5},
 		{"S3", fmt.Errorf("list buckets: %w", minio.ErrorResponse{Code: "AccessDenied", StatusCode: 403}), nil, clierrors.CodeAPIError, 5},
+		{"CloudError 404", fmt.Errorf("get balancer: %w", clierrors.Cloud("nlb", 404, "no such balancer")), nil, clierrors.CodeNotFound, 4},
+		{"CloudError 429", clierrors.Cloud("secret", 429, "slow down"), nil, clierrors.CodeAPIRateLimited, 5},
+		{"CloudError 499 instance type", clierrors.Cloud("container-apps", 499, "Instance type by resources not found"), nil, clierrors.CodeUsage, 1},
+		{"CloudError 499 missing app", clierrors.Cloud("container-apps", 499, "Serverless with name app is not found"), nil, clierrors.CodeNotFound, 4},
+		{"CloudError 499 wrapped instance type", clierrors.Cloud("container-apps", 499, "upstream: Instance type by resources not found; retry later"), nil, clierrors.CodeNotFound, 4},
+		{"CloudError 499 unexpected status", clierrors.Cloud("container-apps", 499, "499 Unexpected status"), nil, clierrors.CodeAPIError, 5},
 		// Ответа нет — сеть.
 		{"сеть", fmt.Errorf("vpc request failed: %w", &url.Error{Op: "Get", URL: "https://vpc.api.cloud.ru", Err: &net.OpError{Op: "dial", Err: errors.New("refused")}}), nil, clierrors.CodeAPIUnreachable, 1},
 		{"DNS", &net.DNSError{Err: "no such host", Name: "x"}, nil, clierrors.CodeAPIUnreachable, 1},
@@ -62,6 +68,7 @@ func TestUncodedReason(t *testing.T) {
 		{"URL не разбирается", &url.Error{Op: "parse", URL: "::", Err: errors.New("missing protocol scheme")}, nil, clierrors.CodeUsage, 1},
 		// Операция облака завершилась ошибкой.
 		{"операция", errors.New("mk8s operation op-1 failed: quota exceeded"), nil, clierrors.CodeAPIError, 5},
+		{"операция (RU)", errors.New("операция mk8s op-1 завершилась ошибкой: quota exceeded"), nil, clierrors.CodeAPIError, 5},
 		// kubectl / helm.
 		{"kubectl: сервер отказал", exitErr, map[string]any{"output": "Error from server (Forbidden): pods is forbidden"}, clierrors.CodeAPIError, 5},
 		{"kubectl: не найдено", exitErr, map[string]any{"output": `Error from server (NotFound): pods "x" not found`}, clierrors.CodeNotFound, 4},
@@ -106,11 +113,11 @@ func TestUncodedReason_AuditExamples(t *testing.T) {
 	if !isErr || !strings.Contains(text, `"reason": "USAGE"`) || !strings.Contains(text, "invalid job_id") {
 		t.Errorf("stack_apply job_id=../../etc/passwd: %s", text)
 	}
-	_, text, isErr = callNamed(t, r, "k8s_helm", map[string]any{"cluster_id": "c", "action": "install", "release": "r", "chart": "repo/app", "repo_url": "charts/local", "confirmed": true})
+	_, text, isErr = callNamed(t, r, "k8s_helm", map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "action": "install", "release": "r", "chart": "repo/app", "repo_url": "charts/local", "confirmed": true})
 	if !isErr || !strings.Contains(text, `"reason": "USAGE"`) || !strings.Contains(text, "repo_url") {
 		t.Errorf("k8s_helm repo_url=charts/local: %s", text)
 	}
-	_, text, isErr = callNamed(t, r, "image_create", map[string]any{"name": "img1", "disk_id": "d", "image_metadata": "nope", "confirmed": true})
+	_, text, isErr = callNamed(t, r, "image_create", map[string]any{"name": "img1", "disk_id": "00000000-0000-4000-8000-000000000001", "image_metadata": "nope", "confirmed": true})
 	if !isErr || !strings.Contains(text, `"reason": "USAGE"`) || !strings.Contains(text, "image_metadata") {
 		t.Errorf("image_create image_metadata=nope: %s", text)
 	}

@@ -11,11 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 )
 
 // testPubKey returns a fresh ed25519 public key in authorized_keys form.
@@ -105,7 +108,7 @@ func TestLoadUserKeys(t *testing.T) {
 // quote and a leading word that looks like a flag arrives byte for byte, and
 // a second run adds nothing.
 func TestUserKeysScript(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if !config.PermissionsEnforced() {
 		t.Skip("the script runs on the Linux VM; here it needs a POSIX sh")
 	}
 	sh, err := exec.LookPath("sh")
@@ -212,5 +215,94 @@ func TestPinHostKey(t *testing.T) {
 	fresh := filepath.Join(t.TempDir(), "known_hosts")
 	if err := pinHostKey(fresh, "203.0.113.5", ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLoadUserKeyLines_NoRawTokenLeakAndValidatorParity(t *testing.T) {
+	ed1 := testPubKey(t, "good@host")
+	ed2 := testPubKey(t, "opt@host")
+	validOptLine := "no-pty " + ed2
+	unknownOptLine := "bogus-opt " + ed1
+	unknownValOptLine := `bogus-opt="x" ` + ed1
+
+	content := strings.Join([]string{
+		"ssh-dssTEST_TOKEN_LEAK",
+		"ssh-ed25519TEST_TOKEN_LEAK AAAA trailing",
+		"ecdsa-sha2-TEST_TOKEN_LEAK AAAA",
+		"sk-ssh-ed25519@TEST_TOKEN_LEAK AAAA",
+		unknownOptLine,
+		unknownValOptLine,
+		"ssh-rsa AAAA broken@key",
+		validOptLine,
+	}, "\n") + "\n"
+
+	dir := t.TempDir()
+	keyDir := filepath.Join(dir, ".evo")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, userKeysFile), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Consistency with images.ValidateUserAuthorizedKeysContent:
+	// the full file is rejected, while the valid no-pty line alone passes.
+	if err := images.ValidateUserAuthorizedKeysContent(".evo/user_authorized_keys", content); err == nil {
+		t.Fatalf("ValidateUserAuthorizedKeysContent unexpectedly accepted invalid content")
+	}
+	if err := images.ValidateUserAuthorizedKeysContent(".evo/user_authorized_keys", unknownOptLine+"\n"); err == nil {
+		t.Fatalf("ValidateUserAuthorizedKeysContent unexpectedly accepted unknown-option line")
+	}
+	if err := images.ValidateUserAuthorizedKeysContent(".evo/user_authorized_keys", validOptLine+"\n"); err != nil {
+		t.Fatalf("ValidateUserAuthorizedKeysContent rejected valid no-pty Ed25519 line: %v", err)
+	}
+
+	for _, lang := range []struct {
+		code       string
+		linePrefix string
+		genericWhy string
+		rsaWhy     string
+		tail       string
+	}{
+		{i18n.EN, "line ", "not an authorized_keys entry", "not a valid ssh-rsa public key", "; not sent to the VM"},
+		{i18n.RU, "строка ", "не запись authorized_keys", "некорректный публичный ключ ssh-rsa", "; на ВМ не отправляется"},
+	} {
+		t.Run(lang.code, func(t *testing.T) {
+			prev := i18n.Lang()
+			i18n.SetLang(lang.code)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			keys, rejected, _ := loadUserKeyLines(dir)
+			if len(keys) != 1 || keys[0] != validOptLine {
+				t.Fatalf("keys = %v, want only [%q]", keys, validOptLine)
+			}
+			if len(rejected) != 7 {
+				t.Fatalf("rejected len = %d, want 7: %+v", len(rejected), rejected)
+			}
+			shown := describeUserKeys(keys, rejected)
+			rawJSON, err := json.Marshal(shown)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := string(rawJSON)
+			for _, secret := range []string{"TEST_TOKEN_LEAK", "bogus-opt", "trailing", "broken@key"} {
+				if strings.Contains(out, secret) {
+					t.Errorf("describeUserKeys leaked %q in output: %s", secret, out)
+				}
+			}
+			// Lines 1..6: generic error with exact 1-based line numbers.
+			for lineNum := 1; lineNum <= 6; lineNum++ {
+				want := lang.linePrefix + string(rune('0'+lineNum)) + ": " + lang.genericWhy + lang.tail
+				got, _ := shown[lineNum]["error"].(string)
+				if got != want {
+					t.Errorf("shown[%d].error = %q, want %q", lineNum, got, want)
+				}
+			}
+			// Line 7: exact known algorithm constant "ssh-rsa".
+			wantRSA := lang.linePrefix + "7: " + lang.rsaWhy + lang.tail
+			if got, _ := shown[7]["error"].(string); got != wantRSA {
+				t.Errorf("shown[7].error = %q, want %q", got, wantRSA)
+			}
+		})
 	}
 }

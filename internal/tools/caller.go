@@ -61,6 +61,9 @@ type Caller struct {
 	Yes bool
 	// DryRun is the command's --dry-run: nothing is locked or changed.
 	DryRun bool
+	// JSON is the command's --json: machine output stays byte-for-byte identical
+	// to the underlying tool answer (TestParity_JSONEqualsTool).
+	JSON bool
 	// NonInteractive is deploy --non-interactive: never prompt, Ctrl-C
 	// included.
 	NonInteractive bool
@@ -81,15 +84,33 @@ type Caller struct {
 
 	// answeredYes is set when Gate answered yes (ask).
 	answeredYes bool
+	// preConsent runs before Gate asks for consent when not in DryRun: a
+	// call whose intent directory is not writable is refused before the
+	// question (#2517).
+	preConsent func() error
 	// consent runs on a yes, before the engine writes anything: the gate
 	// writes the intent of the call there (engineGated). Its error refuses
 	// the call.
 	consent func(*confirm.Preview) error
+
+	// standaloneDeleteGenMu guards the initial deleting-gen/ snapshot taken
+	// before the first preview GET of a CLI invocation so the subsequent
+	// confirmed execution phase checks against the invocation's starting
+	// generation rather than a newer post-race generation.
+	standaloneDeleteGenMu  sync.Mutex
+	standaloneDeleteGenSet bool
+	standaloneDeleteGenOK  bool
+	standaloneDeleteGens   map[string]uint64
 }
 
 // ask is Gate, noting a yes: the tools call it, never Gate itself, so the
 // journal knows the consent the engine's gate got (consented, FB140-1).
 func (c *Caller) ask(ctx context.Context, answer string, human *confirm.Preview) (bool, error) {
+	if c.preConsent != nil && !c.DryRun {
+		if err := c.preConsent(); err != nil {
+			return false, err
+		}
+	}
 	// The answer the gate shows (--json, --dry-run) is the one MCP gives:
 	// marked as every answer is (markAlways) and as the tool's are
 	// (markerOf).
@@ -124,6 +145,15 @@ func callerOf(ctx context.Context) *Caller {
 	return c
 }
 
+// commandForCaller names an action in human CLI output. JSON previews
+// and machine fields such as interrupted.read_tool keep the tool name.
+func commandForCaller(ctx context.Context, tool string) string {
+	if c := callerOf(ctx); c != nil && !c.JSON {
+		return cliCommand(tool)
+	}
+	return tool
+}
+
 // silent is the progress printer of a call nobody watches: it shows
 // nothing.
 var silent = output.NewWithWriter(io.Discard, output.ModeJSON, false)
@@ -156,7 +186,9 @@ func progressOf(ctx context.Context) (*output.Printer, bool) {
 // (progressOf) as well: a wait of the engine says its state on both
 // surfaces (CLAUDE.md §6, axis 2).
 func logAndProgress(ctx context.Context, w io.Writer) *output.Printer {
-	if pp, watched := progressOf(ctx); watched {
+	// The buffer is plain text. Mirroring its raw bytes would corrupt a
+	// JSON stderr stream even when the progress printer suppresses steps.
+	if pp, watched := progressOf(ctx); watched && !pp.IsJSON() {
 		w = io.MultiWriter(w, pp.Writer())
 	}
 	return bufferPrinter(w)

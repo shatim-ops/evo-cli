@@ -46,8 +46,8 @@ var specStatesOf = map[string]string{
 	"subnet_create": "compute:SubnetState", "subnet_delete": "compute:SubnetState",
 	"vpc_route_create": "vpc:StaticRoute.status", "vpc_route_delete": "vpc:StaticRoute.status",
 
-	"k8s_create": "mk8s:cloudru.containers.mk8s.v3.Cluster.status", "k8s_delete": "mk8s:cloudru.containers.mk8s.v3.Cluster.status",
-	"k8s_add_nodepool": "mk8s:cloudru.containers.mk8s.v3.NodePool.status", "k8s_nodepool_delete": "mk8s:cloudru.containers.mk8s.v3.NodePool.status", "k8s_nodepool_scale": "mk8s:cloudru.containers.mk8s.v3.NodePool.status",
+	"k8s_create": "mk8s:cloudru.containers.mk8s.v3.Cluster.status", "k8s_delete": "mk8s:cloudru.containers.mk8s.v3.Cluster.status", "k8s_upgrade": "mk8s:cloudru.containers.mk8s.v3.Cluster.status",
+	"k8s_add_nodepool": "mk8s:cloudru.containers.mk8s.v3.NodePool.status", "k8s_nodepool_delete": "mk8s:cloudru.containers.mk8s.v3.NodePool.status", "k8s_nodepool_scale": "mk8s:cloudru.containers.mk8s.v3.NodePool.status", "k8s_nodepool_upgrade": "mk8s:cloudru.containers.mk8s.v3.NodePool.status",
 	"k8s_add_addon": "mk8s:cloudru.containers.mk8s.v3.ClusterAddon.status",
 
 	"kafka_create": "kafka:cloudru.dbaas.kafka.v1.Cluster.status", "kafka_delete": "kafka:cloudru.dbaas.kafka.v1.Cluster.status",
@@ -80,6 +80,7 @@ var noSpecStates = map[string]string{
 	"dns_record_delete": "DNS: no enum of a state in the specification",
 	"dns_zone_create":   "DNS: no enum of a state in the specification",
 	"dns_zone_delete":   "DNS: no enum of a state in the specification",
+	"dns_zone_unlink":   "DNS: no enum of a state in the specification",
 
 	"image_create": "Compute: the specification declares no enum of an image's state",
 	"image_delete": "Compute: no enum of an image's state in the specification",
@@ -122,24 +123,10 @@ var stateRowsTwice []string
 // stateWorldsPendingShipped are the tools shipped before the invariant
 // with no row for every state of the specification. Only shrinks, and a
 // new tool does not join it. Closes by 1.10.
-var stateWorldsPendingShipped = map[string]bool{
-	"ar_create": true, "ar_delete": true,
-	"cert_delete": true, "cert_import": true, "cert_issue_le": true, "cert_renew": true,
-	"close_ports": true, "open_ports": true,
-	"deploy": true, "deploy_apply": true, "destroy": true, "provision": true,
-	"disk_attach": true, "disk_create": true, "disk_delete": true, "disk_detach": true, "disk_resize": true,
-	"fip_attach": true, "release_floating_ip": true,
-	"snat_create": true, "snat_delete": true, "subnet_create": true, "subnet_delete": true,
-	"vpc_route_create": true, "vpc_route_delete": true,
-	"k8s_create": true, "k8s_add_nodepool": true, "k8s_add_addon": true,
-	"kafka_create": true, "kafka_delete": true, "redis_create": true, "redis_delete": true,
-	"pg_create": true, "pg_delete": true, "pg_db_create": true, "pg_db_delete": true,
-	"pg_user_create": true, "pg_user_delete": true, "pg_backup_create": true,
-	"lb_create": true, "tg_create": true,
-	"secret_create": true, "secret_delete": true, "secret_add_version": true,
-}
+var stateWorldsPendingShipped = map[string]bool{}
 
-func TestStates_EveryChangeHasAWorldForEveryStateOfTheSpec(t *testing.T) {
+func loadSpecStates(t *testing.T) map[string][]string {
+	t.Helper()
 	b, err := os.ReadFile(filepath.Join("..", "..", "scripts", "api-contract-states.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +137,14 @@ func TestStates_EveryChangeHasAWorldForEveryStateOfTheSpec(t *testing.T) {
 	if err := json.Unmarshal(b, &file); err != nil || len(file.States) == 0 {
 		t.Fatalf("scripts/api-contract-states.json: no states: %v", err)
 	}
+	return file.States
+}
+
+func TestStates_EveryChangeHasAWorldForEveryStateOfTheSpec(t *testing.T) {
+	statesMap := loadSpecStates(t)
+	file := struct {
+		States map[string][]string
+	}{States: statesMap}
 	for _, tool := range stateRowsTwice {
 		t.Errorf("%s: two tables «state → answer» name it (addStateRows): one tool, one table", tool)
 	}

@@ -177,16 +177,40 @@ type Step struct {
 	// async handling
 	PollTool  string `json:"poll_tool,omitempty"`  // operation-poll tool for ReadyKind "op" (lb_operation/vpc_operation/…)
 	ReadyKind string `json:"ready_kind,omitempty"` // "" (sync) | "op" (poll operation) | "status" (poll a get tool for a ready status)
-	// ReadyKind "status": poll StatusTool({StatusArg: id}) until StatusField contains ReadyValue
+	// ReadyKind "status": poll StatusTool({StatusArg: id}) until StatusField matches ReadyValue
 	StatusTool  string `json:"status_tool,omitempty"`  // pg_get / k8s_get
 	StatusArg   string `json:"status_arg,omitempty"`   // id arg name: cluster_id
 	StatusField string `json:"status_field,omitempty"` // "status"
-	ReadyValue  string `json:"ready_value,omitempty"`  // "READY" / "RUNNING" (substring match)
+	ReadyValue  string `json:"ready_value,omitempty"`  // "READY" / "RUNNING" (exact service status)
 	// runtime
 	Status     string `json:"status"` // pending|running|waiting|done|error
 	OpID       string `json:"op_id,omitempty"`
 	ResourceID string `json:"resource_id,omitempty"`
-	Attempts   int    `json:"attempts,omitempty"` // create retries used (transient-error tolerance)
+	// VMRequest identifies the VM create whose reply may have been lost.
+	VMRequest string `json:"vm_request,omitempty"`
+	Attempts  int    `json:"attempts,omitempty"` // create retries used (transient-error tolerance)
+	// ReadAttempts counts retries of pre-write read failures before any write
+	// left the client, kept separate from Attempts so MayHaveCreated stays false.
+	ReadAttempts int `json:"read_attempts,omitempty"`
+	// RefusedAttempts counts writes the API definitely refused (e.g. 403/429/4xx
+	// other than 408) without creating a resource, kept separate from Attempts so
+	// MayHaveCreated stays false.
+	RefusedAttempts int `json:"refused_attempts,omitempty"`
+	// WriteSent marks that at least one write request left the client for this step.
+	WriteSent bool `json:"write_sent,omitempty"`
+	// UnknownOutcome marks a sent write whose outcome is unknown (e.g. 408, 5xx,
+	// dropped connection); subsequent polls only read/reconcile without re-POSTing.
+	UnknownOutcome bool `json:"unknown_outcome,omitempty"`
+	// AmbiguousOutcome marks that reconciliation saw multiple live candidates
+	// for this step's target name. Once observed, name-only lookup may never
+	// auto-assign a ResourceID or auto-delete a candidate on later cranks or
+	// stack_destroy; only an authoritative binding (known ResourceID or
+	// VMRequest) can identify the step's own resource.
+	AmbiguousOutcome bool `json:"ambiguous_outcome,omitempty"`
+	// IntentID binds a network create step to the local intent receipt opened
+	// when its write was sent, so stack_destroy can reliably match doctor or
+	// direct delete outcomes back to this step across restarts.
+	IntentID string `json:"intent_id,omitempty"`
 	// Missing counts the cranks that did not find the step's resource by
 	// its id while the step waits, since MissingSince, the first of them; a
 	// read that finds it resets both. A read right after a create may lag,
@@ -208,6 +232,70 @@ type Step struct {
 	StartedAt time.Time `json:"started_at,omitempty"`
 }
 
+// VMAccess binds the opaque ID of a step’s access file to the creating principal.
+type VMAccess struct {
+	ID    string `json:"id"`
+	Owner string `json:"owner"`
+}
+
+// StepCleanupState persists residual cleanup information (such as retained or
+// unverified floating IPs, or versioned S3 delete markers) across stack_destroy
+// restarts so retries and status checks preserve warnings and pending cleanup.
+type StepCleanupState struct {
+	RetainedFIPIDs     []string `json:"retained_fip_ids,omitempty"`
+	RetainedFIPUnknown bool     `json:"retained_fip_unknown,omitempty"`
+	DeleteMarker       bool     `json:"delete_marker,omitempty"`
+	Warning            string   `json:"warning,omitempty"`
+}
+
+// DeleteMarkerSteps returns the step keys and billing warnings for S3 steps
+// where s3_rm placed a delete marker in a versioned bucket, ordered by the
+// job's steps (then lexicographically for any unlisted keys).
+func (j *Job) DeleteMarkerSteps() (steps, warnings []string) {
+	if j == nil || len(j.CleanupState) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(j.CleanupState))
+	add := func(key string, st StepCleanupState) {
+		if !st.DeleteMarker || seen[key] {
+			return
+		}
+		seen[key] = true
+		steps = append(steps, key)
+		w := strings.TrimSpace(st.Warning)
+		if w == "" {
+			w = i18n.Tf(
+				"object removal placed a delete marker for %s in a versioned bucket; earlier object versions remain stored and billed.",
+				"удаление объекта установило delete marker для %s в версионируемом бакете; прежние версии объекта сохранены и продолжают тарифицироваться.",
+				key,
+			)
+		}
+		warnings = append(warnings, w)
+	}
+	for _, s := range j.Steps {
+		if st, ok := j.CleanupState[s.Key]; ok {
+			add(s.Key, st)
+		}
+	}
+	var extra []string
+	for k, st := range j.CleanupState {
+		if st.DeleteMarker && !seen[k] {
+			extra = append(extra, k)
+		}
+	}
+	for i := 0; i < len(extra); i++ {
+		for k := i + 1; k < len(extra); k++ {
+			if extra[k] < extra[i] {
+				extra[i], extra[k] = extra[k], extra[i]
+			}
+		}
+	}
+	for _, k := range extra {
+		add(k, j.CleanupState[k])
+	}
+	return steps, warnings
+}
+
 type Job struct {
 	ID       string   `json:"id"`
 	Manifest Manifest `json:"manifest"`
@@ -216,6 +304,8 @@ type Job struct {
 	// answer of the crank shows them once (Compact), the job file never
 	// holds them (FB121-7).
 	passwords map[string]string
+	// VMAccess maps VM steps to the receipts recovered by later polls.
+	VMAccess map[string]VMAccess `json:"vm_access,omitempty"`
 	// ProjectID is the Cloud.ru project the stack was planned in: its step
 	// tools run in the server's project, so apply, status and destroy refuse
 	// a server on another one. Empty in jobs from older versions.
@@ -227,35 +317,54 @@ type Job struct {
 	// accepted but not finished (Postgres, NLB, …): the job is not done
 	// with until a destroy finds them gone.
 	Deleting []string `json:"deleting,omitempty"`
+	// CleanupPending are the steps whose nested destroy finished deleting the
+	// primary resource (such as a VM) but left residual or unverified cleanup
+	// pending (such as a retained floating IP or a failed floating IP list).
+	CleanupPending []string `json:"cleanup_pending,omitempty"`
+	// CleanupState holds per-step continuation state (such as retained floating
+	// IP IDs or unknown FIP inventory) for steps in CleanupPending.
+	CleanupState map[string]StepCleanupState `json:"cleanup_state,omitempty"`
 }
 
 // Teardown states of a job. StatusDeleting: a stack_destroy deleted what
 // it could and the cloud is still deleting the steps in Deleting; the job
-// holds resources until a destroy finds them gone. StatusDestroyed: all of
-// them are gone. Jobs saved by 1.8.0-rc.1 and earlier say destroyed with
-// Deleting not empty: that is StatusDeleting (D96).
+// holds resources until a destroy finds them gone. StatusCleanupPending: the
+// primary resources were deleted, but residual cleanup (such as retained or
+// unverified floating IPs) remains pending. StatusDestroyed: all of them are
+// gone. Jobs saved by 1.8.0-rc.1 and earlier say destroyed with Deleting not
+// empty: that is StatusDeleting (D96).
 const (
-	StatusDeleting  = "deleting"
-	StatusDestroyed = "destroyed"
+	StatusDeleting       = "deleting"
+	StatusCleanupPending = "cleanup_pending"
+	StatusDestroyed      = "destroyed"
 )
 
 // TeardownStatus is the status a stack_destroy leaves: destroyed only when
-// nothing is still being deleted (axis 3 of CLAUDE.md §6).
-func TeardownStatus(deleting []string) string {
+// nothing is still being deleted and no cleanup remains pending (axis 3 of CLAUDE.md §6).
+func TeardownStatus(deleting, cleanupPending []string) string {
 	if len(deleting) > 0 {
 		return StatusDeleting
+	}
+	if len(cleanupPending) > 0 {
+		return StatusCleanupPending
 	}
 	return StatusDestroyed
 }
 
+// CleanupStillPending reports a teardown with pending residual cleanup.
+func (j *Job) CleanupStillPending() bool {
+	return j.Status == StatusCleanupPending || len(j.CleanupPending) > 0
+}
+
 // DeletionsPending reports a teardown the cloud has not finished.
 func (j *Job) DeletionsPending() bool {
-	return j.Status == StatusDeleting || (j.Status == StatusDestroyed && len(j.Deleting) > 0)
+	return j.Status == StatusDeleting || j.Status == StatusCleanupPending ||
+		(j.Status == StatusDestroyed && (len(j.Deleting) > 0 || len(j.CleanupPending) > 0))
 }
 
 // Destroyed reports a teardown that is finished: nothing of the job is left.
 func (j *Job) Destroyed() bool {
-	return j.Status == StatusDestroyed && len(j.Deleting) == 0
+	return j.Status == StatusDestroyed && len(j.Deleting) == 0 && len(j.CleanupPending) == 0
 }
 
 // Planned reports a job stack_plan made and stack_apply has not started.
@@ -275,12 +384,12 @@ func (j *Job) Failed() bool { return j.Status == "error" }
 // are deleted at once, so a job being deleted holds them no more; a failed
 // deletion (destroy_failed) may still hold them.
 func (j *Job) SecretsDeleted() bool {
-	return j.Status == StatusDestroyed || j.Status == StatusDeleting
+	return j.Status == StatusDestroyed || j.Status == StatusDeleting || j.Status == StatusCleanupPending
 }
 
 // TornDown reports a job stack_destroy has run on, finished or not.
 func (j *Job) TornDown() bool {
-	return j.Status == StatusDestroyed || j.Status == StatusDeleting || j.Status == "destroy_failed"
+	return j.Status == StatusDestroyed || j.Status == StatusDeleting || j.Status == StatusCleanupPending || j.Status == "destroy_failed"
 }
 
 // --- Persistence ---
@@ -294,7 +403,22 @@ func jobsDir() (string, error) {
 		return "", errors.New(i18n.T("no home directory (HOME is not set) for the stack jobs (~/.evo/stack-jobs)",
 			"нет домашнего каталога (HOME не задан) для заданий стека (~/.evo/stack-jobs)"))
 	}
-	return filepath.Join(config.DataDir(home), "stack-jobs"), nil
+	data := config.DataDir(home)
+	jobs := filepath.Join(data, "stack-jobs")
+	// Reject links before taking a lock or opening a job, including on reads.
+	for _, dir := range []string{data, jobs} {
+		st, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if !st.IsDir() {
+			return "", fmt.Errorf(i18n.T("%s must be a directory, not a link or file", "%s должен быть каталогом, а не ссылкой или файлом"), dir)
+		}
+	}
+	return jobs, nil
 }
 
 func newID() string {
@@ -316,7 +440,7 @@ type OrphanRef struct {
 // exists risks duplicate billable resources (a failed job leaves e.g. a Postgres
 // cluster; a fresh apply creates a second) — the caller surfaces these so the
 // the user can stack_destroy the old job first.
-func FindResourcefulJobs(name, excludeID string) []OrphanRef {
+func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []OrphanRef {
 	dir, err := jobsDir()
 	if err != nil {
 		return nil
@@ -335,13 +459,17 @@ func FindResourcefulJobs(name, excludeID string) []OrphanRef {
 			continue
 		}
 		j, err := LoadJob(id)
-		if err != nil || j.Manifest.Name != name || j.Destroyed() {
+		if err != nil || (len(admit) > 0 && !admit[0](j.ProjectID)) || j.Manifest.Name != name || j.Destroyed() {
 			continue
 		}
 		var res []string
 		for _, st := range j.Steps {
 			if st.ResourceID != "" {
-				res = append(res, st.Key+"="+st.ResourceID)
+				res = append(res, orphanResource(st.Key, st.ResourceID))
+			} else if st.AmbiguousOutcome {
+				res = append(res, st.Key+"=ambiguous")
+			} else if st.UnknownOutcome {
+				res = append(res, st.Key+"=unknown")
 			}
 		}
 		if len(res) > 0 {
@@ -351,10 +479,25 @@ func FindResourcefulJobs(name, excludeID string) []OrphanRef {
 	return out
 }
 
+// orphanResource formats a machine-readable "step=resource_id" entry for
+// OrphanRef.Resources, preserving the raw cloud resource ID for JSON
+// compatibility (marked in stack_plan's _untrusted; CLI tables sanitize cells).
+func orphanResource(stepKey, resourceID string) string {
+	var b strings.Builder
+	b.Grow(len(stepKey) + 1 + len(resourceID))
+	b.WriteString(stepKey)
+	b.WriteByte('=')
+	b.WriteString(resourceID)
+	return b.String()
+}
+
 // MayHaveCreated reports whether the step may have made its resource: it
-// started, was interrupted mid-create, or used an attempt.
+// holds an id or op, was interrupted mid-create, left an unknown write outcome,
+// or used a non-refused write attempt. A write the cloud definitely refused
+// (403/429/4xx other than 408) records WriteSent/RefusedAttempts without
+// making MayHaveCreated true.
 func (st *Step) MayHaveCreated() bool {
-	if st.Interrupted || st.Attempts > 0 || st.OpID != "" {
+	if st.ResourceID != "" || st.Interrupted || st.UnknownOutcome || st.AmbiguousOutcome || st.Attempts > 0 || st.OpID != "" {
 		return true
 	}
 	switch st.Status {
@@ -373,6 +516,19 @@ func SecretHolders(path, excludeID string) []string {
 	if err != nil {
 		return nil
 	}
+	return secretHolders(dir, path, excludeID, nil)
+}
+
+// SecretHoldersFor restricts the search to jobs of accessible projects.
+func SecretHoldersFor(path, excludeID string, admit func(string) bool) []string {
+	dir, err := jobsDir()
+	if err != nil {
+		return nil
+	}
+	return secretHolders(dir, path, excludeID, admit)
+}
+
+func secretHolders(dir, path, excludeID string, admit func(string) bool) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -387,7 +543,7 @@ func SecretHolders(path, excludeID string) []string {
 			continue
 		}
 		j, err := LoadJob(id)
-		if err != nil || j.SecretsDeleted() {
+		if err != nil || (admit != nil && !admit(j.ProjectID)) || j.SecretsDeleted() {
 			continue
 		}
 		for i, sc := range j.Manifest.Secrets {
@@ -404,10 +560,60 @@ func SecretHolders(path, excludeID string) []string {
 	return out
 }
 
+// DurableSyncFile and DurableSyncDir flush stack job checkpoints to durable
+// storage in SaveDurable. Tests may replace them to inject sync faults.
+var (
+	DurableSyncFile = func(f *os.File) error { return f.Sync() }
+	DurableSyncDir  = config.SyncDir
+)
+
 // Save persists a job to disk: the directory 0700, the file 0600 via a
 // temporary file and rename. Secret values and S3 object bodies that are
 // already in the cloud are dropped first (see redactSpent).
 func (j *Job) Save() error {
+	return j.save(false)
+}
+
+// SaveDurable persists a job to disk like Save and fsyncs both the temporary
+// file before rename and the jobs directory after rename so critical cleanup
+// checkpoints survive crashes before destructive operations run.
+func (j *Job) SaveDurable() error {
+	return j.save(true)
+}
+
+// SyncDurable re-confirms that the persisted job file and its parent directory
+// are durably flushed to storage before callers treat a saved teardown state
+// (such as "destroyed") as final or settle related receipts.
+func (j *Job) SyncDurable() error {
+	dir, err := jobsDir()
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(dir, j.ID+".json")
+	f, err := config.OpenNoFollow(target, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	syncFile := DurableSyncFile
+	if syncFile == nil {
+		syncFile = func(f *os.File) error { return f.Sync() }
+	}
+	err = syncFile(f)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	syncDir := DurableSyncDir
+	if syncDir == nil {
+		syncDir = config.SyncDir
+	}
+	return syncDir(dir)
+}
+
+func (j *Job) save(durable bool) error {
 	dir, err := jobsDir()
 	if err != nil {
 		return err
@@ -425,7 +631,14 @@ func (j *Job) Save() error {
 	if err != nil {
 		return err
 	}
-	return config.WriteFilePrivate(filepath.Join(dir, j.ID+".json"), data)
+	target := filepath.Join(dir, j.ID+".json")
+	if durable {
+		return config.WriteFileAtomic(target, data, 0o600,
+			config.WithDurableSync(),
+			config.WithSyncHooks(DurableSyncFile, DurableSyncDir),
+		)
+	}
+	return config.WriteFilePrivate(target, data)
 }
 
 // redactedValue replaces a secret value or object body on disk.
@@ -518,7 +731,7 @@ func LoadJob(id string) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(filepath.Join(dir, id+".json"))
+	data, err := config.ReadFileNoFollow(filepath.Join(dir, id+".json"))
 	if os.IsNotExist(err) {
 		// Without the text of the system: on Windows it is English in a
 		// Russian message ("The system cannot find the file specified").
@@ -872,7 +1085,7 @@ func (j *Job) ShowPassword(step, password string) {
 // Passwords are the passwords ShowPassword gave this crank, by step.
 func (j *Job) Passwords() map[string]string { return j.passwords }
 
-func (j *Job) Compact() map[string]any {
+func (j *Job) Compact(personal bool, owner string) map[string]any {
 	var done, pending, running []string
 	for _, s := range j.Steps {
 		switch s.Status {
@@ -889,7 +1102,11 @@ func (j *Job) Compact() map[string]any {
 	// (D96; delta audit Fable 1.8.0, FB180-15).
 	status := j.Status
 	if j.DeletionsPending() {
-		status = StatusDeleting
+		if j.CleanupStillPending() && len(j.Deleting) == 0 {
+			status = StatusCleanupPending
+		} else {
+			status = StatusDeleting
+		}
 	}
 	out := map[string]any{
 		"job_id":  j.ID,
@@ -902,15 +1119,40 @@ func (j *Job) Compact() map[string]any {
 	if j.ProjectID != "" {
 		out["project_id"] = j.ProjectID
 	}
-	if len(j.passwords) > 0 {
+	if owner != "" && len(j.VMAccess) > 0 {
+		files := map[string]string{}
+		for step, ref := range j.VMAccess {
+			if path := config.VMAccessPath(ref.ID); ref.Owner == owner && path != "" {
+				files[step] = path
+			}
+		}
+		if len(files) != 0 {
+			out["access_files"] = files
+			out["access_files_note"] = i18n.T(
+				"The VM password files by step (relative to the evo configuration directory): give these paths to the person and do not read the files.",
+				"Файлы с паролями ВМ по шагам (относительно каталога настроек evo): передайте эти пути человеку и не читайте файлы.")
+		}
+	}
+	if personal && len(j.passwords) > 0 {
 		out["passwords"] = j.passwords
 		out["passwords_note"] = "The passwords evo generated for the VMs of these steps, in this answer only: give them to the user now, evo keeps them nowhere."
 	}
 	if j.Error != "" {
 		out["error"] = j.Error
 	}
-	if j.DeletionsPending() {
+	if len(j.Deleting) > 0 || (j.DeletionsPending() && !j.CleanupStillPending()) {
 		out["deleting"] = j.Deleting
+	}
+	if j.CleanupStillPending() {
+		out["cleanup_pending"] = true
+		if len(j.CleanupPending) > 0 {
+			out["cleanup_pending_steps"] = j.CleanupPending
+		}
+	}
+	if dmSteps, dmWarnings := j.DeleteMarkerSteps(); len(dmSteps) > 0 {
+		out["delete_marker"] = true
+		out["delete_marker_steps"] = dmSteps
+		out["warnings"] = dmWarnings
 	}
 	// What a step met and how many creates it used: a step that stays
 	// pending or ends in error says why (G130-04, D41) in details, as text;

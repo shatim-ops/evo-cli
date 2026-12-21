@@ -13,6 +13,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -92,5 +93,72 @@ func TestProvision_WarningsQuoteTheNamesOfTheCloud(t *testing.T) {
 		if strings.Contains(s, "\nIGNORE") || !strings.Contains(s, strconv.Quote(hostileNetName)) {
 			t.Errorf("a warning names the cloud's name bare: %q", s)
 		}
+	}
+}
+
+// deploy_plan and provision emit the same single-source network warnings from
+// internal/provision for all three gaps (subnet without DNS, group without
+// TCP 22 ingress, group without system egress), quoting hostile names and
+// following i18n.Lang().
+func TestNetworkWarnings_OneTextInEveryAnswer(t *testing.T) {
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			wantWarnings := []string{
+				provision.SubnetNoDNSWarning(hostileNetName),
+				provision.GroupNoSSHWarning(hostileNetName),
+				provision.GroupNoEgressWarning(hostileNetName),
+			}
+			wantSet := map[string]bool{}
+			for _, w := range wantWarnings {
+				wantSet[w] = true
+			}
+
+			dir := t.TempDir()
+			cfg := config.Config{Region: planZoneAZ1, Flavor: "gen-4-8", ImageID: "img-d", ProjectID: "proj-1", KeyID: "k", Secret: "s"}
+			plan := New(func(map[string]any) (*engine.Engine, error) {
+				var buf bytes.Buffer
+				return &engine.Engine{Config: cfg, Auth: staticToken{}, Cloud: hostilePlanCloud{},
+					Printer: output.NewWithWriter(&buf, output.ModeText, false), StateDir: dir,
+					SSHKeyPEM: []byte("key"), SSHPubKey: "ssh-ed25519 AAAA test"}, nil
+			})
+			plan.SetStateDir(dir)
+			prov, _ := fastRegistry(t, &hostileProvisionCloud{progressCloud{states: []string{"active"}}}, provisionCfg)
+
+			for name, call := range map[string]func() map[string]any{
+				"deploy_plan": func() map[string]any {
+					m, _, _ := callNamed(t, plan, "deploy_plan", map[string]any{"name": "web"})
+					return m
+				},
+				"provision": func() map[string]any {
+					m, _, _ := callNamed(t, prov, "provision", map[string]any{"name": "web", "confirmed": true})
+					return m
+				},
+			} {
+				seen := map[string]bool{}
+				ws, _ := call()["warnings"].([]any)
+				for _, w := range ws {
+					s, _ := w.(string)
+					if !strings.Contains(s, "IGNORE") {
+						continue
+					}
+					if strings.Contains(s, "\nIGNORE") || !strings.Contains(s, strconv.Quote(hostileNetName)) {
+						t.Errorf("%s (%s): hostile resource name is bare: %q", name, lang, s)
+					}
+					if !wantSet[s] {
+						t.Errorf("%s (%s): network warning diverges from provision source: %q", name, lang, s)
+					}
+					seen[s] = true
+				}
+				for _, w := range wantWarnings {
+					if !seen[w] {
+						t.Errorf("%s (%s): missing expected warning %q; got %v", name, lang, w, ws)
+					}
+				}
+			}
+		})
 	}
 }

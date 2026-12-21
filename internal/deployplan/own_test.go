@@ -29,7 +29,7 @@ func (c *ownCloud) ListVMsInProject(_ context.Context, project string) ([]*provi
 }
 
 func (c *ownCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{}, nil
+	return &provision.VMDetail{ID: "vm-old"}, nil
 }
 
 // D73 (owner's decision 31.10): deploy_apply adopts only its own VM — one

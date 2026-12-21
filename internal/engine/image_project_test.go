@@ -98,14 +98,19 @@ func TestDeploy_ImageNotInProjectRefusedBeforeCreating(t *testing.T) {
 	}
 }
 
-// Каталог проекта не прочитался — отказа нет (неизвестно не значит
-// недоступно): ответит сам вызов создания.
-func TestDeploy_ProjectViewFailsDoesNotRefuse(t *testing.T) {
-	cloud := catalogForDeploy() // projectViewFn nil: вызов с project_id= падает
+// If reading the project-scoped catalogue fails, Deploy fails closed without
+// creating any cloud resources and preserves the underlying error.
+func TestDeploy_ProjectViewFailsClosed(t *testing.T) {
+	cloud := catalogForDeploy()
+	cause := clerrors.Wrap(clerrors.CodeAPIError, "API returned status 503", "", &provision.StatusError{Status: 503, Body: "unavailable"})
+	cloud.projectViewFn = func(context.Context, provision.ImageFilter) ([]*provision.Image, error) {
+		return nil, cause
+	}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
 	eng.Config.ImageID = imgUbuntu
-	if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil || !cloud.createCalled {
-		t.Fatalf("Deploy: %v (create %v)", err, cloud.createCalled)
+	err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+	if err == nil || clerrors.Reason(err) != clerrors.CodeAPIError || clerrors.ExitCode(err) != clerrors.ExitAPI || cloud.createCalled {
+		t.Fatalf("Deploy: %v (create %v), want API_ERROR without creating", err, cloud.createCalled)
 	}
 }
 

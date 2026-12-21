@@ -31,10 +31,19 @@ func russianText(s string, keep ...string) bool {
 func TestLangA_VMAndDeployAnswersSpeakTheCLILanguage(t *testing.T) {
 	i18n.SetLang(i18n.RU)
 	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
-	if s := passwordOnce(); !russianText(s) {
-		t.Errorf("passwordOnce: %q", s)
+	if s := (provisionAccess{password: "pw"}).note(); !russianText(s) {
+		t.Errorf("provisionAccess.note: %q", s)
 	}
-	out := provisionCreating(map[string]any{"name": "web"}, faultID(0x41), "web", "creating", "pw", 10, "")
+	if fields := (provisionAccess{fileID: "0123456789abcdef0123456789abcdef"}).fields(map[string]any{}); true {
+		s, _ := fields["access_file_note"].(string)
+		if s == "" || !russianText(s, "access_file") {
+			t.Errorf("provisionAccess(fileID).fields access_file_note: %q", s)
+		}
+	}
+	if s := doctorAccessFileNote(); s == "" || !russianText(s, "checks") {
+		t.Errorf("doctorAccessFileNote: %q", s)
+	}
+	out := provisionCreating(map[string]any{"name": "web"}, faultID(0x41), "web", "creating", provisionAccess{password: "pw"}, 10, "")
 	if s, _ := out["next"].(string); !russianText(s, "evo vm create", "evo vm get") {
 		t.Errorf("provision, creating: %q", s)
 	}

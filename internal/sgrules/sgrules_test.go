@@ -6,6 +6,7 @@ package sgrules
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"reflect"
@@ -295,6 +296,23 @@ func TestClose_EmptyIDsSendNothing(t *testing.T) {
 		if rec == nil || rec.Status != "destroyed" || len(rec.OpenedRules) != 2 ||
 			rec.OpenedRules[0].SecurityGroupID != "sg-1" || rec.OpenedRules[1].ID != "r1" {
 			t.Fatalf("incomplete receipts lost: %+v", rec)
+		}
+		data, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			Details []map[string]string `json:"failed_details"`
+		}
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatal(err)
+		}
+		want := []map[string]string{
+			{"port": "80/tcp", "security_group_id": "sg-1", "reason": rec.OpenedRules[0].DeleteError},
+			{"port": "81/tcp", "rule_id": "r1", "reason": rec.OpenedRules[1].DeleteError},
+		}
+		if !reflect.DeepEqual(out.Details, want) {
+			t.Errorf("failed_details = %v, want %v", out.Details, want)
 		}
 	}
 }

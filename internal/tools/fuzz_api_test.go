@@ -56,7 +56,7 @@ func FuzzReadToolsOnOddAPIAnswers(f *testing.F) {
 	f.Setenv("USERPROFILE", home)
 	api := &oddAPI{}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(f, api, cloud, nil)
 	names := readToolsNoArgs(r)
 	if len(names) == 0 {

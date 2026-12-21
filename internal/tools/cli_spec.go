@@ -84,15 +84,16 @@ var cliSpecs = map[string]CLISpec{
 	// vm
 	"vm_list":      {Group: "vm", Verb: "list", Columns: []string{"id", "name", "state", "zone", "created_time"}},
 	"vm_get":       {Group: "vm", Verb: "get", Args: []string{"vm_id|name"}, Render: "vm-card"},
+	"vm_history":   {Group: "vm", Verb: "history", Args: []string{"vm_id"}, Render: "vm-history"},
 	"vm_console":   {Group: "vm", Verb: "console", Args: []string{"vm_id|name"}},
 	"vm_start":     {Group: "vm", Verb: "start", Args: []string{"vm_id|name"}},
 	"vm_stop":      {Group: "vm", Verb: "stop", Args: []string{"vm_id|name"}},
 	"vm_reboot":    {Group: "vm", Verb: "reboot", Args: []string{"vm_id|name"}},
 	"vm_resize":    {Group: "vm", Verb: "resize", Args: []string{"vm_id|name"}},
-	"provision":    {Group: "vm", Verb: "create", Args: []string{"name"}, Rename: map[string]string{"image_metadata": "meta", "ports": "port"}, Pairs: map[string]bool{"image_metadata": true}, Render: "vm-created"},
+	"provision":    {Group: "vm", Verb: "create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"name"}, Rename: map[string]string{"image_metadata": "meta", "ports": "port"}, Pairs: map[string]bool{"image_metadata": true}, Render: "vm-created"},
 	"destroy":      {Group: "vm", Verb: "delete", Args: []string{"vm_id|name"}},
 	"list_zones":   {Group: "vm", Verb: "zones"},
-	"list_flavors": {Group: "vm", Verb: "flavors", Columns: []string{"name", "vcpus", "cpu_share", "ram_gb", "gpu", "spot", "est_monthly_rub", "free_tier"}},
+	"list_flavors": {Group: "vm", Verb: "flavors", Columns: []string{"name", "vcpus", "cpu_share", "ram_gb", "gpu", "spot", "est_monthly_rub", "free_tier", "zones"}},
 
 	// image
 	"image_list": {Group: "image", Verb: "list", Args: []string{"query?"}, Render: "image-list"},
@@ -107,9 +108,10 @@ var cliSpecs = map[string]CLISpec{
 	"backup_create":   {Group: "backup", Verb: "create", Args: []string{"name"}},
 	"backup_restore":  {Group: "backup", Verb: "restore", Args: []string{"backup_id"}},
 	"backup_delete":   {Group: "backup", Verb: "delete", Args: []string{"backup_id"}},
+	"disk_get":        {Group: "disk", Verb: "get", Args: []string{"disk_id"}},
 	"disk_list":       {Group: "disk", Verb: "list", Columns: []string{"id", "name", "size_gb", "state", "disk_type", "zone", "attached_to"}},
 	"list_disk_types": {Group: "disk", Verb: "types"},
-	"disk_create":     {Group: "disk", Verb: "create", Args: []string{"name"}},
+	"disk_create":     {Group: "disk", Verb: "create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"name"}},
 	"disk_attach":     {Group: "disk", Verb: "attach", Args: []string{"disk_id"}},
 	"disk_detach":     {Group: "disk", Verb: "detach", Args: []string{"disk_id"}},
 	"disk_resize":     {Group: "disk", Verb: "resize", Args: []string{"disk_id"}},
@@ -122,42 +124,46 @@ var cliSpecs = map[string]CLISpec{
 	"vpc_delete":           {Group: "vpc", Verb: "delete", Args: []string{"id"}},
 	"vpc_operation":        {Group: "vpc", Verb: "operation", Args: []string{"operation_id"}},
 	"vpc_routes":           {Group: "vpc", Verb: "routes", Args: []string{"vpc_id"}},
-	"vpc_route_create":     {Group: "vpc", Verb: "route-create", Args: []string{"vpc_id"}},
+	"vpc_route_create":     {Group: "vpc", Verb: "route-create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"vpc_id"}},
 	"vpc_route_delete":     {Group: "vpc", Verb: "route-delete", Args: []string{"vpc_id", "route_id"}},
-	"list_subnets":         {Group: "vpc", Verb: "subnets"},
+	"list_subnets":         {Group: "vpc", Verb: "subnets", Columns: []string{"id", "name", "state", "availability_zone_id", "vpc_id", "cidr", "dns_servers"}},
 	"subnet_create":        {Group: "vpc", Verb: "subnet-create", Args: []string{"name"}},
-	"subnet_delete":        {Group: "vpc", Verb: "subnet-delete", Args: []string{"subnet_id"}},
+	"subnet_delete":        {Group: "vpc", Verb: "subnet-delete", Args: []string{"subnet_id|name"}},
 	"list_security_groups": {Group: "vpc", Verb: "security-groups"},
 	"list_floating_ips":    {Group: "vpc", Verb: "fips"},
+	"list_interfaces":      {Group: "vpc", Verb: "interfaces", Columns: []string{"id", "name", "ip_address", "floating_ip", "state", "type", "primary", "free", "vm_id", "subnet_id", "security_groups"}},
+	"interface_get":        {Group: "vpc", Verb: "interface-get", Args: []string{"interface_id"}},
 	"fip_attach":           {Group: "vpc", Verb: "fip-attach", Args: []string{"fip"}},
 	"release_floating_ip":  {Group: "vpc", Verb: "fip-release", Args: []string{"id?"}},
 
 	// k8s
-	"k8s_list":            {Group: "k8s", Verb: "list"},
-	"k8s_get":             {Group: "k8s", Verb: "get", Args: []string{"cluster_id"}},
-	"k8s_options":         {Group: "k8s", Verb: "options"},
-	"k8s_plan":            {Group: "k8s", Verb: "plan"},
-	"k8s_create":          {Group: "k8s", Verb: "create"},
-	"k8s_delete":          {Group: "k8s", Verb: "delete", Args: []string{"cluster_id"}},
-	"k8s_operation":       {Group: "k8s", Verb: "operation", Args: []string{"operation_id"}},
-	"k8s_kubeconfig":      {Group: "k8s", Verb: "kubeconfig", Args: []string{"cluster_id"}},
-	"k8s_nodepools":       {Group: "k8s", Verb: "nodepools", Args: []string{"cluster_id"}},
-	"k8s_nodepool_get":    {Group: "k8s", Verb: "nodepool-get", Args: []string{"nodepool_id"}},
-	"k8s_nodepool_scale":  {Group: "k8s", Verb: "nodepool-scale", Args: []string{"nodepool_id"}},
-	"k8s_nodepool_delete": {Group: "k8s", Verb: "nodepool-delete", Args: []string{"nodepool_id"}},
-	"k8s_add_nodepool":    {Group: "k8s", Verb: "add-nodepool", Args: []string{"cluster_id"}},
-	"k8s_addons":          {Group: "k8s", Verb: "addons", Args: []string{"query?"}, Render: "addon-list"},
-	"k8s_addon_versions":  {Group: "k8s", Verb: "addon-versions", Args: []string{"name"}, Render: "addon-versions"},
-	"k8s_add_addon":       {Group: "k8s", Verb: "add-addon", Args: []string{"cluster_id", "name"}, Files: map[string]bool{"config": true}},
-	"k8s_kubectl":         {Group: "k8s", Verb: "kubectl", Args: []string{"cluster_id", "args..."}, Raw: true},
-	"k8s_apply":           {Group: "k8s", Verb: "apply", Args: []string{"cluster_id"}, Raw: true},
-	"k8s_helm":            {Group: "k8s", Verb: "helm", Args: []string{"cluster_id", "action"}, Raw: true},
+	"k8s_list":             {Group: "k8s", Verb: "list"},
+	"k8s_get":              {Group: "k8s", Verb: "get", Args: []string{"cluster_id"}},
+	"k8s_options":          {Group: "k8s", Verb: "options"},
+	"k8s_plan":             {Group: "k8s", Verb: "plan"},
+	"k8s_create":           {Group: "k8s", Verb: "create"},
+	"k8s_delete":           {Group: "k8s", Verb: "delete", Args: []string{"cluster_id"}},
+	"k8s_upgrade":          {Group: "k8s", Verb: "upgrade", Omit: map[string]bool{"preview_id": true}, Args: []string{"cluster_id"}},
+	"k8s_operation":        {Group: "k8s", Verb: "operation", Args: []string{"operation_id"}},
+	"k8s_kubeconfig":       {Group: "k8s", Verb: "kubeconfig", Args: []string{"cluster_id"}},
+	"k8s_nodepools":        {Group: "k8s", Verb: "nodepools", Args: []string{"cluster_id"}},
+	"k8s_nodepool_get":     {Group: "k8s", Verb: "nodepool-get", Args: []string{"nodepool_id"}},
+	"k8s_nodepool_scale":   {Group: "k8s", Verb: "nodepool-scale", Args: []string{"nodepool_id"}},
+	"k8s_nodepool_upgrade": {Group: "k8s", Verb: "nodepool-upgrade", Omit: map[string]bool{"preview_id": true}, Args: []string{"nodepool_id"}},
+	"k8s_nodepool_delete":  {Group: "k8s", Verb: "nodepool-delete", Args: []string{"nodepool_id"}},
+	"k8s_add_nodepool":     {Group: "k8s", Verb: "add-nodepool", Args: []string{"cluster_id"}},
+	"k8s_addons":           {Group: "k8s", Verb: "addons", Args: []string{"query?"}, Render: "addon-list"},
+	"k8s_addon_versions":   {Group: "k8s", Verb: "addon-versions", Args: []string{"name"}, Render: "addon-versions"},
+	"k8s_add_addon":        {Group: "k8s", Verb: "add-addon", Args: []string{"cluster_id", "name"}, Files: map[string]bool{"config": true}},
+	"k8s_kubectl":          {Group: "k8s", Verb: "kubectl", Args: []string{"cluster_id", "args..."}, Raw: true},
+	"k8s_apply":            {Group: "k8s", Verb: "apply", Args: []string{"cluster_id"}, Raw: true},
+	"k8s_helm":             {Group: "k8s", Verb: "helm", Args: []string{"cluster_id", "action"}, Raw: true},
 
 	// pg
 	"pg_list":          {Group: "pg", Verb: "list"},
 	"pg_get":           {Group: "pg", Verb: "get", Args: []string{"cluster_id"}, Omit: map[string]bool{"id": true}},
 	"pg_versions":      {Group: "pg", Verb: "versions"},
-	"pg_specs":         {Group: "pg", Verb: "specs"},
+	"pg_specs":         {Group: "pg", Verb: "specs", Columns: []string{"id", "display_name", "cpu", "memory_gb", "deployment_mode", "flavor_type", "min_storage_gb", "max_hosts"}},
 	"pg_create":        {Group: "pg", Verb: "create", Args: []string{"name"}},
 	"pg_delete":        {Group: "pg", Verb: "delete", Args: []string{"cluster_id"}, Omit: map[string]bool{"id": true}},
 	"pg_operation":     {Group: "pg", Verb: "operation", Args: []string{"operation_id"}},
@@ -176,7 +182,7 @@ var cliSpecs = map[string]CLISpec{
 	"s3_get":           {Group: "s3", Verb: "get", Args: []string{"bucket", "key"}},
 	"s3_put":           {Group: "s3", Verb: "put", Args: []string{"bucket", "key"}},
 	"s3_rm":            {Group: "s3", Verb: "rm", Args: []string{"bucket", "key"}},
-	"s3_bucket_create": {Group: "s3", Verb: "bucket-create", Args: []string{"bucket"}, Rename: map[string]string{"region": "s3-region"}},
+	"s3_bucket_create": {Group: "s3", Verb: "bucket-create", Args: []string{"bucket"}},
 	"s3_bucket_delete": {Group: "s3", Verb: "bucket-delete", Args: []string{"bucket"}},
 
 	// secret
@@ -192,9 +198,10 @@ var cliSpecs = map[string]CLISpec{
 	"dns_zone_get":      {Group: "dns", Verb: "zone-get", Args: []string{"id"}},
 	"dns_zone_create":   {Group: "dns", Verb: "zone-create", Args: []string{"domain"}},
 	"dns_zone_delete":   {Group: "dns", Verb: "zone-delete", Args: []string{"id"}},
-	"dns_records":       {Group: "dns", Verb: "records", Args: []string{"zone_id"}},
+	"dns_zone_unlink":   {Group: "dns", Verb: "zone-unlink", Args: []string{"zone_id"}, Render: "dns-unlink"},
+	"dns_records":       {Group: "dns", Verb: dnsRecordsVerb, Args: []string{"zone_id"}, Columns: []string{"id", "name", "type", "values", "ttl", "status"}},
 	"dns_record_get":    {Group: "dns", Verb: "record-get", Args: []string{"record_id"}},
-	"dns_record_create": {Group: "dns", Verb: "record-create", Args: []string{"zone_id", "name"}},
+	"dns_record_create": {Group: "dns", Verb: "record-create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"zone_id", "name"}},
 	"dns_record_delete": {Group: "dns", Verb: "record-delete", Args: []string{"record_id"}},
 	"dns_operation":     {Group: "dns", Verb: "operation", Args: []string{"operation_id"}},
 
@@ -224,7 +231,7 @@ var cliSpecs = map[string]CLISpec{
 
 	// snat
 	"snat_list":   {Group: "snat", Verb: "list", Columns: []string{"id", "name", "status", "availability_zone", "nat_type"}},
-	"snat_create": {Group: "snat", Verb: "create", Args: []string{"name"}},
+	"snat_create": {Group: "snat", Verb: "create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"name"}},
 	"snat_delete": {Group: "snat", Verb: "delete", Args: []string{"id"}},
 
 	// kafka
@@ -315,6 +322,10 @@ var cliSpecs = map[string]CLISpec{
 	"sg_rule_create": {Group: "vpc", Verb: "sg-rule-create", Args: []string{"security_group"}},
 	"sg_rule_delete": {Group: "vpc", Verb: "sg-rule-delete", Args: []string{"security_group"}},
 }
+
+// The DNS lookup hint is also used during project validation. It cannot
+// depend on the complete declaration table that registers the validator.
+const dnsRecordsVerb = "records"
 
 // cliCommand is the command of the CLI that runs tool («evo disk attach»):
 // what a Russian text of the CLI names where the English one names the

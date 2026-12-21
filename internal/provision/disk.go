@@ -10,6 +10,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // CreateDiskReq mirrors POST /api/v1/disks. Required (confirmed via the live 422
@@ -24,25 +29,124 @@ type CreateDiskReq struct {
 	ProjectID          string `json:"project_id"`
 }
 
-// ListDisks lists disks (volumes) in a project.
+// ListDisks lists disks (volumes) in a project. When WithCompleteList(ctx) is
+// set, every page must use the paginated {items, total} envelope
+// (listCompleteEnvelope) and every row must carry a usable ID.
 func (a *CloudRuAdapter) ListDisks(ctx context.Context, projectID string) ([]map[string]any, error) {
 	// Every page: the API's default page is 50 disks (release QA, C-api 2).
-	return listRaw(a, ctx, "/api/v1/disks", projectID)
+	shape := listCompatible
+	complete := completeListRequested(ctx)
+	if complete {
+		shape = listCompleteEnvelope
+	}
+	disks, err := listRaw(a, ctx, "/api/v1/disks", projectID, shape)
+	if err != nil {
+		return nil, err
+	}
+	if complete {
+		for _, d := range disks {
+			id, _ := d["id"].(string)
+			if strings.TrimSpace(id) == "" {
+				return nil, invalidListPage("/api/v1/disks")
+			}
+		}
+	}
+	return disks, nil
 }
 
 // GetDisk reads one disk by id (GET /api/v1/disks/{id}); a disk that is
 // not there is a 404 error.
 func (a *CloudRuAdapter) GetDisk(ctx context.Context, diskID string) (map[string]any, error) {
-	resp, err := a.doWithRetry(ctx, http.MethodGet, fmt.Sprintf("/api/v1/disks/%s", seg(diskID)), nil)
+	path := fmt.Sprintf("/api/v1/disks/%s", seg(diskID))
+	resp, err := a.computeRequest(ctx, http.MethodGet, path, nil, verifyDiskMissing(diskID))
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	body, status, err := httpretry.ReadAPIResponse(resp.Request, resp, maxListBody)
+	if err != nil {
 		return nil, err
 	}
+	if status != http.StatusOK || resp.Request.Response != nil {
+		return nil, invalidDiskReply()
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil || m == nil {
+		return nil, invalidDiskReply()
+	}
 	return m, nil
+}
+
+// A partial or redirected 404/410 does not establish that the recorded disk is gone.
+func verifyDiskMissing(diskID string) func(*http.Request, *http.Response) error {
+	return func(req *http.Request, resp *http.Response) error {
+		defer resp.Body.Close()
+		if resp.Header.Get("Content-Range") != "" || resp.Request != nil && resp.Request.URL.String() != req.URL.String() {
+			if resp.StatusCode == http.StatusGone {
+				return clierrors.Wrap(clierrors.CodeAPIError,
+					i18n.T("The service did not confirm this disk is gone.", "Сервис не подтвердил удаление этого диска."),
+					hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode})
+			}
+			return invalidDiskReply()
+		}
+		body, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusGone && !diskGoneReply(body, diskID, expectedProjectFrom(req.Context())) {
+			return clierrors.Wrap(clierrors.CodeAPIError,
+				i18n.T("The service did not confirm this disk is gone.", "Сервис не подтвердил удаление этого диска."),
+				hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: clierrors.SanitizeCloudBodyWithExtra(hideConsole(body), httpretry.ActiveSecretsFromContext(req.Context())...)})
+		}
+		return nil
+	}
+}
+
+// diskGoneReply requires a service-confirmed 410 Gone specifically for the
+// requested disk. Routing/gateway errors, missing-parent errors, wrong
+// resource codes, generic bare messages without a service code, and replies
+// naming a different resource ID or project ID are rejected.
+func diskGoneReply(body []byte, wantID, wantProject string) bool {
+	fields, code, message, ok := computeRefusalFields(body)
+	if !ok || !refusalIdentityMatches(fields, "disk", wantID, wantProject) {
+		return false
+	}
+	if string(code) == "5" {
+		switch message {
+		case "resource not found", "resource gone", "resource is gone", "disk gone", "disk is gone", "disk deleted":
+			return true
+		}
+		return false
+	}
+	hasDiskCode := false
+	if code != nil {
+		var value string
+		if json.Unmarshal(code, &value) != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "disk_not_found", "disk_gone", "disk_deleted", "volume_not_found", "volume_gone", "volume_deleted":
+			hasDiskCode = true
+		case "resource_gone":
+			// Generic code still requires a disk/volume-specific message below.
+		default:
+			return false
+		}
+	}
+	switch message {
+	case "disk not found", "disk with this id is not found",
+		"disk gone", "disk is gone", "disk with this id is gone",
+		"disk deleted", "disk is deleted", "disk already deleted", "disk has been deleted", "disk was deleted",
+		"volume gone", "volume is gone", "volume deleted", "volume is deleted":
+		return true
+	case "gone", "resource gone", "resource is gone", "resource deleted", "resource has been deleted":
+		return hasDiskCode
+	}
+	return false
+}
+
+func invalidDiskReply() error {
+	return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not return a complete response for this disk.", "Сервис не вернул полный ответ о диске."), hintUnexpectedFormat())
 }
 
 // CreateDisk creates a disk and returns the raw API object.

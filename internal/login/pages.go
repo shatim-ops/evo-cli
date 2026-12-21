@@ -131,7 +131,9 @@ func cut(text string, marks ...string) []string {
 }
 
 // hint is a «?» with its tooltip; ID ties the two for a screen reader.
-type hint struct{ ID, Text string }
+// AltText, when set, replaces Text via CSS for states that need a distinct
+// tooltip (e.g., an unbounded existing role).
+type hint struct{ ID, Text, AltText string }
 
 type consentProject struct {
 	// Source says where a preselected project came from (R-48).
@@ -152,6 +154,14 @@ type consentTerm struct {
 	Days         int
 	Label, Until string
 	Checked      bool
+}
+
+// planExistingRole is an override span for the shared role in the consent plan
+// when a (project, audience) already holds a role that outlasts at least one
+// selectable key term.
+type planExistingRole struct {
+	ID    string
+	Parts []part
 }
 
 // planRow is a line of the plan shown for one audience only (its radio's
@@ -181,12 +191,20 @@ type consentData struct {
 	TermHint   hint
 	Terms      []consentTerm
 
-	// PlanAccount and PlanRole are the plan's lines, cut where the
+	// PlanAccount, PlanKey and PlanRole are the plan's lines, cut where the
 	// account, the project, the role and the day go in.
 	PlanAccount               [3]string
+	PlanKey                   [2]string
 	AccountMe, AccountAgent   string
 	PlanAnyProject, RoleName  string
 	PlanRole                  [3]string
+	PlanRoleUnknown           []part
+	PlanRoleFallback          []part
+	ShowPlanRole              bool
+	PlanRoleHidden            bool
+	ShowPlanRoleUnknown       bool
+	ShowPlanRoleFallback      bool
+	PlanExistingRoles         []planExistingRole
 	AccountHint, RoleHint     hint
 	Replace, Other            []planRow
 	Grant, Cancel, SecretNote string
@@ -207,17 +225,18 @@ func consentPage(s *session) page {
 	h.Heading, h.User = tHeading(), s.user()
 	d := consentData{head: h, State: s.state, Consent: s.consent,
 		ProjectLegend: tProject(), ChooseProject: tChooseProject(), NeedAdmin: tNoRightMark(),
-		ProjectHint: hint{"h-project", tNoRightNote()},
+		ProjectHint: hint{ID: "h-project", Text: tNoRightNote()},
 		ForLegend:   tForWhom(), ForMe: tForMe(), ForMeNote: tForMeNote(), ForAgent: tForAgent(), ForAgentNote: tForAgentNote(),
 		For:            string(ForMe),
 		AgentWarnTitle: tAgentWarnTitle(), AgentWarnText: tAgentWarn(),
-		TermLegend: tTerm(), TermHint: hint{"h-term", tForeverInConsole()},
+		TermLegend: tTerm(), TermHint: hint{ID: "h-term", Text: tForeverInConsole()},
 		AccountMe: ForMe.account(), AccountAgent: ForAgent.account(),
 		PlanAnyProject: tPlanAccountToChoose(), RoleName: tQuoted(auth.LoginRoleDisplayName),
-		AccountHint: hint{"h-account", tAccountHint()}, RoleHint: hint{"h-role", tRoleNote()},
-		Grant: tGrant(), Cancel: tCancel(), SecretNote: tSecretNote(), SecretHint: hint{"h-secret", tSecretHint()},
+		AccountHint: hint{ID: "h-account", Text: tAccountHint()}, RoleHint: hint{ID: "h-role", Text: tRoleNote()},
+		Grant: tGrant(), Cancel: tCancel(), SecretNote: tSecretNote(), SecretHint: hint{ID: "h-secret", Text: tSecretHint()},
 	}
 	copy(d.PlanAccount[:], cut(tPlanAccount(mark(0), mark(1)), mark(0), mark(1)))
+	copy(d.PlanKey[:], cut(tPlanKey(mark(0)), mark(0)))
 	copy(d.PlanRole[:], cut(tPlanRole(mark(0), mark(1)), mark(0), mark(1)))
 	// «Мне» unless --for agent: a key for an agent is only an explicit
 	// choice (the owner's decision of 06.11, R-47).
@@ -228,6 +247,7 @@ func consentPage(s *session) page {
 		d.FieldWarning = tUnchecked()
 	}
 	var rules strings.Builder
+	var hasRules strings.Builder
 	pre := s.preselected()
 	if pre < 0 && s.choice.Preselect != "" && s.preselectDenied() {
 		d.FieldError = projectNoRight(s.choice.PreselectEnv)
@@ -259,7 +279,7 @@ func consentPage(s *session) page {
 		d.Projects = append(d.Projects, cp)
 		o := &d.Orgs[len(d.Orgs)-1]
 		o.Projects = append(o.Projects, cp)
-		rules.WriteString(shown(cp.HTMLID))
+		hasRules.WriteString(shown(cp.HTMLID))
 	}
 	d.Picked = checked
 	if line, id := s.otherProfile(pre); line != "" {
@@ -283,15 +303,190 @@ func consentPage(s *session) page {
 		days = DefaultTerm
 	}
 	now := s.cfg.Now()
+	s.previewNow = now
 	for _, n := range Terms {
 		d.Terms = append(d.Terms, consentTerm{Days: n, Label: tDays(n),
-			Until: day(now.Add(time.Duration(n) * 24 * time.Hour)), Checked: n == days})
+			Until: day(keyTermUntil(now, n)), Checked: n == days})
 		id := fmt.Sprintf("t-%d", n)
 		rules.WriteString("#" + id + ":checked ~ .cbody .s-" + id + " { display: inline; }\n" +
 			"#" + id + ":checked ~ .cbody .seg label[for=" + id + "] { background: var(--bg2); color: var(--text); }\n" +
 			"#" + id + ":focus-visible ~ .cbody .seg label[for=" + id + "] { outline: 2px solid var(--primary); outline-offset: 2px; }\n")
 	}
-	// Ids are evo's own (p0…, t-7…, a-me): no text of the cloud in the CSS.
+	type previewEntry struct {
+		domRef          string
+		aud             Audience
+		er              existingRole
+		matchDays       []int
+		overrideDays    []int
+		blockedDays     []int
+		keysUnknownDays []int
+	}
+	var confirmedEntries []previewEntry
+	var anyUnknown, anyMatchesKey, anyOverride, anyUnbounded bool
+	allUnbounded := true
+	allUnparseable := true
+	for i, p := range s.projects {
+		if !p.Allowed {
+			continue
+		}
+		domRef := fmt.Sprintf("p%d", i)
+		for _, aud := range []Audience{ForMe, ForAgent} {
+			er, ok := p.ExistingRoles[aud]
+			if !ok || !er.Checked {
+				anyUnknown = true
+				allUnbounded = false
+				allUnparseable = false
+				continue
+			}
+			if er.Unbounded {
+				anyUnbounded = true
+			} else {
+				allUnbounded = false
+			}
+			if !er.Unparseable {
+				allUnparseable = false
+			}
+			entry := previewEntry{domRef: domRef, aud: aud, er: er}
+			for _, n := range Terms {
+				keyUntil := keyTermUntil(now, n)
+				switch {
+				case er.Unparseable || roleLongerThanKey(er.ExpiresAt, er.Unbounded, keyUntil):
+					entry.overrideDays = append(entry.overrideDays, n)
+				case er.OtherActiveKeys && !er.ExpiresAt.IsZero():
+					entry.blockedDays = append(entry.blockedDays, n)
+				case er.AccessKeysUnknown && !er.ExpiresAt.IsZero():
+					entry.keysUnknownDays = append(entry.keysUnknownDays, n)
+				default:
+					entry.matchDays = append(entry.matchDays, n)
+				}
+			}
+			anyMatchesKey = anyMatchesKey || len(entry.matchDays) > 0
+			anyOverride = anyOverride || len(entry.overrideDays) > 0 || len(entry.blockedDays) > 0 || len(entry.keysUnknownDays) > 0
+			confirmedEntries = append(confirmedEntries, entry)
+		}
+	}
+	if anyUnbounded {
+		if allUnbounded && !anyUnknown {
+			d.AccountHint = hint{ID: "h-account", Text: tAccountHintUnbounded()}
+		} else {
+			d.AccountHint = hint{ID: "h-account", Text: tAccountHint(), AltText: tAccountHintUnbounded()}
+			for _, e := range confirmedEntries {
+				if !e.er.Unbounded {
+					continue
+				}
+				sel := "#a-" + string(e.aud) + ":checked ~ .cbody:has(#" + e.domRef + ":checked)"
+				hasRules.WriteString(sel + " .h-account-alt { display: inline; }\n")
+				hasRules.WriteString(sel + " .h-account-def { display: none; }\n")
+			}
+		}
+	}
+
+	roleParts := func(er existingRole) []part {
+		switch {
+		case er.Unbounded:
+			return fill(tPlanExistingRole(mark(0), mark(1), true), bold(tQuoted(auth.LoginRoleDisplayName)), bold(tUnbounded()))
+		case er.Unparseable:
+			return fill(tPlanRoleUnparseable(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+		default:
+			return fill(tPlanExistingRole(mark(0), mark(1), false), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(er.ExpiresAt)))
+		}
+	}
+	termSel := func(aud Audience, days int, domRef string) string {
+		return fmt.Sprintf("#a-%s:checked ~ #t-%d:checked ~ .cbody:has(#%s:checked)", aud, days, domRef)
+	}
+
+	switch {
+	case !anyMatchesKey && !anyOverride:
+		// Preview unavailable for all allowed choices (403, timeout, read
+		// error, unconfirmed role ID, or beyond the preview cap): render only
+		// the honest neutral text.
+		d.ShowPlanRoleUnknown = true
+		d.PlanRoleUnknown = fill(tPlanRoleUnknown(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+	case !anyUnknown && !anyMatchesKey && allUnparseable && len(confirmedEntries) > 0:
+		// Every allowed choice already has an active role with an unparseable
+		// expiry that this sign-in will leave unchanged.
+		d.ShowPlanRoleUnknown = true
+		d.PlanRoleUnknown = fill(tPlanRoleUnparseable(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+	case !anyUnknown && !anyMatchesKey && allUnbounded && len(confirmedEntries) > 0:
+		// Every allowed choice already holds an unbounded role: render it
+		// directly without relying on :has().
+		d.ShowPlanRoleUnknown = true
+		d.PlanRoleUnknown = fill(tPlanExistingRole(mark(0), mark(1), true), bold(tQuoted(auth.LoginRoleDisplayName)), bold(tUnbounded()))
+	case !anyUnknown && !anyOverride && anyMatchesKey:
+		// Every allowed choice follows the selected key term with no overrides
+		// or blocked extensions: .role-default works with sibling selectors
+		// alone (no :has() needed).
+		d.ShowPlanRole = true
+	default:
+		// Progressive enhancement: without :has(), render a complete, truthful
+		// neutral fallback line (.role-unknown when any choice is unchecked,
+		// .role-fallback when choices vary by project/audience/term). Under
+		// @supports selector(:has(*)), hide the fallback and show the exact
+		// per-choice span (.role-default, kept override, or blocked extension).
+		hideClass := ".role-fallback"
+		if anyUnknown {
+			d.ShowPlanRoleUnknown = true
+			d.PlanRoleUnknown = fill(tPlanRoleUnknown(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+			hideClass = ".role-unknown"
+		} else {
+			d.ShowPlanRoleFallback = true
+			d.PlanRoleFallback = fill(tPlanRoleFallback(mark(0)), bold(tQuoted(auth.LoginRoleDisplayName)))
+		}
+		d.ShowPlanRole = anyMatchesKey
+		d.PlanRoleHidden = anyMatchesKey
+		for _, e := range confirmedEntries {
+			if len(e.overrideDays) == 0 && len(e.blockedDays) == 0 && len(e.keysUnknownDays) == 0 {
+				sel := "#a-" + string(e.aud) + ":checked ~ .cbody:has(#" + e.domRef + ":checked)"
+				hasRules.WriteString(sel + " .role-default { display: inline; }\n")
+				hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
+				continue
+			}
+			for _, n := range e.matchDays {
+				sel := termSel(e.aud, n, e.domRef)
+				hasRules.WriteString(sel + " .role-default { display: inline; }\n")
+				hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
+			}
+			if len(e.overrideDays) > 0 {
+				erID := "er-" + e.domRef + "-" + string(e.aud)
+				d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{ID: erID, Parts: roleParts(e.er)})
+				for _, n := range e.overrideDays {
+					sel := termSel(e.aud, n, e.domRef)
+					hasRules.WriteString(sel + " .s-" + erID + " { display: inline; }\n")
+					hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
+				}
+			}
+			if len(e.blockedDays) > 0 {
+				blkID := "blk-" + e.domRef + "-" + string(e.aud)
+				d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{
+					ID:    blkID,
+					Parts: fill(tPlanRoleBlocked(mark(0), mark(1)), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(e.er.ExpiresAt))),
+				})
+				for _, n := range e.blockedDays {
+					sel := termSel(e.aud, n, e.domRef)
+					hasRules.WriteString(sel + " .s-" + blkID + " { display: inline; }\n")
+					hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
+				}
+			}
+			if len(e.keysUnknownDays) > 0 {
+				unkID := "unk-" + e.domRef + "-" + string(e.aud)
+				d.PlanExistingRoles = append(d.PlanExistingRoles, planExistingRole{
+					ID:    unkID,
+					Parts: fill(tPlanRoleKeysUnknown(mark(0), mark(1)), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(e.er.ExpiresAt))),
+				})
+				for _, n := range e.keysUnknownDays {
+					sel := termSel(e.aud, n, e.domRef)
+					hasRules.WriteString(sel + " .s-" + unkID + " { display: inline; }\n")
+					hasRules.WriteString(sel + " " + hideClass + " { display: none; }\n")
+				}
+			}
+		}
+	}
+	if hasRules.Len() > 0 {
+		rules.WriteString("@supports selector(:has(*)) {\n")
+		rules.WriteString(hasRules.String())
+		rules.WriteString("}\n")
+	}
+	// Ids are evo's own (p0…, t-7…, a-me, er-p0-me, blk-p0-me, unk-p0-me): no text of the cloud in the CSS.
 	d.Rules = template.CSS(rules.String())
 	return page{"consent", d}
 }
@@ -346,9 +541,23 @@ func donePage(r Result) page {
 		org = " · " + r.CustomerName
 	}
 	account := fill(tDoneAccount(mark(0), mark(1)+mark(2), r.AccountReused), bold(r.Account), bold(r.ProjectName), plain(org))
-	role := fill(tDoneRole(mark(0), tUnbounded()), bold(tQuoted(auth.LoginRoleDisplayName)))
-	if !r.RoleUnbounded {
-		role = fill(tDoneRole(mark(0), tUntil(mark(1))), bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(roleTerm(r))))
+	var role []part
+	switch {
+	case r.RoleUnbounded:
+		roleText := tDoneRole(mark(0), tUnbounded())
+		if r.RoleKept {
+			roleText += tDoneRoleKept(false)
+		}
+		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)))
+	case r.RoleKept && r.RoleExpiresAt.IsZero():
+		roleText := tDoneRole(mark(0), tRoleTermUnknown()) + tDoneRoleKept(false)
+		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)))
+	default:
+		roleText := tDoneRole(mark(0), tUntil(mark(1)))
+		if r.RoleKept {
+			roleText += tDoneRoleKept(roleLaterDay(r.RoleExpiresAt, r.KeyExpiresAt))
+		}
+		role = fill(roleText, bold(tQuoted(auth.LoginRoleDisplayName)), bold(day(roleTerm(r))))
 	}
 	prev := ""
 	if r.RevokedKeyID != "" {
@@ -401,7 +610,14 @@ func errorPage(err error) page {
 			if left, ok := ce.Details["left"].([]string); ok {
 				note = tNothingLeft()
 				if len(left) > 0 {
-					note = eNotCompleteHint(true, "")
+					kept, _ := ce.Details["kept"].([]string)
+					unverified, _ := ce.Details["unverified"].([]string)
+					unrestored, _ := ce.Details["unrestored"].([]string)
+					cleanup, _ := ce.Details["cleanup"].([]string)
+					if len(cleanup) == 0 && len(kept) == 0 && len(unverified) == 0 && len(unrestored) == 0 {
+						cleanup = left
+					}
+					note = rollbackHint(cleanup, unverified, unrestored, kept, "")
 				}
 			}
 		}

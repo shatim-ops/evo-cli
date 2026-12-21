@@ -20,9 +20,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -66,7 +69,8 @@ var repeatIsANewChange = map[string]string{
 // is closed: a new change answers already_<outcome> (D99, П3; «1.9 —
 // релиз», 12.11, variant «а»).
 var repeatRefused = map[string]string{
-	"disk_resize": "disk of the size asked",
+	"deploy_apply": "plan applied already",
+	"disk_resize":  "disk of the size asked",
 }
 
 // repeatUndeclared are the changes shipped before the invariant whose repeat
@@ -78,9 +82,7 @@ var repeatRefused = map[string]string{
 // 1.9, before rc.1 (release plan 1.9, «Сроки храповиков «к 1.7–1.9»»): each
 // line is a world or a declaration of «разработка» (release plan 1.9,
 // «Инварианты до новых изменяющих операций», Н1).
-var repeatUndeclared = map[string]string{
-	"deploy_apply": "an apply of a plan applied: no world",
-}
+var repeatUndeclared = map[string]string{}
 
 // repeatAsksUntilTheMajor are the changes shipped before the invariant
 // whose repeat asks for consent to nothing, or is refused by the platform
@@ -237,9 +239,30 @@ type consentWorld struct {
 	// A world with a job alone leaves the cloud as it is: it needs no
 	// answer and no cloud of its own.
 	job func(t *testing.T) *stack.Job
+	// setup prepares local state after paritySetup runs and returns its
+	// cleanup.
+	setup func(t *testing.T, w parityWorld, args map[string]any) func()
 }
 
 var consentWorlds = map[string]consentWorld{
+	// The plan of deploy_apply has been applied already: the plan file is gone
+	// and state records the VM it made (TestDeployApply_RepeatAfterAppliedSaysSo).
+	"plan applied already": {setup: func(t *testing.T, w parityWorld, args map[string]any) func() {
+		planID, _ := args["plan_id"].(string)
+		if planID == "" {
+			return func() {}
+		}
+		deployplan.Delete(w.dir, planID)
+		sf := &state.File{Deployments: []state.DeploymentRecord{{
+			ID: parityVM, VMID: parityVM, VMName: "web",
+			ProjectID: pvProject, Region: pvZone, Status: "running",
+			Source: state.SourceDeployApply, PlanID: planID,
+		}}}
+		if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		return func() { _ = os.Remove(state.DefaultPath(w.dir)) }
+	}, refusedBy: []string{"deploy_apply"}, names: "applied"},
 	// The profile has no S3 keys (agent runs of Grok on 1.6.0, F5a): the
 	// S3 tools know it from the configuration, before the question; the
 	// write would fail on the client, without a request.
@@ -344,6 +367,12 @@ var consentWorlds = map[string]consentWorld{
 		alreadyFor: []string{"disk_attach"}},
 	"disk attached to no VM": {answer: consentDiskAnswer(`"state":"available","vms":[]`),
 		alreadyFor: []string{"disk_detach"}},
+	"private zone without the VPC link": {answer: func(r *http.Request) *http.Response {
+		if r.Method == "GET" && r.URL.Host == "dns.api.cloud.ru" && r.URL.Path == "/v1/privateZones/"+parityPrivateZoneID {
+			return consentJSON(http.StatusOK, `{"id":"`+parityPrivateZoneID+`","projectId":"`+pvProject+`","state":"ok","linkedVpcIds":[]}`)
+		}
+		return nil
+	}, alreadyFor: []string{"dns_zone_unlink"}},
 	"floating IP on this VM": {cloud: func(c provision.CloudAPI) provision.CloudAPI { return ownFIPCloud{c} },
 		alreadyFor: []string{"fip_attach"}},
 	// The group of open_ports allows its ports already; the group of
@@ -420,7 +449,25 @@ var consentWorlds = map[string]consentWorld{
 			return nil
 		}
 		return consentJSON(http.StatusOK, `{"id":"`+parityVM+`","clusterId":"`+addonClusterID+`","name":"pool-1","status":"OBJECT_STATUS_DELETING","scalePolicy":{"fixedScale":{"count":2}}}`)
-	}, refusedBy: []string{"k8s_nodepool_scale"}, names: "DELETING"},
+	}, refusedBy: []string{"k8s_nodepool_scale", "k8s_nodepool_upgrade"}, names: "DELETING"},
+	"k8s cluster already on target version": {answer: func(r *http.Request) *http.Response {
+		if r.Method != http.MethodGet || r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Path != "/v3/clusters/"+addonClusterID {
+			return nil
+		}
+		return consentJSON(http.StatusOK, `{"id":"`+addonClusterID+`","name":"k8s-dev","status":"OBJECT_STATUS_RUNNING","projectId":"`+pvProject+`","controlPlane":{"version":"v1.32.1"},"versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+	}, alreadyFor: []string{"k8s_upgrade"}},
+	"k8s cluster being deleted": {answer: func(r *http.Request) *http.Response {
+		if r.Method != http.MethodGet || r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Path != "/v3/clusters/"+addonClusterID {
+			return nil
+		}
+		return consentJSON(http.StatusOK, `{"id":"`+addonClusterID+`","name":"k8s-dev","status":"OBJECT_STATUS_DELETING","projectId":"`+pvProject+`","controlPlane":{"version":"v1.31.4"}}`)
+	}, refusedBy: []string{"k8s_upgrade"}, names: "DELETING"},
+	"node pool already on target version": {answer: func(r *http.Request) *http.Response {
+		if r.Method != http.MethodGet || r.URL.Host != "mk8s.api.cloud.ru" || r.URL.Path != "/v3/nodePools/"+parityVM {
+			return nil
+		}
+		return consentJSON(http.StatusOK, `{"id":"`+parityVM+`","clusterId":"`+addonClusterID+`","name":"pool-1","status":"OBJECT_STATUS_RUNNING","version":"v1.32.1","versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+	}, alreadyFor: []string{"k8s_nodepool_upgrade"}},
 	// The VM of vm_start is being deleted: the platform refuses a power
 	// command in this state (422), and a read tells it before the question.
 	"vm being deleted": {answer: func(r *http.Request) *http.Response {
@@ -430,14 +477,14 @@ var consentWorlds = map[string]consentWorld{
 		return consentJSON(http.StatusOK, stoppedVMJSON("deleting"))
 	}, refusedBy: []string{"vm_start"}, names: "deleting"},
 	// The disk has the size disk_resize asks for (parityArgs: 50 GB): the
-	// repeat of a resize is refused before the question, and the refusal
-	// names the size the disk has (repeatRefused).
+	// repeat of a resize is refused before the question, naming size_gb
+	// without echoing the requested number (repeatRefused, #2583).
 	"disk of the size asked": {answer: func(r *http.Request) *http.Response {
 		if r.Method != http.MethodGet || r.URL.Host != "compute.api.cloud.ru" || !strings.HasPrefix(r.URL.Path, "/api/v1/disks/") {
 			return nil
 		}
 		return consentJSON(http.StatusOK, `{"id":"`+parityVM+`","name":"old","size":50,"state":"available"}`)
-	}, refusedBy: []string{"disk_resize"}, names: "50 GB"},
+	}, refusedBy: []string{"disk_resize"}, names: "size_gb"},
 	"disk larger than requested": {answer: func(r *http.Request) *http.Response {
 		if r.Method != http.MethodGet || r.URL.Host != "compute.api.cloud.ru" || !strings.HasPrefix(r.URL.Path, "/api/v1/disks/") {
 			return nil
@@ -521,12 +568,15 @@ func consentDiskAnswer(fields string) func(r *http.Request) *http.Response {
 
 // consentRulesAnswer answers the rules of every security group with items.
 func consentRulesAnswer(items string) func(r *http.Request) *http.Response {
+	var parsed []json.RawMessage
+	_ = json.Unmarshal([]byte("["+items+"]"), &parsed)
+	body := fmt.Sprintf(`{"items":[%s],"total":%d}`, items, len(parsed))
 	return func(r *http.Request) *http.Response {
 		if r.Method != http.MethodGet || r.URL.Host != "compute.api.cloud.ru" ||
 			!strings.HasPrefix(r.URL.Path, "/api/v1/security-groups/") || !strings.Contains(r.URL.Path, "/rules") {
 			return nil
 		}
-		return consentJSON(http.StatusOK, `{"items":[`+items+`]}`)
+		return consentJSON(http.StatusOK, body)
 	}
 }
 
@@ -729,6 +779,11 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 		if c.world.job != nil {
 			a["job_id"] = c.world.job(t).ID
 		}
+		if c.world.setup != nil {
+			teardown := c.world.setup(t, w, a)
+			prev := done
+			done = func() { teardown(); prev() }
+		}
 		// The variant's cloud wraps the tool's own world (paritySetup),
 		// so what the variant breaks is what the tool reads.
 		if c.world.cloud != nil {
@@ -771,6 +826,7 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 		variant, refuse = consentWorld{}, false
 		mu.Unlock()
 		done()
+		forgetRun(w)
 		if c.key != "" {
 			// A broken argument reaches paths the fixtures need not
 			// answer (a version -1 of a certificate): withParityWorld
@@ -810,9 +866,16 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 		// world that has none of them (404), a call refused before the
 		// question must be refused with consent too, and not write.
 		plain := consentCase{name: "the preview's own reads are gone", args: copyArgs(base)}
-		call(tl, plain, false)
+		plainBefore, _, _ := call(tl, plain, false)
 		previewOnly := readsOf()
-		call(tl, plain, true)
+		plainConfirmed := plain
+		if tl.Name == "deploy" {
+			if tok, _ := plainBefore["preview_token"].(string); tok != "" {
+				plainConfirmed.args = copyArgs(plain.args)
+				plainConfirmed.args["preview_token"] = tok
+			}
+		}
+		call(tl, plainConfirmed, true)
 		for r := range readsOf() {
 			delete(previewOnly, r)
 		}
@@ -836,6 +899,22 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			mu.Unlock()
 		}
 		for _, c := range consentCases(tl, base) {
+			if tl.Name == "deploy" {
+				// Each independent consent case starts without an unconsumed
+				// preview left behind by the previous case's unconfirmed check.
+				tmp := t.TempDir()
+				t.Setenv("TMPDIR", tmp)
+				t.Setenv("TMP", tmp)
+				t.Setenv("TEMP", tmp)
+				s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+					if o == nil {
+						o = map[string]any{}
+					}
+					return toolEngine(o)
+				}, "test")
+				declareStateDir(s)
+				srv.plain = s
+			}
 			key := tl.Name + ": " + c.name
 			if slices.Contains(c.world.alreadyFor, tl.Name) {
 				// A repeat of a change the world has: the answer of the
@@ -886,12 +965,39 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			// lives in the building of the preview (Plan.PreviewOf) is
 			// skipped on the path of an agent that sends confirmed at
 			// once («Риск · 1.9», заключение 119).
-			if before, refused, _ := call(tl, c, false); refused && before["status"] != "confirmation_required" {
+			before, refused, _ := call(tl, c, false)
+			if refused && before["status"] != "confirmation_required" {
 				if !failed || writes > 0 || after["reason"] != before["reason"] {
 					found[key+" (refusal skipped with consent)"] = fmt.Sprintf("refused with %v before the question; with confirmed=true the answer is %s after %d write(s)",
 						before["reason"], clipLine(fmt.Sprint(after)), writes)
 				}
 				continue
+			}
+			if tl.Name == "deploy" && before["status"] == "confirmation_required" && after["status"] == "confirmation_required" && writes == 0 {
+				// MCP deploy requires a prior preview in the same server instance
+				// and its one-use preview_token before confirmed=true executes;
+				// now that before issued one, run the confirmed call to test
+				// post-consent behavior.
+				withToken := c
+				if tok, _ := before["preview_token"].(string); tok != "" {
+					withToken.args = copyArgs(c.args)
+					withToken.args["preview_token"] = tok
+				}
+				after, failed, writes = call(tl, withToken, true)
+				emptyIn(key+" (after consent)", after)
+			}
+			// Preview-bound upgrade tools refuse a first confirmed=true without
+			// a prior preview_id (returning confirmation_required with 0 writes);
+			// now that before above showed the preview, repeat confirmed=true
+			// with its preview_id to verify no late non-write refusal follows.
+			if (tl.Name == "k8s_upgrade" || tl.Name == "k8s_nodepool_upgrade") && failed && writes == 0 && after["status"] == "confirmation_required" {
+				cWithPreview := c
+				cWithPreview.args = copyArgs(c.args)
+				if pid, _ := before["preview_id"].(string); pid != "" {
+					cWithPreview.args["preview_id"] = pid
+				}
+				after, failed, writes = call(tl, cWithPreview, true)
+				emptyIn(key+" (after preview consent)", after)
 			}
 			if writes > 0 && !failed && jobStarts[tl.Name] == "" {
 				// The world refused the write: a success is a resource
@@ -904,7 +1010,7 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 				continue
 			}
 			reason, _ := after["reason"].(string)
-			before, _, _ := call(tl, c, false)
+			before, _, _ = call(tl, c, false)
 			emptyIn(key, before)
 			switch {
 			case before["status"] == "confirmation_required":

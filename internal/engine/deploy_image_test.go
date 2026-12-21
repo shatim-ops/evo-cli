@@ -30,6 +30,19 @@ func imageCatalogCloud(images ...*provision.ImageDetail) *mockCloudAPI {
 	}
 	return &mockCloudAPI{
 		listImagesFn: func(context.Context) ([]*provision.Image, error) { return list, nil },
+		projectViewFn: func(_ context.Context, f provision.ImageFilter) ([]*provision.Image, error) {
+			var out []*provision.Image
+			for _, img := range list {
+				if f.Name != "" && !strings.Contains(strings.ToLower(img.Name), strings.ToLower(f.Name)) {
+					continue
+				}
+				if f.DisplayName != "" && !strings.Contains(strings.ToLower(img.DisplayName), strings.ToLower(f.DisplayName)) {
+					continue
+				}
+				out = append(out, img)
+			}
+			return out, nil
+		},
 		getImageFn: func(_ context.Context, id string) (*provision.ImageDetail, error) {
 			if d, ok := byID[id]; ok {
 				return d, nil

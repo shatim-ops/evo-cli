@@ -127,10 +127,40 @@ func unescapeU(s string) string {
 	return b.String()
 }
 
+// consoleMatches hides plain values, then locates JSON keys in the result.
+// When pairs of backslashes cover most of a body, searching each byte with
+// both regexps is costly. Neither regexp distinguishes one backslash from a
+// run, so search with one per run and map every boundary back to the original
+// bytes. Always replace values and determine escape depth on the original.
+func consoleMatches(s string) (string, [][]int) {
+	if len(s) <= maxErrorBody && strings.Count(s, `\\`) > len(s)/4 {
+		var short strings.Builder
+		var offsets []int
+		for i := 0; i < len(s); i++ {
+			if i > 0 && s[i] == '\\' && s[i-1] == '\\' {
+				continue
+			}
+			offsets = append(offsets, i)
+			short.WriteByte(s[i])
+		}
+		if !consolePlain.MatchString(short.String()) {
+			offsets = append(offsets, len(s))
+			locs := consoleKey.FindAllStringSubmatchIndex(short.String(), -1)
+			for _, loc := range locs {
+				for k, i := range loc {
+					loc[k] = offsets[i]
+				}
+			}
+			return s, locs
+		}
+	}
+	s = consolePlain.ReplaceAllString(s, "${1}"+hiddenValue)
+	return s, consoleKey.FindAllStringSubmatchIndex(s, -1)
+}
+
 // hideConsoleValues replaces the value of every console field it reads.
 func hideConsoleValues(s string) string {
-	s = consolePlain.ReplaceAllString(s, "${1}"+hiddenValue)
-	locs := consoleKey.FindAllStringSubmatchIndex(s, -1)
+	s, locs := consoleMatches(s)
 	if locs == nil {
 		return s
 	}

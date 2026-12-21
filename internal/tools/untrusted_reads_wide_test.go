@@ -45,11 +45,11 @@ func TestUntrusted_WideFieldsOfTheCloudMarked(t *testing.T) {
 	world := func(c *config.Config) {
 		c.Region = "ru.AZ-1"
 		c.Image = "ubuntu-22.04"
-		c.S3 = config.S3Config{Endpoint: "https://s3.example.invalid", AccessKey: "a", SecretKey: "s", Region: "ru-central-1"}
+		c.S3 = config.S3Config{Endpoint: "https://s3.example.invalid", AccessKey: "a", SecretKey: "fixture-s3-secret", Region: "ru-central-1"}
 	}
 	api := &countingRT{RoundTripper: &oddAPI{status: http.StatusOK, body: body}}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	cloud.Backoff = 1
 	r := raRegistry(t, api, cloud, world)
 	r.SetCallBudget(containerBudget)

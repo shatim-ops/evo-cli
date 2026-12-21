@@ -77,14 +77,23 @@ func (c backupKeptCloud) ListBackups(context.Context, string) ([]map[string]any,
 }
 
 func (c backupKeptCloud) GetBackup(ctx context.Context, id string) (map[string]any, error) {
+	if b, ok := c.CloudAPI.(provision.BackupAPI); ok {
+		return b.GetBackup(ctx, id)
+	}
 	return parityCloud{}.GetBackup(ctx, id)
 }
 
 func (c backupKeptCloud) DeleteBackup(ctx context.Context, id string) error {
+	if b, ok := c.CloudAPI.(provision.BackupAPI); ok {
+		return b.DeleteBackup(ctx, id)
+	}
 	return parityCloud{}.DeleteBackup(ctx, id)
 }
 
 func (c backupKeptCloud) RestoreBackup(ctx context.Context, id string, cfg provision.RestoreDiskConfig) (map[string]any, error) {
+	if b, ok := c.CloudAPI.(provision.BackupAPI); ok {
+		return b.RestoreBackup(ctx, id, cfg)
+	}
 	return parityCloud{}.RestoreBackup(ctx, id, cfg)
 }
 

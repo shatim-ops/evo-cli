@@ -7,16 +7,19 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -183,4 +186,85 @@ func TestMarketplaceList_PartialFailure(t *testing.T) {
 // PriceCalculation: у подделки нет API цены — превью берёт оценку по карте.
 func (marketCloud) PriceCalculation(context.Context, string, provision.PriceCalculationRequest) (*provision.PriceCalculation, error) {
 	return nil, errNoPriceAPI
+}
+
+func TestMarketplaceList_AddonBillableOmitted(t *testing.T) {
+	f := &fakeMK8s{
+		addons: `{"addons":[
+			{"name":"unknown-addon","displayName":"Unknown Addon","categories":["Сети"]},
+			{"name":"free-addon","displayName":"Free Addon","categories":["Сети"],"isBillable":false},
+			{"name":"paid-addon","displayName":"Paid Addon","categories":["Сети"],"isBillable":true}
+		]}`,
+	}
+	r := marketRegistry(t, marketCloud{}, f)
+	m, text, isErr := callNamed(t, r, "marketplace_list", map[string]any{"kind": "k8s-addon"})
+	if isErr {
+		t.Fatalf("marketplace_list: %s", text)
+	}
+	items := marketItems(t, m)
+	if _, exists := items["unknown-addon"]["billable"]; exists {
+		t.Errorf("unknown-addon must omit billable, got %v", items["unknown-addon"])
+	}
+	if v, ok := items["free-addon"]["billable"].(bool); !ok || v {
+		t.Errorf("free-addon billable = %v (ok=%v), want false", items["free-addon"]["billable"], ok)
+	}
+	if v, ok := items["paid-addon"]["billable"].(bool); !ok || !v {
+		t.Errorf("paid-addon billable = %v (ok=%v), want true", items["paid-addon"]["billable"], ok)
+	}
+}
+
+func TestMarketplaceList_ExpiredContextSpeaksCLILanguage(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	args := map[string]any{"query": "-1"}
+	check := func(t *testing.T, lang, text string, isErr bool, wantReason string) {
+		t.Helper()
+		if !isErr {
+			t.Fatalf("expected error, got %s", text)
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(text), &m); err != nil {
+			t.Fatalf("unmarshal %q: %v", text, err)
+		}
+		reason, _ := m["reason"].(string)
+		if reason != wantReason {
+			t.Errorf("reason = %q, want %q (answer=%s)", reason, wantReason, text)
+		}
+		for field, val := range answerLanguageFields(m) {
+			if issue := answerLanguageIssue(lang, reason, field, val, args); issue != "" {
+				t.Errorf("%s field %s has language issue [%s]: %s", lang, field, issue, val)
+			}
+		}
+	}
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang+"/both_expired", func(t *testing.T) {
+			i18n.SetLang(lang)
+			r := contractRegCfg(t, &contractRT{kind: "404"}, nil)
+			tl, ok := r.Lookup("marketplace_list")
+			if !ok {
+				t.Fatal("marketplace_list not registered")
+			}
+			ctx, cancel := context.WithDeadline(context.Background(), time.Time{})
+			defer cancel()
+			text, isErr := tl.Handler(ctx, args)
+			check(t, lang, text, isErr, clierrors.CodeAPIUnreachable)
+		})
+		t.Run(lang+"/images_expired_addons_404", func(t *testing.T) {
+			i18n.SetLang(lang)
+			expiredCtx, cancel := context.WithDeadline(context.Background(), time.Time{})
+			defer cancel()
+			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: &contractRT{kind: "404"}}, "")
+			cloud.SetToken("a.eyJzdWIiOiJ4In0.c")
+			_, imgErr := cloud.ListImages(expiredCtx, provision.ImageFilter{Name: "-1"})
+			if imgErr == nil {
+				t.Fatal("expected image deadline error")
+			}
+			r := marketRegistry(t, marketCloud{err: imgErr}, &contractRT{kind: "404"})
+			tl, _ := r.Lookup("marketplace_list")
+			text, isErr := tl.Handler(context.Background(), args)
+			check(t, lang, text, isErr, clierrors.CodeAPIUnreachable)
+		})
+	}
 }

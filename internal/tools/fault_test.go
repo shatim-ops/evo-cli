@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -36,14 +37,31 @@ func faultPlan() *deployplan.Plan {
 			Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
 			Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
 		},
-		Network: deployplan.NetworkSpec{SubnetID: faultSubnet, SecurityGroupID: faultSG, FloatingIP: true},
-		SSH:     deployplan.SSHSpec{Login: "user1"},
+		Network:    deployplan.NetworkSpec{SubnetID: faultSubnet, SecurityGroupID: faultSG, FloatingIP: true},
+		SSH:        deployplan.SSHSpec{Login: "user1"},
+		MetaFields: []string{"linux_password"},
 	}
+}
+
+// withOwnerSSHKey sets an explicit verified caller SSH key on plan so
+// deploy_apply tests that check behavior after the access gate do not rely on
+// local password-file storage, which is unsupported on Windows.
+func withOwnerSSHKey(plan *deployplan.Plan) *deployplan.Plan {
+	plan.PublicKey = provisionOwnerKey
+	plan.CallerSSHKey = true
+	plan.MetaSchemaVerified = true
+	plan.SSHKeyFields = []string{"public_key"}
+	plan.SSHKeyFingerprint = deployplan.KeyFingerprint(provisionOwnerKey)
+	if plan.MetaStatic == nil {
+		plan.MetaStatic = map[string]string{}
+	}
+	plan.MetaStatic["public_key"] = provisionOwnerKey
+	return plan
 }
 
 func faultToolsIsolate(t *testing.T) {
 	t.Helper()
-	t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
+	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
 	// The home on every OS: USERPROFILE is the home of Windows
 	// (os.UserHomeDir), and a stack job a call plans goes there (#2458).
 	home := t.TempDir()
@@ -102,7 +120,7 @@ func faultToolsRegistryOver(t *testing.T, cloud provision.CloudAPI) (*Registry, 
 				Flavor:    "low-1-1",
 				DiskSize:  10,
 				KeyID:     "k",
-				Secret:    "s",
+				Secret:    "fixture-fault-secret",
 			},
 			Auth:      staticToken{},
 			Cloud:     cloud,
@@ -156,6 +174,201 @@ func TestFault_Provision_HappyThenDestroy(t *testing.T) {
 	if len(cloud.liveVMs()) != 0 || len(cloud.liveFIPs()) != 0 {
 		t.Fatalf("left vms=%v fips=%v", cloud.liveVMs(), cloud.liveFIPs())
 	}
+}
+
+type foreignBootFIPProvisionCloud struct {
+	*faultCloud
+	foreignVM  string
+	deleteFIPs int
+}
+
+func (c *foreignBootFIPProvisionCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	f, err := c.faultCloud.GetFloatingIP(ctx, id)
+	if err != nil || f == nil {
+		return f, err
+	}
+	cp := *f
+	cp.State = "in_use"
+	cp.VM = json.RawMessage(`{"id":"` + c.foreignVM + `"}`)
+	cp.Interface = nil
+	return &cp, nil
+}
+
+func (c *foreignBootFIPProvisionCloud) DeleteFloatingIP(ctx context.Context, id, projectID string) error {
+	c.deleteFIPs++
+	return c.faultCloud.DeleteFloatingIP(ctx, id, projectID)
+}
+
+type budgetExhaustedBootFIPProvisionCloud struct {
+	readDeadlines []time.Time
+	*faultCloud
+	inDestroy   bool
+	destroyGets int
+	deleteFIPs  int
+	createVMs   int
+	createFIPs  int
+}
+
+func (c *budgetExhaustedBootFIPProvisionCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.createVMs++
+	return c.faultCloud.CreateVM(ctx, req)
+}
+
+func (c *budgetExhaustedBootFIPProvisionCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.createFIPs++
+	return c.faultCloud.CreateFloatingIP(ctx, req)
+}
+
+func (c *budgetExhaustedBootFIPProvisionCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if c.inDestroy {
+		c.destroyGets++
+		f, err := c.faultCloud.GetFloatingIP(ctx, id)
+		if err != nil || f == nil {
+			return f, err
+		}
+		cp := *f
+		cp.State = "available"
+		cp.VM = nil
+		cp.Interface = nil
+		return &cp, nil
+	}
+	deadline, _ := ctx.Deadline()
+	c.readDeadlines = append(c.readDeadlines, deadline)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (c *budgetExhaustedBootFIPProvisionCloud) DeleteFloatingIP(ctx context.Context, id, projectID string) error {
+	c.deleteFIPs++
+	return c.faultCloud.DeleteFloatingIP(ctx, id, projectID)
+}
+
+func TestFault_Provision_ForeignBootFIPMarksUnconfirmedAndBlocksFirstDestroy(t *testing.T) {
+	base := &faultCloud{}
+	cloud := &foreignBootFIPProvisionCloud{
+		faultCloud: base,
+		foreignVM:  "00000000-0000-4000-8000-00000000b999",
+	}
+	r, dir := faultToolsRegistryOver(t, cloud)
+
+	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	if !isErr {
+		t.Fatalf("provision succeeded unexpectedly with foreign boot FIP: %s", text)
+	}
+	m := faultJSON(t, text)
+	if m["status"] != "partial" {
+		t.Fatalf("provision answer = %s, want status=partial", text)
+	}
+	id, _ := m["vm_id"].(string)
+	if id == "" {
+		t.Fatalf("provision answer missing vm_id: %s", text)
+	}
+
+	sf, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := sf.FindDeployment(id)
+	if active == nil || active.VMIP != "" || active.FloatingIPID == "" || !active.FloatingIPUnconfirmed {
+		t.Fatalf("state after failed provision FIP check = %+v, want VMIP=\"\", non-empty FloatingIPID, FloatingIPUnconfirmed=true", active)
+	}
+	fipID := active.FloatingIPID
+
+	dtext, _ := r.handlers["destroy"](context.Background(), map[string]any{"confirmed": true, "vm_id": id})
+	if cloud.deleteFIPs != 0 {
+		t.Fatalf("first destroy sent %d DELETE FIP calls, want 0 (answer=%s)", cloud.deleteFIPs, dtext)
+	}
+	sfAfter, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := sfAfter.FindDeployment(id)
+	if kept == nil || kept.FloatingIPID != fipID || !kept.FloatingIPUnconfirmed {
+		t.Fatalf("state after first destroy = %+v, want preserved receipt with FloatingIPID=%s FloatingIPUnconfirmed=true (answer=%s)", kept, fipID, dtext)
+	}
+
+	t.Run("budget_exhausted_on_get_preserves_unconfirmed_across_repeat_and_blocks_destroy", func(t *testing.T) {
+		bCloud := &budgetExhaustedBootFIPProvisionCloud{faultCloud: &faultCloud{}}
+		br, bdir := faultToolsRegistryOver(t, bCloud)
+		br.SetCallBudget(500 * time.Millisecond)
+
+		text1, isErr1 := br.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		if isErr1 {
+			t.Fatalf("initial budgeted provision failed: %s", text1)
+		}
+		m1 := faultJSON(t, text1)
+		if m1["status"] != "creating" {
+			t.Fatalf("initial budgeted provision = %s, want status=creating", text1)
+		}
+		vmID, _ := m1["vm_id"].(string)
+		if vmID == "" {
+			t.Fatalf("initial budgeted provision missing vm_id: %s", text1)
+		}
+		sf1, err := state.Read(state.DefaultPath(bdir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec1 := sf1.FindDeployment(vmID)
+		if rec1 == nil || !rec1.FloatingIPUnconfirmed || rec1.VMIP != "" || rec1.FloatingIPID == "" {
+			t.Fatalf("state after cutShort = %+v, want FloatingIPUnconfirmed=true VMIP=\"\" non-empty FloatingIPID", rec1)
+		}
+		wantFIPID := rec1.FloatingIPID
+
+		// Repeat provision with the same VM (via next_args): budget expires again,
+		// no second VM/FIP is created, and FloatingIPUnconfirmed stays true.
+		nextArgs, _ := m1["next_args"].(map[string]any)
+		if nextArgs == nil {
+			nextArgs = map[string]any{"name": "web", "vm_id": vmID, "confirmed": true}
+		}
+		initialReads := len(bCloud.readDeadlines)
+		ctx := br.withCallStart(t.Context())
+		until := ctx.Value(callUntilKey{}).(time.Time)
+		text2, isErr2 := br.handlers["provision"](ctx, nextArgs)
+		if initialReads == 0 || len(bCloud.readDeadlines) <= initialReads {
+			t.Fatalf("no floating IP check: %d initial, %d total", initialReads, len(bCloud.readDeadlines))
+		}
+		for _, d := range bCloud.readDeadlines[initialReads:] {
+			if d.IsZero() || d.After(until) {
+				t.Errorf("repeated floating IP read deadline %v, call ends %v", d, until)
+			}
+		}
+		if isErr2 {
+			t.Fatalf("repeat budgeted provision failed: %s", text2)
+		}
+		m2 := faultJSON(t, text2)
+		if m2["status"] != "creating" || m2["vm_id"] != vmID {
+			t.Fatalf("repeat budgeted provision = %s, want status=creating vm_id=%s", text2, vmID)
+		}
+		if bCloud.createVMs != 1 || bCloud.createFIPs != 1 {
+			t.Fatalf("repeat budgeted provision creates = (vms:%d fips:%d), want (1, 1)", bCloud.createVMs, bCloud.createFIPs)
+		}
+		sf2, err := state.Read(state.DefaultPath(bdir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec2 := sf2.FindDeployment(vmID)
+		if rec2 == nil || !rec2.FloatingIPUnconfirmed || rec2.VMIP != "" || rec2.FloatingIPID != wantFIPID {
+			t.Fatalf("state after repeat cutShort = %+v, want FloatingIPUnconfirmed=true VMIP=\"\" FloatingIPID=%s", rec2, wantFIPID)
+		}
+
+		// First destroy: FIP transitions to available after VM delete -> 0 DELETE FIP.
+		bCloud.inDestroy = true
+		dText, _ := br.handlers["destroy"](context.Background(), map[string]any{"confirmed": true, "vm_id": vmID})
+		if bCloud.destroyGets < 1 {
+			t.Fatalf("first destroy expected control GET >= 1, got %d (answer=%s)", bCloud.destroyGets, dText)
+		}
+		if bCloud.deleteFIPs != 0 {
+			t.Fatalf("first destroy after cutShort sent %d DELETE FIP calls, want 0 (answer=%s)", bCloud.deleteFIPs, dText)
+		}
+		sf3, err := state.Read(state.DefaultPath(bdir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec3 := sf3.FindDeployment(vmID)
+		if rec3 == nil || rec3.FloatingIPID != wantFIPID || !rec3.FloatingIPUnconfirmed || rec3.VMIP != "" {
+			t.Fatalf("state after first destroy = %+v, want preserved receipt FloatingIPID=%s FloatingIPUnconfirmed=true VMIP=\"\" (answer=%s)", rec3, wantFIPID, dText)
+		}
+	})
 }
 
 func TestFault_Provision_LostCreateIsRecorded(t *testing.T) {
@@ -219,10 +432,10 @@ func TestFault_DeployApply_RetryReusesFIP(t *testing.T) {
 	t.Cleanup(func() { deployplan.SSHPortWait = prev })
 	cloud := &faultCloud{}
 	plan := faultPlan()
-	if _, err := deployplan.ApplyWithTimeout(context.Background(), cloud, plan, 50*time.Millisecond, time.Time{}, nil); err != nil {
+	if _, err := deployplan.ApplyWithOptions(context.Background(), cloud, plan, 50*time.Millisecond, time.Time{}, nil, deployplan.ApplyOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := deployplan.ApplyWithTimeout(context.Background(), cloud, plan, 50*time.Millisecond, time.Time{}, nil); err != nil {
+	if _, err := deployplan.ApplyWithOptions(context.Background(), cloud, plan, 50*time.Millisecond, time.Time{}, nil, deployplan.ApplyOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if len(cloud.liveVMs()) != 1 || len(cloud.liveFIPs()) != 1 {
@@ -248,8 +461,12 @@ func TestFault_DeployApply_PlanDeleted(t *testing.T) {
 }
 
 func TestFault_Stack_PartialDoesNotCreateSecondVM(t *testing.T) {
-	cloud := &faultCloud{fipDown: true}
-	r, _ := faultToolsRegistry(t, cloud)
+	base := &faultCloud{}
+	cloud := &foreignBootFIPProvisionCloud{
+		faultCloud: base,
+		foreignVM:  "00000000-0000-4000-8000-00000000b999",
+	}
+	r, _ := faultToolsRegistryOver(t, cloud)
 	job := &stack.Job{
 		ID:      "stk-aabbccddee",
 		Status:  "running",

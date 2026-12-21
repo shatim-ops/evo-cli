@@ -70,7 +70,7 @@ func refusingVPCRegistry(t *testing.T, c *refusingVPC) *Registry {
 	httpretry.DefaultBase = c
 	t.Cleanup(func() { httpretry.DefaultBase = old })
 	cache := auth.FileCache{Path: filepath.Join(t.TempDir(), "token.json")}
-	p := auth.NewIAMProvider(auth.Credentials{KeyID: "k", Secret: "s"}, nil, cache)
+	p := auth.NewIAMProvider(auth.Credentials{KeyID: "k", Secret: "fixture-iam-secret"}, nil, cache)
 	// Held for the test, as cli.tokenProvider holds it for the process:
 	// the renewal of a refused token finds live providers only (weak).
 	t.Cleanup(func() { runtime.KeepAlive(p) })

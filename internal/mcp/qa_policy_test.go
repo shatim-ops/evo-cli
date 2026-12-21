@@ -68,21 +68,22 @@ func TestQA_HTTPPolicyBlocksKubectlConfig(t *testing.T) {
 	binaryAvailable = func(string) bool { return true }
 	t.Cleanup(func() { binaryAvailable = orig })
 
+	const clusterID = "00000000-0000-4000-8000-000000000001"
 	s := newTestServer(t)
 	s.restrictForHTTP(false)
 	for _, a := range []string{"config view --raw", "-n x config view --raw --minify"} {
-		text, isErr := s.handlers["k8s_kubectl"](context.Background(), map[string]any{"cluster_id": "c", "args": a, "confirmed": true})
+		text, isErr := s.handlers["k8s_kubectl"](context.Background(), map[string]any{"cluster_id": clusterID, "args": a, "confirmed": true})
 		if !isErr || !strings.Contains(text, "--allow-secret-export") {
 			t.Errorf("%q over HTTP: %s", a, text)
 		}
 	}
-	if text, _ := s.handlers["k8s_kubectl"](context.Background(), map[string]any{"cluster_id": "c", "args": "get pods"}); strings.Contains(text, "allow-secret-export") {
+	if text, _ := s.handlers["k8s_kubectl"](context.Background(), map[string]any{"cluster_id": clusterID, "args": "get pods"}); strings.Contains(text, "allow-secret-export") {
 		t.Errorf("get pods refused by the policy: %s", text)
 	}
 
 	allowed := newTestServer(t)
 	allowed.restrictForHTTP(true)
-	if text, _ := allowed.handlers["k8s_kubectl"](context.Background(), map[string]any{"cluster_id": "c", "args": "config view --raw", "confirmed": true}); strings.Contains(text, "allow-secret-export") {
+	if text, _ := allowed.handlers["k8s_kubectl"](context.Background(), map[string]any{"cluster_id": clusterID, "args": "config view --raw", "confirmed": true}); strings.Contains(text, "allow-secret-export") {
 		t.Errorf("--allow-secret-export: %s", text)
 	}
 }

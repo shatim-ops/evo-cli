@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // isolate points the config directory at a temp dir and blanks every
@@ -354,9 +355,24 @@ func TestResolve_InvalidInputs(t *testing.T) {
 		t.Errorf("invalid YAML: %v", err)
 	}
 	t.Setenv("CLOUDRU_TIMEOUT", "not-a-number")
-	if _, err := resolveConfig(Options{}); err == nil {
-		t.Error("non-integer CLOUDRU_TIMEOUT accepted")
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		i18n.SetLang(lang)
+		_, err := resolveConfig(Options{})
+		if err == nil {
+			t.Fatalf("%s: non-integer CLOUDRU_TIMEOUT accepted", lang)
+		}
+		if lang == i18n.RU {
+			if strings.Contains(err.Error(), "strconv.Atoi") || strings.Contains(err.Error(), "parsing ") {
+				t.Errorf("RU CLOUDRU_TIMEOUT error leaked raw strconv output: %q", err.Error())
+			}
+			if !strings.Contains(err.Error(), "ожидается целое число") {
+				t.Errorf("RU CLOUDRU_TIMEOUT error = %q, want localized integer expectation", err.Error())
+			}
+		}
 	}
+	i18n.SetLang(prevLang)
 	t.Setenv("CLOUDRU_TIMEOUT", "")
 	writeFile(t, CredentialsPath(), "profiles: [broken\n")
 	if _, err := resolveConfig(Options{}); exitCode(err) != clerrors.ExitAuth {
@@ -369,6 +385,41 @@ func TestResolve_MissingProjectFile(t *testing.T) {
 	cfg, err := resolveConfig(Options{ProjectFile: filepath.Join(t.TempDir(), "nonexistent.yaml"), Flags: map[string]any{"Verbose": true}})
 	if err != nil || !cfg.Verbose || cfg.Flavor != "auto" {
 		t.Errorf("got %+v, %v", cfg, err)
+	}
+}
+
+func TestResolve_ProjectFileSymlink(t *testing.T) {
+	isolate(t)
+	captureWarnings(t)
+	const marker = "canary"
+	for _, name := range []string{ProjectFileName, LegacyProjectFileName} {
+		for _, tc := range []struct{ kind, content string }{
+			{"foreign-project", "project_id: " + marker + "\n"},
+			{"scalar", marker + "\n"},
+			{"dangling", ""},
+		} {
+			t.Run(name+"/"+tc.kind, func(t *testing.T) {
+				dir := t.TempDir()
+				target := filepath.Join(t.TempDir(), "other")
+				if tc.content != "" {
+					writeFile(t, target, tc.content)
+				}
+				if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+				cfg, _, err := ResolveWithSources(Options{ProjectFile: ProjectFile(dir)})
+				var ce *clerrors.CLIError
+				if !asCLI(err, &ce) || ce.Code != clerrors.CodeConfigInvalid {
+					t.Fatalf("want CONFIG_INVALID for the link itself, got %v", err)
+				}
+				if cfg.ProjectID != "" || strings.Contains(ce.Message+ce.Hint, marker) {
+					t.Error("project configuration used or disclosed the target")
+				}
+				if !strings.Contains(ce.Message, name+" is not a regular file") {
+					t.Errorf("refusal does not identify the link: %s", ce.Message)
+				}
+			})
+		}
 	}
 }
 

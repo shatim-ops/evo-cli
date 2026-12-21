@@ -74,13 +74,18 @@ type workflow struct {
 
 func readWorkflows(t *testing.T) map[string]workflow {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join("..", "..", ".github", "workflows", "*.yml"))
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no workflows: %v", err)
+	dir := filepath.Join("..", "..", ".github", "workflows")
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
 	out := map[string]workflow{}
-	for _, f := range files {
-		b, err := os.ReadFile(f)
+	for _, file := range files {
+		f := file.Name()
+		if file.IsDir() || (filepath.Ext(f) != ".yml" && filepath.Ext(f) != ".yaml") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, f))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,7 +93,10 @@ func readWorkflows(t *testing.T) map[string]workflow {
 		if err := yaml.Unmarshal(b, &w); err != nil {
 			t.Fatalf("%s: %v", f, err)
 		}
-		out[filepath.Base(f)] = w
+		out[f] = w
+	}
+	if len(out) == 0 {
+		t.Fatal("no workflows")
 	}
 	return out
 }
@@ -214,9 +222,76 @@ func TestWorkflows_CIOncePerChange(t *testing.T) {
 			t.Errorf("ci: no %s", ev)
 		}
 	}
-	if !strings.Contains(w.Concurrency.Group, "github.ref") ||
-		strings.ReplaceAll(w.Concurrency.CancelInProgress, " ", "") != "${{github.event_name=='pull_request'}}" {
-		t.Errorf("ci: concurrency %+v, want a group per ref that cancels on pull_request only", w.Concurrency)
+	wantGroup := "ci-${{github.workflow}}-${{github.event_name}}-${{github.ref}}${{github.event_name=='push'&&format('-{0}',github.sha)||''}}"
+	wantCancel := "${{github.event_name=='pull_request'||(github.event_name=='workflow_dispatch'&&startsWith(github.ref,'refs/heads/')&&github.ref!='refs/heads/main'&&!startsWith(github.ref,'refs/heads/release/'))}}"
+	if strings.ReplaceAll(w.Concurrency.Group, " ", "") != wantGroup ||
+		strings.ReplaceAll(w.Concurrency.CancelInProgress, " ", "") != wantCancel {
+		t.Errorf("ci: concurrency %+v, want workflow+event-scoped group per ref (with commit sha on push) that cancels only on pull_request and non-main/non-release branch workflow_dispatch", w.Concurrency)
+	}
+	// Verify group isolation and case-insensitive GitHub Actions cancel-in-progress
+	// semantics across workflow/event/ref pairs (direct ci vs reusable release
+	// call on the same tag, push vs workflow_dispatch, PR vs manual, tags,
+	// main, and release/*).
+	evalGroup := func(workflow, event, ref, sha string) string {
+		g := "ci-" + workflow + "-" + event + "-" + ref
+		if strings.EqualFold(event, "push") {
+			g += "-" + sha
+		}
+		return g
+	}
+	evalCancel := func(event, ref string) bool {
+		refLow := strings.ToLower(ref)
+		return strings.EqualFold(event, "pull_request") ||
+			(strings.EqualFold(event, "workflow_dispatch") &&
+				strings.HasPrefix(refLow, "refs/heads/") &&
+				refLow != "refs/heads/main" &&
+				!strings.HasPrefix(refLow, "refs/heads/release/"))
+	}
+	const sampleSHA = "219bbad0f5ffda1a1a812d5f0e96b175af37a579"
+	if gDirect, gRelease := evalGroup("ci", "workflow_dispatch", "refs/tags/v1.10.0", sampleSHA), evalGroup("release", "workflow_dispatch", "refs/tags/v1.10.0", sampleSHA); strings.EqualFold(gDirect, gRelease) {
+		t.Errorf("ci: direct ci workflow_dispatch on tag group %q collides with release reusable call group %q", gDirect, gRelease)
+	}
+	if gPush, gWD := evalGroup("ci", "push", "refs/heads/main", sampleSHA), evalGroup("ci", "workflow_dispatch", "refs/heads/main-"+sampleSHA, sampleSHA); strings.EqualFold(gPush, gWD) {
+		t.Errorf("ci: push(main, sha) group %q collides with workflow_dispatch(main-sha) group %q", gPush, gWD)
+	}
+	if gWD1, gWD2 := evalGroup("ci", "workflow_dispatch", "refs/heads/shatim-ops/feature", sampleSHA), evalGroup("ci", "workflow_dispatch", "refs/heads/shatim-ops/feature", "0000000000000000000000000000000000000001"); gWD1 != gWD2 {
+		t.Errorf("ci: repeated workflow_dispatch on the same working branch should share group: %q vs %q", gWD1, gWD2)
+	}
+	if gPR, gWD := evalGroup("ci", "pull_request", "refs/pull/2960/merge", sampleSHA), evalGroup("ci", "workflow_dispatch", "refs/heads/shatim-ops/feature", sampleSHA); strings.EqualFold(gPR, gWD) {
+		t.Errorf("ci: pull_request group %q collides with workflow_dispatch group %q", gPR, gWD)
+	}
+	for _, tc := range []struct {
+		event string
+		ref   string
+		want  bool
+	}{
+		{"pull_request", "refs/pull/2960/merge", true},
+		{"workflow_dispatch", "refs/heads/shatim-ops/feature", true},
+		{"workflow_dispatch", "refs/tags/v1.10.0", false},
+		{"workflow_dispatch", "refs/heads/main", false},
+		{"workflow_dispatch", "refs/heads/MAIN", false},
+		{"workflow_dispatch", "refs/heads/release/1.10-integration", false},
+		{"workflow_dispatch", "refs/heads/Release/1.11", false},
+		{"push", "refs/heads/main", false},
+		{"workflow_call", "refs/tags/v1.10.0", false},
+		{"schedule", "refs/heads/main", false},
+	} {
+		if got := evalCancel(tc.event, tc.ref); got != tc.want {
+			t.Errorf("ci: cancel-in-progress(%s, %s) = %v, want %v", tc.event, tc.ref, got, tc.want)
+		}
+	}
+	wantTimeout := "-timeout ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && '30m' || '20m' }}"
+	var gotestSteps int
+	for _, st := range w.Jobs["test"].Steps {
+		if strings.Contains(st.Run, "go test -race -count=1") && strings.Contains(st.Run, "-timeout ") {
+			gotestSteps++
+			if !strings.Contains(st.Run, wantTimeout) {
+				t.Errorf("ci: test step %q missing 30m timeout for macOS and Windows: %s", st.Name, strings.TrimSpace(st.Run))
+			}
+		}
+	}
+	if gotestSteps != 2 {
+		t.Errorf("ci: expected 2 go test -race -timeout steps (main + runtime crash retry), found %d", gotestSteps)
 	}
 	// A push to main has a group of its own commit: in a shared group
 	// GitHub keeps one pending run, and the next push replaced it even
@@ -592,7 +667,7 @@ func TestWorkflows_WindowsProfileACLChecked(t *testing.T) {
 	steps := readWorkflows(t)["cloud-readonly-os.yml"].Jobs["readonly"].Steps
 	configure, acl := -1, -1
 	for i, s := range steps {
-		if strings.Contains(s.Run, "evo configure") {
+		if strings.Contains(s.Run, ".github/scripts/configure_safe.sh") {
 			configure = i
 		}
 		if strings.Contains(s.Run, "icacls") {
@@ -602,7 +677,7 @@ func TestWorkflows_WindowsProfileACLChecked(t *testing.T) {
 			}
 		}
 	}
-	if acl < 0 || acl < configure {
+	if configure < 0 || acl <= configure {
 		t.Errorf("cloud-readonly-os: no icacls step after configure (configure %d, icacls %d)", configure, acl)
 	}
 }
@@ -619,7 +694,7 @@ func TestWorkflows_CloudE2EJournalChecked(t *testing.T) {
 		on, configure, check := -1, -1, -1
 		for i, s := range steps {
 			switch {
-			case strings.Contains(s.Run, "evo configure"):
+			case strings.Contains(s.Run, ".github/scripts/configure_safe.sh"):
 				configure = i
 			case strings.Contains(s.Run, "evo diag on"):
 				on = i
@@ -746,7 +821,7 @@ func TestWorkflows_WindowsGCProbe(t *testing.T) {
 		t.Errorf("weekly-race: gc-probe permissions %v, want contents: read only", j.Permissions)
 	}
 	axes := map[string][]string{
-		"go": {"1.26.11", "1.27.x", "tip"},
+		"go": {"1.26.12", "1.27.x", "tip"},
 		"gc": {"greenteagc", "nogreenteagc"},
 	}
 	for axis, want := range axes {
@@ -1135,6 +1210,38 @@ func TestWorkflows_CloudE2EStderrRedacted(t *testing.T) {
 	}
 }
 
+// Credentials and cloud error text may appear on either stream of configure.
+// Each workflow that configures a profile uses the same fixed result publisher.
+func TestWorkflows_ConfigurePublishedSafely(t *testing.T) {
+	direct := regexp.MustCompile(`(?i)\bevo(\.exe)?["']?\s+([^;&|<>]*\s+)?["']?configure\b`)
+	configures := map[string]int{}
+	for file, w := range readWorkflows(t) {
+		for job, j := range w.Jobs {
+			for _, step := range j.Steps {
+				for _, line := range strings.Split(strings.ReplaceAll(step.Run, "\\\n", ""), "\n") {
+					line = strings.TrimSpace(line)
+					if strings.HasPrefix(line, "#") {
+						continue
+					}
+					if direct.MatchString(line) {
+						t.Errorf("%s/%s invokes configure directly", file, job)
+					}
+					if strings.TrimSuffix(line, " 2>&1") == ".github/scripts/configure_safe.sh" {
+						configures[file]++
+					}
+				}
+			}
+		}
+	}
+	for file, minCalls := range map[string]int{
+		"cloud-e2e.yml": 1, "cloud-readonly-os.yml": 1, "api-probe.yml": 1, "stand.yml": 2,
+	} {
+		if configures[file] < minCalls {
+			t.Errorf("%s has %d safe configure calls, want at least %d", file, configures[file], minCalls)
+		}
+	}
+}
+
 // evoOutput is a command whose output carries IDs of the cloud: evo itself
 // (also by its path, "$RUNNER_TEMP/evo" of cloud-readonly-os),
 // or lines of its config and state (.evo.yaml, .evo/) printed as they are.
@@ -1477,8 +1584,7 @@ func TestWorkflows_CloudE2EReasonFromStderr(t *testing.T) {
 	}
 }
 
-// evo_err.sh prints the reason and the message of the error evo wrote on
-// stderr, redacted and cut, and the start of a stderr that is no error JSON.
+// evo_err.sh publishes only a known error class, even with mixed CLI stderr.
 func TestWorkflows_EvoErrPrintsTheRedactedReason(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("bash script: CI runs it on Linux")
@@ -1496,13 +1602,16 @@ func TestWorkflows_EvoErrPrintsTheRedactedReason(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	id := "00000000-0000-4000-8000-0000000000aa"
-	if got := run("==> [1/2] Reading...\n{\"error\":{\"code\":4,\"reason\":\"NOT_FOUND\",\"message\":\"subnet " + id + " not found\"}}\n"); got != "NOT_FOUND: subnet <id> not found" {
+	if got := run("==> [1/2] Reading...\n{\"error\":{\"code\":4,\"reason\":\"NOT_FOUND\",\"message\":\"subnet " + id + " not found\"}}\n"); got != "NOT_FOUND" {
 		t.Errorf("error JSON on stderr: %q", got)
 	}
-	if got := run("panic: boom near " + id + "\n"); got != "panic: boom near <id>" {
+	if got := run("panic: boom near " + id + "\n"); got != "-" {
 		t.Errorf("stderr that is no error JSON: %q", got)
 	}
-	if got := run(strings.Repeat("x", 500)); len(got) > 300 {
+	if got := run(`{"error":{"reason":"PRIVATE","message":"secret"}}`); got != "UNKNOWN" {
+		t.Errorf("unexpected public error class: %q", got)
+	}
+	if got := run(strings.Repeat("x", 500)); got != "-" {
 		t.Errorf("not cut to 300: %d", len(got))
 	}
 }

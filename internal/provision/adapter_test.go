@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -126,6 +127,48 @@ func TestGetVM(t *testing.T) {
 	}
 }
 
+func TestGetVMResponseID(t *testing.T) {
+	const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	for _, tc := range []struct {
+		name, requested, body string
+		reject                bool
+	}{
+		{"matching", id, `{"id":"` + id + `"}`, false},
+		{"different", id, `{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}`, true},
+		{"uuid case", id, `{"id":"AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"}`, false},
+		{"opaque case", "vm-a", `{"id":"VM-A"}`, true},
+		{"blank", id, `{"id":" "}`, true},
+		{"padded", id, `{"id":" ` + id + ` "}`, true},
+		{"empty", id, `{"id":""}`, true},
+		{"omitted", id, `{"state":"running"}`, true},
+		{"null", id, `{"id":null}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/vms/"+tc.requested {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				fmt.Fprint(w, tc.body)
+			})
+			defer srv.Close()
+			check := func(method string, present bool, err error) {
+				t.Helper()
+				if tc.reject {
+					if present || !IsVMIDMismatch(err) || clierrors.Reason(err) != clierrors.CodeAPIError {
+						t.Errorf("%s: present=%v, error=%v, want no VM and a terminal API_ERROR", method, present, err)
+					}
+				} else if !present || err != nil {
+					t.Errorf("%s: present=%v, error=%v, want VM", method, present, err)
+				}
+			}
+			vm, err := adapter.GetVM(t.Context(), tc.requested)
+			check("GetVM", vm != nil, err)
+			detail, err := adapter.GetVMDetail(t.Context(), tc.requested)
+			check("GetVMDetail", detail != nil, err)
+		})
+	}
+}
+
 func TestDeleteVM(t *testing.T) {
 	srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodDelete {
@@ -157,7 +200,7 @@ func TestListFlavors(t *testing.T) {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(paginatedResponse[Flavor]{Items: items, Total: len(items)})
+		json.NewEncoder(w).Encode(paginatedResponse[Flavor]{Items: items, Total: len(items), Limit: listPageSize})
 	})
 	defer srv.Close()
 

@@ -96,10 +96,11 @@ func testSources() (Sources, *imageCloud) {
 		},
 		hidden: map[string]bool{id(2): true},
 	}
+	boolPtr := func(v bool) *bool { return &v }
 	addons := addonCatalog{list: []mk8s.Addon{
-		{Name: "traefik", DisplayName: "Traefik", Description: "Ingress controller", IsBillable: false},
-		{Name: "cert-manager", DisplayName: "Cert Manager", Description: "Выпуск TLS-сертификатов", IsBillable: false},
-		{Name: "gpu-operator", DisplayName: "GPU Operator", IsBillable: true},
+		{Name: "traefik", DisplayName: "Traefik", Description: "Ingress controller", IsBillable: boolPtr(false)},
+		{Name: "cert-manager", DisplayName: "Cert Manager", Description: "Выпуск TLS-сертификатов", IsBillable: boolPtr(false)},
+		{Name: "gpu-operator", DisplayName: "GPU Operator", IsBillable: boolPtr(true)},
 	}}
 	return Sources{Images: &images.Catalog{Cloud: cloud, ProjectID: testProject}, Addons: addons}, cloud
 }

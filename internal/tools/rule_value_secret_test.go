@@ -41,7 +41,8 @@ func checkRuleRefusals(t *testing.T) {
 				v = []any{"x", secret}
 			}
 			_, enum := rule["enum"]
-			if rule["type"] != "string" || (rule["format"] != "uuid" && rule["format"] != "cidr" && !enum) {
+			_, hasFormat := rule["format"]
+			if rule["type"] != "string" || (!hasFormat && !enum) {
 				continue
 			}
 			err := CheckArgs(tl, map[string]any{name: v})
@@ -79,6 +80,7 @@ func checkRuleRefusals(t *testing.T) {
 // of a list, both signs.
 func checkNumberRefusals(t *testing.T) {
 	const digits = "27183650904512"
+	const mantissa = "2.7183650904512"
 	checked := 0
 	for _, tl := range New(nil).Tools() {
 		props, _ := tl.InputSchema["properties"].(map[string]any)
@@ -102,7 +104,7 @@ func checkNumberRefusals(t *testing.T) {
 					continue
 				}
 				checked++
-				if strings.Contains(err.Error(), digits) {
+				if strings.Contains(err.Error(), digits) || strings.Contains(err.Error(), mantissa) {
 					t.Errorf("%s %s = %v: the refusal echoes the number: %v", tl.Name, name, v, err)
 				}
 				if !strings.Contains(err.Error(), name) {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -47,6 +48,7 @@ type CloudCheck struct {
 // cloud said about its VM.
 type DeploymentStatus struct {
 	state.DeploymentRecord
+	AccessFile string `json:"access_file,omitempty"`
 	CloudCheck
 	// The VMs of the other active records of the directory, when there are
 	// several (provision next to a deploy): status shows deploy's
@@ -72,14 +74,14 @@ func OtherActiveVMs(sf *state.File) []string {
 // the result, never returned: the local state is still worth showing.
 // Read-only — the state file is not touched.
 func (e *Engine) CheckCloud(ctx context.Context, rec *state.DeploymentRecord) CloudCheck {
-	c, _ := e.checkCloud(ctx, rec)
+	c, _, _ := e.checkCloud(ctx, rec)
 	return c
 }
 
-// checkCloud is CheckCloud that also returns the VM the cloud gave (nil
-// when none): status takes its name from it.
-func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (CloudCheck, *provision.VM) {
-	notChecked := func(err error) (CloudCheck, *provision.VM) {
+// checkCloud also returns the verified card for its name. A card that
+// fails identity verification is fatal even though refresh is optional.
+func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (CloudCheck, *provision.VM, error) {
+	notChecked := func(err error) (CloudCheck, *provision.VM, error) {
 		c := CloudCheck{Error: err.Error(), Reason: clerrors.CodeAPIError}
 		var ce *clerrors.CLIError
 		if stderrors.As(err, &ce) {
@@ -90,7 +92,10 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 				c.Reason = ce.Code
 			}
 		}
-		return c, nil
+		if provision.IsVMIDMismatch(err) {
+			return c, nil, err
+		}
+		return c, nil, nil
 	}
 	if rec.VMID == "" {
 		return notChecked(fmt.Errorf("%s", i18n.T("no VM ID in state", "в state нет ID ВМ")))
@@ -110,7 +115,7 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	timedOut := func(err error) error {
-		if stderrors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		if !provision.IsVMIDMismatch(err) && stderrors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf(i18n.T("no answer within %s", "нет ответа за %s"), timeout)
 		}
 		return err
@@ -121,7 +126,7 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 		return notChecked(timedOut(err))
 	}
 	e.Cloud.SetToken(tok.Value)
-	vm, err := e.Cloud.GetVM(cctx, rec.VMID)
+	vm, err := e.CheckedVM(cctx, rec.VMID)
 	if err != nil {
 		var ce *clerrors.CLIError
 		if stderrors.As(err, &ce) && ce.Code == clerrors.CodeVMNotFound {
@@ -130,21 +135,20 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 			if nv := e.NotVisibleToThisKey(*rec); nv != nil {
 				return notChecked(nv)
 			}
-			return CloudCheck{Checked: true, NotFound: true}, nil
+			return CloudCheck{Checked: true, NotFound: true}, nil, nil
 		}
 		return notChecked(timedOut(err))
 	}
 	if vm == nil {
 		return notChecked(fmt.Errorf("%s", i18n.T("empty answer", "пустой ответ")))
 	}
-	return CloudCheck{Checked: true, State: vm.Status}, vm
+	return CloudCheck{Checked: true, State: vm.Status}, vm, nil
 }
 
 // Status displays the current deployment status: the local record and,
 // unless opts.NoRefresh, the VM's live state from one bounded GET.
 func (e *Engine) Status(ctx context.Context, opts StatusOptions) error {
-	statePath := state.DefaultPath(e.StateDir)
-	stateFile, err := state.Read(statePath)
+	stateFile, err := e.ReadDeploymentView()
 	if err != nil {
 		return err
 	}
@@ -164,7 +168,16 @@ func (e *Engine) Status(ctx context.Context, opts StatusOptions) error {
 	shown := *active
 	if !opts.NoRefresh {
 		var vm *provision.VM
-		check, vm = e.checkCloud(ctx, active)
+		check, vm, err = e.checkCloud(ctx, active)
+		if err != nil {
+			failure := clerrors.Wrap(clerrors.CodeAPIError, check.Error,
+				i18n.T("Use evo status --no-refresh to see the local record.", "Посмотреть локальную запись можно через evo status --no-refresh."), err)
+			failure.Details = map[string]any{
+				"vm_id": active.VMID, "local_status": active.Status,
+				"cloud_checked": false, "cloud_reason": check.Reason, "cloud_error": check.Error,
+			}
+			return failure
+		}
 		// Names for the UUIDs of the record: the VM's from the GET just
 		// made, the zone's and flavor's from their lists — only when the
 		// cloud answered, so a status without network is not slowed twice.
@@ -173,7 +186,10 @@ func (e *Engine) Status(ctx context.Context, opts StatusOptions) error {
 		}
 	}
 
-	st := DeploymentStatus{DeploymentRecord: shown, CloudCheck: check, OtherActiveVMs: OtherActiveVMs(stateFile)}
+	if e.DeploymentView != nil {
+		shown.ComposePath = ""
+	}
+	st := DeploymentStatus{DeploymentRecord: shown, AccessFile: config.VMAccessPath(active.VMAccessID(e.Config.ProjectID, e.Maker())), CloudCheck: check, OtherActiveVMs: OtherActiveVMs(stateFile)}
 	if e.Printer.IsJSON() {
 		return e.Printer.JSON(st)
 	}
@@ -200,6 +216,9 @@ func ShowStatus(p *output.Printer, st DeploymentStatus, refreshed bool) {
 	active := &shown
 	headers := []string{i18n.T("Property", "Параметр"), i18n.T("Value", "Значение")}
 	rows := [][]string{{"ID", shown.ID}}
+	if shown.ProjectID != "" {
+		rows = append(rows, []string{i18n.T("Project", "Проект"), shown.ProjectID})
+	}
 	if shown.VMName != "" {
 		rows = append(rows, []string{i18n.T("VM name", "Имя ВМ"), shown.VMName})
 	}
@@ -207,6 +226,12 @@ func ShowStatus(p *output.Printer, st DeploymentStatus, refreshed bool) {
 		[]string{i18n.T("VM ID", "ID ВМ"), shown.VMID},
 		[]string{i18n.T("VM IP", "IP ВМ"), shown.VMIP},
 	)
+	if shown.SSHUser != "" {
+		rows = append(rows, []string{i18n.T("SSH user", "Пользователь SSH"), shown.SSHUser})
+	}
+	if st.AccessFile != "" {
+		rows = append(rows, []string{i18n.T("Owner’s password file (evo configuration directory)", "Файл с паролем для владельца (в каталоге настроек evo)"), st.AccessFile})
+	}
 	if shown.FloatingIPID != "" {
 		// VMIP can describe a replacement address while FloatingIPID still
 		// names the original resource awaiting cleanup.

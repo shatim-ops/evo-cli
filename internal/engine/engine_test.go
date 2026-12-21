@@ -8,11 +8,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -60,10 +63,13 @@ type mockCloudAPI struct {
 	listAvailabilityZonesFn func(ctx context.Context) ([]*provision.AvailabilityZone, error)
 	listImagesFn            func(ctx context.Context) ([]*provision.Image, error)
 	// projectViewFn answers GET /images?project_id= (the catalogue as the
-	// project sees it); nil: that call fails, so nothing is marked as
-	// unavailable to the project.
+	// project sees it); nil: returns the shared catalogue filtered by name or
+	// display name (plus any image returned by GetImage in tests that only stub
+	// getImageFn).
 	projectViewFn        func(ctx context.Context, f provision.ImageFilter) ([]*provision.Image, error)
+	listImagesInProjFn   func(ctx context.Context, projectID string) ([]*provision.Image, error)
 	getImageFn           func(ctx context.Context, id string) (*provision.ImageDetail, error)
+	seenImages           []*provision.Image
 	getVMDetailFn        func(ctx context.Context, id string) (*provision.VMDetail, error)
 	createFloatingIPFn   func(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error)
 	getFloatingIPFn      func(ctx context.Context, id string) (*provision.FloatingIP, error)
@@ -84,9 +90,17 @@ type mockCloudAPI struct {
 	token        string
 	createCalled bool
 	createReq    provision.CreateVMRequest
+	lastVMID     string
+	lastIfaceID  string
+	lastFIPID    string
+	lastFIPIP    string
 	getCalls     int
 	deletedFIPs  []string
 	releasedFIPs map[string]bool
+	deletedVMs   []string
+	fipVM        map[string]string
+	fipIP        map[string]string
+	listedFIPs   map[string]*provision.FloatingIP
 }
 
 func (m *mockCloudAPI) SetToken(t string) {
@@ -100,14 +114,39 @@ func (m *mockCloudAPI) CreateVM(ctx context.Context, req provision.CreateVMReque
 	m.createCalled = true
 	m.createReq = req
 	m.mu.Unlock()
+	var vm *provision.VM
+	var err error
 	if m.createVMFn != nil {
-		return m.createVMFn(ctx, req)
+		vm, err = m.createVMFn(ctx, req)
+	} else {
+		vm = &provision.VM{
+			ID:       "vm-123",
+			Status:   "build",
+			PublicIP: "127.0.0.1",
+		}
 	}
-	return &provision.VM{
-		ID:       "vm-123",
-		Status:   "build",
-		PublicIP: "127.0.0.1",
-	}, nil
+	if err == nil && vm != nil && vm.ID != "" {
+		m.mu.Lock()
+		m.lastVMID = vm.ID
+		for _, iface := range req.Interfaces {
+			if iface.AttachExternalIPID != "" {
+				if m.fipVM == nil {
+					m.fipVM = map[string]string{}
+				}
+				m.fipVM[iface.AttachExternalIPID] = vm.ID
+				if m.lastFIPID == "" {
+					m.lastFIPID = iface.AttachExternalIPID
+					if listed := m.listedFIPs[iface.AttachExternalIPID]; listed != nil && listed.IPAddress != "" {
+						m.lastFIPIP = listed.IPAddress
+					} else if m.lastFIPIP == "" {
+						m.lastFIPIP = firstNonEmpty(vm.PublicIP, "127.0.0.1")
+					}
+				}
+			}
+		}
+		m.mu.Unlock()
+	}
+	return vm, err
 }
 
 func (m *mockCloudAPI) GetVM(ctx context.Context, id string) (*provision.VM, error) {
@@ -129,10 +168,22 @@ func (m *mockCloudAPI) DeleteVMInProject(ctx context.Context, id, projectID stri
 }
 
 func (m *mockCloudAPI) DeleteVM(ctx context.Context, id string) error {
+	var err error
 	if m.deleteVMFn != nil {
-		return m.deleteVMFn(ctx, id)
+		err = m.deleteVMFn(ctx, id)
 	}
-	return nil
+	if err == nil {
+		m.mu.Lock()
+		m.deletedVMs = append(m.deletedVMs, id)
+		m.mu.Unlock()
+	}
+	return err
+}
+
+func (m *mockCloudAPI) isVMDeleted(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Contains(m.deletedVMs, id)
 }
 
 func (m *mockCloudAPI) ListFlavors(ctx context.Context) ([]*provision.Flavor, error) {
@@ -160,7 +211,45 @@ func (m *mockCloudAPI) ListImages(ctx context.Context, filter ...provision.Image
 		if m.projectViewFn != nil {
 			return m.projectViewFn(ctx, filter[0])
 		}
-		return nil, fmt.Errorf("mock: no project view of the catalogue")
+		var base []*provision.Image
+		if m.listImagesFn != nil {
+			var err error
+			base, err = m.listImagesFn(ctx)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			base = []*provision.Image{
+				{ID: "img-1", Name: "Ubuntu 22.04", OS: "linux", Status: "active"},
+			}
+		}
+		m.mu.Lock()
+		extra := append([]*provision.Image(nil), m.seenImages...)
+		m.mu.Unlock()
+		if len(extra) > 0 {
+			seen := make(map[string]bool, len(base))
+			for _, img := range base {
+				seen[img.ID] = true
+			}
+			for _, img := range extra {
+				if !seen[img.ID] {
+					base = append(base, img)
+					seen[img.ID] = true
+				}
+			}
+		}
+		f := filter[0]
+		var out []*provision.Image
+		for _, img := range base {
+			if f.Name != "" && !strings.Contains(strings.ToLower(img.Name), strings.ToLower(f.Name)) {
+				continue
+			}
+			if f.DisplayName != "" && !strings.Contains(strings.ToLower(img.DisplayName), strings.ToLower(f.DisplayName)) {
+				continue
+			}
+			out = append(out, img)
+		}
+		return out, nil
 	}
 	if m.listImagesFn != nil {
 		return m.listImagesFn(ctx)
@@ -171,23 +260,35 @@ func (m *mockCloudAPI) ListImages(ctx context.Context, filter ...provision.Image
 }
 
 func (m *mockCloudAPI) ListImagesInProject(ctx context.Context, projectID string) ([]*provision.Image, error) {
+	if m.listImagesInProjFn != nil {
+		return m.listImagesInProjFn(ctx, projectID)
+	}
 	return m.ListImages(ctx)
 }
 
 func (m *mockCloudAPI) GetImage(ctx context.Context, id string) (*provision.ImageDetail, error) {
+	var d *provision.ImageDetail
+	var err error
 	if m.getImageFn != nil {
-		return m.getImageFn(ctx, id)
+		d, err = m.getImageFn(ctx, id)
+	} else {
+		d = &provision.ImageDetail{
+			ID:   id,
+			Name: "Ubuntu 22.04",
+			OS:   "linux",
+			MetadataFields: []provision.ImageMetadataField{
+				{ID: "mf-1", Name: "ssh_key", MandatoryGroup: "ssh"},
+				{ID: "mf-2", Name: "hostname"},
+				{ID: "mf-3", Name: "name", MandatoryGroup: "name", DefaultValue: "user1"},
+			},
+		}
 	}
-	return &provision.ImageDetail{
-		ID:   id,
-		Name: "Ubuntu 22.04",
-		OS:   "linux",
-		MetadataFields: []provision.ImageMetadataField{
-			{ID: "mf-1", Name: "ssh_key", MandatoryGroup: "ssh"},
-			{ID: "mf-2", Name: "hostname"},
-			{ID: "mf-3", Name: "name", MandatoryGroup: "name", DefaultValue: "user1"},
-		},
-	}, nil
+	if err == nil && d != nil && d.ID != "" {
+		m.mu.Lock()
+		m.seenImages = append(m.seenImages, &provision.Image{ID: d.ID, Name: d.Name, DisplayName: d.DisplayName, Type: d.Type})
+		m.mu.Unlock()
+	}
+	return d, err
 }
 
 func (m *mockCloudAPI) CreateImage(ctx context.Context, req provision.CreateImageReq) (map[string]any, error) {
@@ -202,26 +303,57 @@ func (m *mockCloudAPI) GetVMDetail(ctx context.Context, id string) (*provision.V
 	if m.getVMDetailFn != nil {
 		return m.getVMDetailFn(ctx, id)
 	}
+	m.mu.Lock()
+	fipID := m.lastFIPID
+	fipIP := firstNonEmpty(m.lastFIPIP, "127.0.0.1")
+	released := m.releasedFIPs[fipID]
+	m.mu.Unlock()
+	iface := provision.VMInterface{ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created"}
+	if fipID != "" && !released {
+		iface.FloatingIPID = fipID
+		iface.FloatingIP = &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "in_use"}
+	}
 	return &provision.VMDetail{
-		ID:    id,
-		Name:  "test-vm",
-		State: "running",
-		Interfaces: []provision.VMInterface{
-			{ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created"},
-		},
+		ID:         id,
+		Name:       "test-vm",
+		State:      "running",
+		Interfaces: []provision.VMInterface{iface},
 	}, nil
 }
 
 func (m *mockCloudAPI) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
-	if m.createFloatingIPFn != nil {
-		return m.createFloatingIPFn(ctx, req)
+	if req.InterfaceID != "" {
+		m.mu.Lock()
+		m.lastIfaceID = req.InterfaceID
+		m.mu.Unlock()
 	}
-	return &provision.FloatingIP{
+	if m.createFloatingIPFn != nil {
+		fip, err := m.createFloatingIPFn(ctx, req)
+		if err == nil && fip != nil && fip.ID != "" && req.InterfaceID != "" {
+			m.mu.Lock()
+			m.lastFIPID = fip.ID
+			if fip.IPAddress != "" {
+				m.lastFIPIP = fip.IPAddress
+			}
+			m.mu.Unlock()
+		}
+		return fip, err
+	}
+	fip := &provision.FloatingIP{
 		ID:        "fip-1",
 		Name:      req.Name,
 		IPAddress: "127.0.0.1",
 		State:     "available", // a new address is free until a VM takes it
-	}, nil
+	}
+	if req.InterfaceID != "" {
+		fip.State = "in_use"
+		fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`)
+		m.mu.Lock()
+		m.lastFIPID = fip.ID
+		m.lastFIPIP = fip.IPAddress
+		m.mu.Unlock()
+	}
+	return fip, nil
 }
 
 func (m *mockCloudAPI) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
@@ -233,16 +365,78 @@ func (m *mockCloudAPI) GetFloatingIP(ctx context.Context, id string) (*provision
 	if m.releasedFIPs[id] {
 		return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
 	}
-	return &provision.FloatingIP{
+	if listed, ok := m.listedFIPs[id]; ok {
+		cp := *listed
+		if vmID := m.fipVM[id]; vmID != "" && !cp.Bound() {
+			cp.VM = json.RawMessage(`{"id":` + strconv.Quote(vmID) + `}`)
+			cp.State = "in_use"
+		}
+		return &cp, nil
+	}
+	fip := &provision.FloatingIP{
 		ID:        id,
-		IPAddress: "127.0.0.1",
+		IPAddress: firstNonEmpty(m.lastFIPIP, "127.0.0.1"),
 		State:     "in_use",
-	}, nil
+	}
+	if ip := m.fipIP[id]; ip != "" {
+		fip.IPAddress = ip
+		fip.State = "available"
+	}
+	if vmID := m.fipVM[id]; vmID != "" {
+		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(vmID) + `}`)
+		fip.State = "in_use"
+	} else if m.lastVMID != "" {
+		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(m.lastVMID) + `}`)
+	}
+	if m.lastIfaceID != "" {
+		fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(m.lastIfaceID) + `}`)
+	}
+	return fip, nil
+}
+
+func (m *mockCloudAPI) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, name string) (*provision.FloatingIP, error) {
+	m.mu.Lock()
+	m.lastFIPID = fipID
+	m.lastIfaceID = ifaceID
+	if m.lastFIPIP == "" {
+		m.lastFIPIP = "127.0.0.1"
+	}
+	ip := m.lastFIPIP
+	vmID := m.fipVM[fipID]
+	if vmID == "" {
+		vmID = m.lastVMID
+	}
+	m.mu.Unlock()
+	fip := &provision.FloatingIP{
+		ID:        fipID,
+		Name:      name,
+		IPAddress: ip,
+		State:     "in_use",
+		Interface: json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`),
+	}
+	if vmID != "" {
+		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(vmID) + `}`)
+	}
+	return fip, nil
 }
 
 func (m *mockCloudAPI) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
 	if m.listFloatingIPsFn != nil {
-		return m.listFloatingIPsFn(ctx, projectID)
+		fips, err := m.listFloatingIPsFn(ctx, projectID)
+		if err == nil {
+			m.mu.Lock()
+			if m.listedFIPs == nil {
+				m.listedFIPs = map[string]*provision.FloatingIP{}
+			}
+			for _, f := range fips {
+				if f != nil && f.ID != "" {
+					cp := *f
+					m.listedFIPs[f.ID] = &cp
+				}
+			}
+			m.mu.Unlock()
+		}
+		return fips, err
 	}
 	return nil, nil
 }
@@ -303,6 +497,7 @@ type mockDeployer struct {
 	hostFingerprint string
 	connectCalled   bool
 	connectCalls    int
+	connectHost     string
 	uploadCalled    bool
 	execCalls       []string
 	closeCalled     bool
@@ -332,6 +527,7 @@ func (m *mockDeployer) Connect(ctx context.Context, host string, port int, user 
 	defer m.mu.Unlock()
 	m.connectCalled = true
 	m.connectCalls++
+	m.connectHost = host
 	return m.connectErr
 }
 
@@ -617,16 +813,17 @@ func TestDeploy_UpdateDeploy(t *testing.T) {
 		Version: 1,
 		Deployments: []state.DeploymentRecord{
 			{
-				ID:          "vm-existing",
-				VMID:        "vm-existing",
-				VMIP:        "127.0.0.1",
-				VMFlavor:    "small",
-				Region:      "az-1",
-				Status:      "running",
-				SSHUser:     "user1",
-				ComposeHash: "oldhash-different-from-current",
-				CreatedAt:   time.Now().Add(-time.Hour),
-				UpdatedAt:   time.Now().Add(-time.Hour),
+				ID:                    "vm-existing",
+				VMID:                  "vm-existing",
+				VMIP:                  "127.0.0.1",
+				VMFlavor:              "small",
+				Region:                "az-1",
+				Status:                "running",
+				SSHUser:               "user1",
+				SSHHostKeyFingerprint: "SHA256:known",
+				ComposeHash:           "oldhash-different-from-current",
+				CreatedAt:             time.Now().Add(-time.Hour),
+				UpdatedAt:             time.Now().Add(-time.Hour),
 			},
 		},
 	}
@@ -694,16 +891,17 @@ func TestDeploy_NoChanges(t *testing.T) {
 		Version: 1,
 		Deployments: []state.DeploymentRecord{
 			{
-				ID:          "vm-existing",
-				VMID:        "vm-existing",
-				VMIP:        "127.0.0.1",
-				VMFlavor:    "small",
-				Region:      "az-1",
-				Status:      "running",
-				SSHUser:     "user1",
-				ComposeHash: composeHash(),
-				CreatedAt:   time.Now().Add(-time.Hour),
-				UpdatedAt:   time.Now().Add(-time.Hour),
+				ID:                    "vm-existing",
+				VMID:                  "vm-existing",
+				VMIP:                  "127.0.0.1",
+				VMFlavor:              "small",
+				Region:                "az-1",
+				Status:                "running",
+				SSHUser:               "user1",
+				SSHHostKeyFingerprint: "SHA256:known",
+				ComposeHash:           composeHash(),
+				CreatedAt:             time.Now().Add(-time.Hour),
+				UpdatedAt:             time.Now().Add(-time.Hour),
 			},
 		},
 	}
@@ -749,16 +947,17 @@ func TestDeploy_ForceRedeploy(t *testing.T) {
 		Version: 1,
 		Deployments: []state.DeploymentRecord{
 			{
-				ID:          "vm-existing",
-				VMID:        "vm-existing",
-				VMIP:        "127.0.0.1",
-				VMFlavor:    "small",
-				Region:      "az-1",
-				Status:      "running",
-				SSHUser:     "user1",
-				ComposeHash: composeHash(),
-				CreatedAt:   time.Now().Add(-time.Hour),
-				UpdatedAt:   time.Now().Add(-time.Hour),
+				ID:                    "vm-existing",
+				VMID:                  "vm-existing",
+				VMIP:                  "127.0.0.1",
+				VMFlavor:              "small",
+				Region:                "az-1",
+				Status:                "running",
+				SSHUser:               "user1",
+				SSHHostKeyFingerprint: "SHA256:known",
+				ComposeHash:           composeHash(),
+				CreatedAt:             time.Now().Add(-time.Hour),
+				UpdatedAt:             time.Now().Add(-time.Hour),
 			},
 		},
 	}

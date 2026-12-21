@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -62,8 +63,10 @@ func TestK8sNodePoolDelete_Preview(t *testing.T) {
 		t.Fatalf("want the preview: %s", text)
 	}
 	msg, _ := m["message"].(string)
-	if !strings.Contains(msg, `"pool-1" (`+poolFixed+`)`) || !strings.Contains(msg, "data on their disks") || !strings.Contains(msg, "evicted") {
-		t.Errorf("the message does not name the pool and what goes with it: %s", text)
+	tgt, _ := m["target"].(map[string]any)
+	if !strings.Contains(msg, poolFixed) || !strings.Contains(msg, "target") || !strings.Contains(msg, "data on their disks") || !strings.Contains(msg, "evicted") ||
+		tgt["id"] != poolFixed || tgt["name"] != "pool-1" || !slices.Contains(stringList(m["_untrusted"]), "target") {
+		t.Errorf("the preview does not name the pool in target and what goes with it: %s", text)
 	}
 	will, _ := m["preview"].(map[string]any)
 	for k, want := range map[string]any{

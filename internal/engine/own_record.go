@@ -7,9 +7,13 @@ package engine
 import (
 	"context"
 	stderrors "errors"
+	"fmt"
+	"strconv"
+	"strings"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -25,39 +29,130 @@ import (
 // Any other failed read refuses: a delete after a check that did not run
 // would take the VM D73 guards.
 func (e *Engine) AdoptedRecord(ctx context.Context, rec state.DeploymentRecord) error {
-	_, _, err := e.checkedRecord(ctx, rec)
+	_, _, _, _, err := e.checkedRecord(ctx, rec)
 	return err
+}
+
+type vmListUnconfirmedError struct{}
+
+func (vmListUnconfirmedError) Error() string {
+	return i18n.T("project VM list did not confirm VM absence", "список ВМ проекта не подтвердил отсутствие ВМ")
+}
+
+// ErrVMListUnconfirmed marks a failure to verify VM absence against the
+// complete project VM list after GetVM returned 404.
+var ErrVMListUnconfirmed error = vmListUnconfirmedError{}
+
+// CheckedVM verifies the returned identity even for implementations of
+// CloudAPI that bypass the Compute adapter.
+func (e *Engine) CheckedVM(ctx context.Context, id string) (*provision.VM, error) {
+	vm, err := e.Cloud.GetVM(ctx, id)
+	if err != nil || vm == nil {
+		return nil, err
+	}
+	if err := provision.ValidateVMID(vm.ID, id); err != nil {
+		return nil, err
+	}
+	return vm, nil
+}
+
+// CheckedVMDetail applies the same check to cards with network interfaces.
+func (e *Engine) CheckedVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	vm, err := e.Cloud.GetVMDetail(ctx, id)
+	if err != nil || vm == nil {
+		return nil, err
+	}
+	if err := provision.ValidateVMID(vm.ID, id); err != nil {
+		return nil, err
+	}
+	return vm, nil
 }
 
 // checkedRecord is AdoptedRecord with what its read gave, for the
 // provenance of the preview (ProvenanceOf): the VM it read, nil when it
-// read none, and the error of a read it let pass (a key the cloud refuses;
-// a VM the cloud no longer has is no error: the record still names it).
-func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) (vm *provision.VM, passed, err error) {
-	// A record another key made is read whatever its age: its 404 is no
-	// proof the VM is gone (L3, «Риск» 43).
+// read none, whether GetVM and the complete project VM list confirmed the VM
+// is already gone, whether the project VM list contradicted a 404 from GetVM
+// by still listing the VM, and the error of a read it let pass (a key the
+// cloud refuses; a VM the cloud no longer has is no error: the record still
+// names it).
+func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) (vm *provision.VM, vmGone, listContradictedGet bool, passed, err error) {
+	// Even a legacy record without a timestamp must not accept another VM.
+	// A record another key made or a retry also requires proof of absence.
 	other := rec.CreatedBy.Other(e.Maker())
-	if rec.VMID == "" || (rec.CreatedAt.IsZero() && !other) || e.Auth == nil || e.Cloud == nil {
-		return nil, nil, nil
+	destroying := strings.EqualFold(rec.Status, "destroying")
+	optional := rec.CreatedAt.IsZero() && !other && !destroying
+	if rec.VMID == "" || e.Auth == nil || e.Cloud == nil {
+		return nil, false, false, nil, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 	defer cancel()
 	tok, err := e.Auth.Token(cctx)
 	if err != nil {
-		return nil, passedRead(err), uncheckedRecord(rec, err)
+		if optional {
+			return nil, false, false, passedRead(err), nil
+		}
+		return nil, false, false, passedRead(err), uncheckedRecord(rec, err)
 	}
 	e.Cloud.SetToken(tok.Value)
-	vm, err = e.Cloud.GetVM(cctx, rec.VMID)
+	vm, err = e.CheckedVM(cctx, rec.VMID)
 	if err != nil {
-		if r := clerrors.Reason(err); other && (r == clerrors.CodeVMNotFound || r == clerrors.CodeNotFound) {
-			return nil, nil, e.NotVisibleToThisKey(rec)
+		r := clerrors.Reason(err)
+		gone := r == clerrors.CodeVMNotFound || r == clerrors.CodeNotFound
+		if other && gone {
+			return nil, false, false, nil, e.NotVisibleToThisKey(rec)
 		}
-		return nil, passedRead(err), uncheckedRecord(rec, err)
+		if gone {
+			if project := e.projectOf(&rec); project != "" {
+				listed, confirmedAbsent, listErr := e.listedVMInProject(cctx, project, rec.VMID)
+				switch {
+				case listed != nil:
+					if rec.CreatedAt.IsZero() {
+						return listed, false, true, nil, nil
+					}
+					return listed, false, true, nil, AdoptedVM(rec, listed)
+				case confirmedAbsent:
+					return nil, true, false, nil, nil
+				default:
+					return nil, false, false, nil, unconfirmedVMList(rec, listErr)
+				}
+			}
+		}
+		if optional && r != clerrors.CodeAPIError {
+			return nil, gone, false, passedRead(err), nil
+		}
+		return nil, gone, false, passedRead(err), uncheckedRecord(rec, err)
 	}
 	if rec.CreatedAt.IsZero() {
-		return vm, nil, nil
+		return vm, false, false, nil, nil
 	}
-	return vm, nil, AdoptedVM(rec, vm)
+	return vm, false, false, nil, AdoptedVM(rec, vm)
+}
+
+func unconfirmedVMList(rec state.DeploymentRecord, listErr error) error {
+	if listErr == nil {
+		listErr = clerrors.New(clerrors.CodeAPIError, i18n.T("The project's VM list is incomplete.", "Список ВМ проекта неполон."), "")
+	}
+	if clerrors.Reason(listErr) == clerrors.ReasonInterrupted {
+		return listErr
+	}
+	prefix := i18n.Tf("could not verify VM %s in project VM list, so nothing was deleted and the record is kept: ",
+		"не удалось проверить ВМ %s по полному списку ВМ проекта, поэтому ничего не удалено, запись сохранена: ", strconv.Quote(rec.VMID))
+	retry := i18n.T("The check only reads the VM list: run the same call again in a minute.",
+		"Проверка только читает список ВМ: повторите тот же вызов через минуту.")
+	joined := stderrors.Join(ErrVMListUnconfirmed, listErr)
+	var ce *clerrors.CLIError
+	if stderrors.As(listErr, &ce) {
+		code := ce.Code
+		if code == "" || code == clerrors.CodeVMNotFound || code == clerrors.CodeNotFound {
+			code = clerrors.CodeAPIError
+		}
+		hint := ce.Hint
+		if hint == "" {
+			hint = retry
+		}
+		return clerrors.Wrap(code, prefix+ce.Message, hint, joined)
+	}
+	return clerrors.Wrap(clerrors.CodeAPIError, prefix+listErr.Error(), clerrors.NetworkHint(listErr, retry), joined)
 }
 
 // passedRead is err when uncheckedRecord lets it pass for a key the cloud
@@ -82,7 +177,7 @@ func uncheckedRecord(rec state.DeploymentRecord, err error) error {
 		return err
 	}
 	prefix := i18n.Tf("could not check that VM %s was made by this folder's evo, so nothing was deleted and the record is kept: ",
-		"не удалось проверить, что ВМ %s создал evo этой папки, поэтому ничего не удалено, запись сохранена: ", rec.VMID)
+		"не удалось проверить, что ВМ %s создал evo этой папки, поэтому ничего не удалено, запись сохранена: ", strconv.Quote(rec.VMID))
 	retry := i18n.T("The check only reads the VM: run the same call again in a minute.",
 		"Проверка только читает ВМ: повторите тот же вызов через минуту.")
 	var ce *clerrors.CLIError
@@ -103,11 +198,16 @@ func AdoptedVM(rec state.DeploymentRecord, vm *provision.VM) error {
 	if vm == nil || !madeBeforeRecord(rec, vm.CreatedAt) {
 		return nil
 	}
+	ruHint := fmt.Sprintf("Спросите человека, чья это ВМ: если его и больше не нужна, он сам находит её через evo vm list или в консоли Cloud.ru и удаляет по точному ID (ID %s содержит небезопасные для команды символы, поэтому готовая команда не подставлена), после этого destroy уберёт запись; если нет — не трогайте её.", strconv.Quote(rec.VMID))
+	if q, ok := ShellQuoteCLI(rec.VMID); ok {
+		ruHint = fmt.Sprintf("Спросите человека, чья это ВМ: если его и больше не нужна, он удаляет её по id (evo vm delete %s), после этого destroy уберёт запись; если нет — не трогайте её.", q)
+	}
 	return clerrors.New(clerrors.CodeUsage,
 		i18n.Tf("VM %s was made before this folder recorded it: an evo before 1.7 adopted it by its name, it did not create it; nothing was deleted and the record is kept",
-			"ВМ %s создана раньше, чем эта папка её записала: evo до 1.7 взял её по имени, а не создал; ничего не удалено, запись сохранена", rec.VMID),
-		i18n.Tf("Ask the person whose VM it is: if it is theirs and no longer needed, they delete it by its id (vm_delete %s), and destroy then drops the record; if it is not, leave it.",
-			"Спросите человека, чья это ВМ: если его и больше не нужна, он удаляет её по id ('evo vm delete %s'), после этого destroy уберёт запись; если нет — не трогайте её.", rec.VMID))
+			"ВМ %s создана раньше, чем эта папка её записала: evo до 1.7 взял её по имени, а не создал; ничего не удалено, запись сохранена", strconv.Quote(rec.VMID)),
+		i18n.T(
+			fmt.Sprintf("Ask the person whose VM it is: if it is theirs and no longer needed, they delete it by its id (vm_delete %s), and destroy then drops the record; if it is not, leave it.", strconv.Quote(rec.VMID)),
+			ruHint))
 }
 
 type boundDestroyKey struct{}
@@ -244,7 +344,13 @@ func (e *Engine) cleanupVMsInProject(ctx context.Context, project string) (map[s
 	}
 	listed := make(map[string]bool, len(vms))
 	for _, vm := range vms {
-		if vm == nil || vm.ID == "" || listed[vm.ID] {
+		if vm == nil || vm.ID == "" {
+			return nil, clerrors.New(clerrors.CodeAPIError, i18n.T("The project's VM list is incomplete.", "Список ВМ проекта неполон."), "")
+		}
+		if !vm.MatchesProject(project) {
+			continue
+		}
+		if listed[vm.ID] {
 			return nil, clerrors.New(clerrors.CodeAPIError, i18n.T("The project's VM list is incomplete.", "Список ВМ проекта неполон."), "")
 		}
 		listed[vm.ID] = true
@@ -274,7 +380,7 @@ func (e *Engine) CheckDestroyReceipt(sf *state.File, rec *state.DeploymentRecord
 	if project == "" {
 		return clerrors.ProjectRequired()
 	}
-	if recorded, consistent := rec.RecordedCleanupProject(); !consistent || recorded != "" && recorded != project {
+	if recorded, consistent := rec.RecordedCleanupProject(); !consistent || recorded != "" && !projectscope.SameExactID(recorded, project) {
 		return clerrors.New(clerrors.CodeConfigInvalid,
 			i18n.T("Cleanup records belong to different projects.", "Записи уборки относятся к разным проектам."),
 			i18n.T("Ask the person to select each original project and run destroy for its VM ID.", "Попросите пользователя выбрать исходный проект каждой записи и повторить удаление по ID её ВМ."))
@@ -294,7 +400,7 @@ func (e *Engine) CheckDestroyReceipt(sf *state.File, rec *state.DeploymentRecord
 	}
 	if scan := rec.PendingRuleScan; scan != nil {
 		same, _ := scan.StartedBy.MatchRuleOwner(maker)
-		if scan.ProjectID == "" || scan.ProjectID != project || (scan.StartedBy != nil && !same) {
+		if !projectscope.SameExactID(scan.ProjectID, project) || (scan.StartedBy != nil && !same) {
 			return destroyScopeError(rec, project)
 		}
 	}
@@ -303,10 +409,13 @@ func (e *Engine) CheckDestroyReceipt(sf *state.File, rec *state.DeploymentRecord
 			i18n.T("The deployment was recorded by another key. Nothing was deleted.", "Развёртывание записано другим ключом. Ничего не удалено."),
 			i18n.T("Ask the person to select the original profile and repeat the call.", "Попросите пользователя выбрать исходный профиль и повторить вызов."))
 	}
+	canonProject := projectscope.Canonical(project)
+	canonRecVMID := projectscope.Canonical(rec.VMID)
 	for _, m := range sf.LostFloatingIPs {
-		exactVM := m.VMID != "" && m.VMID == rec.VMID
-		beforeVM := m.VMID == "" && m.VMName != "" && m.VMName == rec.VMName && m.ProjectID == project
-		if m.ProjectID != project {
+		markVMID := projectscope.Canonical(m.VMID)
+		exactVM := markVMID != "" && markVMID == canonRecVMID
+		beforeVM := markVMID == "" && m.VMName != "" && m.VMName == rec.VMName && projectscope.Canonical(m.ProjectID) == canonProject
+		if projectscope.Canonical(m.ProjectID) != canonProject {
 			// A targeted VM found in the project may have no local deployment.
 			// Requests from another project are outside that operation.
 			if rec.ID != "" && exactVM {

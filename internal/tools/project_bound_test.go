@@ -9,12 +9,14 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -75,6 +77,11 @@ func TestProjectBound_IDArgsDeclared(t *testing.T) {
 					t.Errorf("%s.%s: the list tool %q of %s is not a tool", tl.Name, a.name, a.kind.listTool, a.kind.what)
 				}
 			}
+			if a.listTool != "" {
+				if _, ok := r.Lookup(a.listTool); !ok {
+					t.Errorf("%s.%s: the list tool %q is not a tool", tl.Name, a.name, a.listTool)
+				}
+			}
 		}
 		for p := range props {
 			if idLike(p) && !declared[p] {
@@ -107,7 +114,8 @@ type ownerFake struct {
 	reqs []string
 	// diskOn is the VM every disk of the fake is attached to; "" — none
 	// (a detach needs a disk that is attached to reach its preview).
-	diskOn string
+	diskOn  string
+	zoneVPC string
 	// goneStatus is the status of a read of resGone by id; 0 — 404.
 	goneStatus    int
 	clusterStatus string
@@ -171,6 +179,7 @@ func ownerObject(id string) map[string]any {
 	return map[string]any{
 		"id": id, "name": "res-" + id[len(id)-2:], "status": "READY", "state": "available",
 		"project_id": p, "projectId": p, "type": provision.ImageTypePrivate,
+		"ip_address": "10.0.0.10", "security_groups": []any{},
 		"publicZoneId": zoneOf[id], "privateZoneId": zoneOf[id],
 		// A node pool names its cluster: the cluster of the same id, of
 		// the same project.
@@ -190,7 +199,7 @@ func (f *ownerFake) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, f.refuseWrites, http.StatusUnprocessableEntity)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": "op-new", "done": false, "resource_id": resMine})
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": opNew, "done": false, "resource_id": resMine})
 		return
 	}
 	if f.clusterList != nil && r.URL.Path == "/v1/clusters" {
@@ -224,8 +233,22 @@ func (f *ownerFake) serve(w http.ResponseWriter, r *http.Request) {
 	for id := range projectOf {
 		if strings.Contains(r.URL.Path, id) {
 			o := ownerObject(id)
+			if f.zoneVPC != "" && strings.HasPrefix(r.URL.Path, "/v1/privateZones/") {
+				o["state"], o["linkedVpcIds"] = "ok", []string{f.zoneVPC}
+			}
 			if f.clusterStatus != "" && (r.URL.Host == "postgresql.api.cloud.ru" || r.URL.Host == "redis.api.cloud.ru") {
 				o["status"] = f.clusterStatus
+			}
+			if r.URL.Host == "mk8s.api.cloud.ru" && strings.HasPrefix(r.URL.Path, "/v3/clusters/") {
+				o["status"] = poolRunning
+				o["version"] = "v1.31.4"
+				o["controlPlane"] = map[string]any{"version": "v1.31.4"}
+				o["versionUpgrade"] = map[string]any{"upgradeAvailable": true, "availableVersions": []string{"v1.32.1"}}
+			}
+			if r.URL.Host == "mk8s.api.cloud.ru" && strings.HasPrefix(r.URL.Path, "/v3/nodePools/") {
+				o["status"] = poolRunning
+				o["version"] = "v1.31.2"
+				o["versionUpgrade"] = map[string]any{"upgradeAvailable": true, "availableVersions": []string{"v1.31.4"}}
 			}
 			if strings.HasPrefix(r.URL.Path, "/api/v1/backups/") {
 				// A backup is a disk's, created: what a restore reads
@@ -282,7 +305,9 @@ func (f *ownerFake) serve(w http.ResponseWriter, r *http.Request) {
 	items, zones := []any{}, []any{}
 	if id := resourceOf[p]; id != "" {
 		items = append(items, ownerObject(id))
-		zones = append(zones, ownerObject(id), map[string]any{"id": zoneOf[id], "name": "zone"})
+		zone := ownerObject(id)
+		zone["domain"] = "primary.example."
+		zones = append(zones, zone, map[string]any{"id": zoneOf[id], "name": "zone", "domain": "secondary.example."})
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"items": items, "total": len(items), "clusters": items, "zones": zones, "vpcs": items,
@@ -316,7 +341,7 @@ func ownerRegistry(t *testing.T, f *ownerFake, bound bool, allowed ...string) *R
 				"The server runs with --allow-project; ask its operator to add the project.", ErrProjectNotAllowed)
 		}
 		var buf bytes.Buffer
-		cfg := config.Config{ProjectID: p, KeyID: "k", Secret: "s"}
+		cfg := config.Config{ProjectID: p, KeyID: "k", Secret: "fixture-bound-secret"}
 		cfg.ImageID, _ = over["ImageID"].(string)
 		cfg.Region, _ = over["Region"].(string)
 		return &engine.Engine{
@@ -345,6 +370,9 @@ func (c ownerCase) args(id string) map[string]any {
 	if c.arg.name == "targets" {
 		return map[string]any{"targets": []any{map[string]any{"id": id}}}
 	}
+	if c.tool == "k8s_upgrade" || c.tool == "k8s_nodepool_upgrade" {
+		return map[string]any{c.arg.name: id, "version": "v1.33.0"}
+	}
 	return map[string]any{c.arg.name: id}
 }
 
@@ -366,8 +394,10 @@ func ownerCases(t *testing.T) []ownerCase {
 // The id of an operation another server (or the console) started, and of
 // one this server started.
 const (
-	opForeign = "op-foreign"
-	opMine    = "op-mine"
+	opForeign = "00000000-0000-4000-8000-000000000f01"
+	opMine    = "00000000-0000-4000-8000-000000000f02"
+	opNew     = "00000000-0000-4000-8000-000000000f03"
+	opStack   = "00000000-0000-4000-8000-000000000f04"
 )
 
 // callOwned runs a tool of r with args, confirmed when it takes consent.
@@ -520,17 +550,17 @@ func TestProjectBound_OperationsOfThisServer(t *testing.T) {
 	f := &ownerFake{}
 	r := ownerRegistry(t, f, true, ownProject)
 	m, text, isErr := callOwned(t, r, "vpc_create", map[string]any{"name": "net"}, true)
-	if isErr || m["operation_id"] != "op-new" {
+	if isErr || m["operation_id"] != opNew {
 		t.Fatalf("vpc_create: %s", text)
 	}
-	if _, text, isErr := callOwned(t, r, "vpc_operation", map[string]any{"operation_id": "op-new"}, false); isErr {
+	if _, text, isErr := callOwned(t, r, "vpc_operation", map[string]any{"operation_id": opNew}, false); isErr {
 		t.Errorf("vpc_operation of this server: %s", text)
 	}
-	if !slices.Contains(f.log(), "GET vpc.api.cloud.ru/v1/vpcs/operations/op-new") {
+	if !slices.Contains(f.log(), "GET vpc.api.cloud.ru/v1/vpcs/operations/"+opNew) {
 		t.Errorf("the operation was not read: %v", f.log())
 	}
 	n := len(f.log())
-	for _, c := range []struct{ tool, id string }{{"vpc_operation", opForeign}, {"pg_operation", "op-new"}} {
+	for _, c := range []struct{ tool, id string }{{"vpc_operation", opForeign}, {"pg_operation", opNew}} {
 		m, text, isErr := callOwned(t, r, c.tool, map[string]any{"operation_id": c.id}, false)
 		if !isErr || m["reason"] != clierrors.CodeConfigInvalid {
 			t.Errorf("%s %s: %s, want CONFIG_INVALID", c.tool, c.id, text)
@@ -554,7 +584,7 @@ func TestProjectBound_StackJobPollsItsOperations(t *testing.T) {
 	j.Status = "running"
 	for _, st := range j.Steps {
 		if st.Key == "vpc" {
-			st.Status, st.OpID = "waiting", "op-stack"
+			st.Status, st.OpID = "waiting", opStack
 		}
 	}
 	if err := j.Save(); err != nil {
@@ -565,7 +595,7 @@ func TestProjectBound_StackJobPollsItsOperations(t *testing.T) {
 	if _, err := r.crankJob(context.Background(), j.ID); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(f.log(), "GET vpc.api.cloud.ru/v1/vpcs/operations/op-stack") {
+	if !slices.Contains(f.log(), "GET vpc.api.cloud.ru/v1/vpcs/operations/"+opStack) {
 		t.Errorf("the job's operation was not polled: %v", f.log())
 	}
 }
@@ -634,6 +664,7 @@ func listedCases(id string) map[string]map[string]any {
 		"k8s_plan.subnet_id":               {"name": "cl-1", "subnet_id": id},
 		"k8s_create.subnet_id":             {"name": "cl-1", "subnet_id": id},
 		"lb_create.subnet_id":              {"name": "lb", "target_group_id": resMine, "port": float64(80), "vpc_id": resMine, "subnet_id": id},
+		"interface_get.interface_id":       {"interface_id": id},
 	}
 }
 
@@ -711,6 +742,48 @@ func TestProjectBound_DestroyKeepsUnlistedVMReceipt(t *testing.T) {
 	}
 }
 
+// Under --allow-project (H9 / whyListed), a checkpointed EngineDeployAttempt
+// for an unlisted VM UUID (even with matching project and owner) must never
+// perform a direct GET /api/v1/vms/{id}: it reads only the allowed project VM
+// list, returns NOT_FOUND, and keeps the local attempt receipt untouched.
+func TestProjectBound_DestroyDoesNotBypassListForCheckpointedDeployAttempt(t *testing.T) {
+	for _, id := range []string{resForeign, resGone} {
+		t.Run(id, func(t *testing.T) {
+			f := &ownerFake{}
+			r := ownerRegistry(t, f, true, ownProject)
+			sf := &state.File{Version: state.CurrentVersion}
+			rel := true
+			sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+				ProjectID:        ownProject,
+				VMName:           "evo-app",
+				Description:      "evo-vm-checkpoint-h9",
+				FloatingIPID:     "00000000-0000-4000-8000-00000000f999",
+				FloatingIP:       "203.0.113.99",
+				DestroyVMID:      id,
+				DestroyReleaseIP: &rel,
+				StartedAt:        time.Now().Add(-time.Minute),
+			}, state.NewMaker("", "k"))
+			if err := state.Write(state.DefaultPath(r.stateDirOf), sf); err != nil {
+				t.Fatal(err)
+			}
+			m, answer, failed := callOwned(t, r, "destroy", map[string]any{"vm_id": id}, true)
+			if !failed || m["reason"] != clierrors.CodeNotFound {
+				t.Fatalf("unlisted VM with checkpointed deploy attempt: %s", answer)
+			}
+			if got := f.log(); !slices.Equal(got, []string{"GET compute.api.cloud.ru/api/v1/vms"}) {
+				t.Fatalf("expected only project VM list read (no direct GET by UUID): %v", got)
+			}
+			sfAfter, err := state.Read(state.DefaultPath(r.stateDirOf))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attempts := sfAfter.AllPendingEngineDeployAttempts(); len(attempts) != 1 || attempts[0].DestroyVMID != id {
+				t.Fatalf("local deploy attempt receipt changed: %+v", attempts)
+			}
+		})
+	}
+}
+
 func TestProjectBound_IncompleteClusterListRefusesConfirmedDelete(t *testing.T) {
 	for _, service := range []string{"redis", "kafka"} {
 		for _, failure := range []string{"null row", "incomplete HTTP body", "missing ID"} {
@@ -753,4 +826,156 @@ func TestProjectBound_IncompleteClusterListRefusesConfirmedDelete(t *testing.T) 
 			})
 		}
 	}
+}
+
+type sharedImgProjCloud struct {
+	provision.CloudAPI
+	detail *provision.ImageDetail
+}
+
+func (c sharedImgProjCloud) GetImage(_ context.Context, _ string) (*provision.ImageDetail, error) {
+	return c.detail, nil
+}
+
+// A public or Marketplace image that also carries a publisher project_id is
+// treated as shared (not owned by that project) by both kindImage.check and
+// imageProject.
+func TestProjectBound_SharedImageWithProjectIDIsShared(t *testing.T) {
+	const imgID = "00000000-0000-4000-8000-000000000444"
+	for _, tc := range []struct {
+		name   string
+		detail *provision.ImageDetail
+	}{
+		{"public_with_project_id", &provision.ImageDetail{ID: imgID, Name: "ubuntu", Type: provision.ImageTypePublic, Public: true, ProjectID: ownForeign}},
+		{"marketplace_with_project_id", &provision.ImageDetail{ID: imgID, Name: "astra", Type: provision.ImageTypeMarketplace, ProjectID: ownForeign}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &engine.Engine{Config: config.Config{ProjectID: ownProject}, Cloud: sharedImgProjCloud{detail: tc.detail}}
+			r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+			r.SetProjectBound()
+			oc := &ownerCall{r: r, eng: eng}
+			if err := kindImage.check(context.Background(), oc, kindImage, imgID); err != nil {
+				t.Errorf("kindImage.check refused shared image: %v", err)
+			}
+			if proj, err := imageProject(context.Background(), oc, imgID); err != nil || proj != "" {
+				t.Errorf("imageProject = (%q, %v), want (\"\", nil)", proj, err)
+			}
+		})
+	}
+}
+
+type boundImageAdapterCloud struct {
+	provision.CloudAPI
+	adapter *provision.CloudRuAdapter
+}
+
+func (c boundImageAdapterCloud) GetImage(ctx context.Context, id string) (*provision.ImageDetail, error) {
+	return c.adapter.GetImage(ctx, id)
+}
+
+func (c boundImageAdapterCloud) ListImagesInProject(ctx context.Context, projectID string) ([]*provision.Image, error) {
+	return c.adapter.ListImagesInProject(ctx, projectID)
+}
+
+func TestProjectBound_PrivateImageWithoutProjectIDStrictListAndMasked404(t *testing.T) {
+	const imgID = "00000000-0000-4000-8000-000000000555"
+
+	makeEnv := func(ownHandler func(r *http.Request) (int, string)) (*Registry, *engine.Engine) {
+		client := &http.Client{Transport: httpretry.UserAgent(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			status, body := http.StatusNotFound, `{"message":"not found"}`
+			if r.URL.Path == "/api/v1/images/"+imgID {
+				status, body = http.StatusOK, `{"id":"`+imgID+`","type":"private"}`
+			} else if r.URL.Path == "/api/v1/images" && r.URL.Query().Get("project_id") == ownProject {
+				status, body = ownHandler(r)
+			}
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    r,
+			}, nil
+		}))}
+		adapter := provision.NewCloudRuAdapter(client, "https://compute.invalid")
+		adapter.SetToken("fixture-test-token")
+		eng := &engine.Engine{
+			Config: config.Config{ProjectID: ownProject, ImageID: imgID},
+			Cloud:  boundImageAdapterCloud{adapter: adapter},
+		}
+		r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+		r.SetProjectBound()
+		return r, eng
+	}
+
+	// 1. Incomplete own-images page (missing total, null total, or row without ID) -> API_ERROR, not NOT_FOUND.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing_total", `{"items":[]}`},
+		{"null_total", `{"items":[],"total":null}`},
+		{"row_without_id", `{"items":[{"name":"mine"}],"total":1}`},
+	} {
+		t.Run("incomplete_"+tc.name, func(t *testing.T) {
+			r, eng := makeEnv(func(*http.Request) (int, string) { return http.StatusOK, tc.body })
+			err := r.checkConfiguredImage(context.Background(), eng, nil)
+			if clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("checkConfiguredImage(%s) = %v (reason=%q), want API_ERROR", tc.name, err, clierrors.Reason(err))
+			}
+			oc := &ownerCall{r: r, eng: eng}
+			if _, perr := imageProject(context.Background(), oc, imgID); clierrors.Reason(perr) != clierrors.CodeAPIError {
+				t.Fatalf("imageProject(%s) = %v (reason=%q), want API_ERROR", tc.name, perr, clierrors.Reason(perr))
+			}
+		})
+	}
+
+	// 2. First-page service 404 matches complete empty (total:0) with identical neutral message and no leak.
+	t.Run("masked_first_page_404_matches_empty_complete", func(t *testing.T) {
+		run := func(status int, body string) (string, string) {
+			r, eng := makeEnv(func(*http.Request) (int, string) { return status, body })
+			err := r.checkConfiguredImage(context.Background(), eng, nil)
+			if clierrors.Reason(err) != clierrors.CodeNotFound {
+				t.Fatalf("checkConfiguredImage(%d) = %v (reason=%q), want NOT_FOUND", status, err, clierrors.Reason(err))
+			}
+			var ce *clierrors.CLIError
+			if !stderrors.As(err, &ce) {
+				t.Fatalf("expected *CLIError, got %T", err)
+			}
+			oc := &ownerCall{r: r, eng: eng}
+			if proj, perr := imageProject(context.Background(), oc, imgID); perr != nil || proj != "" {
+				t.Fatalf("imageProject(%d) = (%q, %v), want (\"\", nil)", status, proj, perr)
+			}
+			return ce.Message, ce.Hint
+		}
+		emptyMsg, emptyHint := run(http.StatusOK, `{"items":[],"total":0}`)
+		maskMsg, maskHint := run(http.StatusNotFound, `{"message":"private-service-message"}`)
+		if emptyMsg != maskMsg || emptyHint != maskHint {
+			t.Fatalf("first-page 404 diverged from empty complete:\nempty:  %q / %q\nmasked: %q / %q", emptyMsg, emptyHint, maskMsg, maskHint)
+		}
+		for _, leak := range []string{ownProject, "/api/v1/images", "private-service-message", "404"} {
+			if strings.Contains(maskMsg+maskHint, leak) {
+				t.Errorf("masked 404 leaked %q in %q / %q", leak, maskMsg, maskHint)
+			}
+		}
+	})
+
+	// 3. Promised continuation 404 and gateway route 404 remain API_ERROR.
+	t.Run("continuation_404_and_route_404_stay_api_error", func(t *testing.T) {
+		const otherID = "00000000-0000-4000-8000-000000000599"
+		rCont, engCont := makeEnv(func(r *http.Request) (int, string) {
+			if r.URL.Query().Get("offset") == "" {
+				return http.StatusOK, `{"items":[{"id":"` + otherID + `","name":"other"}],"total":2}`
+			}
+			return http.StatusNotFound, `{"message":"page gone"}`
+		})
+		if err := rCont.checkConfiguredImage(context.Background(), engCont, nil); clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("continuation 404 = %v (reason=%q), want API_ERROR", err, clierrors.Reason(err))
+		}
+
+		rRoute, engRoute := makeEnv(func(*http.Request) (int, string) {
+			return http.StatusNotFound, `404 page not found`
+		})
+		if err := rRoute.checkConfiguredImage(context.Background(), engRoute, nil); clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("route 404 = %v (reason=%q), want API_ERROR", err, clierrors.Reason(err))
+		}
+	})
 }

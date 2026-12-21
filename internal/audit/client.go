@@ -75,46 +75,53 @@ func (c *Client) do(ctx context.Context, path string, q url.Values) ([]byte, int
 // MaxPageSize is the largest limit the API takes.
 const MaxPageSize = 500
 
-func apiError(status int, body []byte) error {
+func (c *Client) apiError(status int, body []byte) error {
 	// Access to audit logs is opened by Cloud.ru support («Доступ к
 	// функциональности ограничен. Чтобы получать аудит-логи, обратитесь в
 	// техническую поддержку» — docs, «Получить аудит-логи»). The API then
 	// answers 401 to a valid token (register AUD-1): not a reason to log in
 	// again. A 403 may as well be a role without access to the logs.
 	if status == http.StatusForbidden {
-		return clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("no access to audit logs: the key's role lacks it, or audit logging is not enabled for the project (audit API %d)",
-				"нет доступа к аудит-логам: у роли ключа нет прав на них или аудит не включён для проекта (audit API %d)", status),
+		return clierrors.CloudNote(clierrors.CodeAPIError, "audit", status,
+			i18n.T("no access to audit logs: the key's role lacks it, or audit logging is not enabled for the project",
+				"нет доступа к аудит-логам: у роли ключа нет прав на них или аудит не включён для проекта"),
 			i18n.T("Check the role of the service account in the Cloud.ru console; if it has access, audit logs are enabled by Cloud.ru support.",
 				"Проверьте роль сервисного аккаунта в консоли Cloud.ru; если права есть — доступ к аудит-логам включает поддержка Cloud.ru."))
 	}
 	if status == http.StatusTooManyRequests {
-		return clierrors.New(clierrors.CodeAPIRateLimited,
-			i18n.Tf("audit API rate limit (audit API %d)", "превышена частота запросов к аудиту (audit API %d)", status),
+		return clierrors.CloudNote(clierrors.CodeAPIRateLimited, "audit", status,
+			i18n.T("audit API rate limit", "превышена частота запросов к аудиту"),
 			i18n.T("Retry in a minute.", "Повторите через минуту."))
 	}
 	if status == http.StatusUnauthorized {
-		return clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("audit logging is not enabled for the project (audit API %d)", "аудит не включён для проекта (audit API %d)", status),
+		return clierrors.CloudNote(clierrors.CodeAPIError, "audit", status,
+			i18n.T("audit logging is not enabled for the project", "аудит не включён для проекта"),
 			i18n.T("Access to audit logs is enabled by Cloud.ru support: contact it (the key itself is valid if other commands work).",
 				"Доступ к аудит-логам включает поддержка Cloud.ru — обратитесь в неё (сам ключ в порядке, если другие команды работают)."))
 	}
-	var e struct {
-		Message string `json:"message"`
-		Error   string `json:"error"`
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil {
+			msg = e.Message
+			if msg == "" {
+				msg = e.Error
+			}
+		} else {
+			msg = ""
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(clean)
+		}
+		if msg == "" {
+			msg = http.StatusText(status)
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = e.Error
-	}
-	if msg == "" {
-		msg = strings.TrimSpace(string(body))
-	}
-	if msg == "" {
-		msg = http.StatusText(status)
-	}
-	return fmt.Errorf("audit API %d: %s", status, msg)
+	return clierrors.CloudWithExtra("audit", status, msg, c.token)
 }
 
 // EventPage is one page of audit events plus the continuation token.
@@ -157,7 +164,7 @@ func (c *Client) List(ctx context.Context, opts ListOptions) (*EventPage, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(status, data, opts.PageToken != "", apiError); err != nil {
+	if err := pager.PageStatus(status, data, opts.PageToken != "", c.apiError); err != nil {
 		return nil, err
 	}
 	page := &EventPage{}

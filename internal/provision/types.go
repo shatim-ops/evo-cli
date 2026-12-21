@@ -7,28 +7,44 @@ package provision
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // VM represents a Cloud.ru virtual machine.
 type VM struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Status   string `json:"state"` // running, stopped, error, creating
-	FlavorID string `json:"flavor_id"`
+	// CreationDescription is read for reconciliation only. It can contain
+	// arbitrary text written by another caller and is never exported.
+	CreationDescription string `json:"-"`
+	ID                  string `json:"id"`
+	ProjectID           string `json:"project_id,omitempty"`
+	Name                string `json:"name"`
+	Status              string `json:"state"` // running, stopped, error, creating
+	FlavorID            string `json:"flavor_id"`
 	// FlavorName is the name of the flavor the list gives with its id
 	// (flavor{id,name}).
-	FlavorName string    `json:"-"`
-	ImageID    string    `json:"image_id"`
-	Region     string    `json:"availability_zone_id"`
-	PublicIP   string    `json:"public_ip,omitempty"`
-	FloatingIP string    `json:"floating_ip,omitempty"`
-	CreatedAt  time.Time `json:"created_time"`
+	FlavorName string `json:"-"`
+	ImageID    string `json:"image_id"`
+	Region     string `json:"availability_zone_id"`
+	PublicIP   string `json:"public_ip,omitempty"`
+	FloatingIP string `json:"floating_ip,omitempty"`
+	// InterfaceIDs holds network interface IDs listed on the VM (interfaces[].id).
+	InterfaceIDs []string `json:"-"`
+	// InterfaceFloatingIPs holds all floating IPs listed on the VM's interfaces
+	// (interfaces[].floating_ip) in response order.
+	InterfaceFloatingIPs []IfaceFloatingIP `json:"-"`
+	// DirectIPs holds addresses from direct_ip interfaces in response order.
+	DirectIPs []string  `json:"-"`
+	CreatedAt time.Time `json:"created_time"`
 	// The /api/v1/vms list returns the zone nested, not as a flat id.
 	AvailabilityZone *ZoneRef `json:"availability_zone,omitempty"`
 }
@@ -49,11 +65,13 @@ func (v *VM) UnmarshalJSON(b []byte) error {
 		// Shadows plain.CreatedAt: a time without a zone ("…T20:48:44.123")
 		// must not make the whole VM — and its state — unreadable.
 		CreatedTime string `json:"created_time"`
+		Description string `json:"description"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return err
 	}
 	*v = VM(r.plain)
+	v.CreationDescription = r.Description
 	v.CreatedAt = parseAPITime(r.CreatedTime)
 	if v.FlavorID == "" && r.Flavor != nil {
 		v.FlavorID = r.Flavor.ID
@@ -65,11 +83,30 @@ func (v *VM) UnmarshalJSON(b []byte) error {
 		v.ImageID = r.Image.ID
 	}
 	for _, in := range r.Interfaces {
-		if v.FloatingIP == "" && in.FloatingIP != nil && in.FloatingIP.IPAddress != "" {
-			v.FloatingIP = in.FloatingIP.IPAddress
+		if id := strings.TrimSpace(in.ID); id != "" && !slices.Contains(v.InterfaceIDs, id) {
+			v.InterfaceIDs = append(v.InterfaceIDs, id)
 		}
-		if v.PublicIP == "" && in.Type == "direct_ip" && in.IPAddress != "" {
-			v.PublicIP = in.IPAddress
+		if in.FloatingIP != nil && !in.HasConflictingFloatingIPIDs() {
+			fip := IfaceFloatingIP{
+				ID:        in.ResolvedFloatingIPID(),
+				Name:      strings.TrimSpace(in.FloatingIP.Name),
+				IPAddress: strings.TrimSpace(in.FloatingIP.IPAddress),
+				State:     strings.TrimSpace(in.FloatingIP.State),
+			}
+			if fip.ID != "" || fip.IPAddress != "" {
+				v.InterfaceFloatingIPs = append(v.InterfaceFloatingIPs, fip)
+			}
+			if strings.TrimSpace(v.FloatingIP) == "" && fip.IPAddress != "" {
+				v.FloatingIP = fip.IPAddress
+			}
+		}
+		if in.Type == "direct_ip" {
+			if ip := strings.TrimSpace(in.IPAddress); ip != "" {
+				v.DirectIPs = append(v.DirectIPs, ip)
+				if strings.TrimSpace(v.PublicIP) == "" {
+					v.PublicIP = ip
+				}
+			}
 		}
 	}
 	return nil
@@ -103,6 +140,24 @@ func (v *VM) ZoneID() string {
 	return ""
 }
 
+// MatchesProject reports whether the VM's explicitly reported project_id (if
+// any) matches projectID. When v.ProjectID is empty after trimming whitespace,
+// it returns true so mocks and responses that omit project_id keep working.
+func (v *VM) MatchesProject(projectID string) bool {
+	if v == nil {
+		return false
+	}
+	got := strings.TrimSpace(v.ProjectID)
+	if got == "" {
+		return true
+	}
+	want := strings.TrimSpace(projectID)
+	if want == "" {
+		return false
+	}
+	return projectscope.Canonical(got) == projectscope.Canonical(want)
+}
+
 // CreateVMRequest contains parameters for VM creation (v1.1 schema).
 //
 // The field set mirrors the request body proven to work against the Cloud.ru
@@ -112,6 +167,7 @@ func (v *VM) ZoneID() string {
 // for "variant A" floating-IP attach at creation), and omits empty public_key
 // (an empty string triggers a 500 on this platform).
 type CreateVMRequest struct {
+	Description        string            `json:"description,omitempty"`
 	ProjectID          string            `json:"project_id"`
 	Name               string            `json:"name"`
 	FlavorID           string            `json:"flavor_id,omitempty"`
@@ -226,20 +282,221 @@ type SecurityGroup struct {
 }
 
 // Interface is a network interface of the project
-// (GET /api/v1/interfaces): the VM it belongs to and the security groups
-// it is in — what a rule of a group acts on.
+// (GET /api/v1/interfaces): attached to a VM or free, with its addressing,
+// subnet, floating IP, security groups, and allowed address pairs.
 type Interface struct {
-	ID             string           `json:"id"`
-	VM             *InterfaceVM     `json:"vm,omitempty"`
-	SecurityGroups []InterfaceGroup `json:"security_groups,omitempty"`
-	// Subnet is the subnet of the interface (vm_get): the card of a VM
-	// does not name it.
-	Subnet *InterfaceSubnet `json:"subnet,omitempty"`
-	// AllowedAddressPairs are the addresses besides its own the interface
-	// lets through (vm_get). evo reads them and does not set them: the
-	// write is 1.10 (release plan 1.9, «Разрешённые пары адресов
-	// интерфейса ВМ»).
-	AllowedAddressPairs []AddressPair `json:"allowed_address_pairs,omitempty"`
+	ID           string       `json:"id"`
+	Name         string       `json:"name,omitempty"`
+	Description  string       `json:"description,omitempty"`
+	IPAddress    string       `json:"ip_address,omitempty"`
+	State        string       `json:"state,omitempty"`
+	Type         string       `json:"type,omitempty"`
+	Primary      *bool        `json:"primary,omitempty"`
+	CreatedTime  string       `json:"created_time,omitempty"`
+	ModifiedTime string       `json:"modified_time,omitempty"`
+	VM           *InterfaceVM `json:"vm,omitempty"`
+	// VMUnknown is true when the JSON payload omitted the "vm" field entirely,
+	// distinct from an explicit "vm": null which confirms an unattached (free)
+	// interface.
+	VMUnknown           bool             `json:"-"`
+	FloatingIP          *IfaceFloatingIP `json:"floating_ip,omitempty"`
+	SecurityGroups      []InterfaceGroup `json:"security_groups,omitempty"`
+	Subnet              *InterfaceSubnet `json:"subnet,omitempty"`
+	AllowedAddressPairs []AddressPair    `json:"allowed_address_pairs,omitempty"`
+}
+
+// UnmarshalJSON decodes an interface item. Nested references must be null or
+// valid objects (except subnet, which older fixtures may encode as a valid CIDR
+// string); id and non-null vm.id, subnet.id and floating_ip.id must be valid
+// UUIDs, omitted vm is tracked as VMUnknown (distinct from explicit vm: null),
+// security_groups must be an explicit JSON array of complete objects (UUID id,
+// non-empty name and state), and any allowed_address_pairs entries must be
+// valid objects with a valid IP/CIDR ip_address and non-empty mac_address so
+// incomplete or corrupt API responses are never mistaken for free interfaces,
+// absent subnet/floating_ip references, empty groups, or incomplete address
+// pairs.
+func (in *Interface) UnmarshalJSON(b []byte) error {
+	type plain Interface
+	var raw struct {
+		plain
+		Subnet              json.RawMessage `json:"subnet"`
+		VM                  json.RawMessage `json:"vm"`
+		FloatingIP          json.RawMessage `json:"floating_ip"`
+		SecurityGroups      json.RawMessage `json:"security_groups"`
+		AllowedAddressPairs json.RawMessage `json:"allowed_address_pairs"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*in = Interface(raw.plain)
+	in.ID = strings.TrimSpace(in.ID)
+	if !isUUID(in.ID) {
+		return fmt.Errorf("%s", i18n.T("interface has invalid id", "у интерфейса некорректный id"))
+	}
+	var err error
+	if in.Subnet, err = decodeInterfaceSubnet(raw.Subnet); err != nil {
+		return err
+	}
+	trimmedVM := bytes.TrimSpace(raw.VM)
+	if len(trimmedVM) == 0 {
+		in.VM = nil
+		in.VMUnknown = true
+	} else {
+		in.VMUnknown = false
+		if in.VM, err = decodeNestedObject[InterfaceVM](trimmedVM); err != nil {
+			return err
+		}
+		if in.VM != nil {
+			in.VM.ID = strings.TrimSpace(in.VM.ID)
+			if !isUUID(in.VM.ID) {
+				return fmt.Errorf("%s", i18n.T("interface vm has invalid id", "в объекте ВМ интерфейса некорректный id"))
+			}
+		}
+	}
+	if in.FloatingIP, err = decodeNestedObject[IfaceFloatingIP](raw.FloatingIP); err != nil {
+		return err
+	}
+	if in.FloatingIP != nil {
+		in.FloatingIP.ID = strings.TrimSpace(in.FloatingIP.ID)
+		if !isUUID(in.FloatingIP.ID) {
+			return fmt.Errorf("%s", i18n.T("interface floating_ip has invalid id", "в объекте floating_ip интерфейса некорректный id"))
+		}
+	}
+	if in.SecurityGroups, err = decodeRequiredObjectArray[InterfaceGroup](raw.SecurityGroups, "security_groups"); err != nil {
+		return err
+	}
+	for i := range in.SecurityGroups {
+		in.SecurityGroups[i].ID = strings.TrimSpace(in.SecurityGroups[i].ID)
+		if !isUUID(in.SecurityGroups[i].ID) {
+			return fmt.Errorf("%s", i18n.T("interface security_groups entry has invalid id", "в элементе security_groups интерфейса некорректный id"))
+		}
+		if strings.TrimSpace(in.SecurityGroups[i].Name) == "" || strings.TrimSpace(in.SecurityGroups[i].State) == "" {
+			return fmt.Errorf("%s", i18n.T("interface security_groups entry missing name or state", "в элементе security_groups интерфейса отсутствует name или state"))
+		}
+	}
+	if in.AllowedAddressPairs, err = decodeOptionalObjectArray[AddressPair](raw.AllowedAddressPairs, "allowed_address_pairs"); err != nil {
+		return err
+	}
+	for i := range in.AllowedAddressPairs {
+		in.AllowedAddressPairs[i].IPAddress = strings.TrimSpace(in.AllowedAddressPairs[i].IPAddress)
+		in.AllowedAddressPairs[i].MACAddress = strings.TrimSpace(in.AllowedAddressPairs[i].MACAddress)
+		if !validIPOrCIDR(in.AllowedAddressPairs[i].IPAddress) {
+			return fmt.Errorf("%s", i18n.T("interface allowed_address_pairs entry has invalid ip_address", "в элементе allowed_address_pairs интерфейса некорректный ip_address"))
+		}
+		if in.AllowedAddressPairs[i].MACAddress == "" {
+			return fmt.Errorf("%s", i18n.T("interface allowed_address_pairs entry missing mac_address", "в элементе allowed_address_pairs интерфейса отсутствует mac_address"))
+		}
+	}
+	return nil
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validIPOrCIDR(s string) bool {
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Zone() == ""
+	}
+	if _, err := netip.ParsePrefix(s); err == nil {
+		return true
+	}
+	return false
+}
+
+func decodeRequiredObjectArray[T any](raw json.RawMessage, field string) ([]T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("%s", i18n.Tf("interface missing %s array", "в ответе интерфейса отсутствует массив %s", field))
+	}
+	return decodeObjectArray[T](trimmed, field)
+}
+
+func decodeOptionalObjectArray[T any](raw json.RawMessage, field string) ([]T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	return decodeObjectArray[T](trimmed, field)
+}
+
+func decodeObjectArray[T any](trimmed []byte, field string) ([]T, error) {
+	if trimmed[0] != '[' {
+		return nil, fmt.Errorf("%s", i18n.Tf("interface %s is not an array", "поле %s интерфейса не является массивом", field))
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return nil, err
+	}
+	out := make([]T, 0, len(elems))
+	for _, el := range elems {
+		item := bytes.TrimSpace(el)
+		if len(item) == 0 || item[0] != '{' {
+			return nil, fmt.Errorf("%s", i18n.Tf("interface %s entry is not an object", "элемент %s интерфейса не является объектом", field))
+		}
+		var v T
+		if err := json.Unmarshal(item, &v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func decodeInterfaceSubnet(raw json.RawMessage) (*InterfaceSubnet, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] == '"' {
+		var cidr string
+		if err := json.Unmarshal(trimmed, &cidr); err != nil {
+			return nil, err
+		}
+		if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+			return nil, fmt.Errorf("%s", i18n.T("interface subnet string is not a valid CIDR", "строковое поле subnet интерфейса не является корректным CIDR"))
+		}
+		return nil, nil
+	}
+	sub, err := decodeNestedObject[InterfaceSubnet](trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if sub != nil {
+		sub.ID = strings.TrimSpace(sub.ID)
+		if !isUUID(sub.ID) {
+			return nil, fmt.Errorf("%s", i18n.T("interface subnet has invalid id", "в объекте подсети интерфейса некорректный id"))
+		}
+	}
+	return sub, nil
+}
+
+func decodeNestedObject[T any](raw json.RawMessage) (*T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var out T
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // AddressPair is an allowed address pair of an interface
@@ -259,16 +516,18 @@ type InterfaceGroup struct {
 // InterfaceSubnet is the subnet of an interface, as the list names it
 // (SubnetWithAddressMiniResponse).
 type InterfaceSubnet struct {
-	ID      string `json:"id"`
-	Name    string `json:"name,omitempty"`
-	State   string `json:"state,omitempty"`
-	Address string `json:"subnet_address,omitempty"`
+	ID            string `json:"id"`
+	Name          string `json:"name,omitempty"`
+	State         string `json:"state,omitempty"`
+	Address       string `json:"subnet_address,omitempty"`
+	RoutedNetwork *bool  `json:"routed_network,omitempty"`
 }
 
 // InterfaceVM is the VM of an interface, as the list names it.
 type InterfaceVM struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID    string `json:"id"`
+	Name  string `json:"name,omitempty"`
+	State string `json:"state,omitempty"`
 }
 
 // UnmarshalJSON reads the zone from the nested availability_zone{id}, as
@@ -554,15 +813,32 @@ func VMFailed(status string) bool {
 	return s == "error" || strings.HasPrefix(s, "error_")
 }
 
-// VMStatusPhrase is "status <status>" for a text of evo: the cloud's
-// status in quotes, as every value of the cloud there; none — evo's own
-// word, not in quotes, so that it does not read as the status the cloud
-// gave (Астра, #2153).
-func VMStatusPhrase(status string) string {
-	if status == "" {
-		return i18n.T("status unknown", "статус неизвестен")
+// KnownVMStates are the VM lifecycle states recognized from the compute API.
+var KnownVMStates = []string{"running", "stopped", "error", "error_creating", "error_deleting", "creating", "starting", "stopping", "rebooting", "deleting", "updating"}
+
+// SafeVMStatus filters a cloud VM state through the allowlist so untrusted
+// or secret-echoing cloud text cannot reach progress lines or answers.
+func SafeVMStatus(status string) string {
+	switch {
+	case status == "active" || slices.Contains(KnownVMStates, status):
+		return status
+	case VMFailed(status):
+		return "error"
+	default:
+		return "unknown"
 	}
-	return i18n.Tf("status %q", "статус %q", status)
+}
+
+// VMIDStatus formats the parenthetical details for an existing VM: "id %q"
+// when the cloud gave no status, or "id %q, status %q" ("id %q, статус %q"
+// in Russian) when it did — matching nameTakenResult for disks and VPCs
+// without fabricating "status unknown".
+func VMIDStatus(id, status string) string {
+	status = strings.TrimSpace(status)
+	if status == "" {
+		return fmt.Sprintf("id %q", id)
+	}
+	return i18n.Tf("id %q, status %q", "id %q, статус %q", id, status)
 }
 
 // ImageDetail contains full image info including required metadata fields.
@@ -643,7 +919,9 @@ type FloatingIP struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
 	IPAddress   string          `json:"ip_address"`
+	ProjectID   string          `json:"project_id,omitempty"`
 	State       string          `json:"state"`
+	Status      string          `json:"status,omitempty"`
 	Interface   json.RawMessage `json:"interface,omitempty"`
 	VM          json.RawMessage `json:"vm,omitempty"`
 	Description string          `json:"description,omitempty"`
@@ -658,16 +936,486 @@ type FloatingIP struct {
 	Zone *ZoneRef `json:"availability_zone,omitempty"`
 }
 
-// BoundTo reports whether the answer names vmID — a VM, or its interface —
-// as the address's: in vm, or in the interface it is attached to. The
-// shapes (VmMiniResponse, InterfaceMiniResponse) are read loosely, so the
-// ID is looked for as a JSON string in either.
-func (f FloatingIP) BoundTo(vmID string) bool {
-	if vmID == "" {
+// UnmarshalJSON decodes a FloatingIP while rejecting duplicate JSON keys and
+// ambiguous or conflicting project identity fields across project_id,
+// projectId, projectID, project_uuid, and nested project.* representations.
+func (f *FloatingIP) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	fields, ok := decodeUniqueObject(trimmed)
+	if !ok {
+		return errors.New(i18n.T("ambiguous or invalid floating IP JSON object", "неоднозначный или некорректный JSON-объект плавающего IP"))
+	}
+	projectID, ok := extractObjectProjectID(fields)
+	if !ok {
+		return errors.New(i18n.T("ambiguous or conflicting project identity in floating IP response", "неоднозначный или противоречивый идентификатор проекта в ответе плавающего IP"))
+	}
+	type floatingIPAlias FloatingIP
+	var decoded floatingIPAlias
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return err
+	}
+	decoded.ProjectID = projectID
+	*f = FloatingIP(decoded)
+	return nil
+}
+
+// EffectiveState returns the trimmed state of the floating IP: State when
+// non-blank, otherwise Status.
+func (f FloatingIP) EffectiveState() string {
+	if s := strings.TrimSpace(f.State); s != "" {
+		return s
+	}
+	return strings.TrimSpace(f.Status)
+}
+
+// DeletingState reports whether status is Cloud.ru's own delete under way
+// (DELETING, ERASING).
+func DeletingState(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "DELETING", "ERASING":
+		return true
+	}
+	return false
+}
+
+// FloatingIPOwnerRefs summarizes every structural owner reference carried on a
+// floating IP card across vm, interface, interface.vm, interface.vm_id,
+// nat_gateway, and interface.nat_gateway.
+type FloatingIPOwnerRefs struct {
+	VMIDs             []string
+	IfaceIDs          []string
+	NATGateway        bool
+	Conflicting       bool
+	HasUnidentifiedVM bool
+}
+
+func appendCanonicalID(ids *[]string, raw string) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return
+	}
+	want := projectscope.Canonical(id)
+	for _, existing := range *ids {
+		if projectscope.Canonical(existing) == want {
+			return
+		}
+	}
+	*ids = append(*ids, id)
+}
+
+func extractVMRefsFromRaw(raw json.RawMessage, dst *[]string) (unidentified, malformed bool) {
+	if isEmptyRaw(raw) {
+		return false, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		if strings.TrimSpace(s) != "" {
+			appendCanonicalID(dst, s)
+		}
+		return false, false
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) != nil {
+		return false, true
+	}
+	found := false
+	for _, k := range []string{"id", "vm_id"} {
+		v, ok := obj[k]
+		if !ok || isEmptyRaw(v) {
+			continue
+		}
+		var id string
+		if json.Unmarshal(v, &id) != nil || strings.TrimSpace(id) == "" {
+			malformed = true
+			continue
+		}
+		appendCanonicalID(dst, id)
+		found = true
+	}
+	if !found && !malformed {
+		unidentified = true
+	}
+	return unidentified, malformed
+}
+
+// OwnerRefs inspects all structural owner references on f (vm, interface,
+// interface.vm, interface.vm_id, nat_gateway, and interface.nat_gateway).
+// Conflicting is true when multiple distinct VM IDs or interface IDs appear on
+// the same card or when a non-empty structural reference is malformed.
+func (f FloatingIP) OwnerRefs() FloatingIPOwnerRefs {
+	var refs FloatingIPOwnerRefs
+	if !isEmptyRaw(f.NATGateway) {
+		refs.NATGateway = true
+	}
+	if unid, bad := extractVMRefsFromRaw(f.VM, &refs.VMIDs); unid || bad {
+		if unid {
+			refs.HasUnidentifiedVM = true
+		}
+		if bad {
+			refs.Conflicting = true
+		}
+	}
+	if !isEmptyRaw(f.Interface) {
+		trimmed := bytes.TrimSpace(f.Interface)
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			if strings.TrimSpace(s) != "" {
+				appendCanonicalID(&refs.IfaceIDs, s)
+			}
+		} else {
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(trimmed, &obj) != nil {
+				refs.Conflicting = true
+			} else {
+				if natRaw, ok := obj["nat_gateway"]; ok && !isEmptyRaw(natRaw) {
+					refs.NATGateway = true
+				}
+				for _, k := range []string{"id", "interface_id"} {
+					v, ok := obj[k]
+					if !ok || isEmptyRaw(v) {
+						continue
+					}
+					var id string
+					if json.Unmarshal(v, &id) != nil || strings.TrimSpace(id) == "" {
+						refs.Conflicting = true
+						continue
+					}
+					appendCanonicalID(&refs.IfaceIDs, id)
+				}
+				if vmRaw, ok := obj["vm"]; ok {
+					if unid, bad := extractVMRefsFromRaw(vmRaw, &refs.VMIDs); unid || bad {
+						if unid {
+							refs.HasUnidentifiedVM = true
+						}
+						if bad {
+							refs.Conflicting = true
+						}
+					}
+				}
+				if vmIDRaw, ok := obj["vm_id"]; ok {
+					if unid, bad := extractVMRefsFromRaw(vmIDRaw, &refs.VMIDs); unid || bad {
+						refs.Conflicting = true
+					}
+				}
+			}
+		}
+	}
+	if len(refs.VMIDs) > 1 || len(refs.IfaceIDs) > 1 {
+		refs.Conflicting = true
+	}
+	return refs
+}
+
+// BoundVMIDs returns all distinct non-empty structured VM identifiers present
+// in f.VM, f.Interface.vm_id, and f.Interface.vm in deterministic order.
+// Arbitrary text fields (such as name or description) are never matched.
+func (f FloatingIP) BoundVMIDs() []string {
+	return f.OwnerRefs().VMIDs
+}
+
+// HasConflictingVMIDs reports whether f carries more than one distinct
+// structured VM identifier across f.VM, f.Interface.vm_id, and f.Interface.vm.
+func (f FloatingIP) HasConflictingVMIDs() bool {
+	return len(f.BoundVMIDs()) > 1
+}
+
+// BoundVMID returns the unique structured VM identifier bound to this floating
+// IP across f.VM, f.Interface.vm_id, and f.Interface.vm. If those fields
+// disagree, it returns "".
+func (f FloatingIP) BoundVMID() string {
+	ids := f.BoundVMIDs()
+	if len(ids) != 1 {
+		return ""
+	}
+	return ids[0]
+}
+
+// parseInterfaceID extracts the structured interface identifier from
+// f.Interface and reports whether f.Interface (and any present interface.id)
+// is structurally valid. A genuinely absent, null, or empty interface.id
+// returns ("", true); a present value of an invalid type (for example a number,
+// boolean, object, array, or whitespace-only string) returns ("", false).
+func (f FloatingIP) parseInterfaceID() (string, bool) {
+	if isEmptyRaw(f.Interface) {
+		return "", true
+	}
+	trimmed := bytes.TrimSpace(f.Interface)
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", false
+		}
+		id := strings.TrimSpace(s)
+		if id == "" {
+			return "", false
+		}
+		return id, true
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return "", false
+		}
+		if obj.ID != "" && strings.TrimSpace(obj.ID) == "" {
+			return "", false
+		}
+		refs := f.OwnerRefs()
+		if len(refs.IfaceIDs) > 1 {
+			return "", false
+		}
+		if len(refs.IfaceIDs) == 1 {
+			return refs.IfaceIDs[0], true
+		}
+		return strings.TrimSpace(obj.ID), true
+	}
+	return "", false
+}
+
+// BoundInterfaceID returns the structured interface identifier bound to this
+// floating IP from f.Interface (a JSON string or object with an "id" field).
+func (f FloatingIP) BoundInterfaceID() string {
+	id, ok := f.parseInterfaceID()
+	if !ok {
+		return ""
+	}
+	return id
+}
+
+// BoundTo reports whether the floating IP is unambiguously bound to id — either
+// as the structured VM ID or as the structured interface ID. Cards carrying
+// conflicting structured VM identifiers or malformed interface IDs never match.
+func (f FloatingIP) BoundTo(id string) bool {
+	return f.BoundToAny(id)
+}
+
+// ReferencesAny also detects a candidate on a conflicting card so callers
+// can report the conflict rather than treating the address as absent.
+func (refs FloatingIPOwnerRefs) ReferencesAny(ids ...string) bool {
+	for _, id := range ids {
+		want := projectscope.Canonical(id)
+		if want == "" {
+			continue
+		}
+		for _, got := range refs.VMIDs {
+			if projectscope.Canonical(got) == want {
+				return true
+			}
+		}
+		for _, got := range refs.IfaceIDs {
+			if projectscope.Canonical(got) == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SameFloatingIPID reports whether two non-empty floating IP identifiers refer
+// to the same resource after trimming surrounding whitespace and folding valid
+// UUIDs to lowercase. Opaque non-UUID identifiers remain case-sensitive.
+func SameFloatingIPID(a, b string) bool {
+	return projectscope.SameResourceID(a, b)
+}
+
+// HasResourceIdentity reports whether f carries a non-empty state and a
+// non-empty ID matching expectedID (when expectedID is non-empty).
+func (f FloatingIP) HasResourceIdentity(expectedID string) bool {
+	return strings.TrimSpace(f.ID) != "" && (strings.TrimSpace(expectedID) == "" || SameFloatingIPID(f.ID, expectedID)) && f.EffectiveState() != ""
+}
+
+// OwnerRefsConsistentWithVM reports whether every structural owner reference
+// on f (nat_gateway, vm, interface.id, interface.vm_id, interface.vm,
+// interface.nat_gateway) is consistent with vmID and free of foreign,
+// conflicting, or malformed non-empty owner references.
+func (f FloatingIP) OwnerRefsConsistentWithVM(vmID string) bool {
+	if vmID == "" || f.OnNATGateway() || f.OwnerRefs().Conflicting {
 		return false
 	}
-	q := []byte(strconv.Quote(vmID))
-	return bytes.Contains(f.VM, q) || bytes.Contains(f.Interface, q)
+	if !isEmptyRaw(f.VM) {
+		id, ok := parseRawID(f.VM)
+		if !ok || !projectscope.SameResourceID(id, vmID) {
+			return false
+		}
+	}
+	if !isEmptyRaw(f.Interface) {
+		if _, ok := f.parseInterfaceID(); !ok {
+			return false
+		}
+		var str string
+		if json.Unmarshal(f.Interface, &str) != nil {
+			var obj struct {
+				ID         string          `json:"id"`
+				VMID       string          `json:"vm_id"`
+				VM         json.RawMessage `json:"vm"`
+				NATGateway json.RawMessage `json:"nat_gateway"`
+			}
+			if json.Unmarshal(f.Interface, &obj) != nil {
+				return false
+			}
+			if !isEmptyRaw(obj.NATGateway) {
+				return false
+			}
+			if obj.VMID != "" && strings.TrimSpace(obj.VMID) == "" {
+				return false
+			}
+			if id := strings.TrimSpace(obj.VMID); id != "" && !projectscope.SameResourceID(id, vmID) {
+				return false
+			}
+			if !isEmptyRaw(obj.VM) {
+				id, ok := parseRawID(obj.VM)
+				if !ok || !projectscope.SameResourceID(id, vmID) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// BoundElsewhere reports whether f is bound to a NAT gateway (including via
+// interface.nat_gateway), carries conflicting or malformed structured owner
+// references, names a different VM, or names a different interface than ifaceID.
+func (f FloatingIP) BoundElsewhere(vmID, ifaceID string) bool {
+	if f.OnNATGateway() {
+		return true
+	}
+	if vmID != "" {
+		if !f.OwnerRefsConsistentWithVM(vmID) {
+			return true
+		}
+	} else if f.HasConflictingVMIDs() {
+		return true
+	}
+	gotIface, ok := f.parseInterfaceID()
+	if !ok {
+		return true
+	}
+	if gotIface != "" && ifaceID != "" && !projectscope.SameResourceID(gotIface, ifaceID) {
+		return true
+	}
+	return false
+}
+
+// ConfirmedIPAddress trims whitespace and validates raw as an IP address
+// (without a zone suffix) via netip.ParseAddr. Shared across deploy,
+// provision, and deploy_apply so all floating IP checks enforce one rule.
+func ConfirmedIPAddress(raw string) (string, bool) {
+	ip := strings.TrimSpace(raw)
+	if ip == "" {
+		return "", false
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Zone() != "" {
+		return "", false
+	}
+	return ip, true
+}
+
+// ConfirmedOnVM reports whether f is confirmed attached to vmID (or its
+// interface ifaceID) in an explicit active/in_use state with matching FIP ID
+// and mutually consistent structured VM and interface identifiers.
+func (f FloatingIP) ConfirmedOnVM(expectedFIPID, vmID, ifaceID string) bool {
+	if vmID == "" || !f.OwnerRefsConsistentWithVM(vmID) || strings.TrimSpace(f.ID) == "" {
+		return false
+	}
+	if strings.TrimSpace(expectedFIPID) != "" && !SameFloatingIPID(f.ID, expectedFIPID) {
+		return false
+	}
+	switch f.EffectiveState() {
+	case "in_use", "active":
+	default:
+		return false
+	}
+	vmIDs := f.BoundVMIDs()
+	if len(vmIDs) > 1 {
+		return false
+	}
+	gotVM := ""
+	if len(vmIDs) == 1 {
+		gotVM = vmIDs[0]
+	}
+	gotIface, ok := f.parseInterfaceID()
+	if !ok {
+		return false
+	}
+	if gotVM != "" && !projectscope.SameResourceID(gotVM, vmID) {
+		return false
+	}
+	if gotIface != "" && (ifaceID == "" || !projectscope.SameResourceID(gotIface, ifaceID)) {
+		return false
+	}
+	return projectscope.SameResourceID(gotVM, vmID) || projectscope.SameResourceID(gotIface, ifaceID)
+}
+
+func parseRawID(raw json.RawMessage) (string, bool) {
+	id, state := ParseRawID(raw)
+	return id, state == RefID
+}
+
+// BoundVM combines the direct and nested VM references. Unknown or
+// conflicting owners must not authorize cleanup via an interface match.
+func (f FloatingIP) BoundVM() (string, RefState) {
+	refs := f.OwnerRefs()
+	if refs.Conflicting || refs.HasUnidentifiedVM || (refs.NATGateway && len(refs.VMIDs) != 0) {
+		return "", RefUnknown
+	}
+	id, state := ParseRawID(f.VM)
+	if state == RefUnknown || isEmptyRaw(f.Interface) {
+		return id, state
+	}
+	if len(refs.VMIDs) == 1 {
+		id = refs.VMIDs[0]
+		if !f.OwnerRefsConsistentWithVM(id) {
+			return "", RefUnknown
+		}
+		return id, RefID
+	}
+	return "", RefEmpty
+}
+
+// BoundInterface parses f.Interface as an object {"id":...} or string ID,
+// returning its normalized ID and parse state.
+func (f FloatingIP) BoundInterface() (string, RefState) {
+	return ParseRawID(f.Interface)
+}
+
+// BoundNATGateway parses f.NATGateway as an object {"id":...} or string ID,
+// returning its normalized ID and parse state.
+func (f FloatingIP) BoundNATGateway() (string, RefState) {
+	return ParseRawID(f.NATGateway)
+}
+
+// BoundToAny reports whether f is bound by parsed VM or interface ID to any of
+// the given IDs.
+func (f FloatingIP) BoundToAny(ids ...string) bool {
+	vmID, vmSt := f.BoundVM()
+	ifID, ok := f.parseInterfaceID()
+	if vmSt == RefUnknown || !ok {
+		return false
+	}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if (vmSt == RefID && projectscope.SameResourceID(vmID, id)) || projectscope.SameResourceID(ifID, id) {
+			return true
+		}
+	}
+	return false
+}
+
+// BoundToOtherVM reports whether f explicitly names a different VM than vmID.
+func (f FloatingIP) BoundToOtherVM(vmID string) bool {
+	vmID = strings.TrimSpace(vmID)
+	bound, st := f.BoundVM()
+	return vmID != "" && st == RefID && !projectscope.SameResourceID(bound, vmID)
 }
 
 // Bound reports an address the answer binds to a VM or its interface.
@@ -676,11 +1424,18 @@ func (f FloatingIP) Bound() bool { return !isEmptyRaw(f.VM) || !isEmptyRaw(f.Int
 // Pending reports an address still being created or attached, not bound
 // to anything yet: one a create that named an interface has just made.
 func (f FloatingIP) Pending() bool {
-	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (f.State == "creating" || f.State == "attaching")
+	st := strings.ToLower(f.EffectiveState())
+	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (st == "creating" || st == "attaching")
 }
 
-// OnNATGateway reports an address bound to a SNAT gateway.
-func (f FloatingIP) OnNATGateway() bool { return !isEmptyRaw(f.NATGateway) }
+// OnNATGateway reports an address bound to a SNAT gateway (top-level or nested
+// inside interface.nat_gateway).
+func (f FloatingIP) OnNATGateway() bool {
+	if !isEmptyRaw(f.NATGateway) {
+		return true
+	}
+	return f.OwnerRefs().NATGateway
+}
 
 // Available reports whether this floating IP can be attached to a new VM.
 // Mirrors the Python reference: state=="available", or no interface/vm bound
@@ -690,20 +1445,18 @@ func (f FloatingIP) OnNATGateway() bool { return !isEmptyRaw(f.NATGateway) }
 // deleting, error*): an address stuck in error_deleting has no binding but
 // can be neither attached nor deleted (cloud-e2e 17.10.2026, register NET-7).
 func (f FloatingIP) Available() bool {
-	if f.OnNATGateway() {
+	if f.OnNATGateway() || f.Bound() {
 		return false
 	}
-	switch f.State {
-	case "available":
+	switch strings.ToLower(f.EffectiveState()) {
+	case "available", "":
 		return true
-	case "":
-		return isEmptyRaw(f.Interface) && isEmptyRaw(f.VM)
 	}
 	return false
 }
 
 func isEmptyRaw(r json.RawMessage) bool {
-	s := string(r)
+	s := strings.TrimSpace(string(r))
 	return s == "" || s == "null" || s == "\"\"" || s == "{}" || s == "[]"
 }
 
@@ -722,6 +1475,10 @@ type VMDetail struct {
 	Name       string        `json:"name"`
 	State      string        `json:"state"`
 	Interfaces []VMInterface `json:"interfaces"`
+	// InterfacesUnknown is true when the JSON payload omitted the "interfaces"
+	// field or returned null, distinct from an explicit empty array
+	// "interfaces": [] confirming the VM has no interfaces.
+	InterfacesUnknown bool `json:"-"`
 	// Image is the image the VM was made of (image{id,name} of the card;
 	// the item of the list of VMs carries none).
 	Image *ZoneRef `json:"image,omitempty"`
@@ -737,15 +1494,197 @@ type VMDetail struct {
 	SerialReady *bool `json:"is_serial_ready,omitempty"`
 }
 
-// AttachedFloatingIP is the address and ID of the first floating IP bound to
-// one of the VM's interfaces, or empty strings.
+// UnmarshalJSON decodes a VM card and tracks whether "interfaces" was omitted
+// or null (InterfacesUnknown), distinct from an explicit empty array
+// "interfaces": [].
+func (d *VMDetail) UnmarshalJSON(b []byte) error {
+	type plain VMDetail
+	var raw struct {
+		plain
+		Interfaces json.RawMessage `json:"interfaces"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*d = VMDetail(raw.plain)
+	trimmed := bytes.TrimSpace(raw.Interfaces)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		d.Interfaces = nil
+		d.InterfacesUnknown = true
+		return nil
+	}
+	var ifaces []VMInterface
+	if err := json.Unmarshal(trimmed, &ifaces); err != nil {
+		return err
+	}
+	d.Interfaces = ifaces
+	d.InterfacesUnknown = false
+	return nil
+}
+
+// PrimaryInterfaceID returns the ID of the VM's primary interface (preferring
+// one in "created" state), falling back to the sole interface ID when only one
+// interface is present and none is marked primary.
+func (d *VMDetail) PrimaryInterfaceID() string {
+	if d == nil {
+		return ""
+	}
+	for _, in := range d.Interfaces {
+		if in.Primary && in.State == "created" && in.ID != "" {
+			return in.ID
+		}
+	}
+	for _, in := range d.Interfaces {
+		if in.Primary && in.ID != "" {
+			return in.ID
+		}
+	}
+	if len(d.Interfaces) == 1 && d.Interfaces[0].ID != "" {
+		return d.Interfaces[0].ID
+	}
+	return ""
+}
+
+// AttachedFloatingIP is the address and ID of the first unambiguous floating
+// IP bound to one of the VM's interfaces, or empty strings.
 func (d *VMDetail) AttachedFloatingIP() (ip, id string) {
 	for _, in := range d.Interfaces {
+		if in.HasConflictingFloatingIPIDs() {
+			continue
+		}
 		if in.FloatingIP != nil && in.FloatingIP.IPAddress != "" {
-			return in.FloatingIP.IPAddress, in.FloatingIP.ID
+			return in.FloatingIP.IPAddress, in.ResolvedFloatingIPID()
 		}
 	}
 	return "", ""
+}
+
+// InterfaceFIPConflict describes an intra-interface mismatch between
+// floating_ip_id and floating_ip.id on a VM network interface.
+type InterfaceFIPConflict struct {
+	InterfaceID string
+	FlatID      string
+	NestedID    string
+}
+
+// PrimaryInterface returns the VM's primary interface, falling back to the
+// first interface when none is explicitly marked primary, or nil when the VM
+// reports no interfaces.
+func (d *VMDetail) PrimaryInterface() *VMInterface {
+	if d == nil || len(d.Interfaces) == 0 {
+		return nil
+	}
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			return &d.Interfaces[i]
+		}
+	}
+	return &d.Interfaces[0]
+}
+
+// PrimaryInterfaceCount returns the number of VM interfaces explicitly marked
+// primary=true.
+func (d *VMDetail) PrimaryInterfaceCount() int {
+	if d == nil {
+		return 0
+	}
+	n := 0
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			n++
+		}
+	}
+	return n
+}
+
+// ExplicitPrimaryInterface returns the single VM interface explicitly marked
+// primary=true, or nil when no interface is marked primary or when multiple
+// interfaces claim primary=true.
+func (d *VMDetail) ExplicitPrimaryInterface() *VMInterface {
+	if d == nil || len(d.Interfaces) == 0 {
+		return nil
+	}
+	var primary *VMInterface
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			if primary != nil {
+				return nil
+			}
+			primary = &d.Interfaces[i]
+		}
+	}
+	return primary
+}
+
+// ConflictingFloatingIPInterface checks the VM's interfaces (primary first) and
+// returns the first interface whose floating_ip_id and floating_ip.id disagree.
+func (d *VMDetail) ConflictingFloatingIPInterface() *InterfaceFIPConflict {
+	if d == nil || len(d.Interfaces) == 0 {
+		return nil
+	}
+	check := func(in VMInterface) *InterfaceFIPConflict {
+		if !in.HasConflictingFloatingIPIDs() {
+			return nil
+		}
+		return &InterfaceFIPConflict{
+			InterfaceID: in.ID,
+			FlatID:      strings.TrimSpace(in.FloatingIPID),
+			NestedID:    strings.TrimSpace(in.FloatingIP.ID),
+		}
+	}
+	primaryIdx := -1
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			primaryIdx = i
+			if c := check(d.Interfaces[i]); c != nil {
+				return c
+			}
+			break
+		}
+	}
+	for i := range d.Interfaces {
+		if i == primaryIdx {
+			continue
+		}
+		if c := check(d.Interfaces[i]); c != nil {
+			return c
+		}
+	}
+	return nil
+}
+
+// PrimaryFloatingIPMismatch checks whether the VM's primary interface (or the
+// first interface when fallbackToFirst is true and none is marked primary)
+// carries a floating IP with a missing ID or an ID that disagrees with
+// expectedFIPID.
+func (d *VMDetail) PrimaryFloatingIPMismatch(expectedFIPID string, fallbackToFirst bool) (ifaceID, gotID string, missingID bool) {
+	if d == nil || len(d.Interfaces) == 0 {
+		return "", "", false
+	}
+	var primary *VMInterface
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			primary = &d.Interfaces[i]
+			break
+		}
+	}
+	if primary == nil {
+		if !fallbackToFirst {
+			return "", "", false
+		}
+		primary = &d.Interfaces[0]
+	}
+	if primary.FloatingIP == nil && strings.TrimSpace(primary.FloatingIPID) == "" {
+		return "", "", false
+	}
+	resolved := primary.ResolvedFloatingIPID()
+	if resolved == "" {
+		return primary.ID, "", true
+	}
+	if strings.TrimSpace(expectedFIPID) != "" && !SameFloatingIPID(resolved, expectedFIPID) {
+		return primary.ID, resolved, false
+	}
+	return "", "", false
 }
 
 // VMInterface represents a network interface attached to a VM.
@@ -756,20 +1695,59 @@ func (d *VMDetail) AttachedFloatingIP() (ip, id string) {
 // (the public address bound to it). Callers that need a VM's private vs public
 // IP must branch on Type — see handleVMGet.
 type VMInterface struct {
-	ID         string           `json:"id"`
-	Name       string           `json:"name,omitempty"`
-	IPAddress  string           `json:"ip_address"`
-	Type       string           `json:"type,omitempty"` // "regular" | "direct_ip"
-	Primary    bool             `json:"primary"`
-	State      string           `json:"state"`
-	FloatingIP *IfaceFloatingIP `json:"floating_ip,omitempty"`
+	ID           string           `json:"id"`
+	Name         string           `json:"name,omitempty"`
+	IPAddress    string           `json:"ip_address"`
+	Type         string           `json:"type,omitempty"` // "regular" | "direct_ip"
+	Primary      bool             `json:"primary"`
+	State        string           `json:"state"`
+	FloatingIPID string           `json:"floating_ip_id,omitempty"`
+	FloatingIP   *IfaceFloatingIP `json:"floating_ip,omitempty"`
 }
 
-// IfaceFloatingIP is the public (floating) IP bound to a VM interface.
+// HasConflictingFloatingIPIDs reports whether the interface carries two
+// distinct non-empty floating IP identifiers in floating_ip_id and
+// floating_ip.id (comparing valid UUIDs case-insensitively).
+func (in VMInterface) HasConflictingFloatingIPIDs() bool {
+	flatID := strings.TrimSpace(in.FloatingIPID)
+	nestedID := ""
+	if in.FloatingIP != nil {
+		nestedID = strings.TrimSpace(in.FloatingIP.ID)
+	}
+	return flatID != "" && nestedID != "" && !SameFloatingIPID(flatID, nestedID)
+}
+
+// ResolvedFloatingIPID returns the single unambiguous floating IP identifier
+// carried by the interface across floating_ip_id and floating_ip.id, or ""
+// when neither is set or they disagree.
+func (in VMInterface) ResolvedFloatingIPID() string {
+	if in.HasConflictingFloatingIPIDs() {
+		return ""
+	}
+	if in.FloatingIP != nil {
+		if id := projectscope.Canonical(in.FloatingIP.ID); id != "" {
+			return id
+		}
+	}
+	return projectscope.Canonical(in.FloatingIPID)
+}
+
+// IfaceFloatingIP is the public (floating) IP bound to an interface.
 type IfaceFloatingIP struct {
 	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
 	IPAddress string `json:"ip_address"`
 	State     string `json:"state"`
+	Status    string `json:"status,omitempty"`
+}
+
+// EffectiveState returns the trimmed state of the interface floating IP:
+// State when non-blank, otherwise Status.
+func (f IfaceFloatingIP) EffectiveState() string {
+	if s := strings.TrimSpace(f.State); s != "" {
+		return s
+	}
+	return strings.TrimSpace(f.Status)
 }
 
 // paginatedResponse wraps paginated API responses.

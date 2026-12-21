@@ -182,7 +182,7 @@ func TestWhoami_NoRoleOnTheProject(t *testing.T) {
 
 func doctorRoles(t *testing.T, r *Registry) (DoctorCheck, bool) {
 	t.Helper()
-	checks := r.doctorChecks(context.Background(), false)
+	checks, _ := r.doctorChecks(context.Background(), false)
 	for _, c := range checks {
 		if c.Name == "key roles" {
 			return c, doctorVerdict([]DoctorCheck{c}) == nil

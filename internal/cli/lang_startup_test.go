@@ -129,6 +129,46 @@ func TestMigrationWarning_SpeaksTheLanguageOfTheSurface(t *testing.T) {
 	}
 }
 
+func TestBoundMCPProfileMigrationWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		make func(string) error
+		want string
+	}{
+		{"copied", func(p string) error { return os.WriteFile(p, []byte("profiles: {}\n"), 0o600) }, "Copied the legacy profiles."},
+		{"failed", func(p string) error { return os.Mkdir(p, 0o700) }, "Could not copy the legacy profiles."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacyConfigDir(t, tc.make)
+			newProcess()
+			code, _, log := runCLI(t, "", "mcp", "--allow-project", allowedProject, "--toolsets", "vm")
+			if code != 0 || !strings.Contains(log, tc.want) || strings.Contains(log, filepath.Dir(config.Dir())) {
+				t.Fatalf("exit %d, migration warning in stderr: %q", code, log)
+			}
+		})
+	}
+}
+
+func TestMCPMigrationWarningOnFlagErrors(t *testing.T) {
+	for _, tc := range []struct {
+		args   []string
+		scoped bool
+	}{
+		{[]string{"mcp", "--bogus"}, false},
+		{[]string{"mcp", "--bogus", "--allow-project=" + allowedProject}, true},
+		{[]string{"--bogus", "mcp", "--allow-project", allowedProject}, true},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			legacyConfigDir(t, func(p string) error { return os.Mkdir(p, 0o700) })
+			code, _, log := runCLI(t, "", tc.args...)
+			hasPath := strings.Contains(log, filepath.Dir(config.Dir()))
+			if code == 0 || hasPath == tc.scoped || !strings.Contains(log, "profiles") {
+				t.Fatalf("exit %d, migration warning in stderr: %q", code, log)
+			}
+		})
+	}
+}
+
 // evo mcp healthcheck is a command of the person: its own words around the
 // address and the status of the server are in the CLI's language (Астра,
 // #2441).

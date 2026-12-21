@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 
@@ -35,6 +36,9 @@ func (c *fipNameCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
 }
 
 func TestDestroyTargeted_FIPByExactBootName(t *testing.T) {
+	legacyBootFIP := func(vmName string, ts time.Time) string {
+		return provision.BootFIPPrefix(vmName) + strconv.FormatInt(ts.Unix(), 36)
+	}
 	stamp := time.Unix(1792000000, 0)
 	other := time.Unix(1792000100, 0)
 	for name, tc := range map[string]struct {
@@ -42,22 +46,22 @@ func TestDestroyTargeted_FIPByExactBootName(t *testing.T) {
 		want string
 	}{
 		"web и web-2": {[]*provision.FloatingIP{
-			{ID: "fip-w2", Name: provision.BootFIPName("web-2", stamp)},
-			{ID: "fip-w", Name: provision.BootFIPName("web", stamp), VM: json.RawMessage(`{"id":"0000a1a1-0000-4000-8000-000000000001"}`)},
+			{ID: "fip-w2", Name: legacyBootFIP("web-2", stamp)},
+			{ID: "fip-w", Name: legacyBootFIP("web", stamp), VM: json.RawMessage(`{"id":"0000a1a1-0000-4000-8000-000000000001"}`)},
 		}, "fip-w"},
 		"два FIP с именем ВМ — привязанный к ней": {[]*provision.FloatingIP{
-			{ID: "fip-old", Name: provision.BootFIPName("web", stamp)},
-			{ID: "fip-w", Name: provision.BootFIPName("web", other), VM: json.RawMessage(`{"id":"0000a1a1-0000-4000-8000-000000000001","name":"web"}`)},
+			{ID: "fip-old", Name: legacyBootFIP("web", stamp)},
+			{ID: "fip-w", Name: legacyBootFIP("web", other), VM: json.RawMessage(`{"id":"0000a1a1-0000-4000-8000-000000000001","name":"web"}`)},
 		}, "fip-w"},
 		"два FIP, ни один не привязан — не угадываем": {[]*provision.FloatingIP{
-			{ID: "fip-a", Name: provision.BootFIPName("web", stamp)},
-			{ID: "fip-b", Name: provision.BootFIPName("web", other)},
+			{ID: "fip-a", Name: legacyBootFIP("web", stamp)},
+			{ID: "fip-b", Name: legacyBootFIP("web", other)},
 		}, ""},
 		"одно свободное совпадение без привязки": {[]*provision.FloatingIP{
-			{ID: "fip-free", Name: provision.BootFIPName("web", stamp)},
+			{ID: "fip-free", Name: legacyBootFIP("web", stamp)},
 		}, ""},
 		"только FIP ВМ web-2": {[]*provision.FloatingIP{
-			{ID: "fip-w2", Name: provision.BootFIPName("web-2", stamp)},
+			{ID: "fip-w2", Name: legacyBootFIP("web-2", stamp)},
 		}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {

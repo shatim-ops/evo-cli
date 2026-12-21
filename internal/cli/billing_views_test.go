@@ -104,10 +104,11 @@ func TestRenderBillingFinops(t *testing.T) {
 		"Запас:             125 дн., до 23.02.2027 (по расходу без НДС)",
 		"Бюджет на месяц:   10 000 ₽; прогноз 12 498 ₽ без НДС (125%) — превышен",
 		"Строк потребления: 485",
-		"По сервисам, суммы с НДС (показано 2 из 84):",
-		"Compute vm-1  12 000 ₽",
-		"Disks         < 1 ₽",
-		"Рост к 23.08–21.09, суммы с НДС:",
+		"По сервисам, суммы с НДС и без НДС, сортировка без НДС (показано 2 из 84):",
+		"Сервис        С НДС     Без НДС",
+		"Compute vm-1  12 000 ₽  10 000 ₽",
+		"Disks         < 1 ₽     < 1 ₽",
+		"Рост к 23.08–21.09, суммы с НДС (рост без НДС):",
 		"Compute vm-1  4 800 ₽  12 000 ₽  +150%",
 		"Kafka k-1     0 ₽      24 ₽      новое",
 	} {
@@ -158,8 +159,9 @@ func TestRenderBillingConsumption(t *testing.T) {
 		"Потребление: проект p-1 в договоре agr-1 · 01.10–21.10 (21 дн.)",
 		"Итого:             14 998 ₽ с НДС · 12 498 ₽ без НДС",
 		"Строк потребления: 485",
-		"По сервисам, суммы с НДС:",
-		"Compute vm-1  12 000 ₽",
+		"По сервисам, суммы с НДС и без НДС, сортировка без НДС:",
+		"Сервис        С НДС     Без НДС",
+		"Compute vm-1  12 000 ₽  10 000 ₽",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("no %q in:\n%s", want, got)
@@ -197,5 +199,58 @@ func TestRenderBilling_Sanitized(t *testing.T) {
  "by_service":[{"service":"x\u001b[31m","cost":1,"cost_with_nds":1.2}]}`)
 	if strings.Contains(got, "\x1b") {
 		t.Errorf("escape in:\n%q", got)
+	}
+}
+
+// #2489: CLI help for billing consumption and billing finops explains the 12-item
+// cap, by_service_truncated, full-period total calculation, and how to get a
+// full breakdown; truncated text output explains the cap and full total.
+func TestBillingHelp_ExplainsLimitTruncationTotalAndFullBreakdown(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	for _, tc := range []struct {
+		lang string
+		want []string
+	}{
+		{i18n.RU, []string{"12", "by_service_truncated", "всем строкам", "--project-id", "личном кабинете Cloud.ru"}},
+		{i18n.EN, []string{"12", "by_service_truncated", "all consumption rows", "--project-id", "Cloud.ru web console"}},
+	} {
+		t.Setenv("EVO_LANG", tc.lang)
+		i18n.SetLang(tc.lang)
+		for _, sub := range []string{"consumption", "finops"} {
+			code, out, errOut := runCLI(t, "", "billing", sub, "--help")
+			if code != 0 {
+				t.Fatalf("%s billing %s --help exited %d: %s%s", tc.lang, sub, code, out, errOut)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("%s billing %s --help missing %q:\n%s", tc.lang, sub, w, out)
+				}
+			}
+			if sub == "finops" {
+				wantAnom := "when more than 12 anomalies exist, anomalies_truncated"
+				if tc.lang == i18n.RU {
+					wantAnom = "если аномалий больше 12, поле anomalies_truncated"
+				}
+				if !strings.Contains(out, wantAnom) {
+					t.Errorf("%s billing finops --help missing %q:\n%s", tc.lang, wantAnom, out)
+				}
+			}
+		}
+	}
+
+	got := renderRU(t, renderBillingConsumption, `{
+ "period":{"start":"2026-10-01","end":"2026-10-21"},"currency":"RUB",
+ "total":1200,"total_with_nds":1440,"records":15,
+ "by_service":[{"service":"Compute","cost":500,"cost_with_nds":600}],
+ "by_service_truncated":14,"scope":"project","project_id":"p-1"}`)
+	for _, want := range []string{
+		"показано 1 из 15",
+		"итог посчитан по всем 15 сервисам",
+		"--project-id",
+		"личном кабинете Cloud.ru",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("truncated consumption render missing %q:\n%s", want, got)
+		}
 	}
 }

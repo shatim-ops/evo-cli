@@ -225,3 +225,23 @@ func TestHelp_RussianEverywhere(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployHelp_VMNameExamples(t *testing.T) {
+	setupCLI(t)
+	original := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(original) })
+	for _, lang := range []string{"ru", "en"} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			code, help, stderr := runCLI(t, "", "deploy", "--help")
+			if code != 0 {
+				t.Fatalf("deploy --help: exit %d: %s", code, stderr)
+			}
+			for _, want := range []string{"evo-<project_name>", ".evo.yaml", "project_name: Store API", "evo-store-api", "evo-shop"} {
+				if !strings.Contains(help, want) {
+					t.Errorf("deploy --help: missing %q", want)
+				}
+			}
+		})
+	}
+}

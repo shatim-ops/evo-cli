@@ -119,11 +119,21 @@ func TestRun_StatusInLegacyProject(t *testing.T) {
 		t.Errorf("want two warnings, stderr: %q", errOut)
 	}
 	for _, line := range lines {
-		var w map[string]string
-		if err := json.Unmarshal([]byte(line), &w); err != nil || w["warning"] == "" {
-			t.Errorf("stderr line is not a JSON warning: %q", line)
-		}
+		requireWarningEvent(t, line)
 	}
+}
+
+func requireWarningEvent(t *testing.T, line string) string {
+	t.Helper()
+	var w struct {
+		Warning   string   `json:"warning"`
+		Untrusted []string `json:"_untrusted"`
+	}
+	if err := json.Unmarshal([]byte(line), &w); err != nil || w.Warning == "" ||
+		len(w.Untrusted) != 1 || w.Untrusted[0] != "warning" {
+		t.Fatalf("expected a marked JSON warning: %v %q", err, line)
+	}
+	return w.Warning
 }
 
 // deploy в старом проекте берёт старый ключ: ВМ из state принимает только его.

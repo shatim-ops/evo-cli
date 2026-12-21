@@ -44,7 +44,7 @@ func noProjectRegistry(t *testing.T) (*Registry, *recorder) {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{Region: id, ImageID: id, KeyID: "k", Secret: "s",
-				S3: config.S3Config{Endpoint: s3srv.URL, AccessKey: "a", SecretKey: "b"}},
+				S3: config.S3Config{Endpoint: s3srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret"}},
 			Auth:     staticToken{},
 			Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: rec}, ""),
 			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
@@ -70,8 +70,13 @@ func fullArgs(tl Tool) map[string]any {
 		switch pm["type"] {
 		case "string":
 			args[k] = id
-			if pm["format"] == "cidr" {
+			switch pm["format"] {
+			case "cidr":
 				args[k] = "10.0.0.0/16"
+			case "plan-id":
+				args[k] = "plan-0123456789ab"
+			case "stack-job-id":
+				args[k] = "stk-0123456789"
 			}
 		case "integer", "number":
 			args[k] = float64(1)
@@ -95,6 +100,13 @@ func fullArgs(tl Tool) map[string]any {
 			delete(args, k)
 		}
 	}
+	// The same constraint holds for optional alternatives such as the two
+	// subnet zone selectors. The fixture must reach the project check.
+	for _, set := range tl.Decl.ExclusiveArgs {
+		for _, k := range set[1:] {
+			delete(args, k)
+		}
+	}
 	// image and image_id exclude each other (provision): USAGE before the
 	// project check too.
 	if _, ok := args["image_id"]; ok {
@@ -105,7 +117,7 @@ func fullArgs(tl Tool) map[string]any {
 	}
 	// Values the tools' own checks accept (release audit L-28, L-34, L-14),
 	// so the call reaches the project check.
-	overrides := map[string]any{"port": float64(8080), "replicas": float64(2), "since": "1h", "resolve_mode": "NONE", "dns_servers": []any{"192.0.2.53"}}
+	overrides := map[string]any{"port": float64(8080), "replicas": float64(2), "since": "1h", "resolve_mode": "NONE", "dns_servers": []any{"192.0.2.53"}, "domain": "example.com."}
 	for k, v := range overrides {
 		if _, ok := args[k]; ok {
 			args[k] = v
@@ -177,5 +189,56 @@ func TestProjectTools_PreviewStaysEngineFree(t *testing.T) {
 	m, text, _ := callNamed(t, r, "ca_start", map[string]any{"name": "app"})
 	if m["status"] != "confirmation_required" {
 		t.Errorf("ca_start preview: %s", text)
+	}
+}
+
+// D48: deploy_plan without project_id must report ProjectRequired with 0 HTTP
+// requests regardless of whether ssh_key is valid, broken, or legacy ssh-dss.
+func TestProjectTools_DeployPlanNoProjectBeforeSSHKeyValidation(t *testing.T) {
+	want := clierrors.ProjectRequired()
+	for _, tc := range []struct {
+		name   string
+		sshKey string
+	}{
+		{"valid_ed25519", testPubKey(t, "user@host")},
+		{"broken_key", "not-a-valid-key"},
+		{"legacy_dsa", testValidDSAKey("legacy@host")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, rec := noProjectRegistry(t)
+			m, text, isErr := callNamed(t, r, "deploy_plan", map[string]any{
+				"name":    "web",
+				"ssh_key": tc.sshKey,
+			})
+			if !isErr || m["reason"] != clierrors.CodeConfigInvalid || m["error"] != want.Message || m["hint"] != want.Hint {
+				t.Fatalf("deploy_plan(%s) without project: %.300s", tc.name, text)
+			}
+			if reqs := rec.take(); len(reqs) != 0 {
+				t.Errorf("deploy_plan(%s) without project sent %v, want 0 requests", tc.name, reqs)
+			}
+		})
+	}
+	for _, tool := range []string{"deploy_plan", "provision"} {
+		for _, tc := range []struct {
+			name string
+			val  string
+		}{
+			{"meta_dsa", testValidDSAKey("legacy@host")},
+			{"meta_broken", "not-a-valid-key"},
+		} {
+			t.Run(tool+"_"+tc.name, func(t *testing.T) {
+				r, rec := noProjectRegistry(t)
+				m, text, isErr := callNamed(t, r, tool, map[string]any{
+					"name":           "web",
+					"image_metadata": map[string]any{"public_key": tc.val},
+				})
+				if !isErr || m["reason"] != clierrors.CodeConfigInvalid || m["error"] != want.Message || m["hint"] != want.Hint {
+					t.Fatalf("%s(%s) without project: %.300s", tool, tc.name, text)
+				}
+				if reqs := rec.take(); len(reqs) != 0 {
+					t.Errorf("%s(%s) without project sent %v, want 0 requests", tool, tc.name, reqs)
+				}
+			})
+		}
 	}
 }

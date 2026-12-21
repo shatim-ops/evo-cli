@@ -99,9 +99,14 @@ func TestBuildToolArgs_EmptyRequiredIsMissing(t *testing.T) {
 			t.Errorf("%v %s: %v", src.pairs, src.json, err)
 		}
 	}
-	// Необязательный пустой аргумент передаётся как есть.
-	if _, err := buildToolArgs(disk, "", "", []string{"name=d", "size_gb=5", "attach_to="}); err != nil {
+	// Необязательный пустой аргумент без ограничения minLength передаётся как есть.
+	backup := lookup(t, "backup_create")
+	if _, err := buildToolArgs(backup, "", "", []string{"name=b", "disk_id=00000000-0000-4000-8000-000000000001", "description="}); err != nil {
 		t.Errorf("empty optional: %v", err)
+	}
+	// Пустой attach_to у disk_create (Decl.Place, D100) отклоняется с USAGE.
+	if _, err := buildToolArgs(disk, "", "", []string{"name=d", "size_gb=5", "attach_to="}); clerrors.ExitCode(err) != clerrors.ExitGeneral || err == nil || !strings.Contains(err.Error(), "attach_to") {
+		t.Errorf("empty attach_to: want USAGE naming attach_to, got %v", err)
 	}
 }
 
@@ -245,4 +250,39 @@ func FuzzBuildToolArgs(f *testing.F) {
 			t.Fatalf("not JSON-encodable: %v", err)
 		}
 	})
+}
+
+func TestBuildToolArgs_PreviewToken(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "args.json")
+	const data = `{"preview_token":"opaque"}`
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"deploy_apply", "provision"} {
+		tl := lookup(t, name)
+		for _, src := range []struct {
+			file, raw string
+			pairs     []string
+		}{
+			{file, "", nil}, {"", data, nil}, {"", "", []string{"preview_token=opaque"}},
+		} {
+			if name == "deploy_apply" {
+				src.pairs = append(src.pairs, "plan_id=plan-0123456789ab")
+			}
+			args, err := buildToolArgs(tl, src.file, src.raw, src.pairs)
+			if err != nil || args["preview_token"] != "opaque" {
+				t.Errorf("%s: token not accepted: %v", name, err)
+			}
+		}
+	}
+	for _, raw := range []string{`{"preview_token":42}`, `{"preview_token_suffix":"x"}`, `{"confirmed":true}`} {
+		if _, err := buildToolArgs(lookup(t, "provision"), "", raw, nil); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	setupCLI(t)
+	code, _, stderr := runCLI(t, "", "tools", "call", "provision", "--arg", "preview_token=first", "--confirm-preview", "second", "--json", "--yes")
+	if code != 1 || !strings.Contains(stderr, "--confirm-preview") || !strings.Contains(stderr, "preview_token") {
+		t.Errorf("conflicting sources: exit %d: %s", code, stderr)
+	}
 }

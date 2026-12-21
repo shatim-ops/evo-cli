@@ -56,11 +56,12 @@ func TestDeploy_AnotherProjectsComposeIsRefused(t *testing.T) {
 	})
 
 	t.Run("a record from before 1.6", func(t *testing.T) {
-		cloud := &mockCloudAPI{}
+		rec := runningRecord()
+		cloud := &mockCloudAPI{lastVMID: rec.VMID, lastIfaceID: "iface-1", lastFIPID: rec.FloatingIPID, lastFIPIP: rec.VMIP, fipVM: map[string]string{rec.FloatingIPID: rec.VMID}}
 		eng, dir := newTestEngine(t, cloud, newMockDeployer())
 		var out bytes.Buffer
 		eng.Printer = output.NewWithWriters(&out, &out, output.ModePlain, false)
-		write(t, dir, runningRecord())
+		write(t, dir, rec)
 		opts := newDeployOpts(t, dir)
 		opts.Force = true
 		if err := eng.Deploy(context.Background(), opts); err != nil {
@@ -125,5 +126,44 @@ func TestComposeRefusal_SameFileUnderAnotherName(t *testing.T) {
 	}
 	if err := composeRefusal(rec, other); err == nil {
 		t.Error("another file is not refused")
+	}
+}
+
+func TestDeployRechecksSelectedProjectUnderLock(t *testing.T) {
+	for _, change := range []string{"foreign", "legacy", "replaced", "removed"} {
+		t.Run(change, func(t *testing.T) {
+			cloud := &mockCloudAPI{}
+			deployer := newMockDeployer()
+			eng, dir := newTestEngine(t, cloud, deployer)
+			selected := runningRecord()
+			selected.ProjectID = eng.Config.ProjectID
+			eng.DeploymentView = &state.File{Version: 1, Deployments: []state.DeploymentRecord{selected}}
+			changed := selected
+			switch change {
+			case "foreign":
+				changed.ProjectID = "another-project"
+			case "legacy":
+				changed.ProjectID = ""
+			case "replaced":
+				changed.VMID = "different-vm"
+			}
+			full := &state.File{Version: 1}
+			if change != "removed" {
+				full.Deployments = []state.DeploymentRecord{changed}
+			}
+			path := state.DefaultPath(dir)
+			if err := state.Write(path, full); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = eng.Deploy(t.Context(), newDeployOpts(t, dir))
+			after, readErr := os.ReadFile(path)
+			if clerrors.Reason(err) != clerrors.CodeNotFound || cloud.createCalled || deployer.connectCalls != 0 || readErr != nil || !bytes.Equal(before, after) {
+				t.Fatalf("changed selection: result %v, create %t, connections %d, read %v", err, cloud.createCalled, deployer.connectCalls, readErr)
+			}
+		})
 	}
 }

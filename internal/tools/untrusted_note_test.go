@@ -39,27 +39,30 @@ var untrustedMarkerOnly = map[string]string{
 	"vm_stop":              "preview, name, details: the name of the VM in the preview and the answer and the platform's code of a refusal, not the output of a workload",
 	"vm_reboot":            "preview, name, details: the name of the VM in the preview and the answer and the platform's code of a refusal, not the output of a workload",
 	"vm_resize":            "preview, name, details: the name of the VM in the preview and the answer and the platform's code of a refusal, not the output of a workload",
-	"vm_get":               "id, name, interfaces, security_groups, checks, not_checked, exposure, image: the id and the names of the VM, its interfaces, groups, subnets and the rules of the groups (descriptions too), not the output of a workload («Риск», conclusion 209, У5)",
+	"vm_get":               "id, name, state, private_ip, public_ip, interfaces, security_groups, checks, not_checked, exposure, image, flavor_id, flavor_name: VM, image, flavor and network data returned by Compute",
 	"tg_create":            "targets: the targets of the group as the balancer made them, interface ids too, not the output of a workload",
 	"disk_resize":          "disk: the disk as Compute answered it, not the output of a workload",
 	"vm_console":           "name, where, note: the name of the VM and the texts that quote it and its state, not the output of a workload (brief vm-console.md, §4, У3)",
-	"whoami":               "roles, roles_note, key_term_note: the names of the key's roles as IAM names them (A0-2) and the text of IAM when it does not tell them, not the output of a workload",
+	"whoami":               "roles, roles_note, key_expires_at, key_term_note: the names of the key's roles as IAM names them (A0-2) and the text of IAM when it does not tell them, not the output of a workload",
 	"doctor":               "checks: the detail of a check carries the text of a service that refused it (IAM), not the output of a workload",
-	"destroy":              "name, target: the VM as the cloud named it in the preview of its delete, not the output of a workload (#2427, #2463)",
+	"destroy":              "name, vm_status, target, candidates, deleted_vm, floating_ip, floating_ip_id, released_floating_ip, released_floating_ip_id, port_rules, resources, open_to_internet_left, lost_floating_ips_released, lost_floating_ips_not_found, lost_floating_ip_ids_unconfirmed, security_group_rules: cloud VM, address and rule data in the preview and answer of destroy, not the output of a workload (#2427, #2463)",
 	"image_create":         "image, will_create: the image as the cloud answered it and the preview that names it, not the output of a workload (#2427, #2463)",
 	"snat_create":          "nat_gateway: the gateway as the cloud answered it, not the output of a workload (#2427, #2463)",
 	"vpc_list":             "vpcs: the VPCs as the project's people named them, not the output of a workload (Астра, #2524)",
 	"billing_balance":      "the whole answer: the agreement as the billing service has it, not the output of a workload",
-	"backup_get":           "name, description, tags, resource_name, source, protection_plan, created_at, type: what the project's people named the backup, its tags, its source and its plan, and its time and type as the service gave them, not the output of a workload",
+	"backup_get":           "id, name, description, state, tags, resource_id, resource_type, resource_name, source, protection_plan, created_at, last_restore_time, type: backup metadata, source and timestamps returned by the backup service, not the output of a workload",
 	"backup_create":        "preview, will_create, backup, name: the names of the backup and of its source, not the output of a workload",
 	"backup_restore":       "preview, will_create, disk, name: the names of the backup, its disk and the new disk, not the output of a workload",
 	"backup_delete":        "preview, target, resource_status: the names of the backup, its source and the backups that depend on it, and its state in a refusal, not the output of a workload",
 	"backup_list":          "backups: the names of the backups and of their sources, not the output of a workload",
-	"k8s_nodepool_get":     "name, cluster_name, labels, taints: what the project's people named the pool, its cluster and its nodes, not the output of a workload",
+	"k8s_nodepool_get":     "id, cluster_id, name, cluster_name, status, labels, taints, flavor, disk_type, nodes_subnet_id, security_group_id, version, upgrade_versions, zone: node pool metadata returned by Managed Kubernetes, not the output of a workload",
 	"k8s_nodepool_delete":  "preview, target, resource_status: the name of the cluster of the pool in the preview, the name of the pool in the target and its status in a refusal, not the output of a workload",
 	"k8s_delete":           "resource_status, target: the status of the cluster in a refusal, as its service writes it, and its name in the target of the preview, not the output of a workload",
+	"kafka_create":         "will_create, created, cluster_id: Kafka catalog and network metadata and the cluster ID assigned by the service",
 	"kafka_delete":         "target: the name of the cluster in the target of the preview, not the output of a workload",
+	"pg_create":            "will_create, created, cluster_id: PostgreSQL catalog and network metadata and the cluster ID assigned by the service",
 	"pg_delete":            "resource_status, target, message: the status and the name of the cluster in the preview and a refusal, as its service writes it, not the output of a workload",
+	"redis_create":         "the catalogue values in the preview and the cluster ID or refusal returned by the Redis API",
 	"redis_delete":         "target: the name of the cluster in the target of the preview, not the output of a workload",
 	"k8s_list":             "clusters: the names of the clusters, not the output of a workload",
 	"pg_list":              "clusters: the names of the clusters, not the output of a workload",
@@ -79,6 +82,8 @@ var untrustedMarkerOnly = map[string]string{
 	"redis_versions":       "versions: the versions as the service words them, not the output of a workload",
 	"pg_databases":         "databases: the names of the cluster's databases and owners, not the output of a workload",
 	"pg_users":             "users: the names of the cluster's users, not the output of a workload",
+	"secret_create":        "secret: metadata returned by Secret Manager",
+	"s3_buckets":           "buckets: bucket names from Object Storage",
 	"secret_add_version":   "version: the version the service made, with its state, not the output of a workload",
 	"kafka_specs":          "availability_zone, specifications: the names of the catalogue's zone and specifications, not the output of a workload",
 	"redis_specs":          "availability_zone, specifications: the names of the catalogue's zone and specifications, not the output of a workload",
@@ -104,8 +109,9 @@ var untrustedMarkerOnly = map[string]string{
 	"stack_status":         "error, details: what the steps' tools and operations answered, the service's text (#1762); outputs: the ids and the address the steps got (#2463) — not the output of a workload",
 	"k8s_kubeconfig":       "kubeconfig: the configuration as Managed Kubernetes gives it (#1803), not the output of a workload",
 	"s3_ls":                "objects: the keys of a bucket as whoever wrote the objects named them (#1804), not the output of a workload",
+	"deploy_plan":          "vm: the resolved image, flavor, zone and disk type from the cloud catalogue, not the output of a workload",
 	"deploy_apply":         "vm_status, public_ip, floating_ip_id, ssh, note, existing_id: the state, the addresses and the VM the cloud gave the apply (#2463), not the output of a workload",
-	"stack_plan":           "unknown_fields, error: the names of the fields a manifest has and its type does not, the caller's text (D108); vm, s3: the image, the zone and the bucket the reads found (#2463) — not the output of a workload",
+	"stack_plan":           "unknown_fields, error: the names of the fields a manifest has and its type does not, the caller's text (D108); vm, s3: the image, the zone and the bucket the reads found (#2463); existing_jobs: prior jobs with cloud resource ids — not the output of a workload",
 	"ar_list":              "registries: the names of the project's registries, not the output of a workload",
 	"ar_get":               "the whole answer: the registry as its service has it, not the output of a workload",
 	"ar_delete":            "target, message: the name of the registry and the service's words of a refusal, not the output of a workload",
@@ -128,8 +134,9 @@ var untrustedMarkerOnly = map[string]string{
 	"metrics_scrape":       "exposition: the names and labels of the metrics as the service exports them, not the output of a workload",
 	"secret_list":          "secrets: the paths and names of the project's secrets, not their values, not the output of a workload",
 	"secret_get":           "the whole answer: the secret's metadata as its service has it, not the output of a workload",
-	"sg_rule_delete":       "security_group, resource_status, rule, still_allowed_by, still_allowed_from_groups, vms: the name of the group, the state of the rule from the cloud, the descriptions of its rules and the names of the VMs under it in the preview and the answer, not the output of a workload",
+	"sg_rule_delete":       "security_group, target, resource_status, rule, still_allowed_by, still_allowed_from_groups, vms: the name of the group, the target with the state of the rule from the cloud, the descriptions of its rules and the names of the VMs under it in the preview and the answer, not the output of a workload",
 	"release_floating_ip":  "resource_status: the state of the floating IP in a refusal, as its service writes it, not the output of a workload",
+	"disk_get":             "id, name, state, disk_type, zone, serial_id, vms: disk metadata and attached VMs from Compute",
 	"disk_list":            "disks: the project's disks as Compute has them, names included, not the output of a workload",
 	"list_disk_types":      "disk_types: the names of the disk types as Compute has them, not the output of a workload",
 	"list_flavors":         "flavors: the names of the flavors as Compute has them, not the output of a workload",
@@ -191,7 +198,7 @@ func TestUntrusted_S3ObjectIsMarked(t *testing.T) {
 	}))
 	defer srv.Close()
 	r := New(func(map[string]any) (*engine.Engine, error) {
-		return &engine.Engine{Config: config.Config{S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"}}}, nil
+		return &engine.Engine{Config: config.Config{S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret"}}}, nil
 	})
 	r.SetStateDir(t.TempDir())
 	m, text, isErr := callNamed(t, r, "s3_get", map[string]any{"bucket": "bucket", "key": "readme.txt"})
@@ -230,7 +237,7 @@ func TestUntrusted_S3BinaryObjectIsMarked(t *testing.T) {
 	}))
 	defer srv.Close()
 	r := New(func(map[string]any) (*engine.Engine, error) {
-		return &engine.Engine{Config: config.Config{S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"}}}, nil
+		return &engine.Engine{Config: config.Config{S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret"}}}, nil
 	})
 	r.SetStateDir(t.TempDir())
 	m, text, isErr := callNamed(t, r, "s3_get", map[string]any{"bucket": "bucket", "key": "blob.bin"})

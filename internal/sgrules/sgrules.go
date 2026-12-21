@@ -27,6 +27,7 @@ import (
 	"time"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -122,25 +123,45 @@ type GroupOnlyPort struct {
 // Coverage is not changed by it: no second rule is made for such a port
 // (owner's decision 12.11, variant «б») — what is said about it is.
 func GroupsOnly(rules []*provision.SGRule, proto string, port int, cidr string) []string {
-	var byAddress, byGroup []*provision.SGRule
-	for _, r := range rules {
-		switch {
-		case r == nil:
-		case r.RemoteSecurityGroup != nil:
-			byGroup = append(byGroup, r)
-		default:
-			byAddress = append(byAddress, r)
-		}
-	}
-	if covered, _ := Coverage(byAddress, proto, port, cidr); covered {
+	match := classifyPort(rules, proto, port, cidr)
+	if match.action != groupOnly {
 		return nil
 	}
-	seen := map[string]bool{}
-	var names []string
-	for _, r := range byGroup {
+	return groupNames(match.covering)
+}
+
+// classifyPort returns exactly the rules which determine Open's decision.
+// Address coverage takes precedence over access limited to another group.
+func classifyPort(rules []*provision.SGRule, proto string, port int, cidr string) portMatch {
+	var byAddress, byGroup []*provision.SGRule
+	for _, r := range rules {
 		if covered, _ := Coverage([]*provision.SGRule{r}, proto, port, cidr); !covered {
 			continue
 		}
+		if r.RemoteSecurityGroup != nil {
+			byGroup = append(byGroup, r)
+		} else {
+			byAddress = append(byAddress, r)
+		}
+	}
+	if len(byAddress) != 0 {
+		return portMatch{reuse, byAddress}
+	}
+	if len(byGroup) != 0 {
+		return portMatch{groupOnly, byGroup}
+	}
+	return portMatch{action: create}
+}
+
+type portMatch struct {
+	action   string
+	covering []*provision.SGRule
+}
+
+func groupNames(rules []*provision.SGRule) []string {
+	seen := map[string]bool{}
+	var names []string
+	for _, r := range rules {
 		name := r.RemoteSecurityGroup.Name
 		if name == "" {
 			name = r.RemoteSecurityGroup.ID
@@ -305,11 +326,11 @@ func Open(ctx context.Context, cloud provision.CloudAPI, projectID, sgID string,
 			addPort(rec, key)
 			pr := fmt.Sprintf("%d:%d", p, p)
 			label := Label(key)
-			if covered, _ := Coverage(rules, set.proto, p, source); covered || openedHere[key] {
-				if groups := GroupsOnly(rules, set.proto, p, source); len(groups) > 0 && !openedHere[key] {
+			if match := classifyPort(rules, set.proto, p, source); match.action != create || openedHere[key] {
+				if match.action == groupOnly && !openedHere[key] {
 					// Let in only from other groups: no rule is made, as
 					// before, and the port is not called open.
-					res.OnlyFromGroups = append(res.OnlyFromGroups, GroupOnlyPort{Port: label, Groups: groups})
+					res.OnlyFromGroups = append(res.OnlyFromGroups, GroupOnlyPort{Port: label, Groups: groupNames(match.covering)})
 				} else {
 					res.AlreadyOpen = append(res.AlreadyOpen, label)
 				}
@@ -439,27 +460,30 @@ func addRule(rec *state.DeploymentRecord, r state.SGRule) {
 // goes into fields of answers that are not marked as such; the rules of
 // the group name them (list_security_groups).
 func GroupOnlyNote(g GroupOnlyPort) string {
-	return "port " + g.Port + " is NOT open to the source asked for: a rule lets it in only from another security group " +
-		"(list_security_groups with rules=true names it) — no rule created; to open it, ask the person and add the rule with sg_rule_create"
+	return i18n.Tf(
+		"port %s is NOT open to the source asked for: a rule lets it in only from another security group (list_security_groups with rules=true names it) — no rule created; to open it, ask the person and add the rule with sg_rule_create",
+		"порт %s НЕ открыт для запрошенного источника: правило пускает его только из другой группы безопасности (список правил: evo vpc security-groups --rules) — правило не создавалось; чтобы открыть его, спросите человека и добавьте правило через evo vpc sg-rule-create",
+		g.Port,
+	)
 }
 
-// Note is a one-line summary of an OpenResult for MCP results.
+// Note is a one-line summary of an OpenResult for tool answers.
 func (r OpenResult) Note() string {
 	var parts []string
 	if len(r.Opened) > 0 {
-		parts = append(parts, "opened ports "+strings.Join(r.Opened, ","))
+		parts = append(parts, i18n.Tf("opened ports %s", "открыты порты %s", strings.Join(r.Opened, ",")))
 	}
 	if len(r.AlreadyOpen) > 0 {
-		parts = append(parts, "already open "+strings.Join(r.AlreadyOpen, ","))
+		parts = append(parts, i18n.Tf("already open %s", "уже открыты %s", strings.Join(r.AlreadyOpen, ",")))
 	}
 	for _, g := range r.OnlyFromGroups {
 		parts = append(parts, GroupOnlyNote(g))
 	}
 	if len(r.Failed) > 0 {
-		parts = append(parts, "FAILED to open "+strings.Join(r.Failed, ",")+" — open them manually in the console")
+		parts = append(parts, i18n.Tf("FAILED to open %s — open them manually in the console", "не удалось открыть %s — откройте их вручную в консоли", strings.Join(r.Failed, ",")))
 	}
 	if len(r.Untracked) > 0 {
-		parts = append(parts, "rule ID unknown for "+strings.Join(r.Untracked, ",")+" — destroy will not close it")
+		parts = append(parts, i18n.Tf("rule ID unknown for %s — destroy will not close it", "ID правила для %s неизвестен — destroy его не закроет", strings.Join(r.Untracked, ",")))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -524,12 +548,28 @@ func Plan(sf *state.File, recIDs ...string) []Planned {
 	return out
 }
 
+// FailedRule identifies the receipt kept for a port whose cleanup failed.
+type FailedRule struct {
+	Port            string `json:"port"`
+	Reason          string `json:"reason"`
+	RuleID          string `json:"rule_id,omitempty"`
+	SecurityGroupID string `json:"security_group_id,omitempty"`
+}
+
 // CloseResult says what Close did, by port label.
 type CloseResult struct {
-	LabeledClosed []string `json:"-"` // subset of Closed, for the human-readable summary
-	Closed        []string `json:"closed,omitempty"`
-	Kept          []string `json:"kept,omitempty"`   // "80 (needed by deployment vm-2)"
-	Failed        []string `json:"failed,omitempty"` // "80: <error>"
+	LabeledClosed []string     `json:"-"` // subset of Closed, for the human-readable summary
+	Closed        []string     `json:"closed,omitempty"`
+	Kept          []string     `json:"kept,omitempty"`   // "80 (needed by deployment vm-2)"
+	Failed        []string     `json:"failed,omitempty"` // "80: <error>"
+	FailedDetails []FailedRule `json:"failed_details,omitempty"`
+}
+
+func (r *CloseResult) addFailure(label string, rule state.SGRule) {
+	r.Failed = append(r.Failed, label+": "+rule.DeleteError)
+	r.FailedDetails = append(r.FailedDetails, FailedRule{
+		Port: rule.Port, Reason: rule.DeleteError, RuleID: rule.ID, SecurityGroupID: rule.SecurityGroupID,
+	})
 }
 
 // Empty reports whether there was nothing to do.
@@ -541,6 +581,7 @@ func (r *CloseResult) Add(o CloseResult) {
 	r.LabeledClosed = append(r.LabeledClosed, o.LabeledClosed...)
 	r.Kept = append(r.Kept, o.Kept...)
 	r.Failed = append(r.Failed, o.Failed...)
+	r.FailedDetails = append(r.FailedDetails, o.FailedDetails...)
 }
 
 // readOwnedRule checks the exact group and rule IDs without filtering out
@@ -582,14 +623,26 @@ func deleteOwnedRule(ctx context.Context, cloud provision.CloudAPI, r state.SGRu
 	if err != nil && !(stderrors.As(err, &cliErr) && (cliErr.Code == clerrors.CodeNotFound || cliErr.Code == clerrors.CodeVMNotFound)) {
 		return err
 	}
-	current, err := readOwnedRule(ctx, cloud, r, projectID)
-	if err != nil {
-		return err
+	// Compute can accept the DELETE before the rule disappears. Retry only
+	// the complete read, with up to 15 seconds of backoff by default.
+	base := httpretry.DefaultBackoff
+	for _, delay := range [...]time.Duration{0, base, 2 * base, 4 * base, 8 * base} {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := readOwnedRule(ctx, cloud, r, projectID)
+		if err != nil || current == nil {
+			return err
+		}
 	}
-	if current != nil {
-		return clerrors.New(clerrors.CodeAPIError, i18n.T("The rule is still present after the delete request.", "После запроса удаления правило ещё есть в группе."), "")
-	}
-	return nil
+	return clerrors.New(clerrors.CodeAPIError, i18n.T("The rule is still present after the delete request.", "После запроса удаления правило ещё есть в группе."), "")
 }
 
 // RuleRetryHint explains where the operation can be safely continued.
@@ -625,7 +678,7 @@ func Close(ctx context.Context, cloud provision.CloudAPI, sf *state.File, recID,
 			// An incomplete legacy receipt cannot identify a rule to delete.
 			r.DeleteError = i18n.T("no rule or group ID in state", "в записи нет ID правила или группы")
 			left = append(left, r)
-			res.Failed = append(res.Failed, label+": "+r.DeleteError)
+			res.addFailure(label, r)
 			continue
 		}
 		if other := neededBy(sf, rec, r.SecurityGroupID, r.Port); !wrongScope && other != nil {
@@ -660,7 +713,7 @@ func Close(ctx context.Context, cloud provision.CloudAPI, sf *state.File, recID,
 		}
 		r.DeleteError = err.Error()
 		left = append(left, r)
-		res.Failed = append(res.Failed, fmt.Sprintf("%s: %v", label, err))
+		res.addFailure(label, r)
 	}
 	rec.OpenedRules = left
 	rec.UpdatedAt = time.Now()

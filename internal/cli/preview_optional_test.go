@@ -8,10 +8,13 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -26,16 +29,19 @@ var optionalArgs = map[string]map[string]any{
 	"deploy":           {"flavor": "lowcost10-4-8", "image_id": pvImage, "region": pvZone, "project_id": pvProject, "compose_file": "docker-compose.yml", "cidr": "10.0.0.0/8"},
 	"provision":        {"flavor": "lowcost10-4-8", "image_id": pvImage, "region": pvZone, "project_id": pvProject, "subnet_id": optionalSubnet, "cidr": "10.0.0.0/8"},
 	"disk_create":      {"attach_to": parityVM, "zone": pvZone},
+	"subnet_create":    {"availability_zone_id": pvZone},
 	"image_create":     {"zone": pvZone},
 	"k8s_add_addon":    {"resolve_mode": "OVERWRITE", "version": "1.1.0"},
 	"k8s_add_nodepool": {"disk_gb": float64(20), "nodes_subnet_id": optionalSubnet},
 	"k8s_create":       {"subnet_id": optionalSubnet, "master_count": float64(3), "version": "v1.31.4"},
 	"k8s_helm":         {"repo_url": "https://charts.example.invalid"},
-	"kafka_create":     {"version_id": "v1", "specification_id": "s-1", "subnet_id": optionalSubnet},
-	"redis_create":     {"type": "MASTER_REPLICA", "replicas": float64(2), "version_id": "v1", "specification_id": "s-1", "subnet_id": optionalSubnet},
+	"kafka_create":     {"version_id": parityDbaasVer, "specification_id": parityDbaasSpec, "subnet_id": optionalSubnet},
+	"redis_create":     {"type": "MASTER_REPLICA", "replicas": float64(2), "version_id": parityDbaasVer, "specification_id": parityDbaasSpec, "subnet_id": optionalSubnet},
 	"pg_create":        {"storage_gb": float64(30), "version": "17", "subnet_id": optionalSubnet, "backup_schedule": "0 3 * * *"},
 	"lb_create":        {"subnet_id": optionalSubnet},
 	"backup_restore":   {"disk_type": "SSD"},
+	// The zone used by this preview belongs to the public catalogue.
+	"dns_record_create": {"type": "public"},
 }
 
 // optionalSubnet is the subnet of the world's project.
@@ -45,16 +51,21 @@ const optionalSubnet = "00000000-0000-0000-0000-0000000000d1"
 // "tool argument" → why. An alternative of another argument (image or
 // image_id) goes here, the other one is set.
 var optionalLeftOut = map[string]string{
+	"dns_record_create retry_confirmation":          "issued only after an interrupted record creation",
+	"vpc_route_create retry_confirmation":           "issued only after an interrupted route creation",
+	"snat_create retry_confirmation":                "issued only after an interrupted gateway creation",
 	"deploy image":                                  "an alternative of image_id",
 	"backup_create disk_id":                         "an alternative of vm_id: one backup is of one resource",
 	"sg_rule_create remote_group":                   "an alternative of cidr",
 	"sg_rule_create allow_internet_on_shared_group": "the word for a refusal (the internet on a shared group, D105), not a value the write takes: the preview says open_to_internet when it applies",
 	"sg_rule_delete allow_cut_ssh":                  "the word for a refusal (the last rule that lets SSH in), not a value the write takes: the preview says cuts_ssh when it applies",
 	"deploy compose_hash":                           "a check of the consent (R-38), not a value the write takes: another hash answers the preview",
+	"deploy preview_token":                          "one-use preview token from confirmation_required, not a value the write takes",
 	"deploy_apply vm_id":                            "the VM the step of a cut call goes on with (D102), not a value the write takes: a VM of another name is refused",
 	"provision vm_id":                               "the VM the step of a cut call goes on with (D102), not a value the write takes: a VM of another name is refused",
 	"provision image":                               "an alternative of image_id",
 	"destroy name":                                  "an alternative of vm_id",
+	"subnet_delete name":                            "an alternative of subnet_id for the preview; confirmation uses the UUID",
 	"vm_start name":                                 "an alternative of vm_id",
 	"vm_stop name":                                  "an alternative of vm_id",
 	"vm_reboot name":                                "an alternative of vm_id",
@@ -106,8 +117,13 @@ func optionalValue(p map[string]any) (any, bool) {
 		}
 		return float64(2), true
 	case "string":
-		if p["format"] == "uuid" {
+		switch p["format"] {
+		case "uuid":
 			return parityVM, true
+		case "plan-id":
+			return "plan-0123456789ab", true
+		case "stack-job-id":
+			return "stk-0123456789", true
 		}
 		return "evo-opt", true
 	}
@@ -136,11 +152,39 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 		}
 		done[c.tool.Name] = true
 		full, set := fullOptionalArgs(c.tool, c.args, used)
+		if c.tool.Name == "subnet_create" {
+			// The first case uses zone. Exercise the other selector here.
+			delete(full, "zone")
+		}
 		if len(set) == 0 {
 			continue
 		}
 		tl, _ := reg.Lookup(c.tool.Name)
-		call := func(confirmed bool) (string, []string) {
+		needsRetryToken := slices.Contains(set, "retry_confirmation")
+		if needsRetryToken {
+			delete(full, "retry_confirmation")
+			eng, err := toolEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, _ := full["name"].(string)
+			project, _ := full["project_id"].(string)
+			if project == "" {
+				project = pvProject
+			}
+			if _, err := intent.Open(intent.Dir(w.dir), intent.Intent{
+				Tool:      c.tool.Name,
+				Name:      name,
+				ProjectID: project,
+				Key:       eng.Maker(),
+				StartedAt: time.Now().Add(-time.Minute),
+				Sent:      true,
+				Ended:     true,
+			}); err != nil {
+				t.Fatalf("%s: seed interrupted intent: %v", c.tool.Name, err)
+			}
+		}
+		call := func(confirmed, keepRun bool) (string, []string) {
 			args := copyArgs(full)
 			end := func() {}
 			if c.setup != nil {
@@ -159,11 +203,26 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			text, _ := tl.Handler(context.Background(), args)
 			writes := fake.takeWrites()
 			end()
-			forgetRun(w)
+			if !keepRun {
+				forgetRun(w)
+			}
 			return text, writes
 		}
-		preview, _ := call(false)
-		answer, writes := call(true)
+		preview, _ := call(false, needsRetryToken)
+		if slices.Contains(set, "preview_id") {
+			if pid, _ := parseObject(preview)["preview_id"].(string); pid != "" {
+				full["preview_id"] = pid
+			}
+		}
+		if needsRetryToken {
+			interrupted, _ := parseObject(preview)["interrupted"].(map[string]any)
+			tok, _ := interrupted["retry_confirmation"].(string)
+			if tok == "" {
+				t.Fatalf("%s: no retry token for the interrupted request: %s", c.tool.Name, preview)
+			}
+			full["retry_confirmation"] = tok
+		}
+		answer, writes := call(true, false)
 		if len(writes) == 0 {
 			bad = append(bad, fmt.Sprintf("%s: the call with every optional argument writes nothing — a value of optionalArgs, or a line of optionalLeftOut: %s", c.tool.Name, clipLine(answer)))
 			continue

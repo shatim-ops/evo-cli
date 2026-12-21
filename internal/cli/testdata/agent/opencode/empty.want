@@ -1,0 +1,15 @@
+{
+  "mcp": {
+    "servers": {
+      "evo": {
+        "type": "local",
+        "command": [
+          "evo",
+          "mcp",
+          "--toolsets",
+          "deploy,vm,vpc,disk,image,auth"
+        ]
+      }
+    }
+  }
+}

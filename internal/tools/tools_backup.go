@@ -13,12 +13,15 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -365,7 +368,7 @@ type backupSourceInfo struct {
 
 func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any) (*backupSourceInfo, error) {
 	if id := stringArg(args, "disk_id"); id != "" {
-		d, err := eng.Cloud.GetDisk(ctx, id)
+		d, err := checkedDisk(ctx, eng.Cloud, id)
 		if err != nil {
 			return nil, err
 		}
@@ -375,7 +378,7 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 		// The backup goes to the call's project: a disk of another one, by
 		// the project its card names, is refused, so the project of the
 		// write is the source's (the audit of #1544, С2).
-		if pid, _ := d["project_id"].(string); pid != "" && pid != eng.Config.ProjectID {
+		if pid, _ := d["project_id"].(string); pid != "" && !sameCallProject(ctx, pid, eng.Config.ProjectID) {
 			return nil, backupSourceElsewhere("disk", "диск", id, eng.Config.ProjectID)
 		}
 		src.sizeGB = int(numberOf(d["size"]))
@@ -385,7 +388,7 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 		return src, nil
 	}
 	id := stringArg(args, "vm_id")
-	vm, err := eng.Cloud.GetVMDetail(ctx, id)
+	vm, err := vmDetailForChange(ctx, eng, id)
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +397,7 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(vms, func(v *provision.VM) bool { return v.ID == id }) {
+	if !slices.ContainsFunc(vms, func(v *provision.VM) bool { return v != nil && v.MatchesProject(eng.Config.ProjectID) && v.ID == id }) {
 		return nil, backupSourceElsewhere("VM", "ВМ", id, eng.Config.ProjectID)
 	}
 	disks, err := eng.Cloud.ListDisks(ctx, eng.Config.ProjectID)
@@ -430,6 +433,11 @@ func numberOf(v any) float64 {
 	return f
 }
 
+func backupSourceNotBoth() error {
+	return usageErr("pass vm_id or disk_id, not both: one backup is of one resource",
+		"передайте vm_id или disk_id, не оба: копия — одного ресурса")
+}
+
 // planBackupCreate plans the backup of a VM or a disk (wave В5, D106). Before
 // the question: the source is read (not there: NOT_FOUND), and a backup of
 // it with the same name is the answer of a repeat — already_exists with its
@@ -451,7 +459,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	// an empty id.
 	switch vm, disk := stringArg(args, "vm_id"), stringArg(args, "disk_id"); {
 	case vm != "" && disk != "":
-		return answered(usageT("pass vm_id or disk_id, not both: one backup is of one resource", "передайте vm_id или disk_id, не оба: копия — одного ресурса"), true), nil
+		return answered(errResult(backupSourceNotBoth()), true), nil
 	case vm == "" && disk == "":
 		return answered(usageT("vm_id or disk_id is required: the resource to back up", "нужен vm_id или disk_id: ресурс, копию которого сделать"), true), nil
 	}
@@ -467,31 +475,59 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	// The backups of the source, read once: the repeat and the preview.
-	ofSource := func(ctx context.Context) ([]map[string]any, error) {
-		all, err := api.ListBackups(ctx, eng.Config.ProjectID)
+	srcCanonical := strings.ToLower(strings.TrimSpace(src.id))
+	// Read the project's backups once for pre-create checks and preview counts.
+	listRows := func(ctx context.Context) ([]map[string]any, error) {
+		all, err := api.ListBackups(provision.WithCompleteList(ctx), eng.Config.ProjectID)
 		if err != nil {
 			return nil, err
 		}
-		out := make([]map[string]any, 0, len(all))
+		rows := make([]map[string]any, 0, len(all))
 		for _, b := range all {
-			if row := backupRow(b); row["resource_id"] == src.id {
-				out = append(out, map[string]any{"id": row["id"], "name": row["name"], "status": row["state"],
-					"created_at": row["created_at"], "size_mb": row["size_mb"]})
+			row := backupRow(b)
+			rid, ok := row["resource_id"].(string)
+			if !ok || !images.IsUUID(rid) {
+				return nil, pager.Incomplete(i18n.T("a backup in the list has an invalid source resource ID", "у резервной копии в списке некорректный ID исходного ресурса"))
 			}
+			if strings.EqualFold(rid, srcCanonical) && strings.TrimSpace(stringArg(row, "name")) == "" {
+				return nil, pager.Incomplete(i18n.T("a backup in the list has no name to check", "у резервной копии в списке нет имени для проверки"))
+			}
+			rows = append(rows, row)
 		}
-		return out, nil
+		return rows, nil
 	}
-	kept, err := ofSource(ctx)
+	// Strict reconciliation shared across pre-create checks, post-send recovery,
+	// and doctor: requires exact source (canonical resource_id + resource_type),
+	// uniqueness (no duplicate or unknown-source same-name rows), and a usable
+	// UUID backup id.
+	recoverSource := func(ctx context.Context) ([]map[string]any, error) {
+		rows, err := listRows(ctx)
+		if err != nil {
+			return nil, err
+		}
+		matched, err := resolveBackupCreateMatch(rows, name, src.kind, src.id)
+		if err != nil || matched == nil {
+			return nil, err
+		}
+		return []map[string]any{matched}, nil
+	}
+	rows, err := listRows(ctx)
 	if err != nil {
-		return nil, fmt.Errorf(i18n.T("list the backups of %s: %w", "список копий %s: %w"), src.id, err)
+		return nil, fmt.Errorf(i18n.T("list the backups of %s: %w", "список копий %s: %w"), quoteCloud(src.id), err)
 	}
+	if matched, err := resolveBackupCreateMatch(rows, name, src.kind, src.id); err != nil {
+		return nil, err
+	} else if matched != nil {
+		return answered(backupOfTheName(matched)), nil
+	}
+	keptCount := 0
 	sizeMB := 0.0
-	for _, b := range kept {
-		if b["name"] == name {
-			return answered(backupOfTheName(b)), nil
+	for _, row := range rows {
+		rowState := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+		if !statusGone(rowState) && classifyBackupSource(row, src.kind, src.id) == backupSourceExact {
+			keptCount++
+			sizeMB += numberOf(row["size_mb"])
 		}
-		sizeMB += numberOf(b["size_mb"])
 	}
 	req := provision.CreateBackupReq{Name: name, Description: stringArg(args, "description"), ProjectID: eng.Config.ProjectID,
 		Resource: provision.BackupResource{ResourceID: src.id, ResourceType: src.kind}}
@@ -499,7 +535,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		"name": name, "resource_type": src.kind, "resource_state": src.state,
 		"type": i18n.T("chosen by the platform: full or incremental", "выбирает платформа: полная или инкрементальная"), "resource_id": src.id, "resource_name": src.name,
 		"resource_size_gb": src.sizeGB, "resource_disks": src.disks,
-		"backups_of_resource": len(kept), "backups_of_resource_size_mb": sizeMB,
+		"backups_of_resource": keptCount, "backups_of_resource_size_mb": sizeMB,
 		"kept":     i18n.T("until it is deleted: the platform keeps backups with no term", "пока её не удалят: платформа хранит копии бессрочно"),
 		"outlives": i18n.T("the source: a backup stays, and is billed, after its source is deleted", "исходный ресурс: копия остаётся и тарифицируется после его удаления"),
 	}
@@ -508,19 +544,19 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	}
 	will["wait"] = i18n.T("a disk's backup takes about a minute, a VM's about ten", "копия диска делается около минуты, ВМ — около десяти")
 	preview := map[string]any{
-		"message": i18n.Tf("backup_create makes a billable backup of %s %s (%s).", "backup_create делает платную резервную копию %s %s (%s).",
-			backupKindWord(src.kind), quoteCloud(src.name), src.id),
+		"message": i18n.Tf("backup_create makes a billable backup of %s %s (see will_create).", "backup_create делает платную резервную копию %s %s (см. will_create).",
+			backupKindWord(src.kind), quoteCloud(src.id)),
 		"preview":     willPreview(engine.ResourceBackup, name, src.zone, will, []string{"resource_type", "resource_state", "type", "resource_id", "resource_name", "resource_size_gb", "resource_disks", "backups_of_resource", "backups_of_resource_size_mb", "kept", "outlives", "description", "wait"}),
 		"will_create": will,
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		b, err := api.CreateBackup(ctx, req)
-		id, _ := b["id"].(string)
+		id := strings.TrimSpace(stringArg(b, "id"))
 		if err != nil || id == "" {
 			if err == nil {
 				err = noID("backup")
 			}
-			text, isErr := lostCreate(ctx, "backup_create", ofSource, i18n.T("backup", "резервная копия"), name,
+			text, isErr := lostCreate(ctx, "backup_create", recoverSource, i18n.T("backup", "резервная копия"), name,
 				map[string]any{"name": name, "resource_id": src.id}, "backup_get backup_id",
 				fmt.Errorf(i18n.T("create backup: %w", "создание копии: %w"), err))
 			return backupFoundNext(text), isErr
@@ -540,6 +576,134 @@ func backupKindWord(kind string) string {
 	return i18n.T("VM", "ВМ")
 }
 
+type backupSourceMatch int
+
+const (
+	backupSourceDifferent backupSourceMatch = iota
+	backupSourceUnknown
+	backupSourceExact
+)
+
+func knownBackupSourceType(kind string) bool {
+	return kind == "disk" || kind == "virtual_machine"
+}
+
+// usableBackupID trims raw and verifies that it is a strict UUID accepted by
+// backup_get and backup_delete (D132).
+func usableBackupID(raw string) (string, bool) {
+	id := strings.TrimSpace(raw)
+	return id, isUUID(id)
+}
+
+// classifyBackupSource checks whether a backup_list row belongs to the source
+// (wantType + canonical wantID). Missing resource_id or missing/unknown
+// resource_type is classified as unknown rather than different so ambiguous
+// rows are never silently discarded.
+func classifyBackupSource(row map[string]any, wantType, wantID string) backupSourceMatch {
+	wantID = projectscope.Canonical(wantID)
+	wantType = strings.TrimSpace(wantType)
+	if !knownBackupSourceType(wantType) || wantID == "" {
+		return backupSourceUnknown
+	}
+	gotID := projectscope.Canonical(stringArg(row, "resource_id"))
+	gotType := strings.TrimSpace(stringArg(row, "resource_type"))
+	if gotID != "" && gotID != wantID {
+		return backupSourceDifferent
+	}
+	if knownBackupSourceType(gotType) && gotType != wantType {
+		return backupSourceDifferent
+	}
+	if gotID == "" || !knownBackupSourceType(gotType) {
+		return backupSourceUnknown
+	}
+	return backupSourceExact
+}
+
+type backupCreateMatch struct {
+	exact   []map[string]any
+	unknown []map[string]any
+	ids     []string
+}
+
+func (m backupCreateMatch) total() int { return len(m.exact) + len(m.unknown) }
+
+// matchBackupCreateRows evaluates live backup rows for name against the
+// expected source (wantType, wantID). Shared by direct backup_create recovery
+// and doctor (#2517).
+func matchBackupCreateRows(rows []map[string]any, name, wantType, wantID string) backupCreateMatch {
+	var out backupCreateMatch
+	for _, row := range rows {
+		rowState := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+		if statusGone(rowState) || stringArg(row, "name") != name {
+			continue
+		}
+		switch classifyBackupSource(row, wantType, wantID) {
+		case backupSourceDifferent:
+			continue
+		case backupSourceExact:
+			out.exact = append(out.exact, row)
+		case backupSourceUnknown:
+			out.unknown = append(out.unknown, row)
+		}
+		if id := strings.TrimSpace(stringArg(row, "id")); id != "" {
+			out.ids = append(out.ids, quoteCloud(id))
+		}
+	}
+	slices.Sort(out.ids)
+	return out
+}
+
+func backupMissingIDError(name string) error {
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.Tf("a backup named %s already exists for this source in backup_list without a usable backup ID: no new backup was made",
+			"в списке резервных копий уже есть копия с именем %s для этого источника без пригодного ID резервной копии: новая копия не сделана",
+			quoteCloud(name)),
+		i18n.T("Check backup_list before retrying, or take another name.",
+			"Проверьте список копий (evo backup list) перед повтором или выберите другое имя."))
+}
+
+// resolveBackupCreateMatch evaluates backup_list rows against the requested
+// backup name and source using matchBackupCreateRows (shared with doctor).
+// It returns (nil, nil) when no live backup could match, a normalized row with
+// a trimmed valid UUID id when a unique exact match exists, or a diagnostic
+// API_ERROR on ambiguity, incomplete/unknown source details, or an unusable id.
+func resolveBackupCreateMatch(rows []map[string]any, name, wantType, wantID string) (map[string]any, error) {
+	match := matchBackupCreateRows(rows, name, wantType, wantID)
+	switch {
+	case match.total() == 0:
+		return nil, nil
+	case match.total() > 1:
+		msg := i18n.Tf("multiple backups named %s already exist in backup_list and may belong to this source (%d matches): no new backup was made",
+			"в списке резервных копий уже есть несколько копий с именем %s, которые могут относиться к этому источнику (совпадений: %d): новая копия не сделана",
+			quoteCloud(name), match.total())
+		if len(match.ids) > 0 {
+			msg += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(match.ids, ", ")
+		}
+		return nil, clierrors.New(clierrors.CodeAPIError, msg,
+			i18n.T("Check backup_list and backup_get to identify the existing backup, or take another name.",
+				"Проверьте список и карточку копий (evo backup list, evo backup get), чтобы определить существующую копию, или выберите другое имя."))
+	case len(match.exact) != 1 || len(match.unknown) > 0:
+		return nil, clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("a backup named %s already exists in backup_list without complete source details (resource_id/resource_type): evo cannot tell whether it belongs to this source, so no new backup was made",
+				"в списке резервных копий уже есть копия с именем %s без полных данных источника (resource_id/resource_type): evo не может определить, относится ли она к этому источнику, поэтому новая копия не сделана",
+				quoteCloud(name)),
+			i18n.T("Check backup_list and backup_get before retrying, or take another name.",
+				"Проверьте список и карточку копий (evo backup list, evo backup get) перед повтором или выберите другое имя."))
+	}
+	row := match.exact[0]
+	rid, ok := usableBackupID(stringArg(row, "id"))
+	if !ok {
+		return nil, backupMissingIDError(name)
+	}
+	return map[string]any{
+		"id":         rid,
+		"name":       row["name"],
+		"status":     firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state")),
+		"created_at": row["created_at"],
+		"size_mb":    row["size_mb"],
+	}, nil
+}
+
 // backupOfTheName is the answer when a backup of the source has the name
 // already, by its state («Риск», 164, probe П1): only a backup made is
 // «exists»; one being made is the one to wait for; one in error holds
@@ -547,11 +711,14 @@ func backupKindWord(kind string) string {
 // call waits for it to go, or takes another name. None is a success that
 // would let an agent change the resource «under a backup» it has not got.
 func backupOfTheName(b map[string]any) (string, bool) {
-	id, _ := b["id"].(string)
+	id, ok := usableBackupID(stringArg(b, "id"))
+	if !ok {
+		return errResult(backupMissingIDError(stringArg(b, "name"))), true
+	}
 	st, _ := b["status"].(string)
 	switch st {
 	case "created":
-		return backupExists(b), false
+		return backupExists(b, id), false
 	case "creating", "updating":
 		ans := map[string]any{"status": "creating", "backup_id": id, "name": b["name"], "state": st, "created_at": b["created_at"],
 			"note": i18n.Tf("A backup of the source with this name, asked for at %v, is still being made: no second one was asked for. backup_get shows when it is created.",
@@ -573,8 +740,8 @@ func backupOfTheName(b map[string]any) (string, bool) {
 
 // backupExists is the answer of a repeat: the backup of the source by the
 // name, its age, and that no new backup was made (conclusion 164, У1).
-func backupExists(b map[string]any) string {
-	ans := map[string]any{"status": "already_exists", "backup_id": b["id"], "name": b["name"], "state": b["status"], "created_at": b["created_at"]}
+func backupExists(b map[string]any, id string) string {
+	ans := map[string]any{"status": "already_exists", "backup_id": id, "name": b["name"], "state": b["status"], "created_at": b["created_at"]}
 	if at, err := time.Parse(time.RFC3339, fmt.Sprint(b["created_at"])); err == nil {
 		days := int(math.Floor(clock.Now().Sub(at).Hours() / 24))
 		ans["age_days"] = days
@@ -708,13 +875,15 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		return nil, err
 	}
 	pid := eng.Config.ProjectID
-	list := func(ctx context.Context) ([]map[string]any, error) { return eng.Cloud.ListDisks(ctx, pid) }
+	list := func(ctx context.Context) ([]map[string]any, error) {
+		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
+	}
 	// A restore of this backup into this name that the platform took and
 	// whose disk evo still waits for (the held record of the call): the
 	// call answers where it stands — the disk, or that it is not listed
 	// yet — and sends nothing; no new question invites a second disk
 	// («Риск», conclusion 164, У5; the probe of #1580, У1 and У2).
-	if since, ok := s.restoreHeld(eng, id, name); ok {
+	if since, ok := s.restoreHeld(ctx, eng, id, name); ok {
 		return answered(s.restoreGoesOn(ctx, eng, args, list, id, name, since)), nil
 	}
 	// A name taken before the call: refused before the question, so the
@@ -733,10 +902,14 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			i18n.T("backup_get shows its state.", "Состояние показывает evo backup get.")),
 			map[string]any{"backup_id": id, "state": st}), true), nil
 	}
-	if p, _ := b["project_id"].(string); p != "" && p != pid {
-		return nil, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("backup %s is of another project than the call's (%s): the new disk would not be where the call looks; nothing was sent", "копия %s — из другого проекта, чем проект вызова (%s): новый диск оказался бы не там, где его ищет вызов; ничего не отправлено", id, pid),
-			i18n.T("Call it with the backup's project (project_id, --allow-project).", "Вызовите с проектом копии (project_id, --allow-project)."))
+	provenProject := ""
+	if p, _ := b["project_id"].(string); p != "" {
+		if !sameCallProject(ctx, p, pid) {
+			return nil, clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("backup %s is of another project than the call's (%s): the new disk would not be where the call looks; nothing was sent", "копия %s — из другого проекта, чем проект вызова (%s): новый диск оказался бы не там, где его ищет вызов; ничего не отправлено", id, pid),
+				i18n.T("Call it with the backup's project (project_id, --allow-project).", "Вызовите с проектом копии (project_id, --allow-project)."))
+		}
+		provenProject = p
 	}
 	r, _ := b["resource"].(map[string]any)
 	if kind, _ := r["resource_type"].(string); kind != "disk" {
@@ -757,6 +930,9 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		}
 		for _, item := range all {
 			if itemID, _ := item["id"].(string); itemID == id {
+				if provenProject == "" {
+					provenProject = firstNonEmptyStr(stringArg(item, "project_id"), pid)
+				}
 				res, _ := item["resource"].(map[string]any)
 				st, _ := res["resource_state"].(map[string]any)
 				zoneID = backupZone(st)
@@ -821,9 +997,11 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		dp := diskCreatePreview(eng, req, "", "", backupZoneName(ctx, eng, src, zoneID))
 		// What the disk is made of, and what stays as it is: in the lines
 		// the person reads, not in the details only.
+		dp.Add("action", "restore")
 		dp.Add("backup_id", id)
 		dp.Add("backup_name", b["name"])
-		dp.Add("source_disk", fmt.Sprintf("%s (%v)", srcName, r["resource_id"]))
+		srcID := strings.ReplaceAll(quoteCloud(fmt.Sprint(r["resource_id"])), string(utf8.RuneError), `\ufffd`)
+		dp.Add("source_disk", fmt.Sprintf("%s (%s)", engine.PreviewText(srcName), srcID))
 		dp.Add("source_exists", r["resource_exists"])
 		dp.Add("disk_type_from", typeFrom)
 		dp.Add("unchanged", i18n.T("the backup and the disk it was made of", "копия и диск, из которого она сделана"))
@@ -835,7 +1013,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			"message": i18n.T("backup_restore makes a new billable disk from the backup; the backup and the disk it was made of are not changed.",
 				"backup_restore создаёт из копии новый платный диск; копия и диск, из которого она сделана, не меняются."),
 			"will_create": map[string]any{
-				"name": name, "size_gb": sizeGB, "disk_type": typeName, "disk_type_from": typeFrom, "zone_id": zoneID,
+				"action": "restore", "name": name, "size_gb": sizeGB, "disk_type": typeName, "disk_type_from": typeFrom, "zone_id": zoneID,
 				"backup_id": id, "backup_name": b["name"], "description": cfg.Description,
 				"source_disk_id": r["resource_id"], "source_disk_name": srcName, "source_exists": r["resource_exists"],
 				"unchanged": i18n.T("the backup and the disk it was made of", "копия и диск, из которого она сделана"),
@@ -843,10 +1021,10 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			"preview": p,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: provenProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		asked := clock.Now()
 		_, err := api.RestoreBackup(ctx, id, cfg)
-		if err != nil && apiStatus(err) >= 400 && apiStatus(err) < 500 {
+		if err != nil && definiteRefusal(err) {
 			return errResult(fmt.Errorf(i18n.T("restore backup: %w", "восстановление копии: %w"), err)), true
 		}
 		return s.backupRestored(ctx, eng, args, list, id, name, asked, err, boolArg(args, "wait", true))
@@ -945,6 +1123,12 @@ func (s *Registry) backupRestored(ctx context.Context, eng *engine.Engine, args 
 		for _, d := range found {
 			ids = append(ids, d["id"])
 		}
+		if sent != nil {
+			ans["disk_ids"] = ids
+			ans["warning"] = i18n.Tf("Two or more disks are named %s: evo does not choose which the restore made. Ask the person which one is theirs. The same call again sends no second restore: it asks the person first.",
+				"Дисков с именем %s два или больше: какой из них сделало восстановление, evo не выбирает. Спросите человека, какой из них его. Тот же вызов ещё раз второе восстановление не отправит: сначала спросит человека.", quoteCloud(name))
+			return errAnswer(sent, ans), true
+		}
 		ans["status"], ans["disk_ids"] = "restoring", ids
 		ans["note"] = i18n.Tf("Two or more disks are named %s: evo does not choose which the restore made. Ask the person which one is theirs.",
 			"Дисков с именем %s два или больше: какой из них сделало восстановление, evo не выбирает. Спросите человека, какой из них его.", quoteCloud(name))
@@ -1012,16 +1196,15 @@ const restoreHeldLimit = 30 * time.Minute
 // restoreHeld is the start of this key's restore of backup id into name
 // that evo still waits for — its held record (heldSince, by the name too:
 // two restores of one backup are two disks).
-func (s *Registry) restoreHeld(eng *engine.Engine, id, name string) (since time.Time, ok bool) {
+func (s *Registry) restoreHeld(ctx context.Context, eng *engine.Engine, id, name string) (since time.Time, ok bool) {
 	// The records are in the directory declared to the registry, where the
 	// layer of intents writes them (#1578), not in the engine's.
 	root, declared := s.stateDir()
 	if eng == nil || !declared {
 		return time.Time{}, false
 	}
-	cur := eng.Maker()
-	for _, in := range intent.Pending(intent.Dir(root)) {
-		if in.Held && in.Tool == "backup_restore" && in.Name == name && in.Target == "backup_id="+id && !in.Key.Other(cur) {
+	for _, in := range s.pendingIn(ctx, root) {
+		if in.Held && in.Tool == "backup_restore" && in.Name == name && in.Target == "backup_id="+id && s.matchesRecord(ctx, in, eng) {
 			return in.StartedAt, true
 		}
 	}

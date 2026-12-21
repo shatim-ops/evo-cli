@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -218,7 +220,16 @@ func TestContract_PreviewPriceInTool(t *testing.T) {
 	if code != 0 || !ok {
 		t.Fatalf("evo vm create app --dry-run --json: exit %d %s %s", code, out, errOut)
 	}
-	if mcpPreview := stdioDetails(t, srv.stdio, "provision", map[string]any{"name": "app"}); !reflect.DeepEqual(cli, mcpPreview) {
+	mcpPreview := stdioDetails(t, srv.stdio, "provision", map[string]any{"name": "app"})
+	if !isValidScopedPreviewToken(cli["preview_token"]) || !isValidScopedPreviewToken(mcpPreview["preview_token"]) {
+		t.Fatalf("evo vm create / MCP provision invalid preview_token: cli=%#v mcp=%#v", cli["preview_token"], mcpPreview["preview_token"])
+	}
+	if cli["preview_token"] == mcpPreview["preview_token"] {
+		t.Fatalf("separate provision previews reused the same preview_token %q", cli["preview_token"])
+	}
+	delete(cli, "preview_token")
+	delete(mcpPreview, "preview_token")
+	if !reflect.DeepEqual(cli, mcpPreview) {
 		t.Errorf("evo vm create ≠ MCP provision: %s", valueDiff(cli, mcpPreview))
 	}
 
@@ -319,10 +330,211 @@ func comparePreviews(t *testing.T, name string, pc parityCommand, srv parityMCP,
 		}
 		got["http"] = h
 	}
+	if got["cli"] != nil && got["cli"]["preview_id"] != nil {
+		// preview_id is a random per-call consent UUID issued on stateful
+		// surfaces (CLI, tools call, stdio MCP), omitted on stateless HTTP.
+		for _, surf := range []string{"cli", "tools", "stdio"} {
+			if m := got[surf]; m != nil {
+				if pid, _ := m["preview_id"].(string); pid == "" {
+					lines = append(lines, name+": "+surf+": missing preview_id")
+				}
+				delete(m, "preview_id")
+			}
+		}
+		for _, surf := range []string{"http", "http --allow-secret-export"} {
+			if m := got[surf]; m != nil {
+				delete(m, "preview_id")
+			}
+		}
+	}
+	if tokErrs := normalizePreviewTokens(name, pc.tool.Name, got); len(tokErrs) > 0 {
+		lines = append(lines, tokErrs...)
+	}
 	if why := parityDiff(name, got); why != "" {
 		lines = append(lines, why)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func isValidDeployPreviewToken(v any) bool {
+	s, ok := v.(string)
+	if !ok || len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidScopedPreviewToken(v any) bool {
+	s, ok := v.(string)
+	if !ok || !strings.HasPrefix(s, "pt-") || len(s) != 27 {
+		return false
+	}
+	for i := 3; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizePreviewTokens validates and normalizes per-issuance preview_token
+// values for confirmable deploy (MCP transports) and provision/deploy_apply
+// (all surfaces). Other tools (including destroy) are left untouched so any
+// unexpected preview_token is caught by parityDiff.
+func normalizePreviewTokens(name, toolName string, got map[string]map[string]any) []string {
+	switch toolName {
+	case "deploy":
+		var errs []string
+		for _, surf := range []string{"stdio", "http", "http --allow-secret-export"} {
+			m := got[surf]
+			if m == nil || m["status"] != "confirmation_required" {
+				continue
+			}
+			raw, present := m["preview_token"]
+			if !present {
+				errs = append(errs, name+": "+surf+": missing preview_token")
+				continue
+			}
+			if !isValidDeployPreviewToken(raw) {
+				errs = append(errs, fmt.Sprintf("%s: %s: invalid preview_token %T (%v)", name, surf, raw, raw))
+				continue
+			}
+			delete(m, "preview_token")
+		}
+		return errs
+	case "provision", "deploy_apply":
+		var errs []string
+		surfs := []string{"cli", "tools", "stdio", "http", "http --allow-secret-export"}
+		anyToken := false
+		for _, surf := range surfs {
+			if m := got[surf]; m != nil && m["status"] == "confirmation_required" {
+				if _, ok := m["preview_token"]; ok {
+					anyToken = true
+					break
+				}
+			}
+		}
+		if !anyToken {
+			return nil
+		}
+		for _, surf := range surfs {
+			m := got[surf]
+			if m == nil || m["status"] != "confirmation_required" {
+				continue
+			}
+			raw, present := m["preview_token"]
+			if !present {
+				errs = append(errs, name+": "+surf+": missing preview_token")
+				continue
+			}
+			if !isValidScopedPreviewToken(raw) {
+				errs = append(errs, fmt.Sprintf("%s: %s: invalid preview_token %T (%v)", name, surf, raw, raw))
+				continue
+			}
+			delete(m, "preview_token")
+		}
+		return errs
+	default:
+		return nil
+	}
+}
+
+func stripValidatedDeployPreviewToken(t *testing.T, obj map[string]any) {
+	t.Helper()
+	if obj["status"] != "confirmation_required" {
+		t.Fatalf("deploy preview status = %v, want confirmation_required", obj["status"])
+	}
+	raw, present := obj["preview_token"]
+	if !present || !isValidDeployPreviewToken(raw) {
+		t.Fatalf("deploy MCP preview missing or invalid preview_token: %#v", raw)
+	}
+	delete(obj, "preview_token")
+}
+
+func TestContract_PreviewParity_PreviewTokenEnforcement(t *testing.T) {
+	const validToken = "0123456789abcdef0123456789abcdef"
+
+	t.Run("toolTextObject_preserves_preview_token", func(t *testing.T) {
+		raw := []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"status\":\"confirmation_required\",\"preview_token\":\"` + validToken + `\",\"approval\":{\"note\":\"x\"}}"}]}}`)
+		obj, err := toolTextObject(raw)
+		if err != nil {
+			t.Fatalf("toolTextObject error: %v", err)
+		}
+		if obj["preview_token"] != validToken {
+			t.Fatalf("toolTextObject stripped preview_token: %v", obj)
+		}
+		if _, hasApproval := obj["approval"]; hasApproval {
+			t.Fatalf("toolTextObject kept approval: %v", obj)
+		}
+	})
+
+	t.Run("extra_preview_token_on_destroy_caught_by_parityDiff", func(t *testing.T) {
+		got := map[string]map[string]any{
+			"cli":   {"status": "confirmation_required", "vm_id": parityVM},
+			"tools": {"status": "confirmation_required", "vm_id": parityVM},
+			"stdio": {"status": "confirmation_required", "vm_id": parityVM, "preview_token": validToken},
+			"http":  {"status": "confirmation_required", "vm_id": parityVM, "preview_token": validToken},
+		}
+		if errs := normalizePreviewTokens("destroy", "destroy", got); len(errs) != 0 {
+			t.Fatalf("unexpected normalize errors for destroy: %v", errs)
+		}
+		if _, ok := got["stdio"]["preview_token"]; !ok {
+			t.Fatal("normalizePreviewTokens stripped preview_token from destroy")
+		}
+		if diff := parityDiff("destroy", got); !strings.Contains(diff, "preview_token") {
+			t.Fatalf("parityDiff missed extra preview_token on destroy: %q", diff)
+		}
+	})
+
+	t.Run("missing_preview_token_on_deploy_fails", func(t *testing.T) {
+		got := map[string]map[string]any{
+			"cli":                        {"status": "confirmation_required", "update": false},
+			"tools":                      {"status": "confirmation_required", "update": false},
+			"stdio":                      {"status": "confirmation_required", "update": false},
+			"http":                       {"status": "confirmation_required", "update": false, "preview_token": validToken},
+			"http --allow-secret-export": {"status": "confirmation_required", "update": false, "preview_token": validToken},
+		}
+		errs := normalizePreviewTokens("deploy", "deploy", got)
+		if len(errs) == 0 || !strings.Contains(strings.Join(errs, "\n"), "stdio: missing preview_token") {
+			t.Fatalf("normalizePreviewTokens errs = %v, want stdio missing preview_token", errs)
+		}
+	})
+
+	t.Run("invalid_preview_token_on_deploy_fails", func(t *testing.T) {
+		for _, bad := range []any{"", "not-a-valid-hex-token", 12345, strings.ToUpper(validToken)} {
+			got := map[string]map[string]any{
+				"cli":   {"status": "confirmation_required", "update": false},
+				"stdio": {"status": "confirmation_required", "update": false, "preview_token": bad},
+			}
+			errs := normalizePreviewTokens("deploy", "deploy", got)
+			if len(errs) == 0 || !strings.Contains(strings.Join(errs, "\n"), "invalid preview_token") {
+				t.Fatalf("bad token %#v: errs = %v, want invalid preview_token", bad, errs)
+			}
+		}
+	})
+
+	t.Run("valid_preview_token_on_deploy_normalizes_cleanly", func(t *testing.T) {
+		got := map[string]map[string]any{
+			"cli":                        {"status": "confirmation_required", "update": false},
+			"tools":                      {"status": "confirmation_required", "update": false},
+			"stdio":                      {"status": "confirmation_required", "update": false, "preview_token": validToken},
+			"http":                       {"status": "confirmation_required", "update": false, "preview_token": "fedcba9876543210fedcba9876543210"},
+			"http --allow-secret-export": {"status": "confirmation_required", "update": false, "preview_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		}
+		if errs := normalizePreviewTokens("deploy", "deploy", got); len(errs) != 0 {
+			t.Fatalf("valid deploy tokens failed: %v", errs)
+		}
+		if diff := parityDiff("deploy", got); diff != "" {
+			t.Fatalf("parityDiff on normalized deploy = %q, want empty", diff)
+		}
+	})
 }
 
 // unmaskHTTP is the HTTP answer as stdio gives it, where H7 is the
@@ -425,14 +637,29 @@ type treeCommand struct {
 	cmd   treeCmd
 }
 
+var (
+	commandsByToolMu    sync.Mutex
+	commandsByToolCache = map[string]map[string]treeCommand{}
+)
+
 // commandsByTool are the commands of the trees by tool name.
 func commandsByTool() map[string]treeCommand {
+	lang := i18n.Lang()
+	commandsByToolMu.Lock()
+	if cached, ok := commandsByToolCache[lang]; ok {
+		commandsByToolMu.Unlock()
+		return cached
+	}
+	commandsByToolMu.Unlock()
 	out := map[string]treeCommand{}
 	for _, g := range allTreeGroups() {
 		for _, c := range g.Cmds {
 			out[c.Tool] = treeCommand{group: g, cmd: c}
 		}
 	}
+	commandsByToolMu.Lock()
+	commandsByToolCache[lang] = out
+	commandsByToolMu.Unlock()
 	return out
 }
 
@@ -445,22 +672,25 @@ type parityMCP struct {
 	http, export *httptest.Server
 }
 
-func parityServers(t *testing.T) parityMCP {
-	t.Helper()
+// newParityServer builds a fresh stdio server with its own registry and
+// consent state. Only HTTP tests need a listener and sessions.
+func newParityServer() *mcp.Server {
 	factory := func(o map[string]any) (*engine.Engine, error) {
 		if o == nil {
 			o = map[string]any{}
 		}
 		return toolEngine(o)
 	}
-	newServer := func() *mcp.Server {
-		s := mcp.New(factory, "test")
-		declareStateDir(s)
-		return s
-	}
+	s := mcp.New(factory, "test")
+	declareStateDir(s)
+	return s
+}
+
+func parityServers(t *testing.T) parityMCP {
+	t.Helper()
 	serve := func(opts mcp.HTTPOptions) *httptest.Server {
 		opts.BearerToken = "parity-token"
-		h := mcp.NewHTTPHandler(newServer(), opts)
+		h := mcp.NewHTTPHandler(newParityServer(), opts)
 		ts := httptest.NewServer(h)
 		t.Cleanup(func() {
 			h.Close()
@@ -468,7 +698,7 @@ func parityServers(t *testing.T) parityMCP {
 		})
 		return ts
 	}
-	return parityMCP{stdio: newServer(), http: serve(mcp.HTTPOptions{}),
+	return parityMCP{stdio: newParityServer(), http: serve(mcp.HTTPOptions{}),
 		export: serve(mcp.HTTPOptions{AllowSecretExport: true})}
 }
 
@@ -551,7 +781,15 @@ func withParityWorld(t *testing.T) parityWorld {
 	rt := &parityRT{addon: &addonAPI{}}
 	oldRT := httpretry.DefaultBase
 	httpretry.DefaultBase = rt
-	compute := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
+	// Both buildEngine and the shared compute client retry on this schedule.
+	newAdapter := newComputeAdapter
+	newComputeAdapter = func(client *http.Client, baseURL string) *provision.CloudRuAdapter {
+		a := newAdapter(client, baseURL)
+		a.Backoff = time.Microsecond
+		return a
+	}
+	t.Cleanup(func() { newComputeAdapter = newAdapter })
+	compute := newComputeAdapter(&http.Client{Transport: rt}, "")
 	compute.SetToken("fake-token")
 	old := toolEngine
 	toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -609,14 +847,14 @@ func healthyProbe(_ context.Context, _ string, ports []int, _ time.Duration) []v
 // set, since a zero one is the production wait, which the fakes answering
 // at once only turn into sleep (TestParityWorlds_NoProductionWaits).
 var parityTimings = engine.Timings{
-	VMPollInterval: time.Millisecond, VMPollTimeout: time.Second, VMProgressInterval: time.Second,
+	VMPollInterval: 2 * time.Millisecond, VMPollTimeout: 50 * time.Millisecond, VMProgressInterval: time.Second,
 	IfacePollInterval: time.Millisecond, FIPRetryInterval: time.Millisecond, FIPLookupInterval: time.Millisecond,
 	FIPPollInterval: time.Millisecond, FIPSettleTimeout: 20 * time.Millisecond, SSHRetryInterval: time.Millisecond, SSHSlowNote: time.Second,
 	SettleDelay: time.Millisecond, VerifyTimeout: 50 * time.Millisecond,
-	DockerPollInterval: time.Millisecond, DockerWaitTimeout: time.Second, StagePollInterval: time.Millisecond,
-	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: time.Second,
-	DeletableWaitTimeout: time.Second, DeletablePollInterval: time.Millisecond,
-	StatusRefreshTimeout: time.Second,
+	DockerPollInterval: time.Millisecond, DockerWaitTimeout: 50 * time.Millisecond, StagePollInterval: time.Millisecond,
+	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: 50 * time.Millisecond,
+	DeletableWaitTimeout: 50 * time.Millisecond, DeletablePollInterval: time.Millisecond,
+	StatusRefreshTimeout: 50 * time.Millisecond,
 }
 
 func stdioDetails(t *testing.T, s *mcp.Server, name string, args map[string]any) map[string]any {
@@ -637,6 +875,11 @@ func stdioRaw(t *testing.T, s *mcp.Server, name string, args map[string]any) []b
 
 func httpDetails(t *testing.T, ts *httptest.Server, name string, args map[string]any) map[string]any {
 	t.Helper()
+	return toolTextDetails(t, name+" http", httpRaw(t, ts, name, args))
+}
+
+func httpRaw(t *testing.T, ts *httptest.Server, name string, args map[string]any) []byte {
+	t.Helper()
 	flagJSON, flagDryRun, flagYes = false, false, false
 	body, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -655,7 +898,7 @@ func httpDetails(t *testing.T, ts *httptest.Server, name string, args map[string
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
-	return toolTextDetails(t, name+" http", raw)
+	return raw
 }
 
 func toolTextDetails(t *testing.T, name string, raw []byte) map[string]any {

@@ -6,8 +6,15 @@ package tools
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"maps"
+	"os"
+	"sync"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -43,6 +50,63 @@ type Plan struct {
 	PreviewOf func(ctx context.Context) (map[string]any, error)
 	// Execute makes the call; the gate runs it only with consent.
 	Execute func(ctx context.Context) (string, bool)
+	// PreviewKey and PreviewSig bind a confirmed call to the dynamic names
+	// (such as generated VM or floating IP names) shown in the last preview
+	// for the same scope. When the current PreviewSig differs from the last
+	// preview shown for PreviewKey, the gate returns an updated
+	// confirmation_required preview instead of executing on changed names.
+	PreviewKey            string
+	PreviewSig            string
+	PreviewAnchorSig      string
+	PreviewRequireToken   bool
+	PreviewSigMatches     func(prior, current string) bool
+	PreviewChangedWarning string
+	// OnPreviewIssued, when non-nil, runs after the gate mints a preview_token
+	// for a confirmation_required answer (initial preview or previewChanged).
+	// Returning (_, true) forgets the minted token and returns errText instead.
+	OnPreviewIssued func(ctx context.Context, tok string, previewChanged bool, out map[string]any) (errText string, failed bool)
+	// PreviewDeferCheck, when true, tells the gate to keep remembering
+	// PreviewSig on unconfirmed previews, but defer comparing priorSig to
+	// Execute (used by deploy_apply when preview stays offline and Execute
+	// checks cloud floating IP occupancy before CreateVM).
+	PreviewDeferCheck bool
+	// PreviewBinding, when non-empty, requires a confirmed call to match a
+	// preview previously shown for the same transition in PreviewSession.
+	// PreviewVerify, when non-nil, validates the finalized preview (after
+	// outer decorators such as namedProject) before recording the binding.
+	PreviewBinding string
+	PreviewSession string
+	PreviewVerify  func(finalPreview map[string]any) bool
+	// PreviewTargetSession, PreviewTargetKey, and PreviewTarget bind a
+	// continuation preview (e.g. deploy_apply continuing an existing VM from
+	// state) to that VM and its approved floating-IP creates scope across
+	// preview and confirmed execution within the consent session. Showing a
+	// continuation preview (non-empty VMID) records the target; showing a fresh
+	// creation preview (empty VMID) clears it. OnPreviewShown, when non-nil,
+	// runs after a preview is returned so the tool can also persist or clear
+	// the binding on disk across restarts and stateless calls.
+	PreviewTargetSession string
+	PreviewTargetKey     string
+	PreviewTarget        previewTarget
+	OnPreviewShown       func(previewTarget) (string, bool)
+	// deleteDone records a successful terminal operation returned by DELETE.
+	// An asynchronous command can still return its usual operation handle.
+	deleteDone bool
+	// provenProject carries the canonical project ID proved from the cloud API
+	// by a by-ID planner without domain handlers calling into the intent layer
+	// directly. For creates (such as backup_restore or k8s_add_nodepool), the
+	// gate records it on the active intent; for deletes, the gate records it
+	// alongside provenNames/provenParent on the call context so settlement
+	// matches the resource's real project without altering the delete's own
+	// journal project scope.
+	provenProject string
+	// provenNames and provenParent carry the cloud-verified name(s) and
+	// optional parent ("arg=id") of the target read by a delete planner before
+	// deletion so the gate records them on the call context before execution.
+	provenNames      []string
+	provenParent     string
+	provenVisibility string
+	provenVPCIDs     []string
 	// answer is the whole answer of a call with nothing to consent to.
 	answer    string
 	answerErr bool
@@ -58,20 +122,119 @@ func answered(text string, isErr bool) *Plan {
 // the question.
 type Planner func(ctx context.Context, args map[string]any) (*Plan, error)
 
+type stepExecKey struct{}
+
+// stepExecTracker lets stack advance tell a failure inside a tool's read-only
+// planner apart from a failure after Execute was entered, and records whether
+// post-write name reconciliation observed multiple live candidates or opened a
+// network intent receipt.
+type stepExecTracker struct {
+	usedGate  bool
+	executed  bool
+	ambiguous bool
+	intentID  string
+}
+
+func noteStepAmbiguous(ctx context.Context) {
+	if tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker); tr != nil {
+		tr.ambiguous = true
+	}
+}
+
+func noteStepIntent(ctx context.Context, id string) {
+	if id == "" {
+		return
+	}
+	if tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker); tr != nil {
+		tr.intentID = id
+	}
+}
+
 // gated is the handler of tool name on its planner: the plan first, then
 // the question when this call needs consent (NeedsConsent), then the
 // execution.
 func (r *Registry) gated(name string, plan Planner) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		p, err := plan(ctx, args)
+		tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker)
+		if tr != nil {
+			tr.usedGate = true
+		}
+		t, _ := r.Lookup(name)
+		confirmed, _ := args["confirmed"].(bool)
+		// Nested calls can bypass intended, and a retry can request a fresh
+		// preview without the outer call's consent. Plan this invocation only.
+		planCtx := withDeleteReceiptMode(ctx, t, args, confirmed)
+		if confirmed != confirmAttempted(ctx) {
+			planCtx = context.WithValue(planCtx, confirmAttemptedKey{}, confirmed)
+		}
+		p, err := plan(planCtx, args)
 		if err != nil {
 			return errResult(err), true
 		}
 		if p.Execute == nil {
 			return p.answer, p.answerErr
 		}
-		t, _ := r.Lookup(name)
-		if confirmed, _ := args["confirmed"].(bool); !confirmed && NeedsConsent(t, args) {
+		previewToken, _ := args["preview_token"].(string)
+		var priorSig string
+		var hasPriorSig bool
+		previewChanged := false
+		previewExpired := false
+		directCLIYes := false
+		if c := callerOf(ctx); c != nil && c.Yes {
+			directCLIYes = true
+		}
+		if confirmed && NeedsConsent(t, args) && p.PreviewKey != "" && p.PreviewSig != "" {
+			sig, status := r.checkPreviewSigWithToken(ctx, p.PreviewKey, previewToken)
+			if status == previewSigAbsent && p.PreviewAnchorSig != "" {
+				sig, status = p.PreviewAnchorSig, previewSigValid
+			}
+			switch status {
+			case previewSigValid:
+				priorSig, hasPriorSig = sig, true
+				if !p.PreviewDeferCheck {
+					matches := priorSig == p.PreviewSig
+					if p.PreviewSigMatches != nil {
+						matches = p.PreviewSigMatches(priorSig, p.PreviewSig)
+					}
+					if !matches {
+						previewChanged = true
+					}
+				}
+			case previewSigStale:
+				if !directCLIYes || previewToken != "" {
+					previewChanged = true
+					previewExpired = true
+				}
+			case previewSigConflict:
+				if !directCLIYes || previewToken != "" {
+					previewChanged = true
+				}
+			}
+			if !previewChanged && previewToken == "" && directCLIYes && p.PreviewRequireToken {
+				previewChanged = true
+			}
+		}
+		if p.PreviewBinding != "" {
+			suppliedPreviewID, _ := args["preview_id"].(string)
+			if !confirmed || !r.consumePreviewBinding(p.PreviewBinding, suppliedPreviewID) {
+				var issuedPreviewID string
+				if !isStatelessConsentSession(ctx) {
+					issuedPreviewID = newPreviewID()
+				}
+				text, isErr, ok := previewResponse(ctx, p, confirmed, issuedPreviewID)
+				if ok && issuedPreviewID != "" {
+					if pending, hasSlot := ctx.Value(pendingPreviewBindingKey{}).(*pendingPreviewBinding); hasSlot && pending != nil {
+						pending.session = p.PreviewSession
+						pending.key = p.PreviewBinding
+						pending.previewID = issuedPreviewID
+						pending.verify = p.PreviewVerify
+					} else {
+						r.recordPreviewBinding(p.PreviewSession, p.PreviewBinding, issuedPreviewID)
+					}
+				}
+				return text, isErr
+			}
+		} else if (!confirmed || previewChanged) && NeedsConsent(t, args) {
 			preview := p.Preview
 			if p.PreviewOf != nil {
 				if preview, err = p.PreviewOf(ctx); err != nil {
@@ -82,9 +245,93 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			for k, v := range preview {
 				out[k] = v
 			}
+			if previewExpired {
+				out["warning"] = i18n.T(
+					"The previous preview expired or is no longer available. Review the updated preview and confirm again.",
+					"Предыдущее превью устарело или больше недоступно. Проверьте обновлённое превью и подтвердите снова.",
+				)
+			} else if previewChanged && p.PreviewChangedWarning != "" {
+				out["warning"] = p.PreviewChangedWarning
+			}
+			if p.PreviewKey != "" && p.PreviewSig != "" {
+				var tok string
+				if previewChanged {
+					if !supportsPreviewToken(name) {
+						r.forgetPreviewSig(ctx, p.PreviewKey)
+					}
+					tok = r.resetPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+				} else {
+					sigToStore := p.PreviewSig
+					if directCLIYes && p.PreviewAnchorSig != "" {
+						sigToStore = p.PreviewAnchorSig
+					}
+					tok = r.rememberPreviewSig(ctx, p.PreviewKey, sigToStore)
+				}
+				if tok != "" && supportsPreviewToken(name) {
+					if p.OnPreviewIssued != nil {
+						if errText, failed := p.OnPreviewIssued(ctx, tok, previewChanged, out); failed {
+							r.forgetPreviewToken(ctx, p.PreviewKey, tok)
+							return errText, true
+						}
+					}
+					out["preview_token"] = tok
+				}
+			}
+			if p.PreviewTargetKey != "" {
+				if p.OnPreviewShown != nil {
+					if errText, errFlag := p.OnPreviewShown(p.PreviewTarget); errText != "" {
+						return errText, errFlag
+					}
+				}
+				if p.PreviewTarget.hasBinding() {
+					r.recordPreviewTarget(p.PreviewTargetSession, p.PreviewTargetKey, p.PreviewTarget)
+				} else {
+					r.clearPreviewTarget(p.PreviewTargetKey)
+				}
+			}
 			return toJSON(out), true
 		}
-		return p.Execute(ctx)
+		if p.PreviewKey != "" {
+			r.forgetPreviewToken(ctx, p.PreviewKey, previewToken)
+			if hasPriorSig {
+				ctx = withConfirmedPreviewSig(ctx, priorSig)
+			}
+		}
+		if context.Cause(ctx) == errDeleteDeadline {
+			return errResult(errDeleteDeadline), true
+		}
+		if _, isDelete := deleteOf(name); isDelete {
+			if p.provenProject != "" || len(p.provenNames) > 0 || p.provenParent != "" {
+				noteDeletedTarget(ctx, p.provenProject, p.provenNames, p.provenParent)
+			}
+			if p.provenVisibility != "" || len(p.provenVPCIDs) > 0 {
+				noteDeletedTargetScope(ctx, p.provenVisibility, p.provenVPCIDs)
+			}
+		} else {
+			if p.provenProject != "" {
+				noteIntentProject(ctx, p.provenProject)
+			}
+			if p.provenVisibility != "" || len(p.provenVPCIDs) > 0 {
+				firstVPC := ""
+				if len(p.provenVPCIDs) > 0 {
+					firstVPC = p.provenVPCIDs[0]
+				}
+				noteIntentScope(ctx, p.provenVisibility, firstVPC)
+			}
+		}
+		if p.PreviewTargetKey != "" {
+			if bound, ok := r.lookupPreviewTarget(p.PreviewTargetKey); ok && bound.hasBinding() {
+				ctx = withPreviewTarget(ctx, bound)
+			}
+		}
+		if tr != nil {
+			tr.executed = true
+		}
+		text, isErr := p.Execute(withDeleteReceiptMode(ctx, t, args, true))
+		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {
+			text = deleteDeadlineAnswer(name, args, text)
+		}
+		return text, isErr
 	}
 }
 
@@ -94,13 +341,26 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 // the engine makes first; any other call gates here on confirmed —
 // without it, preview answers; with it, execute runs.
 func (r *Registry) engineGated(ctx context.Context, name string, args map[string]any,
-	live func(*Caller) (string, bool), preview, execute func() (string, bool)) (string, bool) {
+	live func(context.Context, *Caller) (string, bool), preview, execute func() (string, bool)) (string, bool) {
 	if c := liveCaller(ctx); c != nil {
+		if _, counted := httpretry.Writes(ctx); !counted {
+			holder := ctx
+			ctx = httpretry.CountWrites(ctx, func() (bool, error) {
+				return markSent(holder, func() []string { return r.partiesOf(holder, name, args) })
+			})
+		}
 		// The engine asks at its own gate: the intent is written on the
 		// yes, before the engine writes anything (Caller.ask); a call with
 		// confirmed has it from intended already.
-		var end func(string)
+		var end func(string, ...bool) string
 		prev := c.consent
+		prevPre := c.preConsent
+		c.preConsent = func() error {
+			if confirmed, _ := args["confirmed"].(bool); end != nil || confirmed {
+				return nil
+			}
+			return r.checkIntentDirWritable(name)
+		}
 		c.consent = func(p *confirm.Preview) error {
 			if confirmed, _ := args["confirmed"].(bool); end != nil || confirmed {
 				return nil
@@ -119,10 +379,20 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 			end = e
 			return err
 		}
-		defer func() { c.consent = prev }()
-		text, isErr := live(c)
+		defer func() {
+			c.consent = prev
+			c.preConsent = prevPre
+		}()
+		text, isErr := live(ctx, c)
+		if err := httpretry.WriteRefused(ctx); err != nil {
+			text, isErr = errResult(r.intentWriteError(name, err)), true
+		} else if isErr {
+			text = r.deleteUncertainAnswer(ctx, name, args, text)
+		}
 		if end != nil {
-			end(text)
+			text = end(text, isErr)
+		} else if !isErr && !c.DryRun {
+			r.settleUnchangedDeploy(ctx, name, args, text)
 		}
 		return text, isErr
 	}
@@ -131,6 +401,79 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 		return preview()
 	}
 	return execute()
+}
+
+// isDryRun reports whether ctx belongs to a CLI --dry-run preview call.
+func isDryRun(ctx context.Context) bool {
+	c := callerOf(ctx)
+	return c != nil && c.DryRun
+}
+
+type deleteReceiptModeKey struct{}
+
+type deleteReceiptMode uint8
+
+const (
+	deleteReceiptWritable deleteReceiptMode = iota
+	deleteReceiptReadOnly
+	deleteReceiptSettleOnly
+)
+
+// withDeleteReceiptMode attaches the local delete-receipt mutation policy for
+// a gated tool call. Unconfirmed preview calls (CLI --dry-run, CLI without
+// --yes, and MCP without confirmed=true) are strictly read-only; CLI --yes
+// without --dry-run may settle receipts only when the plan finishes without
+// asking for consent (p.Execute == nil).
+func withDeleteReceiptMode(ctx context.Context, t Tool, args map[string]any, confirmed bool) context.Context {
+	if isDryRun(ctx) {
+		return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptReadOnly)
+	}
+	if !confirmed && NeedsConsent(t, args) {
+		if c := callerOf(ctx); c != nil && c.consented() {
+			return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptSettleOnly)
+		}
+		return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptReadOnly)
+	}
+	return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptWritable)
+}
+
+func deleteReceiptModeOf(ctx context.Context) deleteReceiptMode {
+	if isDryRun(ctx) {
+		return deleteReceiptReadOnly
+	}
+	mode, _ := ctx.Value(deleteReceiptModeKey{}).(deleteReceiptMode)
+	return mode
+}
+
+// deleteReceiptReadOnlyInPreview reports whether a delete planner must leave
+// local delete receipts and generation files untouched on disk.
+func deleteReceiptReadOnlyInPreview(ctx context.Context, settledWithoutPrompt bool) bool {
+	switch deleteReceiptModeOf(ctx) {
+	case deleteReceiptReadOnly:
+		return true
+	case deleteReceiptSettleOnly:
+		return !settledWithoutPrompt
+	default:
+		return false
+	}
+}
+
+// createReceiptReadOnly reports whether an unconfirmed preview call must leave
+// local create receipts, locks, and observed/visibility files untouched on disk.
+// CLI --dry-run, CLI without --yes, and MCP without confirmed=true are strictly
+// read-only; CLI --yes and confirmed=true may acquire create locks and settle
+// observed receipts.
+func createReceiptReadOnly(ctx context.Context, t Tool, args map[string]any, confirmed bool) bool {
+	if isDryRun(ctx) {
+		return true
+	}
+	if !confirmed && NeedsConsent(t, args) {
+		if c := callerOf(ctx); c != nil && c.consented() {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 // intended is the handler of a tool that takes consent, under its intent:
@@ -143,12 +486,27 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		return next
 	}
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		// A step of a stack is a call one level deeper (journaled): the
-		// intent of the call the person consented to covers it, and the
-		// job of the stack records its steps.
+		if t.Name == "subnet_delete" && stringArg(args, "name") != "" {
+			confirmed, _ := args["confirmed"].(bool)
+			var err error
+			args, err = r.subnetDeleteArgs(ctx, args, confirmed)
+			if err != nil {
+				return errResult(err), true
+			}
+		}
+		// Network steps also reserve their own target: another stack or
+		// a direct create can address it while the outer job is running.
+		// Nested destroy isolates its callRecords so it never mutates the
+		// outer stack_destroy intent receipt.
 		depth, _ := ctx.Value(journalDepthKey{}).(int)
 		if depth > 1 {
-			return next(ctx, args)
+			if !networkCreate(t.Name) {
+				if t.Name == "destroy" {
+					ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
+				}
+				return next(ctx, args)
+			}
+			ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
 		}
 		// The holder of what the call reads and says of its records: the
 		// call of a tool has it (budgeted); a layer called on its own gets
@@ -161,15 +519,89 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		if r.stateDirUndeclared() {
 			return errResult(errNoStateDir()), true
 		}
+		token, supplied := args["retry_confirmation"].(string)
+		if supplied {
+			args = maps.Clone(args)
+			delete(args, "retry_confirmation")
+		}
+		confirmed, _ := args["confirmed"].(bool)
+		if confirmed {
+			ctx = withConfirmAttempted(ctx)
+		}
+		dryRun := !confirmed && isDryRun(ctx)
+		readOnlyPreview := networkCreate(t.Name) && createReceiptReadOnly(ctx, t, args, confirmed)
+		if readOnlyPreview {
+			if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
+				own.readOnlyPreview = true
+			}
+		}
+		var decision string
+		var guarded bool
+		var reservation *networkReservation
+		if t.Decl.ReserveTarget != nil && !dryRun {
+			resCtx, release, err := t.Decl.ReserveTarget(ctx, r, t, args)
+			if err != nil {
+				return errResult(err), true
+			}
+			if release != nil {
+				defer release()
+			}
+			if resCtx != nil {
+				ctx = resCtx
+			}
+		}
+		if networkCreate(t.Name) && r.newEngine != nil {
+			if readOnlyPreview {
+				ro, err := r.reserveNetworkReadOnly(ctx, t.Name, args, dryRun)
+				if err != nil {
+					return r.networkPreflightError(ctx, t.Name, args, err), true
+				}
+				if ro != nil {
+					reservation = ro
+					defer reservation.release()
+					decision = reservation.review(ctx, r, args, token, confirmed, next)
+					guarded = true
+				}
+			} else {
+				var err error
+				reservation, err = r.reserveNetwork(ctx, t.Name, args)
+				if err != nil {
+					return r.networkPreflightError(ctx, t.Name, args, err), true
+				}
+				defer reservation.release()
+				decision = reservation.review(ctx, r, args, token, confirmed, next)
+				guarded = true
+			}
+		} else if !dryRun {
+			decision, guarded = r.retryByID(ctx, t, args, token, confirmed, next)
+		}
+		if decision != "" {
+			return decision, reservation == nil || answerStatus(decision) != "waiting"
+		}
 		// The same create before was taken and goes on: its progress is
 		// read, with or without consent, and no second create is sent.
-		if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
-			return text, isErr
+		reserveMade := reservation == nil && confirmed && NeedsConsent(t, args) && reservedMadeCreate(t.Name) && r.newEngine != nil
+		if reservation == nil && !reserveMade && !dryRun {
+			if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
+				return text, isErr
+			}
 		}
-		if confirmed, _ := args["confirmed"].(bool); !confirmed || !NeedsConsent(t, args) {
+		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
-			r.settleHeld(ctx, t.Name, args, text)
-			text = r.questionNamesTheCut(ctx, t.Name, args, text)
+			if answerStatus(text) == "confirmation_required" {
+				if err := r.checkWritableForConsent(ctx, t.Name); err != nil {
+					return errResult(err), true
+				}
+			}
+			if !dryRun {
+				text = r.settleHeld(ctx, t.Name, args, text, isErr)
+				if !isErr {
+					text = r.settleConfirmedDelete(ctx, t.Name, args, text)
+				}
+				if !guarded {
+					text = r.questionNamesTheCut(ctx, t.Name, args, text)
+				}
+			}
 			return r.namedKept(ctx, t.Name, args, text), isErr
 		}
 		// The writes of the call are counted, the first marked in its
@@ -177,7 +609,15 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// nothing («Риск», conclusion 187, У2).
 		holder := ctx
 		ctx = httpretry.CountWrites(ctx, func() (bool, error) {
-			return markSent(holder, func() []string { return r.partiesOf(holder, t.Name, args) })
+			marked, err := markSent(holder, func() []string { return r.partiesOf(holder, t.Name, args) })
+			if marked && err == nil && depth > 1 {
+				err = httpretry.NoteWrite(holder)
+			}
+			if marked && err == nil && reservation != nil {
+				// Readers can now open the durable sent record under the target lock.
+				reservation.sent()
+			}
+			return marked, err
 		})
 		// The resource the call names cannot be read: nothing is sent,
 		// and no record is written by the spelling — a cut call of the
@@ -186,22 +626,62 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		if _, _, err := r.resourceOf(ctx, t.Name, args); err != nil {
 			return errResult(err), true
 		}
-		if text, asked := r.askAgainAfterACut(ctx, t.Name, args, func(ctx context.Context) (string, bool) {
-			return next(ctx, withoutConsent(args))
-		}); asked {
-			return text, true
+		if !guarded {
+			if text, asked := r.askAgainAfterACut(ctx, t.Name, args, func(ctx context.Context) (string, bool) {
+				return next(ctx, withoutConsent(args))
+			}); asked {
+				return text, true
+			}
+		}
+		var madeLock *os.File
+		var madeScope string
+		if reserveMade {
+			var earlyText string
+			var earlyErr, stop bool
+			madeLock, madeScope, earlyText, earlyErr, stop = r.reserveMadeCreate(ctx, t.Name, args)
+			if stop {
+				return earlyText, earlyErr
+			}
+			if madeLock == nil {
+				if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
+					return text, isErr
+				}
+			}
 		}
 		// The operation of this call goes on under its held record: a
 		// repeat with consent is a step of it, not a new call — a new
 		// record would take the place of the first and move the start
 		// the limit of the repeats counts from («Риск», conclusion 177,
 		// У7).
-		var end func(string)
+		var end func(string, ...bool) string
 		if held, goesOn := r.goesOn(ctx, t.Name, args); goesOn {
-			end = func(answer string) { cutSendOf(ctx, held, answer) }
+			if madeLock != nil {
+				_ = madeLock.Close()
+				madeLock = nil
+			}
+			if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
+				own.held, own.hasHeld = held, true
+			}
+			end = func(answer string, _ ...bool) string {
+				cur := held
+				if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil && own.hasHeld && own.held.ID == held.ID {
+					cur = own.held
+				}
+				cutSendOf(ctx, cur, answer)
+				return answer
+			}
 		} else {
 			var err error
-			if end, err = r.beginIntent(ctx, t.Name, args); err != nil {
+			intentCtx := ctx
+			if madeScope != "" {
+				intentCtx = context.WithValue(ctx, madeCreateScopeKey{}, madeScope)
+			}
+			end, err = r.beginIntent(intentCtx, t.Name, args)
+			if madeLock != nil {
+				_ = madeLock.Close()
+				madeLock = nil
+			}
+			if err != nil {
 				return errResult(err), true
 			}
 		}
@@ -212,8 +692,8 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		returned := false
 		defer func() {
 			if !returned {
-				end(toJSON(map[string]any{"status": "error", "reason": clierrors.ReasonInterrupted,
-					"error": i18n.T("the call stopped before it returned", "вызов остановился, не вернувшись")}))
+				_ = end(toJSON(map[string]any{"status": "error", "reason": clierrors.ReasonInterrupted,
+					"error": i18n.T("the call stopped before it returned", "вызов остановился, не вернувшись")}), true)
 			}
 		}()
 		text, isErr := next(ctx, args)
@@ -222,12 +702,14 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// out, and the call says that, not the handler's error of a request
 		// that never left.
 		if err := httpretry.WriteRefused(ctx); err != nil {
-			text, isErr = errResult(err), true
+			text, isErr = errResult(r.intentWriteError(t.Name, err)), true
+		} else if isErr {
+			text = r.deleteUncertainAnswer(ctx, t.Name, args, text)
 		}
-		end(text)
+		text = end(text, isErr)
 		// A held record the call names by another argument than its step
 		// (a name, where the record has the id).
-		r.settleHeld(ctx, t.Name, args, text)
+		text = r.settleHeld(ctx, t.Name, args, text, isErr)
 		return r.namedKept(ctx, t.Name, args, text), isErr
 	}
 }
@@ -237,6 +719,8 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 func withoutConsent(args map[string]any) map[string]any {
 	out := maps.Clone(args)
 	delete(out, "confirmed")
+	delete(out, "preview_id")
+	delete(out, "preview_token")
 	return out
 }
 
@@ -252,5 +736,366 @@ func withoutConsent(args map[string]any) map[string]any {
 func nextSameCall(answer map[string]any, tool string, args map[string]any) {
 	next := maps.Clone(args)
 	delete(next, "confirmed")
+	delete(next, "preview_id")
+	delete(next, "preview_token")
 	nextStep(answer, tool, next)
+}
+
+func previewResponse(ctx context.Context, p *Plan, confirmed bool, previewID string) (string, bool, bool) {
+	preview := p.Preview
+	if p.PreviewOf != nil {
+		var err error
+		if preview, err = p.PreviewOf(ctx); err != nil {
+			return errResult(err), true, false
+		}
+	}
+	out := map[string]any{"status": "confirmation_required"}
+	for k, v := range preview {
+		out[k] = v
+	}
+	if previewID != "" {
+		out["preview_id"] = previewID
+	}
+	if (confirmed || confirmAttempted(ctx)) && p.PreviewBinding != "" && isStatelessConsentSession(ctx) {
+		guidance := i18n.T(
+			"Stateless HTTP mode cannot bind preview consent across requests: call initialize first and send the Mcp-Session-Id header on both preview and confirmed calls.",
+			"Режим stateless HTTP не сохраняет привязку согласия между запросами: сначала выполните initialize и передавайте заголовок Mcp-Session-Id в запросах превью и подтверждения.",
+		)
+		out["hint"] = guidance
+		if msg, _ := out["message"].(string); msg != "" {
+			out["message"] = msg + " " + guidance
+		} else {
+			out["message"] = guidance
+		}
+	}
+	return toJSON(out), true, true
+}
+
+type pendingPreviewBinding struct {
+	session   string
+	key       string
+	previewID string
+	verify    func(finalPreview map[string]any) bool
+}
+
+type pendingPreviewBindingKey struct{}
+
+// commitPreviewBinding records a preview binding only after outer preview
+// decorators (such as namedProject) finish and still return a valid
+// confirmation_required preview carrying the issued preview_id.
+func (r *Registry) commitPreviewBinding(next Handler) Handler {
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		pending := &pendingPreviewBinding{}
+		text, isErr := next(context.WithValue(ctx, pendingPreviewBindingKey{}, pending), args)
+		if pending.key == "" || pending.previewID == "" || isStatelessConsentSession(ctx) {
+			return text, isErr
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(text), &m) != nil || m["status"] != "confirmation_required" {
+			return text, isErr
+		}
+		if gotID, _ := m["preview_id"].(string); gotID != pending.previewID {
+			return text, isErr
+		}
+		if pending.verify != nil && !pending.verify(m) {
+			return text, isErr
+		}
+		r.recordPreviewBinding(pending.session, pending.key, pending.previewID)
+		return text, isErr
+	}
+}
+
+func newPreviewID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	// Format as RFC 4122 version 4 UUID so strict format="uuid" checks accept it.
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+func declarePreviewID(t Tool) {
+	props := t.InputSchema["properties"].(map[string]any)
+	props["preview_id"] = uuidProp("One-use preview_id returned by confirmation_required. Supply with confirmed=true only after the person approves this preview.")
+}
+
+const (
+	previewBindingTTL     = 30 * time.Minute
+	previewBindingMaxSize = 4096
+)
+
+type consentSessionKey struct{}
+type consentSessionStatelessKey struct{}
+type confirmAttemptedKey struct{}
+type previewTarget struct {
+	VMID           string
+	FloatingIPID   string
+	AllowCreateFIP *bool
+	PlanDigest     string
+	RequireDiskPin bool
+}
+
+func (t previewTarget) hasBinding() bool {
+	return t.VMID != "" || t.PlanDigest != ""
+}
+
+type previewTargetKey struct{}
+
+func withPreviewTarget(ctx context.Context, target previewTarget) context.Context {
+	return context.WithValue(ctx, previewTargetKey{}, clonePreviewTarget(target))
+}
+
+func previewTargetFrom(ctx context.Context) (previewTarget, bool) {
+	v, ok := ctx.Value(previewTargetKey{}).(previewTarget)
+	if !ok || !v.hasBinding() {
+		return previewTarget{}, false
+	}
+	return clonePreviewTarget(v), true
+}
+
+func clonePreviewTarget(t previewTarget) previewTarget {
+	if t.AllowCreateFIP != nil {
+		v := *t.AllowCreateFIP
+		t.AllowCreateFIP = &v
+	}
+	return t
+}
+
+func withConfirmAttempted(ctx context.Context) context.Context {
+	return context.WithValue(ctx, confirmAttemptedKey{}, true)
+}
+
+func confirmAttempted(ctx context.Context) bool {
+	v, _ := ctx.Value(confirmAttemptedKey{}).(bool)
+	return v
+}
+
+// WithConsentSession binds tool calls under ctx to session so a preview-bound
+// tool only accepts confirmed=true for a preview shown in the same session.
+func WithConsentSession(ctx context.Context, session string) context.Context {
+	return context.WithValue(ctx, consentSessionKey{}, session)
+}
+
+// WithStatelessConsentSession binds ctx to a fresh ephemeral session and marks
+// it stateless so preview-bound tools keep isolation while guiding clients to
+// call initialize and send Mcp-Session-Id.
+func WithStatelessConsentSession(ctx context.Context, prefix string) context.Context {
+	ctx = WithConsentSession(ctx, NewEphemeralConsentSession(prefix))
+	return context.WithValue(ctx, consentSessionStatelessKey{}, true)
+}
+
+func isStatelessConsentSession(ctx context.Context) bool {
+	v, _ := ctx.Value(consentSessionStatelessKey{}).(bool)
+	return v
+}
+
+// HasConsentSession reports whether ctx already carries a consent session.
+func HasConsentSession(ctx context.Context) bool {
+	s, _ := ctx.Value(consentSessionKey{}).(string)
+	return s != ""
+}
+
+// NewEphemeralConsentSession returns a fresh non-guessable session id with the
+// given prefix (used for one CLI invocation or one stateless HTTP call).
+func NewEphemeralConsentSession(prefix string) string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return prefix + ":" + hex.EncodeToString(b[:])
+}
+
+func consentSession(ctx context.Context) string {
+	if s, ok := ctx.Value(consentSessionKey{}).(string); ok && s != "" {
+		return s
+	}
+	return "direct"
+}
+
+type previewBindingEntry struct {
+	session string
+	binding string
+	expires time.Time
+}
+
+type previewTargetEntry struct {
+	session string
+	target  previewTarget
+	expires time.Time
+}
+
+type previewBindings struct {
+	mu      sync.Mutex
+	entries map[string]previewBindingEntry // keyed by one-use preview_id
+	targets map[string]previewTargetEntry  // keyed by session-scoped continuation key
+}
+
+func (b *previewBindings) pruneLocked(now time.Time) {
+	for id, e := range b.entries {
+		if !e.expires.After(now) {
+			delete(b.entries, id)
+		}
+	}
+	if len(b.entries) < previewBindingMaxSize {
+		return
+	}
+	var oldestID string
+	var oldestExp time.Time
+	for id, e := range b.entries {
+		if oldestID == "" || e.expires.Before(oldestExp) {
+			oldestID, oldestExp = id, e.expires
+		}
+	}
+	if oldestID != "" {
+		delete(b.entries, oldestID)
+	}
+}
+
+func (r *Registry) recordPreviewBinding(session, key, previewID string) {
+	if key == "" || previewID == "" {
+		return
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	if r.previews.entries == nil {
+		r.previews.entries = map[string]previewBindingEntry{}
+	}
+	// Replace any older unspent preview for the same (session, transition) binding.
+	for id, e := range r.previews.entries {
+		if e.binding == key {
+			delete(r.previews.entries, id)
+		}
+	}
+	r.previews.pruneLocked(now)
+	r.previews.entries[previewID] = previewBindingEntry{
+		session: session,
+		binding: key,
+		expires: now.Add(previewBindingTTL),
+	}
+}
+
+func (r *Registry) hasPreviewBinding(key, previewID string) bool {
+	if key == "" || previewID == "" {
+		return false
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	e, ok := r.previews.entries[previewID]
+	if !ok {
+		return false
+	}
+	if !e.expires.After(now) {
+		delete(r.previews.entries, previewID)
+		return false
+	}
+	return e.binding == key
+}
+
+func (r *Registry) consumePreviewBinding(key, previewID string) bool {
+	if key == "" || previewID == "" {
+		return false
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	e, ok := r.previews.entries[previewID]
+	if !ok {
+		return false
+	}
+	if !e.expires.After(now) {
+		delete(r.previews.entries, previewID)
+		return false
+	}
+	if e.binding != key {
+		return false
+	}
+	delete(r.previews.entries, previewID)
+	return true
+}
+
+func (b *previewBindings) pruneTargetsLocked(now time.Time) {
+	for k, e := range b.targets {
+		if !e.expires.After(now) {
+			delete(b.targets, k)
+		}
+	}
+	if len(b.targets) < previewBindingMaxSize {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	for k, e := range b.targets {
+		if oldestKey == "" || e.expires.Before(oldestExp) {
+			oldestKey, oldestExp = k, e.expires
+		}
+	}
+	if oldestKey != "" {
+		delete(b.targets, oldestKey)
+	}
+}
+
+func (r *Registry) recordPreviewTarget(session, key string, target previewTarget) {
+	if key == "" || !target.hasBinding() {
+		return
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	if r.previews.targets == nil {
+		r.previews.targets = map[string]previewTargetEntry{}
+	}
+	r.previews.pruneTargetsLocked(now)
+	r.previews.targets[key] = previewTargetEntry{
+		session: session,
+		target:  clonePreviewTarget(target),
+		expires: now.Add(previewBindingTTL),
+	}
+}
+
+func (r *Registry) lookupPreviewTarget(key string) (previewTarget, bool) {
+	if key == "" {
+		return previewTarget{}, false
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	e, ok := r.previews.targets[key]
+	if !ok {
+		return previewTarget{}, false
+	}
+	if !e.expires.After(now) {
+		delete(r.previews.targets, key)
+		return previewTarget{}, false
+	}
+	return clonePreviewTarget(e.target), true
+}
+
+func (r *Registry) clearPreviewTarget(key string) {
+	if key == "" {
+		return
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	delete(r.previews.targets, key)
+}
+
+// DropConsentSession drops all preview bindings recorded for session (for
+// example when an MCP HTTP session is closed or evicted).
+func (r *Registry) DropConsentSession(session string) {
+	if session == "" {
+		return
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	for k, e := range r.previews.entries {
+		if e.session == session {
+			delete(r.previews.entries, k)
+		}
+	}
+	for k, e := range r.previews.targets {
+		if e.session == session {
+			delete(r.previews.targets, k)
+		}
+	}
 }

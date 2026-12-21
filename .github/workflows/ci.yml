@@ -20,17 +20,23 @@ on:
   # Windows, краснели только на main (#789, #793). Запускает автор PR.
   workflow_dispatch:
 
-# Новый push в PR отменяет его идущую проверку; main и релиз
-# (workflow_call из release.yml) не отменяются никогда. Push в main — своя
-# группа на коммит: в общей группе GitHub держит один ожидающий прогон, и
-# следующий push вытеснял его и без cancel-in-progress — 14.11 с 09:13 до
-# 10:25 из восьми прогонов main дошёл один, продуктовые #1811, #1828,
-# #1839 слиты без своего прогона (план 1.9, строка «Push-прогон main после
-# продуктового слияния не отменяется документным»). Документные коммиты
-# делят группу матрицы test (job test, ниже) только между собой.
+# Новый push в PR и повторный ручной прогон рабочей ветки отменяют идущую
+# проверку той же ветки и того же события (github.workflow и github.event_name
+# в ключе группы исключают коллизию с push в main, между pull_request /
+# workflow_dispatch и между прямым ci.yml и вызовом из release.yml на одном
+# теге); для main, веток release/*, тегов (refs/tags/*) и релиза
+# (workflow_call из release.yml) cancel-in-progress всегда false (при этом
+# стандартная очередь GitHub Actions для одинаковой группы без SHA держит
+# один ожидающий прогон). Push в main — своя группа на коммит: в общей группе
+# GitHub держит один ожидающий прогон, и следующий push вытеснял его и без
+# cancel-in-progress — 14.11 с 09:13 до 10:25 из восьми прогонов main дошёл
+# один, продуктовые #1811, #1828, #1839 слиты без своего прогона (план 1.9,
+# строка «Push-прогон main после продуктового слияния не отменяется
+# документным»). Документные коммиты делят группу матрицы test (job test, ниже)
+# только между собой.
 concurrency:
-  group: ci-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/')) }}
 
 # GITHUB_TOKEN только на чтение: сборке и тестам писать в репозиторий
 # незачем, а код PR и зависимостей выполняется в этих job.
@@ -137,13 +143,15 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          # Go 1.26.12 закрывает в net/http GO-2026-7052, GO-2026-7051,
+          # GO-2026-7049 и GO-2026-7037. Для первых двух нужен также x/net v0.64.0.
           # 1.26.11 закрывает GO-2026-6859 (net/http: MaxBytesReader, сбой
           # HTTP/1-сервера — сервер MCP по HTTP и loopback входа); 1.26.10 —
           # GO-2026-6809 (crypto/x509); 1.26.9 закрывал
           # GO-2026-6603/6605/6607/6608/6610 (net/http, crypto/tls,
           # net/textproto), 1.26.5 — GO-2026-5856 и GO-2026-4970. Ниже не
           # опускать без проверки govulncheck.
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: go.sum
 
       - run: go build ./...
@@ -193,6 +201,13 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/list_filter_probe_test.sh
 
+      - name: Контракты чтения API и MCP на локальных ответах
+        if: runner.os == 'Linux'
+        run: |
+          .github/scripts/api_probe_test.sh
+          .github/scripts/cloud_readonly_test.sh
+
+
       # Форматирование от ОС не зависит — проверяем один раз. gofmt молча
       # ничего не возвращает, поэтому непустой вывод и есть провал.
       - name: gofmt
@@ -225,11 +240,11 @@ jobs:
       # Число — умолчание × 2: запас на рост до правки самих тестов (план
       # 1.9, «CI: main красный на Windows… и предел macOS», М1 и М2). Это
       # не лечение: время пакета растёт как «инструменты × миры».
-      # macOS — 30m (решение «релиза» 18.11, #2551): 18.11 internal/tools и
-      # internal/cli на macOS шли 570–1200 с на соседних push-прогонах
-      # почти одного кода (нагрузка раннера, три пакета -race параллельно)
-      # и упёрлись в 20m. Срез тяжёлых обходов реестра — бэклог 1.10;
-      # сигнал «больше половины предела» в сводке остаётся.
+      # macOS и Windows — 30m (для macOS — решение «релиза» 18.11, #2551; для
+      # Windows — решение владельца 16.12.2026): на macOS и Windows под -race
+      # internal/tools и internal/cli упирались в 20m. Срез тяжёлых обходов
+      # реестра и разбор сбоя рантайма Windows — в плане 1.10; сигнал «больше
+      # половины предела» в сводке остаётся.
       # Сбой кучи рантайма Go на windows/amd64 приходит не на каждом
       # раннере (golang/go#81238: восстановление аппаратного исключения на
       # части процессоров Xeon). Модель процессора — в лог и сводку, чтобы
@@ -245,7 +260,7 @@ jobs:
       - id: gotest
         name: go test
         shell: bash
-        run: .github/scripts/go_test_ci.sh go test -race -count=1 -timeout ${{ matrix.os == 'macos-latest' && '30m' || '20m' }} -shuffle=${{ github.ref == 'refs/heads/main' && 'on' || 'off' }}
+        run: .github/scripts/go_test_ci.sh go test -race -count=1 -timeout ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && '30m' || '20m' }} -shuffle=${{ github.ref == 'refs/heads/main' && 'on' || 'off' }}
         env:
           GORACE: atexit_sleep_ms=0
       - name: "go test: повтор после сбоя рантайма Go"
@@ -253,7 +268,7 @@ jobs:
         shell: bash
         run: |
           # shellcheck disable=SC2086 # the package list is split on purpose
-          go test -race -count=1 -timeout ${{ matrix.os == 'macos-latest' && '30m' || '20m' }} -shuffle=${{ github.ref == 'refs/heads/main' && 'on' || 'off' }} $RETRY
+          go test -race -count=1 -timeout ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && '30m' || '20m' }} -shuffle=${{ github.ref == 'refs/heads/main' && 'on' || 'off' }} $RETRY
         env:
           GORACE: atexit_sleep_ms=0
           RETRY: ${{ steps.gotest.outputs.retry }}
@@ -450,14 +465,18 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/evo_wrapper_test.sh
 
+      - name: Проверка публичного результата configure
+        if: runner.os == 'Linux'
+        run: .github/scripts/configure_safe_test.sh
+
       # Форма ответа сервиса в публичном логе cloud-readonly (E5): JSON — ok,
-      # иное — warn, тело через redact.sed, без URL.
+      # иное — warn с классом ответа.
       - name: response_shape.sh на локальном сервере
         if: runner.os == 'Linux'
         run: .github/scripts/response_shape_test.sh
 
       # Форма ответа калькулятора в публичном логе api-probe (P50): ключи и
-      # единицы без цен, тело не JSON — одной строкой.
+      # типы полей, тело не JSON — одной строкой.
       - name: json_shape.sh на образцах
         if: runner.os == 'Linux'
         run: .github/scripts/json_shape_test.sh
@@ -669,7 +688,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: go.sum
       # Modules and strace before the trace: their downloads are no test's.
       - run: go mod download && go build ./... && go vet ./...
@@ -705,7 +724,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: go.sum
       - name: goreleaser snapshot
         id: build
@@ -775,7 +794,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache-dependency-path: go.sum
 
       # Точнее путей — то, что видит агент: tools/list сервера evo mcp на

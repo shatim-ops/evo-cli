@@ -179,12 +179,13 @@ func (c *faultCloud) listed(id string) bool {
 }
 
 type faultVM struct {
-	ID        string
-	Name      string
-	Status    string
-	CreatedAt time.Time
-	FIPID     string
-	gone      bool
+	Description string
+	ID          string
+	Name        string
+	Status      string
+	CreatedAt   time.Time
+	FIPID       string
+	gone        bool
 	// powerTo is the state a power transition in flight ends in.
 	powerTo string
 	// flavor is the configuration of the VM by id; "" is the world's one
@@ -199,6 +200,7 @@ type faultFIP struct {
 	IP          string
 	State       string
 	VMID        string
+	IfaceID     string
 	deleted     bool
 	// settle and untilVM: see faultCloud.fipSettle. Until they run out
 	// reads show "creating"; State is the state once settled.
@@ -442,7 +444,7 @@ func (c *faultCloud) storeVM(req provision.CreateVMRequest) (faultVM, bool) {
 	if c.slow {
 		status = "creating"
 	}
-	vm := faultVM{ID: id, Name: req.Name, Status: status, CreatedAt: time.Now(), FIPID: fipID}
+	vm := faultVM{ID: id, Name: req.Name, Description: req.Description, Status: status, CreatedAt: time.Now(), FIPID: fipID}
 	c.vms = append(c.vms, vm)
 	c.made(id)
 	if fipID != "" {
@@ -719,7 +721,7 @@ func (c *faultCloud) ListVMsInProject(context.Context, string) ([]*provision.VM,
 		if vm.gone || !c.listed(vm.ID) {
 			continue
 		}
-		out = append(out, &provision.VM{ID: vm.ID, Name: vm.Name, Status: vm.Status, CreatedAt: vm.CreatedAt})
+		out = append(out, &provision.VM{ID: vm.ID, Name: vm.Name, CreationDescription: vm.Description, Status: vm.Status, CreatedAt: vm.CreatedAt})
 	}
 	return out, nil
 }
@@ -789,7 +791,14 @@ func (c *faultCloud) GetFloatingIP(_ context.Context, id string) (*provision.Flo
 			if c.fipDown {
 				st = "down"
 			}
-			return &provision.FloatingIP{ID: f.ID, Name: f.Name, Description: f.Description, IPAddress: f.IP, State: st}, nil
+			fip := &provision.FloatingIP{ID: f.ID, Name: f.Name, Description: f.Description, IPAddress: f.IP, State: st}
+			if f.VMID != "" {
+				fip.VM = json.RawMessage(`{"id":` + strconv.Quote(f.VMID) + `}`)
+			}
+			if f.IfaceID != "" {
+				fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(f.IfaceID) + `}`)
+			}
+			return fip, nil
 		}
 	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
@@ -849,7 +858,7 @@ func (c *faultCloud) DeleteFloatingIP(ctx context.Context, id, _ string) error {
 	return clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 }
 
-func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, _, _ string) (*provision.FloatingIP, error) {
+func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, _ string) (*provision.FloatingIP, error) {
 	// The write goes out, as the client of evo counts it
 	// (httpretry.CountWrites).
 	if err := httpretry.NoteWrite(ctx); err != nil {
@@ -869,7 +878,24 @@ func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, _, _ string
 				return nil, notNow("changed")
 			}
 			c.fips[i].State = "in_use"
-			return &provision.FloatingIP{ID: c.fips[i].ID, Name: c.fips[i].Name, IPAddress: c.fips[i].IP, State: "in_use"}, nil
+			c.fips[i].IfaceID = ifaceID
+			res := &provision.FloatingIP{ID: c.fips[i].ID, Name: c.fips[i].Name, IPAddress: c.fips[i].IP, State: "in_use"}
+			if ifaceID != "" {
+				res.Interface = json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`)
+			}
+			if c.fips[i].VMID != "" {
+				res.VM = json.RawMessage(`{"id":` + strconv.Quote(c.fips[i].VMID) + `}`)
+			} else {
+				for j := range c.vms {
+					if !c.vms[j].gone && c.vms[j].FIPID == "" {
+						c.vms[j].FIPID = fipID
+						c.fips[i].VMID = c.vms[j].ID
+						res.VM = json.RawMessage(`{"id":` + strconv.Quote(c.vms[j].ID) + `}`)
+						break
+					}
+				}
+			}
+			return res, nil
 		}
 	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
@@ -1137,7 +1163,9 @@ func (c *faultCloud) GetDisk(context.Context, string) (map[string]any, error) {
 	if err := c.gate("GetDisk"); err != nil {
 		return nil, err
 	}
-	return map[string]any{}, nil
+	// The source disk exists before the create. Its ID is independent
+	// of the lookup argument, so a wrong request cannot validate itself.
+	return map[string]any{"id": faultDisk}, nil
 }
 func (c *faultCloud) CreateDisk(ctx context.Context, _ provision.CreateDiskReq) (map[string]any, error) {
 	// The write goes out, as the client of evo counts it

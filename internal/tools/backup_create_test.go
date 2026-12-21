@@ -28,6 +28,7 @@ import (
 const (
 	bcDisk = "00000000-0000-4000-8000-0000000000d2"
 	bcVM   = "00000000-0000-4000-8000-0000000000a2"
+	bcOld  = "00000000-0000-4000-8000-0000000000b1"
 	bcNew  = "00000000-0000-4000-8000-0000000000b9"
 	// bcForeign is a disk of another project.
 	bcForeign = "00000000-0000-4000-8000-0000000000d9"
@@ -139,7 +140,7 @@ func createRegistry(t *testing.T, w *createWorld) *Registry {
 func createRegistryIn(t *testing.T, w *createWorld, dir string) *Registry {
 	t.Helper()
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: w}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = w
 	t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -202,10 +203,10 @@ func TestBackupCreate_RepeatNamesTheAge(t *testing.T) {
 	clock.Now = func() time.Time { return time.Date(2026, 11, 12, 12, 0, 0, 0, time.UTC) }
 	t.Cleanup(func() { clock.Now = old })
 	for _, confirmed := range []bool{false, true} {
-		w := &createWorld{kept: []string{keptBackup("k-old", "before-change", "2026-08-12T12:00:00Z")}}
+		w := &createWorld{kept: []string{keptBackup(bcOld, "before-change", "2026-08-12T12:00:00Z")}}
 		m, text, isErr := callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"disk_id": bcDisk, "name": "before-change", "confirmed": confirmed})
 		note, _ := m["note"].(string)
-		if isErr || m["status"] != "already_exists" || m["backup_id"] != "k-old" || m["age_days"] != float64(92) || !strings.Contains(note, "No new backup was made") {
+		if isErr || m["status"] != "already_exists" || m["backup_id"] != bcOld || m["age_days"] != float64(92) || !strings.Contains(note, "No new backup was made") {
 			t.Errorf("confirmed=%v: want already_exists with its age and the words that none was made: %s", confirmed, text)
 		}
 		if len(w.posts) != 0 {
@@ -297,10 +298,10 @@ func TestBackupCreate_IDBeforeTheWait(t *testing.T) {
 // success. None sends a write.
 func TestBackupCreate_TheNameTakenByState(t *testing.T) {
 	for _, c := range backupCreateStateRows {
-		w := &createWorld{kept: []string{keptBackupIn("k1", "before-change", "2026-11-12T00:00:00Z", c.state)}}
+		w := &createWorld{kept: []string{keptBackupIn(bcOld, "before-change", "2026-11-12T00:00:00Z", c.state)}}
 		m, text, isErr := callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"disk_id": bcDisk, "name": "before-change", "confirmed": true})
 		if isErr != c.isErr || c.status != "" && m["status"] != c.status || c.reason != "" && m["reason"] != c.reason ||
-			c.next != "" && m["next_tool"] != c.next || m["backup_id"] != "k1" {
+			c.next != "" && m["next_tool"] != c.next || m["backup_id"] != bcOld {
 			t.Errorf("%s: want status %q reason %q next %q with its id: %s", c.state, c.status, c.reason, c.next, text)
 		}
 		if c.status == "creating" && m["created_at"] != "2026-11-12T00:00:00Z" {
@@ -393,7 +394,7 @@ func TestBackupCreate_SourceOfAnotherProject(t *testing.T) {
 // is not this one's (mutation M2); the description goes into the POST and
 // the preview alike (mutation M7).
 func TestBackupCreate_PreviewStateTypeAndOnlyItsOwn(t *testing.T) {
-	other := `{"id":"o1","name":"before-change","state":"created","created_at":"2026-01-01T00:00:00Z","resource":{"resource_id":"someone-else","resource_type":"disk"}}`
+	other := `{"id":"o1","name":"before-change","state":"created","created_at":"2026-01-01T00:00:00Z","resource":{"resource_id":"` + bcDisk + `","resource_type":"disk"}}`
 	w := &createWorld{kept: []string{other}, readyAfter: 1}
 	m, text, _ := callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"vm_id": bcVM, "name": "before-change", "description": "pre-upgrade"})
 	will, _ := m["will_create"].(map[string]any)

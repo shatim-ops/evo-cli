@@ -157,7 +157,7 @@ func (w *restoreWorld) backup() string {
 func restoreRegistry(t *testing.T, w *restoreWorld) *Registry {
 	t.Helper()
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: w}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = w
 	t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -228,6 +228,98 @@ func TestBackupRestore_Preview(t *testing.T) {
 	w = &restoreWorld{backupType: "legacy"}
 	if m, text, _ = backupRestore(t, w, map[string]any{"confirmed": true}); m["reason"] != "USAGE" || !strings.Contains(text, "disk_type") || w.restores != 0 {
 		t.Errorf("the backup's type gone: want USAGE naming disk_type, nothing sent (sent %d): %s", w.restores, text)
+	}
+}
+
+func TestBackupRestore_SourceDiskPreviewNoDoubleEscape(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		diskName string
+		diskID   string
+		wantID   string
+	}{
+		{
+			name:     "plain",
+			diskName: "данные",
+			diskID:   brSource,
+			wantID:   `("` + brSource + `")`,
+		},
+		{
+			name:     "newline_in_name",
+			diskName: "данные\nline2",
+			diskID:   brSource,
+			wantID:   `("` + brSource + `")`,
+		},
+		{
+			name:     "control_and_replacement_in_name_and_id",
+			diskName: "данные\r\x1b[31m\u202e",
+			diskID:   "disk-1\nfake\ufffd",
+			wantID:   `("disk-1\nfake\ufffd")`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cardBytes, err := json.Marshal(map[string]any{
+				"id":         brBackup,
+				"project_id": raProject,
+				"name":       "before-change",
+				"state":      "created",
+				"type":       "full",
+				"size":       10240,
+				"created_at": "2026-11-12T10:00:00Z",
+				"resource": map[string]any{
+					"resource_id":   tc.diskID,
+					"resource_type": "disk",
+					"resource_state": map[string]any{
+						"name":      tc.diskName,
+						"size":      10,
+						"disk_type": map[string]any{"name": "SSD"},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &restoreWorld{card: string(cardBytes)}
+			m, text, _ := backupRestore(t, w, nil)
+			if m["status"] != "confirmation_required" {
+				t.Fatalf("status = %v, want confirmation_required: %s", m["status"], text)
+			}
+			will, _ := m["will_create"].(map[string]any)
+			if will["source_disk_name"] != tc.diskName || will["source_disk_id"] != tc.diskID {
+				t.Fatalf("will_create did not preserve raw source disk values: name=%q id=%q", will["source_disk_name"], will["source_disk_id"])
+			}
+			rawPreview, err := json.Marshal(m["preview"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cp engine.CreatePreview
+			if err := json.Unmarshal(rawPreview, &cp); err != nil {
+				t.Fatalf("unmarshal preview: %v", err)
+			}
+			shown := engine.ShowCreatePreview("backup_restore", cp)
+			var srcLine string
+			for _, line := range shown.Lines {
+				if strings.HasPrefix(line, "source-disk:") {
+					srcLine = line
+					break
+				}
+			}
+			if srcLine == "" {
+				t.Fatalf("source-disk line not found in preview lines: %q", shown.Lines)
+			}
+			for _, raw := range []string{"\n", "\r", "\x1b", "\u202e", "\ufffd"} {
+				if strings.Contains(srcLine, raw) {
+					t.Errorf("source-disk line contains raw %q: %q", raw, srcLine)
+				}
+			}
+			if strings.Contains(srcLine, `\"`) {
+				t.Errorf("source-disk line double-escaped quotes: %q", srcLine)
+			}
+			want := "source-disk: " + engine.PreviewText(tc.diskName) + " " + tc.wantID
+			if srcLine != want {
+				t.Errorf("source-disk line = %q, want %q", srcLine, want)
+			}
+		})
 	}
 }
 

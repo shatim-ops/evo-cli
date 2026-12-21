@@ -18,6 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 
 	"github.com/shatim-ops/evo-cli/internal/mcp"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // Fictitious projects of the --allow-project tests.
@@ -121,6 +122,42 @@ func mcpTransports(t *testing.T, allowProjects []string) map[string]toolCall {
 
 // billingTools are the tools that read the consumption of the agreement.
 var billingTools = []string{"billing_consumption", "billing_finops"}
+
+func TestAllowProject_VMAccessReceipt(t *testing.T) {
+	setupCLI(t)
+	const vm = "00000000-0000-4000-8000-000000000003"
+	const receipt = "0123456789abcdef0123456789abcdef"
+	record := state.DeploymentRecord{ID: vm, VMID: vm, ProjectID: allowedProject, Source: state.SourceProvision, Status: "active", CreatedBy: state.NewMaker("", fakeKeyID)}
+	record.SetVMAccessID(receipt)
+	sf := &state.File{Version: state.CurrentVersion}
+	sf.UpsertDeployment(record)
+	if err := state.Write(state.DefaultPath("."), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, project := range []string{allowedProject, otherProject} {
+		saveProfile(t, "default", project)
+		for transport, call := range mcpTransports(t, []string{project}) {
+			list := call("list", map[string]any{})
+			visible := project == allowedProject
+			if list.isErr || list.rpcErr != "" || strings.Contains(list.text, vm) != visible || strings.Contains(list.text, receipt) {
+				t.Errorf("%s unexpected deployment or receipt in list: %s", transport, list.text)
+			}
+			status := call("status", map[string]any{"refresh": false})
+			obj := parseObject(status.text)
+			if status.isErr || status.rpcErr != "" {
+				t.Fatalf("%s status failed: %s", transport, status.text)
+			}
+			if visible {
+				if obj["vm_id"] != vm || obj["access_file"] != "vm-access/"+receipt+".txt" {
+					t.Errorf("%s status omitted the owner's VM or access file", transport)
+				}
+			} else if obj["status"] != "none" || strings.Contains(status.text, vm) || strings.Contains(status.text, receipt) {
+				t.Errorf("%s status returned a foreign VM or access receipt", transport)
+			}
+		}
+	}
+}
 
 // TestReviewParity_RP_1_BillingAgreementBypassesAllowProject: with
 // --allow-project the only documented reads of another project are

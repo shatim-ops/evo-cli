@@ -5,7 +5,7 @@
   },
   "ar_create": {
     "project": true,
-    "created": "{id:registry_id lost: arg: none: list:ar_list field:registries listArgs:[] read: delete:ar_delete}",
+    "created": "{id:registry_id lost: arg: none: list:ar_list field:registries listArgs:[] requireStatus:false read: op:ar_operation delete:ar_delete}",
     "create_name": "{args:[name] rule: what:registry whRU:реестр}"
   },
   "ar_delete": {
@@ -31,7 +31,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "audit_events": {
     "project": true,
@@ -45,11 +48,11 @@
         "disk_id"
       ]
     ],
-    "created": "{id:backup_id lost: arg: none: list:backup_list field:backups listArgs:[] read:backup_get delete:backup_delete}",
+    "created": "{id:backup_id lost: arg: none: list:backup_list field:backups listArgs:[] requireStatus:false read:backup_get op: delete:backup_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
-      "vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}",
-      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}"
+      "vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}",
+      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[preview will_create backup name] whole:false own:[] workload:false deep:false}"
   },
@@ -64,17 +67,20 @@
     "id_args": [
       "backup_id why=\"\" target=false ids=false kind={what:\"backup\" byName:false list:\"backup_list\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name description tags resource_name source protection_plan created_at type] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id name description state tags resource_id resource_type resource_name source protection_plan created_at last_restore_time type] whole:false own:[] workload:false deep:false}"
   },
   "backup_list": {
     "project": true,
     "id_args": [
       "resource_id why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false"
     ],
-    "untrusted": "{fields:[backups] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[backups] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "resource_id": "a VM or a disk: no single list holds both kinds"
+    }
   },
   "backup_restore": {
-    "created": "{id:disk_id lost: arg: none: list:disk_list field:disks listArgs:[] read: delete:disk_delete}",
+    "created": "{id:disk_id lost: arg: none: list:disk_list field:disks listArgs:[] requireStatus:false read: op: delete:disk_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
       "backup_id why=\"\" target=true ids=false kind={what:\"backup\" byName:false list:\"backup_list\" check:true project:true card:true}"
@@ -100,7 +106,7 @@
   },
   "ca_deploy": {
     "project": true,
-    "created": "{id: lost:id arg:name none: list:ca_list field:containers listArgs:[] read: delete:ca_delete}",
+    "created": "{id: lost:id arg:name none: list:ca_list field:containers listArgs:[] requireStatus:false read: op: delete:ca_delete}",
     "create_name": "{args:[name] rule:caNameRe: an RFC 1123 label what: whRU:}",
     "id_args": [
       "image why=\"a container image reference (registry/name:tag) the app pulls, not a Cloud.ru resource id\" target=false ids=false"
@@ -143,7 +149,7 @@
   },
   "cert_import": {
     "project": true,
-    "created": "{id:certificate.id lost:certificate_id arg: none: list:cert_list field:certificates listArgs:[] read: delete:cert_delete}",
+    "created": "{id:certificate.id lost:certificate_id arg: none: list:cert_list field:certificates listArgs:[] requireStatus:false read: op: delete:cert_delete}",
     "create_name": "{args:[name] rule: what:certificate whRU:сертификат}",
     "echoed_args": [
       "description",
@@ -152,7 +158,7 @@
   },
   "cert_issue_le": {
     "project": true,
-    "created": "{id:certificate_id lost: arg: none: list:cert_list field:certificates listArgs:[] read: delete:cert_delete}",
+    "created": "{id:certificate_id lost: arg: none: list:cert_list field:certificates listArgs:[] requireStatus:false read: op:cert_operation delete:cert_delete}",
     "create_name": "{args:[name] rule: what:certificate whRU:сертификат}",
     "echoed_args": [
       "description"
@@ -166,7 +172,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error] whole:true own:[details elapsed_note elapsed_sec hint next_args next_tool note still_running] workload:false deep:false}"
+    "untrusted": "{fields:[error] whole:true own:[details elapsed_note elapsed_sec hint next_args next_tool note still_running] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "cert_private_key": {
     "sensitive": true,
@@ -174,9 +183,13 @@
       "certificate_id why=\"\" target=true ids=false kind={what:\"certificate\" byName:false list:\"cert_list\" check:true project:true card:true}",
       "version_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[] whole:true own:[key_format] workload:false deep:false}"
+    "untrusted": "{fields:[] whole:true own:[key_format] workload:false deep:false}",
+    "no_completion": {
+      "version_id": "cert_versions requires certificate_id, which Tab has no value for"
+    }
   },
   "cert_renew": {
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.validateCertRenewArgs",
     "id_args": [
       "certificate_id why=\"\" target=true ids=false kind={what:\"certificate\" byName:false list:\"cert_list\" check:true project:true card:true}"
     ]
@@ -198,56 +211,77 @@
     "id_args": [
       "security_group why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
-    "untrusted": "{fields:[security_group] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[security_group security_group_id target message rules deleted_rules] whole:false own:[] workload:false deep:false}"
   },
   "deploy": {
     "group": "deploy",
-    "created": "{id:vm_id lost: arg: none: list: field: listArgs:[] read: delete:destroy}",
+    "exclusive_args": [
+      [
+        "image",
+        "image_id"
+      ]
+    ],
+    "created": "{id:vm_id lost: arg: none: list: field: listArgs:[] requireStatus:false read: op: delete:destroy}",
     "nameless": "the VM is named by the project (.evo.yaml, the directory), checked by provision.ValidName",
     "id_args": [
       "image why=\"\" target=false ids=false kind={what:\"image\" byName:false list:\"image_list\" check:true project:true card:false}",
       "image_id why=\"\" target=false ids=false kind={what:\"image\" byName:false list:\"image_list\" check:true project:true card:false}",
       "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false"
     ],
-    "untrusted": "{fields:[log output ports_open_only_to_groups phase_state vm_ip vm_name upload vm security_group subnet_id existing_id vm_state] whole:false own:[] workload:true deep:false}"
+    "untrusted": "{fields:[log output ports_open_only_to_groups phase_state vm_ip vm_name floating_ip_name upload vm security_group subnet_id existing_id vm_state] whole:false own:[] workload:true deep:false}"
   },
   "deploy_apply": {
     "group": "deploy",
-    "created": "{id:vm_id lost: arg: none: list: field: listArgs:[] read: delete:destroy}",
+    "created": "{id:vm_id lost: arg: none: list: field: listArgs:[] requireStatus:false read: op: delete:destroy}",
     "nameless": "the VM is named by the saved plan, checked by deploy_plan",
     "id_args": [
-      "plan_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false",
+      "plan_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false",
       "vm_id why=\"the VM the next step of a call goes on with (continuedVM): the call only reads it by id, to refuse when it is gone; what the call writes lands in its own project, as without the argument\" target=false ids=false"
     ],
-    "untrusted": "{fields:[vm_status public_ip floating_ip_id ssh note existing_id] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[vm_status public_ip floating_ip_id ssh note existing_id] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "plan_id": "returned by deploy_plan: no tool lists saved plans"
+    }
   },
   "deploy_plan": {
     "group": "deploy",
     "project": true,
     "id_args": [
       "image why=\"\" target=false ids=false kind={what:\"image\" byName:false list:\"image_list\" check:true project:true card:false}",
-      "base_plan_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false"
-    ]
+      "base_plan_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[vm] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "base_plan_id": "returned by deploy_plan: no tool lists saved plans"
+    }
   },
   "destroy": {
     "group": "deploy",
+    "exclusive_args": [
+      [
+        "vm_id",
+        "name"
+      ]
+    ],
     "destructive": true,
     "delete": "{arg:vm_id parent: what:VM whRU:ВМ statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "vm_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
-    "untrusted": "{fields:[name target] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[name vm_status target deleted_vm floating_ip floating_ip_id released_floating_ip released_floating_ip_id port_rules resources open_to_internet_left candidates lost_floating_ips_released lost_floating_ips_not_found lost_floating_ip_ids_unconfirmed security_group_rules provenance] whole:false own:[] workload:false deep:false}"
   },
   "disk_attach": {
     "id_args": [
-      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}",
+      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}",
       "vm why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
     "untrusted": "{fields:[will_attach attached_vms result disk_state] whole:false own:[] workload:false deep:false}"
   },
   "disk_create": {
     "project": true,
-    "created": "{id:disk.id lost:disk_id arg: none: list:disk_list field:disks listArgs:[] read: delete:disk_delete}",
+    "retry_review": "github.com/shatim-ops/evo-cli/internal/tools.diskRetryReview",
+    "reserve_target": "github.com/shatim-ops/evo-cli/internal/tools.diskReserve",
+    "created": "{id:disk.id lost:disk_id arg: none: list:disk_list field:disks listArgs:[] requireStatus:true read: op: delete:disk_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
       "attach_to why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
@@ -257,27 +291,33 @@
   "disk_delete": {
     "delete": "{arg:disk_id parent: what:disk whRU:диск statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
-      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}"
+      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[attached_vms] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[attached_vms resource_status target message] whole:false own:[] workload:false deep:false}"
   },
   "disk_detach": {
     "id_args": [
-      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}",
+      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}",
       "vm why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
     "untrusted": "{fields:[will_detach attached_vms result] whole:false own:[] workload:false deep:false}"
+  },
+  "disk_get": {
+    "id_args": [
+      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
+    ],
+    "untrusted": "{fields:[id name state disk_type zone serial_id vms] whole:false own:[] workload:false deep:false}"
   },
   "disk_list": {
     "project": true,
     "untrusted": "{fields:[disks] whole:false own:[] workload:false deep:false}",
     "completes": {
-      "type": "{list:list_disk_types field:name byName:false}"
+      "type": "{list:list_disk_types field:name byName:false foldName:false}"
     }
   },
   "disk_resize": {
     "id_args": [
-      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}"
+      "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[disk] whole:false own:[] workload:false deep:false}"
   },
@@ -285,7 +325,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "dns_record_create": {
     "required_one_of": [
@@ -294,33 +337,39 @@
         "values"
       ]
     ],
-    "created": "{id:record_id lost: arg: none: list:dns_records field:records listArgs:[zone_id] read: delete:dns_record_delete}",
+    "created": "{id:record_id lost: arg: none: list:dns_records field:records listArgs:[zone_id] requireStatus:false read: op:dns_operation delete:dns_record_delete}",
     "create_name": "{args:[name] rule: what:DNS record whRU:DNS-запись}",
     "id_args": [
-      "zone_id why=\"\" target=true ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:false}"
+      "zone_id why=\"\" target=true ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:true}"
     ]
   },
   "dns_record_delete": {
     "delete": "{arg:record_id parent: what:DNS record whRU:DNS-запись statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
-      "record_id why=\"\" target=true ids=false kind={what:\"DNS record\" byName:false list:\"dns_records\" check:true project:true card:false}"
-    ]
+      "record_id why=\"\" target=true ids=false kind={what:\"DNS record\" byName:false list:\"dns_records\" check:true project:true card:true}"
+    ],
+    "no_completion": {
+      "record_id": "dns_records requires zone_id, which Tab has no value for"
+    }
   },
   "dns_record_get": {
     "id_args": [
-      "record_id why=\"\" target=false ids=false kind={what:\"DNS record\" byName:false list:\"dns_records\" check:true project:true card:false}"
+      "record_id why=\"\" target=false ids=false kind={what:\"DNS record\" byName:false list:\"dns_records\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[] whole:true own:[] workload:false deep:false}"
+    "untrusted": "{fields:[] whole:true own:[] workload:false deep:false}",
+    "no_completion": {
+      "record_id": "dns_records requires zone_id, which Tab has no value for"
+    }
   },
   "dns_records": {
     "id_args": [
-      "zone_id why=\"\" target=false ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:false}"
+      "zone_id why=\"\" target=false ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[records] whole:false own:[] workload:false deep:false}"
   },
   "dns_zone_create": {
     "project": true,
-    "created": "{id:zone_id lost: arg: none: list:dns_zones field:zones listArgs:[] read: delete:dns_zone_delete}",
+    "created": "{id:zone_id lost: arg: none: list:dns_zones field:zones listArgs:[] requireStatus:false read: op:dns_operation delete:dns_zone_delete}",
     "create_name": "{args:[name domain] rule: what:DNS zone whRU:DNS-зона}",
     "id_args": [
       "vpc_id why=\"\" target=false ids=false kind={what:\"VPC\" byName:false list:\"vpc_list\" check:true project:true card:true}"
@@ -332,14 +381,21 @@
   "dns_zone_delete": {
     "delete": "{arg:id parent: what:DNS zone whRU:DNS-зона statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
-      "id why=\"\" target=true ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:false}"
+      "id why=\"\" target=true ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:true}"
     ]
   },
   "dns_zone_get": {
     "id_args": [
-      "id why=\"\" target=false ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:false}"
+      "id why=\"\" target=false ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[] whole:true own:[] workload:false deep:false}"
+  },
+  "dns_zone_unlink": {
+    "destructive": true,
+    "id_args": [
+      "zone_id why=\"\" target=true ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:true}",
+      "vpc_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
+    ]
   },
   "dns_zones": {
     "project": true,
@@ -373,10 +429,10 @@
   },
   "image_create": {
     "project": true,
-    "created": "{id:image.id lost:image_id arg: none: list:image_list field:images listArgs:[] read: delete:image_delete}",
+    "created": "{id:image.id lost:image_id arg: none: list:image_list field:images listArgs:[] requireStatus:false read: op: delete:image_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
-      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:false}"
+      "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[image will_create] whole:false own:[] workload:false deep:false}",
     "echoed_args": [
@@ -408,17 +464,28 @@
     "group": "image",
     "untrusted": "{fields:[images] whole:false own:[] workload:false deep:false}"
   },
+  "interface_get": {
+    "group": "vpc",
+    "project": true,
+    "id_args": [
+      "interface_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false list=\"list_interfaces\""
+    ],
+    "untrusted": "{fields:[id name description state type ip_address vm subnet floating_ip security_groups allowed_address_pairs created_time modified_time] whole:false own:[] workload:true deep:false}",
+    "completes": {
+      "interface_id": "{list:list_interfaces field:id byName:false foldName:false}"
+    }
+  },
   "k8s_add_addon": {
     "project": true,
     "destructive": true,
-    "created": "{id: lost: arg: none:an addon of a cluster, known by its name; it goes with the cluster list: field: listArgs:[] read: delete:}",
+    "created": "{id: lost: arg: none:an addon of a cluster, known by its name; it goes with the cluster list: field: listArgs:[] requireStatus:false read: op:k8s_operation delete:}",
     "nameless": "the addon is named by the catalogue (k8s_addons)",
     "id_args": [
       "cluster_id why=\"\" target=true ids=false kind={what:\"Kubernetes cluster\" byName:false list:\"k8s_list\" check:true project:true card:true}"
     ]
   },
   "k8s_add_nodepool": {
-    "created": "{id:nodepool_id lost: arg: none: list:k8s_nodepools field:node_pools listArgs:[cluster_id] read: delete:k8s_nodepool_delete}",
+    "created": "{id:nodepool_id lost: arg: none: list:k8s_nodepools field:node_pools listArgs:[cluster_id] requireStatus:false read: op:k8s_operation delete:k8s_nodepool_delete}",
     "create_name": "{args:[name] rule: what:node pool whRU:группа узлов}",
     "id_args": [
       "cluster_id why=\"\" target=true ids=false kind={what:\"Kubernetes cluster\" byName:false list:\"k8s_list\" check:true project:true card:true}",
@@ -430,7 +497,7 @@
       "{arg:security_group_id kind:{en:security group ru:группа безопасности list:list_security_groups}}"
     ],
     "completes": {
-      "nodes_subnet_id": "{list:list_subnets field:id byName:false}"
+      "nodes_subnet_id": "{list:list_subnets field:id byName:false foldName:false}"
     },
     "no_completion": {
       "flavor": "a node flavor of k8s_options, not a VM flavor"
@@ -452,7 +519,8 @@
   },
   "k8s_create": {
     "project": true,
-    "created": "{id:cluster_id lost: arg: none: list:k8s_list field:clusters listArgs:[] read: delete:k8s_delete}",
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.checkK8sMasterCount",
+    "created": "{id:cluster_id lost: arg: none: list:k8s_list field:clusters listArgs:[] requireStatus:false read: op:k8s_operation delete:k8s_delete}",
     "create_name": "{args:[name] rule:k8sNameRe: the mk8s specification what: whRU:}",
     "id_args": [
       "subnet_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false",
@@ -462,7 +530,7 @@
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
     "completes": {
-      "cluster_sa_id": "{list:iam_service_accounts field:id byName:false}"
+      "cluster_sa_id": "{list:iam_service_accounts field:id byName:false foldName:false}"
     },
     "no_completion": {
       "flavor": "a control-plane flavor of k8s_options, not a VM flavor"
@@ -513,20 +581,45 @@
     "id_args": [
       "nodepool_id why=\"\" target=true ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[preview target resource_status] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[preview target resource_status] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "nodepool_id": "k8s_nodepools requires cluster_id, which Tab has no value for"
+    }
   },
   "k8s_nodepool_get": {
     "id_args": [
       "nodepool_id why=\"\" target=false ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name cluster_name labels taints flavor version zone] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id cluster_id name cluster_name status labels taints flavor disk_type nodes_subnet_id security_group_id version upgrade_info upgrade_versions zone] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "nodepool_id": "k8s_nodepools requires cluster_id, which Tab has no value for"
+    }
   },
   "k8s_nodepool_scale": {
     "destructive": true,
     "id_args": [
       "nodepool_id why=\"\" target=true ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[preview name details] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[preview name details] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "nodepool_id": "k8s_nodepools requires cluster_id, which Tab has no value for"
+    }
+  },
+  "k8s_nodepool_upgrade": {
+    "destructive": true,
+    "irreversible": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.validateK8sNodePoolUpgradeArgs",
+    "retry_review": "github.com/shatim-ops/evo-cli/internal/tools.k8sUpgradeReview",
+    "reserve_target": "github.com/shatim-ops/evo-cli/internal/tools.k8sUpgradeReserve",
+    "id_args": [
+      "nodepool_id why=\"\" target=true ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}",
+      "preview_id why=\"one-use consent token bound to the current session and transition preview, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[preview name nodepool_id cluster_id cluster_name operation_id version from_version state phase details available_versions] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "nodepool_id": "node pools are listed per cluster (cluster_id), not across the project",
+      "preview_id": "one-use consent token returned by confirmation_required, not a listable cloud resource"
+    }
   },
   "k8s_nodepools": {
     "id_args": [
@@ -537,7 +630,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "k8s_options": {
     "project": true,
@@ -545,6 +641,7 @@
   },
   "k8s_plan": {
     "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.checkK8sMasterCount",
     "id_args": [
       "subnet_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false",
       "cluster_sa_id why=\"a reference inside a request on a checked resource or a create in the call's project, which the service resolves within that project; evo has no lookup of its project\" target=false ids=false"
@@ -554,15 +651,30 @@
     ],
     "untrusted": "{fields:[flavor] whole:false own:[] workload:false deep:false}",
     "completes": {
-      "cluster_sa_id": "{list:iam_service_accounts field:id byName:false}"
+      "cluster_sa_id": "{list:iam_service_accounts field:id byName:false foldName:false}"
     },
     "no_completion": {
       "flavor": "a control-plane flavor of k8s_options, not a VM flavor"
     }
   },
+  "k8s_upgrade": {
+    "destructive": true,
+    "irreversible": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.validateK8sClusterUpgradeArgs",
+    "retry_review": "github.com/shatim-ops/evo-cli/internal/tools.k8sUpgradeReview",
+    "reserve_target": "github.com/shatim-ops/evo-cli/internal/tools.k8sUpgradeReserve",
+    "id_args": [
+      "cluster_id why=\"\" target=true ids=false kind={what:\"Kubernetes cluster\" byName:false list:\"k8s_list\" check:true project:true card:true}",
+      "preview_id why=\"one-use consent token bound to the current session and transition preview, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[preview name operation_id version from_version state phase details available_versions] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "preview_id": "one-use consent token returned by confirmation_required, not a listable cloud resource"
+    }
+  },
   "kafka_create": {
     "project": true,
-    "created": "{id:cluster_id lost: arg: none: list:kafka_list field:clusters listArgs:[] read: delete:kafka_delete}",
+    "created": "{id:cluster_id lost: arg: none: list:kafka_list field:clusters listArgs:[] requireStatus:false read: op:kafka_operation delete:kafka_delete}",
     "create_name": "{args:[name] rule: what:Kafka cluster whRU:кластер Kafka}",
     "id_args": [
       "specification_id why=\"an entry of a catalogue shared by every project (zone, specification, version), not a project's resource\" target=false ids=false",
@@ -572,24 +684,25 @@
     "ref_args": [
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
+    "untrusted": "{fields:[will_create created cluster_id] whole:false own:[] workload:false deep:false}",
     "echoed_args": [
       "description"
     ],
     "completes": {
-      "specification_id": "{list:kafka_specs field:id byName:false}",
-      "version_id": "{list:kafka_versions field:id byName:false}"
+      "specification_id": "{list:kafka_specs field:id byName:false foldName:false}",
+      "version_id": "{list:kafka_versions field:id byName:false foldName:false}"
     }
   },
   "kafka_delete": {
     "delete": "{arg:cluster_id parent: what:Kafka cluster whRU:кластер Kafka statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
-      "cluster_id why=\"\" target=true ids=false kind={what:\"Kafka cluster\" byName:false list:\"kafka_list\" check:true project:true card:false}"
+      "cluster_id why=\"\" target=true ids=false kind={what:\"Kafka cluster\" byName:false list:\"kafka_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[resource_status target] whole:false own:[] workload:false deep:false}"
   },
   "kafka_get": {
     "id_args": [
-      "cluster_id why=\"\" target=false ids=false kind={what:\"Kafka cluster\" byName:false list:\"kafka_list\" check:true project:true card:false}"
+      "cluster_id why=\"\" target=false ids=false kind={what:\"Kafka cluster\" byName:false list:\"kafka_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[] whole:true own:[] workload:false deep:false}"
   },
@@ -601,15 +714,18 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "kafka_specs": {
     "id_args": [
       "version_id why=\"an entry of a catalogue shared by every project (zone, specification, version), not a project's resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[availability_zone specifications] whole:false own:[] workload:false deep:false}",
+    "untrusted": "{fields:[availability_zone resolved_version_name specifications] whole:false own:[] workload:false deep:false}",
     "completes": {
-      "version_id": "{list:kafka_versions field:id byName:false}"
+      "version_id": "{list:kafka_versions field:id byName:false foldName:false}"
     }
   },
   "kafka_versions": {
@@ -617,7 +733,7 @@
   },
   "lb_create": {
     "project": true,
-    "created": "{id:lb_id lost: arg: none: list:lb_list field:load_balancers listArgs:[] read: delete:lb_delete}",
+    "created": "{id:lb_id lost: arg: none: list:lb_list field:load_balancers listArgs:[] requireStatus:false read: op:lb_operation delete:lb_delete}",
     "create_name": "{args:[name] rule: what:load balancer whRU:балансировщик}",
     "id_args": [
       "target_group_id why=\"\" target=false ids=false kind={what:\"target group\" byName:false list:\"tg_list\" check:true project:true card:true}",
@@ -654,7 +770,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "list": {
     "group": "deploy"
@@ -675,6 +794,21 @@
   "list_images": {
     "group": "image",
     "untrusted": "{fields:[images] whole:false own:[] workload:false deep:false}"
+  },
+  "list_interfaces": {
+    "group": "vpc",
+    "project": true,
+    "id_args": [
+      "vm why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false",
+      "subnet why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false",
+      "security_group why=\"a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with the items that list read; it reaches no API as an id\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[interfaces] whole:false own:[] workload:true deep:false}",
+    "completes": {
+      "security_group": "{list:list_security_groups field:id byName:true foldName:false}",
+      "subnet": "{list:list_subnets field:id byName:true foldName:false}",
+      "vm": "{list:vm_list field:id byName:true foldName:false}"
+    }
   },
   "list_security_groups": {
     "group": "vpc",
@@ -714,7 +848,7 @@
     "id_args": [
       "security_group why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
-    "untrusted": "{fields:[security_group open_only_to_groups vms] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[security_group security_group_id target message created_rules open_only_to_groups next_args vms] whole:false own:[] workload:false deep:false}"
   },
   "org_projects": {
     "group": "org"
@@ -726,7 +860,7 @@
     ]
   },
   "pg_backup_create": {
-    "created": "{id:backup_id lost: arg: none: list:pg_backups field:backups listArgs:[cluster_id] read: delete:}",
+    "created": "{id:backup_id lost: arg: none: list:pg_backups field:backups listArgs:[cluster_id] requireStatus:false read: op:pg_operation delete:}",
     "create_name": "{args:[name] rule: what:backup whRU:резервная копия}",
     "id_args": [
       "cluster_id why=\"\" target=true ids=false kind={what:\"PostgreSQL cluster\" byName:false list:\"pg_list\" check:true project:true card:true}"
@@ -739,7 +873,7 @@
   },
   "pg_create": {
     "project": true,
-    "created": "{id:cluster_id lost: arg: none: list:pg_list field:clusters listArgs:[] read: delete:pg_delete}",
+    "created": "{id:cluster_id lost: arg: none: list:pg_list field:clusters listArgs:[] requireStatus:false read: op:pg_operation delete:pg_delete}",
     "create_name": "{args:[name] rule: what:PostgreSQL cluster whRU:кластер PostgreSQL}",
     "id_args": [
       "specification_id why=\"an entry of a catalogue shared by every project (zone, specification, version), not a project's resource\" target=false ids=false",
@@ -748,11 +882,12 @@
     "ref_args": [
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
+    "untrusted": "{fields:[will_create created cluster_id] whole:false own:[] workload:false deep:false}",
     "echoed_args": [
       "description"
     ],
     "completes": {
-      "specification_id": "{list:pg_specs field:id byName:false}"
+      "specification_id": "{list:pg_specs field:id byName:false foldName:false}"
     }
   },
   "pg_databases": {
@@ -762,7 +897,7 @@
     "untrusted": "{fields:[databases] whole:false own:[] workload:false deep:false}"
   },
   "pg_db_create": {
-    "created": "{id: lost: arg:name none: list:pg_databases field:databases listArgs:[cluster_id] read: delete:pg_db_delete}",
+    "created": "{id: lost: arg:name none: list:pg_databases field:databases listArgs:[cluster_id] requireStatus:false read: op: delete:pg_db_delete}",
     "create_name": "{args:[name] rule: what:database whRU:база данных}",
     "id_args": [
       "cluster_id why=\"\" target=true ids=false kind={what:\"PostgreSQL cluster\" byName:false list:\"pg_list\" check:true project:true card:true}"
@@ -785,6 +920,12 @@
         "cluster_id"
       ]
     ],
+    "arg_aliases": [
+      [
+        "id",
+        "cluster_id"
+      ]
+    ],
     "delete": "{arg:id parent: what:PostgreSQL cluster whRU:кластер PostgreSQL statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "id why=\"\" target=true ids=false kind={what:\"PostgreSQL cluster\" byName:false list:\"pg_list\" check:true project:true card:true}",
@@ -794,6 +935,12 @@
   },
   "pg_get": {
     "required_one_of": [
+      [
+        "id",
+        "cluster_id"
+      ]
+    ],
+    "arg_aliases": [
       [
         "id",
         "cluster_id"
@@ -813,13 +960,16 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "pg_specs": {
     "untrusted": "{fields:[specifications] whole:false own:[] workload:false deep:false}"
   },
   "pg_user_create": {
-    "created": "{id: lost: arg:name none: list:pg_users field:users listArgs:[cluster_id] read: delete:pg_user_delete}",
+    "created": "{id: lost: arg:name none: list:pg_users field:users listArgs:[cluster_id] requireStatus:false read: op: delete:pg_user_delete}",
     "create_name": "{args:[name] rule: what:database user whRU:пользователь базы данных}",
     "id_args": [
       "cluster_id why=\"\" target=true ids=false kind={what:\"PostgreSQL cluster\" byName:false list:\"pg_list\" check:true project:true card:true}"
@@ -843,7 +993,15 @@
   "provision": {
     "group": "vm",
     "project": true,
-    "created": "{id:vm_id lost: arg: none: list:vm_list field:vms listArgs:[] read: delete:destroy}",
+    "exclusive_args": [
+      [
+        "image",
+        "image_id"
+      ]
+    ],
+    "retry_review": "github.com/shatim-ops/evo-cli/internal/tools.provisionRetryReview",
+    "reserve_target": "github.com/shatim-ops/evo-cli/internal/tools.provisionReserve",
+    "created": "{id:vm_id lost: arg: none: list:vm_list field:vms listArgs:[] requireStatus:false read: op: delete:destroy}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
       "vm_id why=\"the VM the next step of a call goes on with (continuedVM): the call only reads it by id, to refuse when it is gone; what the call writes lands in its own project, as without the argument\" target=false ids=false",
@@ -855,11 +1013,12 @@
     "ref_args": [
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
-    "untrusted": "{fields:[vm_ip ssh flavor_name region_name] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[vm_ip ssh flavor_name region_name floating_ip_id floating_ip message] whole:false own:[] workload:false deep:false}"
   },
   "redis_create": {
     "project": true,
-    "created": "{id:cluster_id lost: arg: none: list:redis_list field:clusters listArgs:[] read: delete:redis_delete}",
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.validateRedisCreateArgs",
+    "created": "{id:cluster_id lost: arg: none: list:redis_list field:clusters listArgs:[] requireStatus:false read: op:redis_operation delete:redis_delete}",
     "create_name": "{args:[name] rule: what:Redis cluster whRU:кластер Redis}",
     "id_args": [
       "specification_id why=\"an entry of a catalogue shared by every project (zone, specification, version), not a project's resource\" target=false ids=false",
@@ -869,24 +1028,25 @@
     "ref_args": [
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
+    "untrusted": "{fields:[will_create created cluster_id existing_id resolved_version_id availability_zone available_specifications details http_status] whole:false own:[] workload:false deep:false}",
     "echoed_args": [
       "description"
     ],
     "completes": {
-      "specification_id": "{list:redis_specs field:id byName:false}",
-      "version_id": "{list:redis_versions field:id byName:false}"
+      "specification_id": "{list:redis_specs field:id byName:false foldName:false}",
+      "version_id": "{list:redis_versions field:id byName:false foldName:false}"
     }
   },
   "redis_delete": {
     "delete": "{arg:cluster_id parent: what:Redis cluster whRU:кластер Redis statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
-      "cluster_id why=\"\" target=true ids=false kind={what:\"Redis cluster\" byName:false list:\"redis_list\" check:true project:true card:false}"
+      "cluster_id why=\"\" target=true ids=false kind={what:\"Redis cluster\" byName:false list:\"redis_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[resource_status target] whole:false own:[] workload:false deep:false}"
   },
   "redis_get": {
     "id_args": [
-      "cluster_id why=\"\" target=false ids=false kind={what:\"Redis cluster\" byName:false list:\"redis_list\" check:true project:true card:false}"
+      "cluster_id why=\"\" target=false ids=false kind={what:\"Redis cluster\" byName:false list:\"redis_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[] whole:true own:[] workload:false deep:false}"
   },
@@ -898,15 +1058,18 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at done http_status] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "redis_specs": {
     "id_args": [
       "version_id why=\"an entry of a catalogue shared by every project (zone, specification, version), not a project's resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[availability_zone specifications] whole:false own:[] workload:false deep:false}",
+    "untrusted": "{fields:[availability_zone resolved_version_name specifications] whole:false own:[] workload:false deep:false}",
     "completes": {
-      "version_id": "{list:redis_versions field:id byName:false}"
+      "version_id": "{list:redis_versions field:id byName:false foldName:false}"
     }
   },
   "redis_versions": {
@@ -920,48 +1083,73 @@
         "ip_address"
       ]
     ],
+    "trim_selectors": [
+      "id",
+      "ip_address"
+    ],
     "destructive": true,
     "delete": "{arg:id parent: what:floating IP whRU:floating IP statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "id why=\"\" target=true ids=false kind={what:\"floating IP\" byName:false list:\"list_floating_ips\" check:true project:true card:false}"
     ],
-    "untrusted": "{fields:[resource_status id ip_address] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[resource_status id ip_address released target message] whole:false own:[] workload:false deep:false}"
   },
   "s3_bucket_create": {
-    "created": "{id: lost: arg:bucket none: list: field: listArgs:[] read: delete:s3_bucket_delete}",
+    "created": "{id: lost: arg:bucket none: list: field: listArgs:[] requireStatus:false read: op: delete:s3_bucket_delete}",
     "create_name": "{args:[bucket] rule:bucketNameRe and the S3 client's rule what: whRU:}"
   },
   "s3_bucket_delete": {
     "delete": "{arg:bucket parent: what:bucket whRU:бакет statePrefix: creatingUnseen: failedUnseen:}"
   },
+  "s3_buckets": {
+    "untrusted": "{fields:[buckets] whole:false own:[] workload:false deep:false}"
+  },
   "s3_get": {
-    "untrusted": "{fields:[content content_base64 key] whole:false own:[] workload:true deep:false}"
+    "untrusted": "{fields:[content content_base64 key] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "key": "s3_ls requires bucket, which Tab has no value for"
+    }
   },
   "s3_ls": {
     "untrusted": "{fields:[objects] whole:false own:[] workload:false deep:false}"
   },
   "s3_put": {
+    "exclusive_args": [
+      [
+        "content",
+        "content_base64"
+      ]
+    ],
     "destructive": true,
-    "created": "{id: lost: arg:key none: list: field: listArgs:[] read: delete:s3_rm}",
-    "nameless": "an object key may hold spaces anywhere: S3 takes any UTF-8"
+    "created": "{id: lost: arg:key none: list: field: listArgs:[] requireStatus:false read: op: delete:s3_rm}",
+    "nameless": "an object key may hold spaces anywhere: S3 takes any UTF-8",
+    "no_completion": {
+      "key": "s3_ls requires bucket, which Tab has no value for"
+    }
   },
   "s3_rm": {
     "destructive": true,
-    "delete": "{arg:key parent:bucket what:object whRU:объект statePrefix: creatingUnseen: failedUnseen:}"
+    "delete": "{arg:key parent:bucket what:object whRU:объект statePrefix: creatingUnseen: failedUnseen:}",
+    "no_completion": {
+      "key": "s3_ls requires bucket, which Tab has no value for"
+    }
   },
   "secret_add_version": {
     "project": true,
+    "created": "{id: lost: arg: none:a version of a secret that is already there; it goes with the secret list: field: listArgs:[] requireStatus:false read: op: delete:}",
     "nameless": "a version of a secret that is there",
     "untrusted": "{fields:[version] whole:false own:[] workload:false deep:false}"
   },
   "secret_create": {
     "project": true,
-    "created": "{id: lost:secret_id arg:path none: list:secret_list field:secrets listArgs:[] read: delete:secret_delete}",
+    "created": "{id: lost:secret_id arg:path none: list:secret_list field:secrets listArgs:[] requireStatus:false read: op: delete:secret_delete}",
     "create_name": "{args:[path] rule: what:secret whRU:секрет}",
     "id_args": [
       "kms_key_id why=\"a reference inside a request on a checked resource or a create in the call's project, which the service resolves within that project; evo has no lookup of its project\" target=false ids=false"
     ],
+    "untrusted": "{fields:[secret] whole:false own:[] workload:false deep:false}",
     "no_completion": {
+      "kms_key_id": "no tool lists this resource",
       "path": "the path of a new secret: an existing one is refused"
     }
   },
@@ -983,13 +1171,13 @@
   },
   "sg_rule_create": {
     "group": "vpc",
-    "created": "{id:rule_id lost: arg: none: list: field: listArgs:[] read:list_security_groups delete:sg_rule_delete}",
+    "created": "{id:rule_id lost: arg: none: list: field: listArgs:[] requireStatus:false read:list_security_groups op: delete:sg_rule_delete}",
     "nameless": "a rule has no name: it is known by its fields, and the same rule there answers already_exists",
     "id_args": [
       "security_group why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false",
       "remote_group why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false"
     ],
-    "untrusted": "{fields:[security_group rule preview] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[security_group rule preview state] whole:false own:[] workload:false deep:false}"
   },
   "sg_rule_delete": {
     "group": "vpc",
@@ -998,11 +1186,14 @@
       "security_group why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false",
       "rule_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[security_group resource_status rule still_allowed_by still_allowed_from_groups vms] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[security_group target resource_status rule cuts_access still_allowed_by still_allowed_from_groups vms] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "rule_id": "rules belong to a security group and are nested under list_security_groups (rules=true)"
+    }
   },
   "snat_create": {
     "project": true,
-    "created": "{id:nat_gateway.id lost:nat_gateway_id arg: none: list:snat_list field:nat_gateways listArgs:[] read: delete:snat_delete}",
+    "created": "{id:nat_gateway.id lost:nat_gateway_id arg: none: list:snat_list field:nat_gateways listArgs:[] requireStatus:false read: op: delete:snat_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
       "availability_zone_id why=\"an entry of a catalogue shared by every project (zone, specification, version), not a project's resource\" target=false ids=false"
@@ -1022,26 +1213,35 @@
   },
   "stack_apply": {
     "id_args": [
-      "job_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false"
+      "job_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ],
-    "untrusted": "{fields:[preview error details outputs] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[preview error details outputs] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "job_id": "returned by stack_plan: no tool lists stack jobs"
+    }
   },
   "stack_destroy": {
     "destructive": true,
     "id_args": [
-      "job_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false"
+      "job_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ],
-    "untrusted": "{fields:[resources] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[resources] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "job_id": "returned by stack_plan: no tool lists stack jobs"
+    }
   },
   "stack_plan": {
-    "untrusted": "{fields:[unknown_fields error vm s3] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[unknown_fields error vm s3 existing_jobs] whole:false own:[] workload:false deep:false}"
   },
   "stack_status": {
     "side_effects": "advances the running stack: its next steps create the resources approved in stack_apply; on a --read-only server only shows it",
     "id_args": [
-      "job_id why=\"a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)\" target=false ids=false"
+      "job_id why=\"a saved plan or stack job: the registry checks its stored project before using the object\" target=false ids=false"
     ],
-    "untrusted": "{fields:[error details outputs] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error details outputs] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "job_id": "returned by stack_plan: no tool lists stack jobs"
+    }
   },
   "status": {
     "group": "deploy",
@@ -1050,7 +1250,13 @@
   "subnet_create": {
     "group": "vpc",
     "project": true,
-    "created": "{id:subnet_id lost: arg: none: list:list_subnets field:subnets listArgs:[] read: delete:subnet_delete}",
+    "exclusive_args": [
+      [
+        "zone",
+        "availability_zone_id"
+      ]
+    ],
+    "created": "{id:subnet_id lost: arg: none: list:list_subnets field:subnets listArgs:[] requireStatus:false read: op: delete:subnet_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
       "vpc_id why=\"\" target=false ids=false kind={what:\"VPC\" byName:false list:\"vpc_list\" check:true project:true card:true}",
@@ -1059,6 +1265,12 @@
   },
   "subnet_delete": {
     "group": "vpc",
+    "required_one_of": [
+      [
+        "subnet_id",
+        "name"
+      ]
+    ],
     "delete": "{arg:subnet_id parent: what:subnet whRU:подсеть statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "subnet_id why=\"\" target=true ids=false kind={what:\"subnet\" byName:false list:\"list_subnets\" check:true project:true card:false}"
@@ -1073,14 +1285,17 @@
         "targets"
       ]
     ],
-    "created": "{id:tg_id lost: arg: none: list:tg_list field:target_groups listArgs:[] read: delete:tg_delete}",
+    "created": "{id:tg_id lost: arg: none: list:tg_list field:target_groups listArgs:[] requireStatus:false read: op:lb_operation delete:tg_delete}",
     "create_name": "{args:[name] rule: what:target group whRU:целевая группа}",
     "id_args": [
-      "vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}",
-      "targets why=\"\" target=false ids=true kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}",
+      "vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}",
+      "targets why=\"\" target=false ids=true kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}",
       "interface_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[targets] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[targets] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "interface_id": "an interface of the target VM (vm_id), not any interface of the project"
+    }
   },
   "tg_delete": {
     "delete": "{arg:id parent: what:target group whRU:группа целей statePrefix:TARGET_GROUP_STATUS_ creatingUnseen:no run has shown the refusal: after two runs of probe Г-12 (release plan 1.9) failedUnseen:no run has shown the refusal: after two runs of probe Г-12 (release plan 1.9)}",
@@ -1110,7 +1325,7 @@
       ]
     ],
     "id_args": [
-      "vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
+      "vm_id why=\"\" target=false ids=true kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[name where note] whole:false own:[] workload:false deep:false}"
   },
@@ -1122,10 +1337,22 @@
         "name"
       ]
     ],
-    "id_args": [
-      "vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
+    "exclusive_flags": [
+      "light",
+      "diagnose"
     ],
-    "untrusted": "{fields:[id name interfaces security_groups checks not_checked exposure image] whole:false own:[] workload:false deep:false}"
+    "id_args": [
+      "vm_id why=\"\" target=false ids=true kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}"
+    ],
+    "untrusted": "{fields:[id name state private_ip public_ip interfaces security_groups checks not_checked exposure image flavor_id flavor_name] whole:false own:[] workload:false deep:false}"
+  },
+  "vm_history": {
+    "group": "vm",
+    "project": true,
+    "id_args": [
+      "vm_id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[tasks] whole:false own:[] workload:true deep:false}"
   },
   "vm_list": {
     "project": true,
@@ -1141,7 +1368,7 @@
     ],
     "destructive": true,
     "id_args": [
-      "vm_id why=\"\" target=true ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
+      "vm_id why=\"\" target=true ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[preview name state details] whole:false own:[] workload:false deep:false}"
   },
@@ -1155,7 +1382,7 @@
     ],
     "destructive": true,
     "id_args": [
-      "vm_id why=\"\" target=true ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
+      "vm_id why=\"\" target=true ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[preview name state details] whole:false own:[] workload:false deep:false}"
   },
@@ -1168,7 +1395,7 @@
       ]
     ],
     "id_args": [
-      "vm_id why=\"\" target=true ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
+      "vm_id why=\"\" target=true ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[preview name state details] whole:false own:[] workload:false deep:false}"
   },
@@ -1182,13 +1409,13 @@
     ],
     "destructive": true,
     "id_args": [
-      "vm_id why=\"\" target=true ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}"
+      "vm_id why=\"\" target=true ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}"
     ],
     "untrusted": "{fields:[preview name state details] whole:false own:[] workload:false deep:false}"
   },
   "vpc_create": {
     "project": true,
-    "created": "{id:vpc_id lost: arg: none: list:vpc_list field:vpcs listArgs:[] read: delete:vpc_delete}",
+    "created": "{id:vpc_id lost: arg: none: list:vpc_list field:vpcs listArgs:[] requireStatus:true read: op:vpc_operation delete:vpc_delete}",
     "create_name": "{args:[name] rule: what:VPC whRU:VPC}",
     "echoed_args": [
       "description"
@@ -1215,7 +1442,10 @@
     "id_args": [
       "operation_id why=\"\" target=false ids=false kind={what:\"operation\" byName:false list:\"\" check:true project:false card:false}"
     ],
-    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[error id resource_id resourceId createdAt created_at updatedAt updated_at] whole:false own:[] workload:false deep:false}",
+    "no_completion": {
+      "operation_id": "returned by the write that started the operation: no tool lists operations"
+    }
   },
   "vpc_route_create": {
     "project": true,
@@ -1226,25 +1456,33 @@
         "next_hop_magic_router_id"
       ]
     ],
-    "created": "{id:route_id lost: arg: none: list:vpc_routes field:routes listArgs:[vpc_id] read: delete:vpc_route_delete}",
+    "created": "{id:route_id lost: arg: none: list:vpc_routes field:routes listArgs:[vpc_id] requireStatus:false read: op:vpc_operation delete:vpc_route_delete}",
     "nameless": "a route is known by its destination, named by no argument",
     "id_args": [
       "vpc_id why=\"\" target=true ids=false kind={what:\"VPC\" byName:false list:\"vpc_list\" check:true project:true card:true}",
-      "next_hop_vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:false}",
+      "next_hop_vm_id why=\"\" target=false ids=false kind={what:\"VM\" byName:true list:\"vm_list\" check:true project:true card:true}",
       "next_hop_interface_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false",
       "next_hop_vip_id why=\"a reference inside a request on a checked resource or a create in the call's project, which the service resolves within that project; evo has no lookup of its project\" target=false ids=false",
       "next_hop_magic_router_id why=\"a reference inside a request on a checked resource or a create in the call's project, which the service resolves within that project; evo has no lookup of its project\" target=false ids=false"
     ],
     "echoed_args": [
       "description"
-    ]
+    ],
+    "no_completion": {
+      "next_hop_interface_id": "an interface of the selected next-hop VM (next_hop_vm_id), not any interface of the project",
+      "next_hop_magic_router_id": "no tool lists this resource",
+      "next_hop_vip_id": "no tool lists this resource"
+    }
   },
   "vpc_route_delete": {
-    "delete": "{arg:route_id parent:vpc_id what:route whRU:маршрут statePrefix: creatingUnseen: failedUnseen:}",
+    "delete": "{arg:route_id parent:vpc_id what:route whRU:маршрут statePrefix:ROUTE_STATUS_ creatingUnseen: failedUnseen:}",
     "id_args": [
       "vpc_id why=\"\" target=true ids=false kind={what:\"VPC\" byName:false list:\"vpc_list\" check:true project:true card:true}",
       "route_id why=\"a part of the resource the call's other id argument names (checked): the API addresses it inside that resource\" target=false ids=false"
-    ]
+    ],
+    "no_completion": {
+      "route_id": "vpc_routes requires vpc_id, which Tab has no value for"
+    }
   },
   "vpc_routes": {
     "id_args": [
@@ -1253,6 +1491,6 @@
   },
   "whoami": {
     "group": "auth",
-    "untrusted": "{fields:[roles roles_note key_term_note] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[roles roles_note key_term_note key_expires_at] whole:false own:[] workload:false deep:false}"
   }
 }

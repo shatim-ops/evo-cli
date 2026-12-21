@@ -45,6 +45,11 @@ type Config struct {
 	// profile; "" for any other key. A deployment record keeps it: a key
 	// of the same account sees what the record names (L3, «Риск» 43).
 	ServiceAccountID string `yaml:"-" json:"-"`
+	// ServiceAccountName is the service account name recorded for a key
+	// evo login made, loaded atomically with KeyID and ServiceAccountID
+	// from the profile; "" for configure keys, env overrides, or older
+	// profiles that did not record an account name or audience.
+	ServiceAccountName string `yaml:"-" json:"-"`
 
 	// Deploy
 	ProjectID string `yaml:"project_id" json:"project_id"` // required UUID
@@ -86,7 +91,13 @@ type Config struct {
 	// variables, secrets in the project file, loose file permissions).
 	// The caller prints them to stderr.
 	Warnings []string `yaml:"-" json:"-"`
+
+	personalLogin string
 }
+
+// PersonalLoginBinding identifies the profile and credential pair of a personal
+// browser login. An environment override always clears the binding.
+func (c Config) PersonalLoginBinding() string { return c.personalLogin }
 
 // S3Config holds Cloud.ru Object Storage settings.
 type S3Config struct {
@@ -279,6 +290,8 @@ func resolve(opts Options) (Config, map[string]string, error) {
 	if err := pickImage(&cfg, origins); err != nil {
 		return Config{}, nil, err
 	}
+	clerrors.PinProcessSecret(cfg.Secret)
+	clerrors.PinProcessSecret(cfg.S3.SecretKey)
 
 	return cfg, origins, nil
 }
@@ -362,7 +375,8 @@ func applyEnvCredentials(cfg *Config, origins map[string]string) error {
 		cfg.KeyEnv = p.idVar + ", " + p.secretVar
 	}
 	if keyID != "" || secret != "" {
-		cfg.KeyID, cfg.Secret, cfg.KeyExpiresAt, cfg.ServiceAccountID = keyID, secret, "", ""
+		cfg.personalLogin = ""
+		cfg.KeyID, cfg.Secret, cfg.KeyExpiresAt, cfg.ServiceAccountID, cfg.ServiceAccountName = keyID, secret, "", "", ""
 		origins["KeyID"], origins["Secret"] = OriginEnv, OriginEnv
 		return nil
 	}
@@ -377,7 +391,8 @@ func applyEnvCredentials(cfg *Config, origins map[string]string) error {
 			i18n.T("Set CLOUDRU_KEY_ID and CLOUDRU_SECRET instead, or run 'evo configure'",
 				"Вместо неё задайте CLOUDRU_KEY_ID и CLOUDRU_SECRET или выполните 'evo configure'"))
 	}
-	cfg.KeyID, cfg.Secret, cfg.KeyExpiresAt, cfg.ServiceAccountID = id, sec, "", ""
+	cfg.personalLogin = ""
+	cfg.KeyID, cfg.Secret, cfg.KeyExpiresAt, cfg.ServiceAccountID, cfg.ServiceAccountName = id, sec, "", "", ""
 	origins["KeyID"], origins["Secret"] = OriginEnv, OriginEnv
 	cfg.Warnings = append(cfg.Warnings,
 		i18n.T("CLOUDRU_API_KEY=keyId:secret is deprecated: set CLOUDRU_KEY_ID and CLOUDRU_SECRET, or run 'evo configure'",
@@ -474,14 +489,20 @@ func applyProfile(cfg *Config, name string, explicit bool, origins map[string]st
 	set("Timeout", p.Timeout != 0)
 
 	if c.KeyID != "" || c.Secret != "" {
+		clerrors.PinProcessSecret(c.Secret)
 		cfg.KeyID, cfg.Secret = c.KeyID, c.Secret
 		origins["KeyID"], origins["Secret"] = OriginProfile, OriginProfile
-		cfg.KeyExpiresAt, cfg.ServiceAccountID = "", ""
+		cfg.KeyExpiresAt, cfg.ServiceAccountID, cfg.ServiceAccountName = "", "", ""
 		if c.Login != nil {
 			cfg.KeyExpiresAt, cfg.ServiceAccountID = c.Login.KeyExpiresAt, c.Login.ServiceAccountID
+			cfg.ServiceAccountName = c.Login.AccountName()
+			if c.Login.Audience == "me" && c.Login.AudienceBinding != "" && c.Login.AudienceBinding == loginBinding(name, c.KeyID, c.Secret) {
+				cfg.personalLogin = c.Login.AudienceBinding
+			}
 		}
 	}
 	if c.S3 != nil {
+		clerrors.PinProcessSecret(c.S3.SecretKey)
 		mergeS3(&cfg.S3, *c.S3, origins, OriginProfile)
 	}
 	return nil
@@ -512,21 +533,15 @@ var secretKeys = []string{"api_key", "key_id", "secret", "s3"}
 
 // applyProjectFile merges ./.evo.yaml.
 func applyProjectFile(cfg *Config, path string, origins map[string]string) error {
-	// The file comes with the project: a FIFO there would block every
-	// command run in the directory.
-	if st, err := os.Stat(path); err == nil && !st.Mode().IsRegular() {
-		return clerrors.New(clerrors.CodeConfigInvalid,
-			i18n.Tf("%s is not a regular file", "%s — не обычный файл", path),
-			i18n.T("Remove it (it may have come with the repository) and run the command again",
-				"Удалите его (он мог прийти вместе с репозиторием) и повторите команду"))
-	}
-	data, err := os.ReadFile(path)
+	// A project can bring a symlink to an unrelated file. Never let the
+	// YAML decoder read its target, even to report a parse error.
+	data, err := ReadFileNoFollow(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return clerrors.Wrap(clerrors.CodeConfigInvalid, i18n.T("reading config file: ", "чтение файла настроек: ")+err.Error(),
-			i18n.T("Check the permissions of ", "Проверьте права на ")+path, err)
+			i18n.Tf("Check that %s is a readable regular file", "Проверьте, что %s — обычный файл, доступный для чтения", path), err)
 	}
 	var fileCfg Config
 	if err := yaml.Unmarshal(data, &fileCfg); err != nil {
@@ -593,9 +608,9 @@ func errText(err error) string {
 func setField(cfg *Config, field, val string) error {
 	switch field {
 	case "DiskSize", "Timeout":
-		n, err := strconv.Atoi(val)
+		n, err := parseIntValue(val)
 		if err != nil {
-			return fmt.Errorf(i18n.T("invalid integer: %w", "не целое число: %w"), err)
+			return err
 		}
 		return setFieldAny(cfg, field, n)
 	}
@@ -649,7 +664,7 @@ func setFieldAny(cfg *Config, field string, val any) error {
 	case "NoColor":
 		cfg.NoColor = toBool(val)
 	default:
-		return fmt.Errorf("unknown field %q", field)
+		return fmt.Errorf(i18n.T("unknown field %q", "неизвестное поле %q"), field)
 	}
 	return nil
 }
@@ -663,6 +678,14 @@ func toString(v any) string {
 	}
 }
 
+func parseIntValue(val string) (int, error) {
+	n, err := strconv.Atoi(val)
+	if err != nil {
+		return 0, fmt.Errorf(i18n.T("expected an integer, got %q", "ожидается целое число, получено %q"), val)
+	}
+	return n, nil
+}
+
 func toInt(v any) (int, error) {
 	switch n := v.(type) {
 	case int:
@@ -672,9 +695,9 @@ func toInt(v any) (int, error) {
 	case float64:
 		return int(n), nil
 	case string:
-		return strconv.Atoi(n)
+		return parseIntValue(n)
 	default:
-		return 0, fmt.Errorf("cannot convert %T to int", v)
+		return 0, fmt.Errorf(i18n.T("cannot convert %T to int", "не удалось преобразовать %T в целое число"), v)
 	}
 }
 

@@ -9,18 +9,21 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/iamadmin"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -51,9 +54,10 @@ const (
 
 // DoctorCheck is one check of doctor.
 type DoctorCheck struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	Detail string `json:"detail"`
+	Name      string   `json:"name"`
+	Status    string   `json:"status"`
+	Detail    string   `json:"detail"`
+	Untrusted []string `json:"_untrusted,omitempty"`
 	// HTTPStatus is what a reachability probe got back. Not in the detail
 	// (only with Caller.Verbose): the API root answers 404, which reads as
 	// an error to a person, while it proves the host is reachable.
@@ -70,16 +74,52 @@ type DoctorCheck struct {
 	refused error
 }
 
-func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, bool) {
-	eng, err := s.newEngine(nil)
+// diagnosticEngine uses the configured project when available. Diagnostics may
+// still read IAM and admitted records with a configured, allowed project
+// when the server has no usable default. Keep the actual active project separate.
+func (s *Registry) diagnosticEngine(over map[string]any) (*engine.Engine, string, error) {
+	eng, err := s.newEngine(over)
+	if eng == nil && err == nil {
+		err = clierrors.ProjectRequired()
+	}
+	if err == nil && (!s.projectBound || s.admitRecordProject(eng.Config.ProjectID)) {
+		return eng, eng.Config.ProjectID, nil
+	}
+	if s.projectBound && (err == nil || errors.Is(err, ErrProjectNotAllowed)) {
+		if p := s.projects.First(); p != "" {
+			eng, err = s.engineForRecord(p)
+			return eng, "", err
+		}
+		if err == nil {
+			err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("no admitted default project is configured", "не задан разрешённый проект по умолчанию"), "")
+		}
+	}
+	return nil, "", err
+}
+
+// A record may only be checked with credentials for its admitted project.
+func (s *Registry) engineForRecord(project string) (*engine.Engine, error) {
+	project = projectscope.Canonical(project)
+	eng, err := s.newEngine(map[string]any{"ProjectID": project, WarningsShown: true})
 	if err != nil {
-		return failed(ctx, err, nil), true
+		return nil, err
+	}
+	if eng == nil || projectscope.Canonical(eng.Config.ProjectID) != project {
+		return nil, clierrors.ProjectRequired()
+	}
+	return eng, nil
+}
+
+func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, bool) {
+	eng, active, err := s.diagnosticEngine(nil)
+	if err != nil {
+		return failed(ctx, s.diagnosticError(err), nil), true
 	}
 	cfg := eng.Config
 	before := exchanges(eng.Auth)
 	tok, err := keyToken(ctx, eng.Auth)
 	if err != nil {
-		return failed(ctx, err, nil), true
+		return failed(ctx, s.diagnosticError(err), nil), true
 	}
 	source := "cache"
 	if exchanges(eng.Auth) != before {
@@ -89,19 +129,22 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 		"profile":           cfg.Profile,
 		"key_id":            config.MaskKeyID(cfg.KeyID),
 		"credentials_from":  cfg.KeyOrigin,
-		"project_id":        cfg.ProjectID,
+		"project_id":        active,
 		"project_from":      projectOrigin(cfg),
 		"token_expires_at":  tok.ExpiresAt.UTC().Format(time.RFC3339),
 		"token_ttl_seconds": int(tok.TTL().Seconds()),
 		"token_source":      source,
 	}
-	k := readKey(ctx, eng.Auth, tok, cfg)
+	if account := whoamiServiceAccount(cfg); account != "" {
+		out["service_account"] = account
+	}
+	k := s.readKey(ctx, eng.Auth, tok, cfg)
 	if k.refused != nil {
-		return failed(ctx, k.refused, nil), true
+		return failed(ctx, s.diagnosticError(k.refused), nil), true
 	}
 	// The number is unknown when the Organization API does not list
 	// projects for the key: then there is no field (ScopeText).
-	if k.projectsErr == nil {
+	if !s.projectBound && k.projectsErr == nil {
 		out["visible_projects"] = k.projects
 	}
 	// The roles of the key are a field more: when IAM does not tell them,
@@ -109,6 +152,9 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 	// conclusion 22, У-6).
 	if k.roles != nil {
 		out["roles"] = k.roles
+		if s.projectBound && active == "" {
+			out["roles_project_id"] = cfg.ProjectID
+		}
 	}
 	if k.rolesNote != "" {
 		out["roles_note"] = k.rolesNote
@@ -125,6 +171,16 @@ func (s *Registry) handleWhoami(ctx context.Context, _ map[string]any) (string, 
 	return toJSON(out), false
 }
 
+// whoamiServiceAccount returns the service account name loaded atomically
+// with the active key from an evo login profile; empty for configure keys,
+// env overrides, or older profiles without a recorded account name or audience.
+func whoamiServiceAccount(cfg config.Config) string {
+	if cfg.KeyOrigin != config.OriginProfile || cfg.Profile == "" {
+		return ""
+	}
+	return cfg.ServiceAccountName
+}
+
 // keyTermWarning is how long before its term a key is said to expire.
 const keyTermWarning = 5 * 24 * time.Hour
 
@@ -136,16 +192,22 @@ func keyExpiresSoon(term time.Time) bool { return term.Sub(clock.Now()) <= keyTe
 // the key's service account — the token's sub — with that keyId (A0-3).
 // It is zero when unknown, and note then says why: IAM did not tell (no
 // right to read the keys), the key is not in the list, it has no term.
-func keyTerm(ctx context.Context, tp auth.TokenProvider, tok auth.Token, keyID string) (term time.Time, note string) {
+func (s *Registry) keyTerm(ctx context.Context, tp auth.TokenProvider, tok auth.Token, keyID string) (term time.Time, note string, refused error) {
 	sub := jwtSub(tok.Value)
 	if sub == "" {
-		return time.Time{}, i18n.T("unknown: the IAM token names no service account", "неизвестен: токен IAM не называет сервисный аккаунт")
+		return time.Time{}, i18n.T("unknown: the IAM token names no service account", "неизвестен: токен IAM не называет сервисный аккаунт"), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, doctorProbeTimeout)
 	defer cancel()
 	keys, err := iamadmin.New(tp, "").AccessKeys(ctx, sub)
 	if err != nil {
-		return time.Time{}, i18n.Tf("unknown: IAM did not tell it (%s)", "неизвестен: IAM его не сообщил (%s)", CheckDetail(err))
+		if s.projectBound && iamadmin.StatusOf(err) == http.StatusUnauthorized {
+			return time.Time{}, "", tokenRefused(err)
+		}
+		if s.projectBound {
+			return time.Time{}, i18n.T("unknown: IAM could not return the key term", "неизвестен: IAM не сообщил срок ключа"), nil
+		}
+		return time.Time{}, i18n.Tf("unknown: IAM did not tell it (%s)", "неизвестен: IAM его не сообщил (%s)", CheckDetail(err)), nil
 	}
 	for _, k := range keys {
 		if k.KeyID != keyID {
@@ -153,11 +215,11 @@ func keyTerm(ctx context.Context, tp auth.TokenProvider, tok auth.Token, keyID s
 		}
 		t, err := time.Parse(time.RFC3339, k.ExpiredAt)
 		if k.ExpiredAt == "" || err != nil {
-			return time.Time{}, i18n.T("unknown: IAM names no term of the key (no term)", "неизвестен: IAM не называет срок ключа (no term)")
+			return time.Time{}, i18n.T("unknown: IAM names no term of the key (no term)", "неизвестен: IAM не называет срок ключа (no term)"), nil
 		}
-		return t, ""
+		return t, "", nil
 	}
-	return time.Time{}, keyNotListed()
+	return time.Time{}, keyNotListed(), nil
 }
 
 // keyNotListed is the note of a key its service account's list does not
@@ -201,19 +263,21 @@ type keyFacts struct {
 
 // readKey reads the facts of the key of tok; on refused the rest is not
 // read.
-func readKey(ctx context.Context, tp auth.TokenProvider, tok auth.Token, cfg config.Config) keyFacts {
+func (s *Registry) readKey(ctx context.Context, tp auth.TokenProvider, tok auth.Token, cfg config.Config) keyFacts {
 	var k keyFacts
-	k.projects, k.projectsErr = visibleProjects(ctx, tp)
-	if k.refused = tokenRefusedBy(k.projectsErr); k.refused != nil {
-		return k
+	if !s.projectBound {
+		k.projects, k.projectsErr = visibleProjects(ctx, tp)
+		if k.refused = tokenRefusedBy(k.projectsErr); k.refused != nil {
+			return k
+		}
 	}
-	if k.roles, k.rolesNote, k.refused = keyRolesOf(ctx, tp, tok, cfg.ProjectID); k.refused != nil {
+	if k.roles, k.rolesNote, k.refused = s.keyRolesOf(ctx, tp, tok, cfg.ProjectID); k.refused != nil {
 		return k
 	}
 	// The term of the key, read here only (R-26): a person issues the
 	// next key, and the agent learns when it has to ask one. A key not in
 	// its account's list is exchanged again: IAM refuses a revoked one.
-	k.term, k.termNote = keyTerm(ctx, tp, tok, cfg.KeyID)
+	k.term, k.termNote, k.refused = s.keyTerm(ctx, tp, tok, cfg.KeyID)
 	if k.termNote == keyNotListed() {
 		k.refused = revokedKey(ctx, tp, tok, cfg.KeyID)
 	}
@@ -278,7 +342,7 @@ type keyRole struct {
 // is a permission of another resource, not read here. refused is the
 // refusal of the token itself: IAM answered 401 — the token (or its key)
 // is refused, which is no «roles unknown» (D88; «Риск», conclusion 37).
-func keyRolesOf(ctx context.Context, tp auth.TokenProvider, tok auth.Token, projectID string) (roles []keyRole, note string, refused error) {
+func (s *Registry) keyRolesOf(ctx context.Context, tp auth.TokenProvider, tok auth.Token, projectID string) (roles []keyRole, note string, refused error) {
 	if projectID == "" {
 		return nil, i18n.T("unknown: no project is set, and roles are given per project",
 			"неизвестны: проект не задан, а роли выдаются на проект"), nil
@@ -294,6 +358,9 @@ func keyRolesOf(ctx context.Context, tp auth.TokenProvider, tok auth.Token, proj
 		return nil, "", tokenRefused(err)
 	}
 	if err != nil {
+		if s.projectBound {
+			return nil, i18n.T("unknown: IAM could not return the roles", "неизвестны: IAM не сообщил роли"), nil
+		}
 		return nil, i18n.Tf("unknown: IAM did not tell them (%s)", "неизвестны: IAM их не сообщил (%s)", CheckDetail(err)), nil
 	}
 	roles = []keyRole{}
@@ -334,12 +401,15 @@ func keyRolesCheck(k keyFacts, projectID string) DoctorCheck {
 
 func (s *Registry) handleDoctor(ctx context.Context, _ map[string]any) (string, bool) {
 	c := callerOf(ctx)
-	checks := s.doctorChecks(ctx, c != nil && c.Verbose)
+	checks, hasAccessFile := s.doctorChecks(ctx, c != nil && c.Verbose)
 	if c != nil && c.Doctor != nil {
 		checks = c.Doctor(checks)
 	}
 	err := doctorVerdict(checks)
 	answer := map[string]any{"checks": checks, "ok": err == nil}
+	if hasAccessFile {
+		answer["access_file_note"] = doctorAccessFileNote()
+	}
 	if err != nil {
 		return failed(ctx, err, answer), true
 	}
@@ -348,63 +418,30 @@ func (s *Registry) handleDoctor(ctx context.Context, _ map[string]any) (string, 
 
 // doctorChecks are doctor's own checks: the configuration the next call
 // uses, the reachability of IAM and Compute, the key and what it sees.
-func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck {
+func (s *Registry) doctorChecks(ctx context.Context, verbose bool) ([]DoctorCheck, bool) {
 	// The configuration's warnings are checks here: the factory does not
 	// print them as well.
-	eng, err := s.newEngine(map[string]any{WarningsShown: true})
+	eng, active, err := s.diagnosticEngine(map[string]any{WarningsShown: true})
 	var checks []DoctorCheck
-	if err != nil {
-		checks = append(checks, DoctorCheck{Name: "config", Status: CheckFail, Detail: CheckDetail(err), Auth: true})
+	hasAccessFile := false
+	if err != nil || s.projectBound && active == "" {
+		detail := i18n.T("Ask the operator to check the configuration and select an allowed default project.", "Попросите оператора проверить настройки и выбрать разрешённый проект по умолчанию.")
+		if err != nil && !s.projectBound {
+			detail = CheckDetail(err)
+		}
+		checks = append(checks, DoctorCheck{Name: "config", Status: CheckFail, Detail: detail, Auth: true})
 	} else {
-		checks = append(checks, configChecks(eng.Config)...)
-		// What a cut call may have left in the cloud (release plan 1.8,
-		// (и)): a warning, not a failure — the setup works.
-		// The list of what each names closes the ones whose outcome it
-		// shows (PR-2).
-		for _, in := range pendingIntents(eng.StateDir) {
-			found, settled, id := s.checkPending(ctx, in, eng)
-			if settled {
-				intent.Close(in, settledOutcome(in, id))
-				checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckOK, Detail: found})
-				continue
-			}
-			detail := s.pendingNote(in, eng.Maker())
-			if found != "" {
-				detail += "; " + found
-			}
-			checks = append(checks, DoctorCheck{Name: "pending operation", Status: CheckWarn, Detail: detail})
-		}
-		// A floating IP whose create got no answer may be billed: named
-		// until it is taken for its VM or destroy closes its mark (D107;
-		// «Риск», conclusion 180, У3). The name is evo's own, not the
-		// cloud's text.
-		if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil {
-			for _, m := range sf.LostFloatingIPs {
-				checks = append(checks, DoctorCheck{Name: "lost floating IP", Status: CheckWarn,
-					Detail: i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check list_floating_ips for the name; the next deploy of the VM takes it if it is listed; whether to release it (release_floating_ip) — ask the person",
-						"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий deploy этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
-						m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))})
-			}
-		}
-		// A file there that is not evo's record is neither read nor
-		// removed, and named: a planted one is seen («Риск», conclusion
-		// 88). Its name is the directory's, quoted.
-		for _, dir := range intent.Dirs(eng.StateDir) {
-			for _, path := range intent.Foreign(dir) {
-				checks = append(checks, DoctorCheck{Name: "foreign intent record", Status: CheckWarn,
-					Detail: i18n.Tf("%s is not a record evo wrote: evo neither reads nor removes it — check where it came from (a cloned repository may bring it) and delete it yourself",
-						"%s — не запись evo: evo её не читает и не удаляет — проверьте, откуда она (её мог принести клонированный репозиторий), и удалите сами", quoteCloud(path))})
-			}
-			// The journal of changes beside the records: its size, its
-			// oldest day, what is live in it (the ТЗ of the journal, §0, 9).
-			if c, ok := s.journalCheck(history.DirOf(dir)); ok {
-				checks = append(checks, c)
-			}
-		}
+		checks = append(checks, s.configChecks(eng.Config)...)
+	}
+	root, declared := s.stateDir()
+	if declared && (s.projectBound || err == nil) {
+		recChecks, recAccess := s.doctorRecords(ctx, root, eng, active)
+		checks = append(checks, recChecks...)
+		hasAccessFile = hasAccessFile || recAccess
 	}
 	checks = append(checks,
-		probe(ctx, "IAM API", auth.IAMEndpoint, verbose),
-		probe(ctx, "Compute API", ComputeBaseURL, verbose),
+		s.probe(ctx, "IAM API", auth.IAMEndpoint, verbose),
+		s.probe(ctx, "Compute API", ComputeBaseURL, verbose),
 	)
 
 	switch {
@@ -420,6 +457,7 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 		if terr != nil {
 			// The exchange refused — a revoked key with no token cached:
 			// the refusal whoami answers, one point with readKey's (D94).
+			terr = s.diagnosticError(terr)
 			c := DoctorCheck{Name: "credentials", Status: CheckFail, Detail: CheckDetail(terr),
 				Auth: clierrors.ExitCode(terr) == clierrors.ExitAuth}
 			if c.Auth {
@@ -434,21 +472,795 @@ func (s *Registry) doctorChecks(ctx context.Context, verbose bool) []DoctorCheck
 		}
 		// The key as whoami reads it: a key IAM refuses fails here too
 		// (D88, D94), not «ok» with a cached token.
-		k := readKey(ctx, eng.Auth, tok, eng.Config)
+		k := s.readKey(ctx, eng.Auth, tok, eng.Config)
 		if k.refused != nil {
+			k.refused = s.diagnosticError(k.refused)
 			checks = append(checks, DoctorCheck{Name: "credentials", Status: CheckFail, Detail: CheckDetail(k.refused), Auth: true, refused: k.refused})
 			break
 		}
 		checks = append(checks, DoctorCheck{Name: "credentials", Status: CheckOK,
 			Detail: i18n.Tf("key %s: %s, valid for %s", "ключ %s: %s, действует ещё %s",
 				config.MaskKeyID(eng.Config.KeyID), src, tok.TTL().Truncate(time.Minute))})
-		checks = append(checks, keyScopeCheck(k), keyRolesCheck(k, eng.Config.ProjectID), keyTermCheck(k))
+		if !s.projectBound {
+			checks = append(checks, keyScopeCheck(k))
+		}
+		checks = append(checks, keyRolesCheck(k, eng.Config.ProjectID), keyTermCheck(k))
 	}
-	return checks
+	return checks, hasAccessFile
+}
+
+// Diagnostic failures may wrap file, transport and profile errors originating
+// on the server. Keep their machine reason and a recovery action.
+func (s *Registry) diagnosticError(err error) error {
+	if !s.projectBound {
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	reason, _, _ := errReason(err, nil)
+	msg := i18n.T("could not read the server configuration or contact the service", "не удалось прочитать настройки сервера или обратиться к сервису")
+	hint := i18n.T("Ask the operator to check the configuration and the service connection.", "Попросите оператора проверить настройки и подключение к сервису.")
+	if reason == clierrors.CodeAuthFailed || reason == clierrors.CodeAuthExpired {
+		msg = i18n.T("IAM refused the token or access key", "IAM отклонил токен или ключ доступа")
+		hint = auth.RefusedKeyHint()
+	}
+	return clierrors.New(reason, msg, hint)
+}
+
+type resourceListScope struct {
+	list    string
+	project string
+	parent  string
+}
+
+type doctorNameGroup struct {
+	scope resourceListScope
+	name  string
+}
+
+type journalFoundClaim struct {
+	list           string
+	kind           string
+	project        string
+	parent         string
+	intentID       string
+	key            *state.Maker
+	keyFingerprint string
+}
+
+type journalFoundIndex struct {
+	byID           map[string][]journalFoundClaim
+	unverifiedDirs map[string]bool
+	anyUnverified  bool
+}
+
+func (f journalFoundIndex) unverified(dir string) bool {
+	return f.anyUnverified || f.unverifiedDirs[dir]
+}
+
+func journalFoundProjectMatches(inProj, activeProj, lineProj string, projectBound bool) bool {
+	if inProj != "" {
+		if lineProj == inProj {
+			return true
+		}
+		return !projectBound && lineProj == ""
+	}
+	if projectBound {
+		return false
+	}
+	return lineProj == "" || (activeProj != "" && lineProj == activeProj)
+}
+
+func (f journalFoundIndex) claimed(in intent.Intent, scope resourceListScope, idKey, activeProj string, projectBound bool) bool {
+	if idKey == "" {
+		return false
+	}
+	wantKind := resourceKind(in.Tool)
+	for _, c := range f.byID[idKey] {
+		if c.intentID != "" && c.intentID == in.ID {
+			continue
+		}
+		if c.list != scope.list || c.parent != scope.parent {
+			continue
+		}
+		if wantKind != "" && c.kind != "" && c.kind != wantKind {
+			continue
+		}
+		if !journalFoundProjectMatches(scope.project, activeProj, c.project, projectBound) {
+			continue
+		}
+		if in.DifferentMaker(c.key, c.keyFingerprint) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Registry) historyFoundScope(l history.Line) (resourceListScope, bool) {
+	c, isCreate := createdOf(l.Tool)
+	if !isCreate || c.arg != "" || c.id == "" {
+		return resourceListScope{}, false
+	}
+	listTool := c.list
+	if listTool == "" && listsCreatedVM(l.Tool) {
+		listTool = s.listToolOf(l.Tool)
+	}
+	if listTool == "" {
+		return resourceListScope{}, false
+	}
+	parent := ""
+	if len(c.listArgs) == 1 {
+		parent = canonicalParent(firstNonEmptyStr(l.Parent, l.Target))
+	}
+	return resourceListScope{
+		list:    listTool,
+		project: projectscope.Canonical(l.ProjectID),
+		parent:  parent,
+	}, true
+}
+
+func intentJournalScanDirs(dir string) []string {
+	var out []string
+	if dir != "" {
+		out = append(out, dir)
+	}
+	if c := intent.ConfigDir(); c != "" && (dir == "" || filepath.Clean(c) != filepath.Clean(dir)) {
+		out = append(out, c)
+	}
+	return out
+}
+
+func (s *Registry) loadJournalFoundClaims(ctx context.Context, dirs []string, badDirs map[string]bool, projects map[string]bool, activeProj string) journalFoundIndex {
+	seenDir := map[string]bool{}
+	scanDirs := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		clean := filepath.Clean(d)
+		if !seenDir[clean] {
+			seenDir[clean] = true
+			scanDirs = append(scanDirs, d)
+		}
+	}
+	if len(scanDirs) == 0 {
+		return journalFoundIndex{}
+	}
+	out := journalFoundIndex{
+		byID:           map[string][]journalFoundClaim{},
+		unverifiedDirs: map[string]bool{},
+	}
+	readCtx := ctx
+	if readCtx != nil {
+		if readCtx.Err() != nil {
+			out.anyUnverified = true
+			return out
+		}
+		if left, capped := budgetLeft(readCtx); capped {
+			if left <= 0 {
+				out.anyUnverified = true
+				return out
+			}
+			var cancel context.CancelFunc
+			readCtx, cancel = context.WithTimeout(readCtx, left)
+			defer cancel()
+		}
+	}
+	wantProjects := make(map[string]bool, len(projects)+1)
+	for p, ok := range projects {
+		if ok {
+			wantProjects[projectscope.Canonical(p)] = true
+		}
+	}
+	activeProj = projectscope.Canonical(activeProj)
+	if !s.projectBound && wantProjects[""] && activeProj != "" {
+		wantProjects[activeProj] = true
+	}
+	selectProject := func(p string) bool {
+		cp := projectscope.Canonical(p)
+		if wantProjects[cp] {
+			return true
+		}
+		return !s.projectBound && cp == ""
+	}
+	for _, dir := range scanDirs {
+		if badDirs[dir] {
+			out.anyUnverified = true
+			out.unverifiedDirs[dir] = true
+			continue
+		}
+		var (
+			j   history.Journal
+			err error
+		)
+		if readCtx != nil {
+			j, err = history.ReadSelectedContext(readCtx, history.DirOf(dir), s.historyCheck, selectProject)
+		} else {
+			j, err = history.ReadSelected(history.DirOf(dir), s.historyCheck, selectProject)
+		}
+		if err != nil {
+			out.anyUnverified = true
+			out.unverifiedDirs[dir] = true
+			continue
+		}
+		if j.Skipped > 0 {
+			out.anyUnverified = true
+			out.unverifiedDirs[dir] = true
+		}
+		for _, line := range j.Lines {
+			if line.Format != history.Format || (line.Outcome != history.Found && line.Outcome != history.Deleted && line.Outcome != history.AlreadyDeleted) {
+				continue
+			}
+			idKey := canonicalResourceIDKey(line.ResourceID)
+			if idKey == "" {
+				continue
+			}
+			lineScope, ok := s.historyFoundScope(line)
+			if !ok {
+				continue
+			}
+			out.byID[idKey] = append(out.byID[idKey], journalFoundClaim{
+				list:           lineScope.list,
+				kind:           line.Kind,
+				project:        lineScope.project,
+				parent:         lineScope.parent,
+				intentID:       line.IntentID,
+				key:            line.Key,
+				keyFingerprint: line.KeyFingerprint,
+			})
+		}
+	}
+	return out
+}
+
+func (s *Registry) resourceClaimedByJournalFound(ctx context.Context, dirs []string, in intent.Intent, resourceID, activeProj string) bool {
+	scope, _, _ := s.createListKey(in, "")
+	if scope.list == "" {
+		return false
+	}
+	activeProj = projectscope.Canonical(activeProj)
+	projects := map[string]bool{scope.project: true}
+	if activeProj != "" {
+		projects[activeProj] = true
+	}
+	journalFound := s.loadJournalFoundClaims(ctx, dirs, nil, projects, activeProj)
+	if journalFound.unverified(in.Dir) {
+		return true
+	}
+	idKey := canonicalResourceIDKey(resourceID)
+	return idKey != "" && journalFound.claimed(in, scope, idKey, activeProj, s.projectBound)
+}
+
+func (s *Registry) doctorJournalFoundClaims(ctx context.Context, dirs []string, badDirs map[string]bool, pending []intent.Intent, vmIDs map[pendingRecordID]string, activeProj string) journalFoundIndex {
+	nameOnlyDirs := map[string]bool{}
+	projects := map[string]bool{}
+	for _, in := range pending {
+		if s.projectBound && in.OpenedHere() {
+			continue
+		}
+		recordedID, _ := vmIDs[pendingRecordID{in.Dir, in.ID}]
+		scope, exactID, nameOnly := s.createListKey(in, recordedID)
+		if exactID != "" || !nameOnly {
+			continue
+		}
+		nameOnlyDirs[in.Dir] = true
+		projects[scope.project] = true
+	}
+	if len(nameOnlyDirs) == 0 {
+		return journalFoundIndex{}
+	}
+	scanDirs := make([]string, 0, len(dirs)+len(nameOnlyDirs))
+	scanDirs = append(scanDirs, dirs...)
+	for d := range nameOnlyDirs {
+		scanDirs = append(scanDirs, d)
+	}
+	return s.loadJournalFoundClaims(ctx, scanDirs, badDirs, projects, activeProj)
+}
+
+func (s *Registry) createListKey(in intent.Intent, recordedID string) (scope resourceListScope, exactID string, nameOnly bool) {
+	c, isCreate := createdOf(in.Tool)
+	if !isCreate || c.arg != "" || c.id == "" {
+		return resourceListScope{}, "", false
+	}
+	listTool := c.list
+	if listTool == "" && listsCreatedVM(in.Tool) {
+		listTool = s.listToolOf(in.Tool)
+	}
+	if listTool == "" {
+		return resourceListScope{}, "", false
+	}
+	parent := ""
+	if len(c.listArgs) == 1 {
+		parent = canonicalParent(in.Target)
+	}
+	scope = resourceListScope{list: listTool, project: projectscope.Canonical(in.ProjectID), parent: parent}
+	d, _ := deleteOf(c.delete)
+	exactID = firstNonEmptyStr(in.AcceptedID, recordedID)
+	if exactID == "" && hasCreateIDTarget(in.Target, c, d) {
+		_, exactID, _ = strings.Cut(in.Target, "=")
+	}
+	if exactID != "" {
+		return scope, exactID, false
+	}
+	if in.Name == "" {
+		return scope, "", false
+	}
+	return scope, "", true
+}
+
+func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) ([]DoctorCheck, bool) {
+	var checks []DoctorCheck
+	hasAccessFile := false
+	sf, sfErr := state.Read(state.DefaultPath(root))
+	cliCaller := callerOf(ctx) != nil
+	var cliSnap *pendingAccessSnap
+	if cliCaller {
+		cliSnap = &pendingAccessSnap{cli: true}
+	}
+	var accessSnap *pendingAccessSnap
+	shownPaths := map[string]bool{}
+	activePendingPaths := map[string]bool{}
+	if sfErr == nil {
+		accessSnap = &pendingAccessSnap{sf: sf, shown: shownPaths, cli: cliCaller}
+		if activeProject != "" && defaultEngine != nil {
+			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
+				if a.Path != "" {
+					activePendingPaths[a.Path] = true
+				}
+			}
+		}
+	}
+	pendingCheck := func(status, detail string) DoctorCheck {
+		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
+	}
+	var pending []intent.Intent
+	badDirs := map[string]bool{}
+	dryRun := isDryRun(ctx)
+	dirs := intent.Dirs(root)
+	for _, dir := range dirs {
+		var recs []intent.Intent
+		var err error
+		if dryRun {
+			recs, err = intent.PendingForCheckedReadOnly(dir, s.admitRecordProject)
+		} else {
+			recs, err = intent.PendingForChecked(dir, s.admitRecordProject)
+		}
+		if err != nil {
+			if errors.Is(err, intent.ErrCleanupPending) {
+				detail := i18n.T("could not remove an abandoned unsent operation record; check state directory permissions and run doctor again",
+					"не удалось удалить брошенную неотправленную запись операции; проверьте права доступа к каталогу состояния и повторите doctor")
+				if !s.projectBound {
+					detail = i18n.Tf("could not remove an abandoned unsent operation record in %s (%s); check state directory permissions and run doctor again",
+						"не удалось удалить брошенную неотправленную запись операции в %s (%s); проверьте права доступа к каталогу состояния и повторите doctor", quoteCloud(dir), quoteCloud(err.Error()))
+				}
+				checks = append(checks, pendingCheck(CheckWarn, detail))
+				pending = append(pending, recs...)
+				continue
+			}
+			if errors.Is(err, intent.ErrReceiptRead) {
+				// Valid receipts were still returned; foreign/unreadable *.json
+				// files are reported separately below in unbound mode.
+				pending = append(pending, recs...)
+				continue
+			}
+			badDirs[dir] = true
+			detail := i18n.T("could not inspect pending operations: state directory boundary check failed",
+				"не удалось проверить незавершённые операции: каталог состояния не прошёл проверку границ")
+			if !s.projectBound {
+				detail = i18n.Tf("could not inspect pending operations in %s: state directory boundary check failed",
+					"не удалось проверить незавершённые операции в %s: каталог состояния не прошёл проверку границ", quoteCloud(dir))
+			}
+			checks = append(checks, pendingCheck(CheckWarn, detail))
+			continue
+		}
+		pending = append(pending, recs...)
+	}
+	vmIDs := s.doctorVMIDs(pending)
+	ownFoundIDs, ownFoundConflict := s.doctorOwnFoundIDs(ctx, pending, vmIDs)
+	nameGroupCounts := map[doctorNameGroup]int{}
+	claimedIDs := map[resourceListScope]map[string]bool{}
+	claimID := func(scope resourceListScope, id string) {
+		key := canonicalResourceIDKey(id)
+		if key == "" {
+			return
+		}
+		if claimedIDs[scope] == nil {
+			claimedIDs[scope] = map[string]bool{}
+		}
+		claimedIDs[scope][key] = true
+	}
+	for _, in := range pending {
+		if s.projectBound && in.OpenedHere() {
+			continue
+		}
+		key := pendingRecordID{in.Dir, in.ID}
+		recordedID := firstNonEmptyStr(vmIDs[key], ownFoundIDs[key])
+		scope, exactID, nameOnly := s.createListKey(in, recordedID)
+		if exactID != "" {
+			claimID(scope, exactID)
+		} else if nameOnly && !ownFoundConflict[key] {
+			nameGroupCounts[doctorNameGroup{scope: scope, name: in.Name}]++
+		}
+	}
+	activeProj := projectscope.Canonical(activeProject)
+	if activeProj == "" && defaultEngine != nil {
+		activeProj = projectscope.Canonical(defaultEngine.Config.ProjectID)
+	}
+	journalFound := s.doctorJournalFoundClaims(ctx, dirs, badDirs, pending, vmIDs, activeProj)
+	noteFor := func(in intent.Intent, eng *engine.Engine) string {
+		var note string
+		var access bool
+		if accessSnap != nil {
+			note, access = s.pendingNote(in, eng, accessSnap)
+		} else {
+			note, _ = s.pendingNote(in, nil, cliSnap)
+		}
+		if access {
+			hasAccessFile = true
+		}
+		return note
+	}
+	manuallyClosed := 0
+	retained := false
+	for _, in := range pending {
+		eng := defaultEngine
+		if s.projectBound {
+			if in.OpenedHere() {
+				continue
+			}
+			in.ProjectID = projectscope.Canonical(in.ProjectID)
+			var err error
+			eng, err = s.engineForRecord(in.ProjectID)
+			if err != nil {
+				note, _ := s.pendingNote(in, nil, cliSnap)
+				checks = append(checks, pendingCheck(CheckWarn, note))
+				continue
+			}
+		}
+		if !in.InFlight() && manualReviewClosed(root, in, eng) {
+			manuallyClosed++
+			retained = retained || in.FloatingIPRetained
+			continue
+		}
+		key := pendingRecordID{in.Dir, in.ID}
+		recordedID, recorded := vmIDs[key]
+		if (recorded && recordedID == "") || ownFoundConflict[key] {
+			var note string
+			var access bool
+			if accessSnap != nil {
+				note, access = s.pendingNote(in, eng, accessSnap)
+			} else {
+				note, _ = s.pendingNote(in, nil, cliSnap)
+			}
+			if access {
+				hasAccessFile = true
+			}
+			checks = append(checks, pendingCheck(CheckWarn, note+"; "+i18n.T(
+				"the journal could not establish a unique resource ID; the record remains open",
+				"не удалось подтвердить однозначный ID ресурса по журналу; запись остаётся открытой")))
+			continue
+		}
+		if ownID := ownFoundIDs[key]; ownID != "" {
+			if !in.InFlight() && !in.Held && (!s.projectBound || in.SameMaker(eng.Maker(), makerFingerprint(eng))) {
+				msg := i18n.Tf("the journal already recorded %s with ID %s%s",
+					"журнал уже зафиксировал %s с ID %s%s",
+					quoteCloud(in.Tool), quoteCloud(ownID), settledRecordSuffix(ctx))
+				if dryRun {
+					checks = append(checks, pendingCheck(CheckWarn, msg))
+					continue
+				}
+				if err := intent.RemoveSettled(in); err != nil {
+					detail := noteFor(in, eng) + "; " + i18n.Tf(
+						"the journal already recorded %s with ID %s, but the record file could not be removed; it remains open",
+						"журнал уже зафиксировал %s с ID %s, но не удалось удалить файл записи; запись остаётся открытой",
+						quoteCloud(in.Tool), quoteCloud(ownID))
+					checks = append(checks, pendingCheck(CheckWarn, detail))
+					continue
+				}
+				forgetPending(ctx)
+				checks = append(checks, pendingCheck(CheckOK, msg))
+				continue
+			}
+			if recordedID == "" {
+				recordedID = ownID
+			}
+		}
+		found, settled, id, row := s.checkPending(ctx, in, eng, recordedID)
+		if settled {
+			scope, exactID, nameOnly := s.createListKey(in, recordedID)
+			if exactID != "" && !sameResourceID(id, exactID) {
+				reason := i18n.Tf("the listed ID %s does not match the recorded ID %s. The record remains open.",
+					"ID %s в списке не совпадает с сохранённым ID %s. Запись остаётся открытой.",
+					quoteCloud(id), quoteCloud(exactID))
+				checks = append(checks, pendingCheck(CheckWarn, noteFor(in, eng)+"; "+reason))
+				continue
+			}
+			if nameOnly {
+				group := doctorNameGroup{scope: scope, name: in.Name}
+				if count := nameGroupCounts[group]; count > 1 {
+					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					var reason string
+					if id != "" {
+						reason = i18n.Tf("multiple open create records (%d) share the name %s (listed ID: %s). The record remains open.",
+							"несколько открытых записей создания (%d) используют имя %s (ID в списке: %s). Запись остаётся открытой.",
+							count, shownName, quoteCloud(id))
+					} else {
+						reason = i18n.Tf("multiple open create records (%d) share the name %s. The record remains open.",
+							"несколько открытых записей создания (%d) используют имя %s. Запись остаётся открытой.",
+							count, shownName)
+					}
+					checks = append(checks, pendingCheck(CheckWarn, noteFor(in, eng)+"; "+reason))
+					continue
+				}
+				if journalFound.unverified(in.Dir) {
+					reason := i18n.T("could not verify previous journal matches for this resource. The record remains open.",
+						"не удалось проверить предыдущие совпадения ресурса в журнале. Запись остаётся открытой.")
+					checks = append(checks, pendingCheck(CheckWarn, noteFor(in, eng)+"; "+reason))
+					continue
+				}
+				idKey := canonicalResourceIDKey(id)
+				if idKey != "" && claimedIDs[scope][idKey] {
+					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					reason := i18n.Tf("the listed resource %s (id %s) is already matched by another open record. The record remains open.",
+						"ресурс %s в списке (id %s) уже сопоставлен с другой открытой записью. Запись остаётся открытой.",
+						shownName, quoteCloud(id))
+					checks = append(checks, pendingCheck(CheckWarn, noteFor(in, eng)+"; "+reason))
+					continue
+				}
+				if idKey != "" && journalFound.claimed(in, scope, idKey, activeProj, s.projectBound) {
+					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					reason := i18n.Tf("the listed resource %s (id %s) is already matched in the journal by another operation. The record remains open.",
+						"ресурс %s в списке (id %s) уже сопоставлен в журнале с другой операцией. Запись остаётся открытой.",
+						shownName, quoteCloud(id))
+					checks = append(checks, pendingCheck(CheckWarn, noteFor(in, eng)+"; "+reason))
+					continue
+				}
+				claimID(scope, id)
+			}
+			if dryRun {
+				if accessSnap != nil {
+					if ah := s.pendingAccessHintFrom(accessSnap.sf, in, eng, accessSnap.shown); ah != "" {
+						found += ah
+						hasAccessFile = true
+					}
+				}
+				checks = append(checks, pendingCheck(CheckWarn, found))
+				continue
+			}
+			if !s.settleObservedIntent(in, id, row, eng) {
+				detail := noteFor(in, eng)
+				if found != "" {
+					detail += "; " + strings.TrimSuffix(found, settledRecordSuffix(ctx))
+				}
+				detail += "; " + i18n.T("could not persist or close the record; it remains open",
+					"не удалось сохранить запись в журнале или закрыть её; запись остаётся открытой")
+				checks = append(checks, pendingCheck(CheckWarn, detail))
+				continue
+			}
+			if accessSnap != nil {
+				// Settled pending operations are CheckOK (closed). Receipts
+				// already queued for the active project's CheckWarn "VM access"
+				// check are emitted once there so the warning is preserved and
+				// the access path is never duplicated.
+				if ah := s.pendingAccessHintFrom(accessSnap.sf, in, eng, accessSnap.shown, activePendingPaths); ah != "" {
+					found += ah
+					hasAccessFile = true
+				}
+			}
+			checks = append(checks, pendingCheck(CheckOK, found))
+			continue
+		}
+		var detail string
+		var access bool
+		if accessSnap != nil {
+			detail, access = s.pendingNote(in, eng, accessSnap)
+		} else {
+			detail, _ = s.pendingNote(in, nil, cliSnap)
+		}
+		if access {
+			hasAccessFile = true
+		}
+		if found != "" {
+			detail += "; " + found
+		}
+		if cliCaller {
+			if hint := DestroyReviewHint(root, eng, in); hint != "" {
+				detail += ". " + hint
+			}
+		}
+		checks = append(checks, pendingCheck(CheckWarn, detail))
+	}
+	if manuallyClosed > 0 {
+		checks = append(checks, DoctorCheck{
+			Name:   "manual intent review",
+			Status: CheckWarn,
+			Detail: manualClosedSummary(manuallyClosed, retained),
+		})
+	}
+	// A floating IP with an unanswered create may still be billed.
+	if sfErr == nil {
+		if activeProject != "" && defaultEngine != nil {
+			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
+				if shownPaths[a.Path] {
+					continue
+				}
+				checks = append(checks, DoctorCheck{Name: "VM access", Status: CheckWarn, Detail: s.provisionAccessNote(a)})
+				hasAccessFile = true
+			}
+		}
+		for _, m := range sf.LostFloatingIPs {
+			if !s.admitRecordProject(m.ProjectID) {
+				continue
+			}
+			lostDetail := i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check list_floating_ips for the name; the next deploy of the VM takes it if it is listed; whether to release it (release_floating_ip) — ask the person",
+				"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий deploy этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
+				m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))
+			if cliCaller {
+				lostDetail = i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check 'evo vpc fips' for the name; the next 'evo deploy' of the VM takes it if it is listed; whether to release it ('evo vpc fip-release') — ask the person",
+					"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий 'evo deploy' этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
+					m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))
+			}
+			checks = append(checks, DoctorCheck{Name: "lost floating IP", Status: CheckWarn, Detail: lostDetail})
+		}
+		for _, a := range sf.AllPendingEngineDeployAttempts() {
+			if !s.admitRecordProject(a.ProjectID) {
+				continue
+			}
+			when := ""
+			if !a.StartedAt.IsZero() {
+				when = i18n.Tf(" (started %s)", " (запущена %s)", a.StartedAt.Local().Format("02.01.2006 15:04"))
+			}
+			fipPart := ""
+			if a.FloatingIPID != "" {
+				fipPart = i18n.Tf("; held floating IP %s (id %s) may still be billed",
+					"; удерживаемый floating IP %s (id %s) может тарифицироваться",
+					firstNonEmptyStr(a.FloatingIP, quoteCloud(a.FloatingIPID)), quoteCloud(a.FloatingIPID))
+			}
+			attemptDetail := i18n.Tf("deploy attempt %s for VM %s%s has an unknown outcome%s: check vm_list and list_floating_ips; if the VM exists, run deploy to adopt it; if the VM was never created, inspect with 'evo cleanup receipts' and close the receipt explicitly with 'evo cleanup resolve'",
+				"исход попытки deploy %s для ВМ %s%s неизвестен%s: проверьте 'evo vm list' и 'evo vpc fips'; если ВМ существует, повторите 'evo deploy', чтобы принять её; если ВМ не создалась, просмотрите квитанцию ('evo cleanup receipts') и закройте её явно через 'evo cleanup resolve'",
+				a.Description, quoteCloud(a.VMName), when, fipPart)
+			if cliCaller {
+				attemptDetail = i18n.Tf("deploy attempt %s for VM %s%s has an unknown outcome%s: check 'evo vm list' and 'evo vpc fips'; if the VM exists, run 'evo deploy' to adopt it; if the VM was never created, inspect with 'evo cleanup receipts' and close the receipt explicitly with 'evo cleanup resolve'",
+					"исход попытки deploy %s для ВМ %s%s неизвестен%s: проверьте 'evo vm list' и 'evo vpc fips'; если ВМ существует, повторите 'evo deploy', чтобы принять её; если ВМ не создалась, просмотрите квитанцию ('evo cleanup receipts') и закройте её явно через 'evo cleanup resolve'",
+					a.Description, quoteCloud(a.VMName), when, fipPart)
+			}
+			checks = append(checks, DoctorCheck{
+				Name:      "pending deploy attempt",
+				Status:    CheckWarn,
+				Untrusted: []string{"detail"},
+				Detail:    attemptDetail,
+			})
+		}
+	}
+	// A shared journal cannot attribute foreign files or retention statistics to a project.
+	if s.projectBound {
+		return append(checks, DoctorCheck{Name: "local journal", Status: CheckSkip, Detail: i18n.T("Ask the operator to inspect shared journal files on the server.", "Попросите оператора проверить общие файлы журнала на сервере.")}), hasAccessFile
+	}
+	for _, dir := range dirs {
+		if badDirs[dir] {
+			continue
+		}
+		for _, path := range intent.Foreign(dir) {
+			checks = append(checks, DoctorCheck{Name: "foreign intent record", Status: CheckWarn,
+				Detail: i18n.Tf("%s is not a record evo wrote: evo neither reads nor removes it — check where it came from (a cloned repository may bring it) and delete it yourself",
+					"%s — не запись evo: evo её не читает и не удаляет — проверьте, откуда она (её мог принести клонированный репозиторий), и удалите сами", quoteCloud(path))})
+		}
+		// Report the size, age and live entries of the local journal.
+		if c, ok := s.journalCheck(history.DirOf(dir)); ok {
+			checks = append(checks, c)
+		}
+	}
+	return checks, hasAccessFile
+}
+
+// The journal can hold the VM ID from the create response or a later
+// interruption. Read each journal once and join on the original call in
+// its directory and project, never on a VM name.
+func (s *Registry) doctorVMIDs(pending []intent.Intent) map[pendingRecordID]string {
+	byDir := make(map[string]map[string]intent.Intent)
+	for _, in := range pending {
+		if !listsCreatedVM(in.Tool) {
+			continue
+		}
+		if id, ok := strings.CutPrefix(in.Target, continuedVMArg+"="); ok && id != "" {
+			continue
+		}
+		if byDir[in.Dir] == nil {
+			byDir[in.Dir] = make(map[string]intent.Intent)
+		}
+		byDir[in.Dir][in.ID] = in
+	}
+	ids := make(map[pendingRecordID]string)
+	for dir, records := range byDir {
+		projects := make(map[string]bool)
+		for _, in := range records {
+			projects[projectscope.Canonical(in.ProjectID)] = true
+		}
+		j, err := history.ReadSelected(history.DirOf(dir), s.historyCheck, func(p string) bool {
+			return projects[projectscope.Canonical(p)]
+		})
+		if err != nil {
+			for id := range records {
+				ids[pendingRecordID{dir, id}] = ""
+			}
+			continue
+		}
+		for _, line := range j.Lines {
+			in, ok := records[line.IntentID]
+			if !ok || line.Tool != in.Tool || line.Outcome != history.Unknown || line.ResourceID == "" ||
+				projectscope.Canonical(line.ProjectID) != projectscope.Canonical(in.ProjectID) || line.Key.Other(in.Key) {
+				continue
+			}
+			key := pendingRecordID{dir, in.ID}
+			if prev, exists := ids[key]; exists && !sameResourceID(prev, line.ResourceID) {
+				ids[key] = ""
+			} else {
+				ids[key] = line.ResourceID
+			}
+		}
+	}
+	return ids
+}
+
+// doctorOwnFoundIDs detects open create receipts whose own IntentID already has
+// a persisted history.Found line in the journal (for example after an earlier
+// unlink failure). That ID is treated as the receipt's exact ID so a later
+// doctor run never rebinds the leftover file by name to a different namesake
+// resource; contradictory IDs are marked in conflict so the receipt stays open.
+func (s *Registry) doctorOwnFoundIDs(ctx context.Context, pending []intent.Intent, vmIDs map[pendingRecordID]string) (ownFound map[pendingRecordID]string, conflict map[pendingRecordID]bool) {
+	byDir := make(map[string]map[string]intent.Intent)
+	for _, in := range pending {
+		c, isCreate := createdOf(in.Tool)
+		if !isCreate || c.arg != "" || c.id == "" {
+			continue
+		}
+		if byDir[in.Dir] == nil {
+			byDir[in.Dir] = make(map[string]intent.Intent)
+		}
+		byDir[in.Dir][in.ID] = in
+	}
+	ownFound = make(map[pendingRecordID]string)
+	conflict = make(map[pendingRecordID]bool)
+	for dir, records := range byDir {
+		list := make([]intent.Intent, 0, len(records))
+		for _, in := range records {
+			list = append(list, in)
+		}
+		_, termIDs, ambig, complete := s.recordedOwnOutcomesChecked(ctx, dir, list)
+		if !complete {
+			for _, in := range list {
+				key := pendingRecordID{dir, in.ID}
+				if in.AcceptedID == "" && vmIDs[key] == "" {
+					conflict[key] = true
+				}
+			}
+			continue
+		}
+		for _, in := range list {
+			key := pendingRecordID{dir, in.ID}
+			if ambig[in.ID] {
+				conflict[key] = true
+				continue
+			}
+			foundID := termIDs[in.ID]
+			if foundID == "" {
+				continue
+			}
+			if (in.AcceptedID != "" && !sameResourceID(in.AcceptedID, foundID)) ||
+				(vmIDs[key] != "" && !sameResourceID(vmIDs[key], foundID)) {
+				conflict[key] = true
+				continue
+			}
+			ownFound[key] = foundID
+		}
+	}
+	return ownFound, conflict
 }
 
 // configChecks show where the key settings come from.
-func configChecks(cfg config.Config) []DoctorCheck {
+func (s *Registry) configChecks(cfg config.Config) []DoctorCheck {
 	// "project_id from default" read as if a default project existed: an
 	// unset project says so (release audit, R-06).
 	project := i18n.Tf("project_id from %s", "project_id из %s", projectOrigin(cfg))
@@ -482,6 +1294,9 @@ func configChecks(cfg config.Config) []DoctorCheck {
 		checks = append(checks, DoctorCheck{Name: "project_id", Status: st, Auth: true,
 			Detail: i18n.T("not set: ", "не задан: ") + hint})
 	}
+	if s.projectBound && len(cfg.Warnings) > 0 {
+		return append(checks, DoctorCheck{Name: "config", Status: CheckWarn, Detail: i18n.T("Configuration settings were overridden. Ask the operator to check the server profile.", "Настройки переопределены. Попросите оператора проверить профиль сервера.")})
+	}
 	for _, w := range cfg.Warnings {
 		checks = append(checks, DoctorCheck{Name: "config", Status: CheckWarn, Detail: w})
 	}
@@ -499,21 +1314,31 @@ func projectOrigin(cfg config.Config) string {
 
 // probe checks that an API host answers HTTP at all; the status code does
 // not matter, only that TLS and the connection work.
-func probe(ctx context.Context, name, rawURL string, verbose bool) DoctorCheck {
+func (s *Registry) probe(ctx context.Context, name, rawURL string, verbose bool) DoctorCheck {
+	failure := func(err error) DoctorCheck {
+		detail := err.Error()
+		if s.projectBound {
+			detail = clierrors.NetworkFailureClass(err)
+		}
+		return DoctorCheck{Name: name, Status: CheckFail, Detail: detail}
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return DoctorCheck{Name: name, Status: CheckFail, Detail: err.Error()}
+		return failure(err)
 	}
 	base := u.Scheme + "://" + u.Host + "/"
 	ctx, cancel := context.WithTimeout(ctx, doctorProbeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base, nil)
 	if err != nil {
-		return DoctorCheck{Name: name, Status: CheckFail, Detail: err.Error()}
+		return failure(err)
 	}
 	start := clock.Now()
 	resp, err := probeClient.Do(req)
 	if err != nil {
+		if s.projectBound {
+			return failure(err)
+		}
 		detail := i18n.Tf("%s unreachable: %v", "%s недоступен: %v", u.Host, err)
 		if hint := clierrors.NetworkHint(err, ""); hint != "" {
 			// The hint names the cause itself (the certificate, the proxy).
@@ -522,10 +1347,14 @@ func probe(ctx context.Context, name, rawURL string, verbose bool) DoctorCheck {
 		return DoctorCheck{Name: name, Status: CheckFail, Detail: detail}
 	}
 	resp.Body.Close()
+	host := u.Host
+	if s.projectBound {
+		host = name
+	}
 	took := latencyText(clock.Since(start))
-	detail := i18n.Tf("%s reachable (%s)", "%s доступен (%s)", u.Host, took)
+	detail := i18n.Tf("%s reachable (%s)", "%s доступен (%s)", host, took)
 	if verbose {
-		detail = i18n.Tf("%s reachable (HTTP %d, %s)", "%s доступен (HTTP %d, %s)", u.Host, resp.StatusCode, took)
+		detail = i18n.Tf("%s reachable (HTTP %d, %s)", "%s доступен (HTTP %d, %s)", host, resp.StatusCode, took)
 	}
 	return DoctorCheck{Name: name, Status: CheckOK, Detail: detail, HTTPStatus: resp.StatusCode}
 }

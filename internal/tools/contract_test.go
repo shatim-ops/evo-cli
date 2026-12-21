@@ -44,6 +44,9 @@ type contractRT struct {
 	mu   sync.Mutex
 	reqs []string
 	kind string
+	// s3Host is the host:port of the contract S3 server registered by
+	// contractRegCfg, so kind "404" answers S3 requests with S3 XML.
+	s3Host string
 	// body replaces the answer of kind "200" when set; writeBody replaces
 	// it for a write (not GET or HEAD), when set.
 	body, writeBody string
@@ -55,7 +58,7 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	c.mu.Lock()
 	c.reqs = append(c.reqs, r.Method+" "+r.URL.Host+r.URL.Path)
-	kind, override := c.kind, c.body
+	kind, override, s3Host := c.kind, c.body, c.s3Host
 	if c.writeBody != "" && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		override = c.writeBody
 	}
@@ -86,6 +89,20 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 		body = "<html><body>gateway</body></html>"
 	case "empty":
 		body = ""
+	case "404":
+		code = http.StatusNotFound
+		host := r.URL.Host
+		if host == "" {
+			host = r.Host
+		}
+		if s3Host != "" && host == s3Host {
+			hdr.Set("Content-Type", "application/xml")
+			if r.Method == http.MethodHead {
+				body = ""
+			} else {
+				body = `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>`
+			}
+		}
 	case "404html":
 		// A 404 the product did not write: a gateway's page, a route that
 		// is not there (E1, FB13-3).
@@ -114,6 +131,9 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 			// clusterId: a node pool names its cluster, which its delete
 			// reads the other pools of.
 			body = `{"items":[],"total":0,"id":"` + contractID + `","clusterId":"` + contractID + `","name":"web","done":true,"status":"ACTIVE"}`
+			if r.Method == http.MethodGet && r.URL.Host == "dns.api.cloud.ru" && r.URL.Path == "/v1/privateZones/"+contractID {
+				body = `{"id":"` + contractID + `","projectId":"` + contractID + `","state":"ok","linkedVpcIds":["` + contractID + `"]}`
+			}
 			if override != "" {
 				body = override
 			}
@@ -151,9 +171,12 @@ func contractReg(t *testing.T, rt *contractRT) *Registry {
 	return contractRegCfg(t, rt, nil)
 }
 
-// contractRegCfg is contractReg with the configuration changed by edit
-// (nil keeps it).
-func contractRegCfg(t *testing.T, rt *contractRT, edit func(*config.Config)) *Registry {
+type contractWorld struct {
+	rt    *contractRT
+	s3URL string
+}
+
+func newContractWorld(t *testing.T, rt *contractRT) *contractWorld {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -179,16 +202,24 @@ func contractRegCfg(t *testing.T, rt *contractRT, edit func(*config.Config)) *Re
 		_, _ = io.Copy(w, resp.Body)
 	}))
 	t.Cleanup(s3.Close)
+	rt.mu.Lock()
+	rt.s3Host = s3.Listener.Addr().String()
+	rt.mu.Unlock()
+	return &contractWorld{rt: rt, s3URL: s3.URL}
+}
+
+func (w *contractWorld) newReg(t *testing.T, edit func(*config.Config)) (*Registry, string) {
+	t.Helper()
 	dir := t.TempDir()
-	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-	cloud.Backoff = time.Millisecond
+	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
+	cloud.Backoff = time.Microsecond
 	cloud.SetToken("a.eyJzdWIiOiJ4In0.c")
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		cfg := config.Config{
 			ProjectID: contractID, Region: contractID, ImageID: contractID,
-			KeyID: "k", Secret: "s",
-			S3: config.S3Config{Endpoint: s3.URL, AccessKey: "a", SecretKey: "b"},
+			KeyID: "k", Secret: "fixture-contract-secret",
+			S3: config.S3Config{Endpoint: w.s3URL, AccessKey: "a", SecretKey: "fixture-s3-secret"},
 		}
 		if edit != nil {
 			edit(&cfg)
@@ -207,7 +238,15 @@ func contractRegCfg(t *testing.T, rt *contractRT, edit func(*config.Config)) *Re
 		}, nil
 	})
 	r.SetStateDir(dir)
-	contractRecords = intent.Dir(dir)
+	return r, intent.Dir(dir)
+}
+
+// contractRegCfg is contractReg with the configuration changed by edit
+// (nil keeps it).
+func contractRegCfg(t *testing.T, rt *contractRT, edit func(*config.Config)) *Registry {
+	t.Helper()
+	r, records := newContractWorld(t, rt).newReg(t, edit)
+	contractRecords = records
 	t.Cleanup(func() { contractRecords = "" })
 	return r
 }
@@ -220,21 +259,24 @@ func contractRegCfg(t *testing.T, rt *contractRT, edit func(*config.Config)) *Re
 // no record of the calls before it.
 var contractRecords string
 
-// forgetContractRecords removes the records of contractRecords and leaves
+// forgetContractRecordsIn removes the records in dir and leaves
 // the directory and the files being written: a sweep that calls its tools
 // from several goroutines (walkLang) has a call writing its record there
 // at the same moment. There the record of a call still going may be removed
 // by the call of another goroutine: the answers do not change, and such a
 // sweep does not tell what became of a record — the tests of the records
 // (TestIntent_*, TestStateDir_*) do.
-func forgetContractRecords() {
-	entries, err := os.ReadDir(contractRecords)
-	if contractRecords == "" || err != nil {
+func forgetContractRecordsIn(dir string) {
+	if dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
 		return
 	}
 	for _, e := range entries {
 		if name := e.Name(); strings.HasSuffix(name, ".json") && !strings.HasPrefix(name, ".") {
-			_ = os.Remove(filepath.Join(contractRecords, name))
+			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
 }
@@ -245,6 +287,10 @@ func forgetContractRecords() {
 // windows/amd64 (golang/go#81238), so it fails the package with the
 // handler's stack (testrules, TestRecoverInTestsRepanicsARuntimeFault).
 func contractCall(tl Tool, args map[string]any, limit time.Duration) (text string, isErr bool, pan string) {
+	return contractCallIn(contractRecords, tl, args, limit)
+}
+
+func contractCallIn(recordsDir string, tl Tool, args map[string]any, limit time.Duration) (text string, isErr bool, pan string) {
 	defer func() {
 		if p := recover(); p != nil {
 			if _, fault := p.(runtime.Error); fault {
@@ -253,9 +299,9 @@ func contractCall(tl Tool, args map[string]any, limit time.Duration) (text strin
 			pan = "panic"
 		}
 	}()
+	forgetContractRecordsIn(recordsDir)
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	forgetContractRecords()
 	text, isErr = tl.Handler(ctx, args)
 	return text, isErr, ""
 }
@@ -341,6 +387,16 @@ func contractArgs(tl Tool) map[string]any {
 			}
 		}
 	}
+	// Keep the default call eligible for an actual request. The conflict
+	// cases are exercised separately before any HTTP request.
+	switch tl.Name {
+	case "s3_put":
+		delete(args, "content_base64")
+	case "subnet_create":
+		delete(args, "availability_zone_id")
+	case "subnet_delete":
+		delete(args, "name") // The confirmed call uses the UUID shown in its preview.
+	}
 	if tl.Name == "k8s_kubectl" {
 		args["args"] = "delete pod web"
 	}
@@ -350,6 +406,8 @@ func contractArgs(tl Tool) map[string]any {
 		args["release"] = "web"
 		args["chart"] = "web"
 	}
+	delete(args, "retry_confirmation") // First delivery has no recovery decision.
+	delete(args, "preview_id")         // First delivery has no issued preview_id.
 	delete(args, "confirmed")
 	return args
 }

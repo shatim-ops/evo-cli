@@ -36,6 +36,14 @@ const (
 	liveName = "live-thing"
 )
 
+func s3RequestBucket(r *http.Request) string {
+	if b, ok := strings.CutSuffix(r.URL.Host, ".s3.cloud.ru"); ok && b != "" {
+		return b
+	}
+	bucket, _, _ := strings.Cut(strings.Trim(r.URL.Path, "/"), "/")
+	return bucket
+}
+
 func goneWorld(w http.ResponseWriter, r *http.Request) bool {
 	where := r.URL.Path + "?" + r.URL.RawQuery
 	gone := strings.Contains(where, goneID) || strings.Contains(where, goneName)
@@ -43,14 +51,18 @@ func goneWorld(w http.ResponseWriter, r *http.Request) bool {
 		// Object Storage: a bucket that is not there is 404; a key that is
 		// not there is not listed.
 		w.Header().Set("Content-Type", "application/xml")
-		if bucket, _, _ := strings.Cut(strings.Trim(r.URL.Path, "/"), "/"); strings.Contains(bucket, goneName) {
+		bucket := s3RequestBucket(r)
+		if strings.Contains(bucket, goneName) {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchBucket</Code><Message>not found</Message></Error>`)
 			return true
 		}
 		if r.Method == http.MethodGet {
+			if bucket == "" {
+				bucket = liveName
+			}
 			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
-				`<Name>`+liveName+`</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+				`<Name>`+bucket+`</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
 			return true
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -92,7 +104,7 @@ func goneRegistry(t *testing.T) *Registry {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
-				S3: config.S3Config{AccessKey: "a", SecretKey: "s"}},
+				S3: config.S3Config{AccessKey: "a", SecretKey: "fixture-s3-secret"}},
 			Auth:     staticToken{},
 			Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: f}, ""),
 			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
@@ -302,8 +314,11 @@ func TestAlreadyDeleted_Answer(t *testing.T) {
 	if m["status"] != "already_deleted" || m["existed"] != false || m["disk_id"] != goneID {
 		t.Errorf("answer: %s", text)
 	}
-	if note, _ := m["note"].(string); !strings.Contains(note, goneID) || !strings.Contains(note, "disk_id") {
-		t.Errorf("note: %q", note)
+	if note, _ := m["note"].(string); strings.Contains(note, goneID) || !strings.Contains(note, "disk_id") {
+		t.Errorf("note must reference disk_id without leaking raw id: %q", note)
+	}
+	if u := stringList(m["_untrusted"]); !slices.Contains(u, "disk_id") || slices.Contains(u, "note") || slices.Contains(u, "status") {
+		t.Errorf("_untrusted = %v, want disk_id marked and note/status unmarked", u)
 	}
 	if _, _, ok := r.alreadyDeleted("disk_delete", "", goneID, clerrors.New(clerrors.CodeAPIError, "boom", "")); ok {
 		t.Error("an API error read as gone")
@@ -315,15 +330,20 @@ func TestAlreadyDeleted_Answer(t *testing.T) {
 func liveWorld(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Host == "s3.cloud.ru" || strings.HasSuffix(r.URL.Host, ".s3.cloud.ru") {
 		w.Header().Set("Content-Type", "application/xml")
+		bucket := s3RequestBucket(r)
+		if bucket == "" {
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets></ListAllMyBucketsResult>`)
+			return true
+		}
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
-			`<Name>`+liveName+`</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>`+
+			`<Name>`+bucket+`</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>`+
 			`<Contents><Key>`+liveName+`</Key><Size>1</Size></Contents></ListBucketResult>`)
 		return true
 	}
 	w.Header().Set("Content-Type", "application/json")
 	item := `{"id":"` + liveID + `","name":"` + liveName + `","status":"RUNNING"}`
 	_, _ = io.WriteString(w, `{"id":"`+liveID+`","name":"`+liveName+`","status":"RUNNING","project_id":"`+dbaasProject+`",`+
-		`"items":[`+item+`],"total":1,"databases":[`+item+`],"users":[`+item+`],"routes":[`+item+`]}`)
+		`"items":[`+item+`],"total":1,"databases":[`+item+`],"users":[`+item+`],"routes":[{"id":"`+liveID+`","subnet":"192.0.2.0/24"}]}`)
 	return true
 }
 
@@ -341,17 +361,19 @@ func apiFakeS3Registry(t *testing.T, f *apiFake) *Registry {
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = f
 	t.Cleanup(func() { httpretry.DefaultBase = old })
+	dir := t.TempDir()
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
-				S3: config.S3Config{AccessKey: "a", SecretKey: "s"}},
-			Auth:    staticToken{},
-			Cloud:   provision.NewCloudRuAdapter(&http.Client{Transport: f}, ""),
-			Printer: output.NewWithWriter(&buf, output.ModeText, false),
+				S3: config.S3Config{AccessKey: "a", SecretKey: "fixture-s3-secret"}},
+			Auth:     staticToken{},
+			Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: f}, ""),
+			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir: dir,
 		}, nil
 	})
-	r.SetStateDir(t.TempDir())
+	r.SetStateDir(dir)
 	return r
 }
 
@@ -524,6 +546,7 @@ func TestDeleteTerminalStateOnlyShrinks(t *testing.T) {
 			for _, state := range []string{tc.healthy, tc.terminal} {
 				stackHome(t)
 				issued := false
+				vmGone := false
 				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
 					w.Header().Set("Content-Type", "application/json")
 					if r.Method != "GET" && r.Method != "HEAD" {
@@ -536,11 +559,19 @@ func TestDeleteTerminalStateOnlyShrinks(t *testing.T) {
 						return true
 					}
 					// The VM list reports deletion in progress. Its next card
-					// read completes the wait without a wall-clock delay.
-					if tc.tool == "destroy" && state == tc.terminal && r.URL.Path == "/api/v1/vms/"+liveID {
-						w.WriteHeader(http.StatusNotFound)
-						_, _ = w.Write([]byte(`{"message":"not found"}`))
-						return true
+					// read completes the wait without a wall-clock delay, after
+					// which the VM list also reflects the completed deletion.
+					if tc.tool == "destroy" && state == tc.terminal {
+						if r.URL.Path == "/api/v1/vms/"+liveID {
+							vmGone = true
+							w.WriteHeader(http.StatusNotFound)
+							_, _ = w.Write([]byte(`{"message":"not found"}`))
+							return true
+						}
+						if vmGone && (r.URL.Path == "/api/v1/vms" || r.URL.Path == "/api/v1.1/vms") {
+							_, _ = w.Write([]byte(`{"items":[],"total":0}`))
+							return true
+						}
 					}
 
 					item := map[string]any{"id": liveID, "name": liveName, "state": state, "status": state, "project_id": dbaasProject, "projectId": dbaasProject, "path": liveName}
@@ -590,6 +621,187 @@ func deleteSettledInTest(out map[string]any) bool {
 		return out["deleted_vm"] == liveID
 	}
 	return false
+}
+
+// deletesWithoutStateCheck are the deletes of Decl.Delete that do not check a
+// resource's deleting state before sending DELETE, each with why. Any new
+// delete tool must check state before writing (or go through deletePlan).
+// The list only shrinks. Closes by 1.11.
+var deletesWithoutStateCheck = map[string]string{
+	"ca_delete":        "Container Apps API declares no resource state enum; handler does not inspect state before DELETE",
+	"cert_delete":      "Certificate Manager declares no deleting state; handler does not inspect state before DELETE",
+	"dns_zone_delete":  "DNS API declares no zone state enum; handler does not inspect state before DELETE",
+	"image_delete":     "Compute API declares no image state enum; handler does not inspect state before DELETE",
+	"pg_db_delete":     "does not check parent cluster ERASING state before DELETE",
+	"pg_user_delete":   "does not check parent cluster ERASING state before DELETE",
+	"s3_bucket_delete": "Object Storage buckets have no lifecycle state",
+	"s3_rm":            "Object Storage objects have no lifecycle state",
+	"secret_delete":    "does not check secret DESTROYED state before DELETE",
+}
+
+// deleteContractDeletingState returns the real deleting (or terminal
+// DESTROYED) state declared in scripts/api-contract-states.json for tool name,
+// falling back to a prefixed DELETING/deleting word only when the tool's API
+// declares no such state.
+func deleteContractDeletingState(specStates map[string][]string, name string, d deleteTarget) string {
+	if enum := specStatesOf[name]; enum != "" {
+		vals := specStates[enum]
+		for _, v := range vals {
+			if engine.DeletingState(strings.TrimPrefix(v, d.statePrefix)) {
+				return v
+			}
+		}
+		for _, v := range vals {
+			if strings.EqualFold(v, "DESTROYED") {
+				return v
+			}
+		}
+	}
+	if d.statePrefix != "" {
+		return d.statePrefix + "DELETING"
+	}
+	return "deleting"
+}
+
+// Every delete of Decl.Delete is exercised against a live resource already in
+// its contract deleting state (or DESTROYED for secrets, parent cluster ERASING
+// for child PostgreSQL resources): tools that check state must settle with zero
+// DELETE requests; tools not yet checking state must be listed in
+// deletesWithoutStateCheck, which can only shrink.
+func TestDelete_ReadsStateBeforeDeleteOnlyShrinks(t *testing.T) {
+	specStates := loadSpecStates(t)
+	var names []string
+	for name := range allDeletes() {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	ran, ranPending, checked := 0, 0, 0
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			ran++
+			stackHome(t)
+			d := decls[name].Delete
+			state := deleteContractDeletingState(specStates, name, d)
+			args := goneArgs(name, d)
+			for k, v := range args {
+				switch v {
+				case goneID:
+					args[k] = liveID
+				case goneName:
+					args[k] = liveName
+				}
+			}
+			if d.parent != "" {
+				args[d.parent] = lostDeleteParentID
+				if d.parent == "bucket" {
+					args[d.parent] = lostDeleteParentName
+				}
+			}
+			args["confirmed"] = true
+
+			writes := 0
+			vmGetNotFound := false
+			fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method != http.MethodGet && r.Method != http.MethodHead {
+					writes++
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"message":"test stopped at DELETE"}`)
+					return true
+				}
+				if r.URL.Host == "s3.cloud.ru" || strings.HasSuffix(r.URL.Host, ".s3.cloud.ru") {
+					w.Header().Set("Content-Type", "application/xml")
+					if name == "s3_bucket_delete" {
+						_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>`+liveName+`</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+						return true
+					}
+					return liveWorld(w, r)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if name == "destroy" && r.URL.Path == "/api/v1/vms/"+liveID {
+					vmGetNotFound = true
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"message":"not found"}`)
+					return true
+				}
+				if name == "destroy" && vmGetNotFound && r.URL.Path == "/api/v1/vms" {
+					_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+					return true
+				}
+				switch {
+				case (name == "pg_db_delete" || name == "pg_user_delete") && r.URL.Path == "/v1/clusters/"+lostDeleteParentID:
+					_, _ = fmt.Fprintf(w, `{"id":%q,"name":"parent-cluster","status":%q,"project_id":%q}`, lostDeleteParentID, state, dbaasProject)
+					return true
+				case name == "pg_db_delete" && r.URL.Path == "/v1/clusters/"+lostDeleteParentID+"/databases":
+					_, _ = fmt.Fprintf(w, `{"databases":[{"name":%q}]}`, liveName)
+					return true
+				case name == "pg_user_delete" && r.URL.Path == "/v1/clusters/"+lostDeleteParentID+"/users":
+					_, _ = fmt.Fprintf(w, `{"users":[{"name":%q}]}`, liveName)
+					return true
+				case (name == "sg_rule_delete" || name == "close_ports") && r.URL.Path == "/api/v1/security-groups":
+					_, _ = fmt.Fprintf(w, `{"items":[{"id":%q,"name":"fixture-group"}],"total":1}`, lostDeleteParentID)
+					return true
+				case (name == "sg_rule_delete" || name == "close_ports") && r.URL.Path == "/api/v1/security-groups/"+lostDeleteParentID+"/rules":
+					_, _ = fmt.Fprintf(w, `{"items":[{"id":%q,"direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"0.0.0.0/0","state":%q}],"total":1}`, liveID, state)
+					return true
+				case name == "dns_zone_delete" && r.URL.Path == "/v1/publicZones":
+					_, _ = fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"fixture.example.","status":%q,"state":%q}]}`, liveID, state, state)
+					return true
+				case name == "k8s_nodepool_delete" && r.URL.Path == "/v3/nodePools/"+liveID:
+					_, _ = fmt.Fprintf(w, `{"id":%q,"name":%q,"clusterId":%q,"status":%q}`, liveID, liveName, lostDeleteParentID, state)
+					return true
+				case name == "vpc_route_delete" && strings.HasSuffix(r.URL.Path, "/routes/static"):
+					_, _ = fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24","status":%q,"vpcId":%q}]}`, liveID, state, lostDeleteParentID)
+					return true
+				}
+				item := map[string]any{
+					"id": liveID, "name": liveName, "state": state, "status": state,
+					"project_id": dbaasProject, "projectId": dbaasProject, "path": liveName,
+					"ip_address": "192.0.2.40", "can_delete": true,
+				}
+				card := maps.Clone(item)
+				for _, key := range []string{"items", "databases", "users"} {
+					card[key] = []any{item}
+				}
+				card["total"] = 1
+				_ = json.NewEncoder(w).Encode(card)
+				return true
+			}}
+			reg := apiFakeS3Registry(t, fake)
+			out, text, failed := callNamed(t, reg, name, args)
+			pending := deletesWithoutStateCheck[name] != ""
+			if pending {
+				ranPending++
+			}
+			if writes > 0 {
+				if !pending {
+					t.Errorf("%s sent %d write(s) for a resource in %s and is not in deletesWithoutStateCheck: %s", name, writes, state, text)
+				}
+				return
+			}
+			settled := !failed && (deleteSettledInTest(out) || (name == "close_ports" && out["status"] == "ok"))
+			if len(fake.calls) == 0 || !settled {
+				t.Fatalf("%s made 0 writes without settling (reads=%d): %s", name, len(fake.calls), text)
+			}
+			if pending {
+				t.Errorf("%s now settles with 0 writes in %s: remove it from deletesWithoutStateCheck (the list only shrinks)", name, state)
+			}
+			checked++
+		})
+	}
+	for name := range deletesWithoutStateCheck {
+		if _, ok := deleteOf(name); !ok {
+			t.Errorf("deletesWithoutStateCheck names %s, which Decl.Delete does not have", name)
+		}
+	}
+	if want := ran - ranPending; checked != want {
+		t.Errorf("verified %d state-checking deletes, want %d of %d run", checked, want, ran)
+	}
+	if ran == len(names) {
+		if want := len(names) - len(deletesWithoutStateCheck); checked != want {
+			t.Errorf("verified %d state-checking deletes, want %d of %d", checked, want, len(names))
+		}
+	}
 }
 
 // stack_destroy delegates its cloud writes. Observe the delegate at the

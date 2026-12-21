@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -22,13 +23,17 @@ import (
 // Tests of the Russian output set the language themselves.
 func TestMain(m *testing.M) {
 	i18n.SetLang("en")
+	// Test worlds do not sleep production retry backoff intervals.
+	httpretry.DefaultBackoff = time.Microsecond
 	// The check of port 22 of deploy_apply gets no answer without a
 	// connect: the fake clouds' documentation addresses are not dialled,
 	// whatever network the tests run in (#1707).
 	deployplan.DialSSH = func(context.Context, string, time.Duration) error { return sshNoAnswer{} }
+	deployplan.SSHPortWait = time.Millisecond
 	// The looks for a floating IP whose create was cut go at the world's
 	// pace, not a production second each (deployplan.FIPLookupInterval).
 	deployplan.FIPLookupInterval = time.Millisecond
+	deployplan.SSHPortWait = 10 * time.Millisecond
 	// The tests run in a home of their own: a test that does not set HOME
 	// (stackHome) writes the stack jobs and the files of evo there, not
 	// in the home of whoever runs them (Астра; «Процесс», #1797). The home

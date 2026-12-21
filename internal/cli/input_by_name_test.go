@@ -46,7 +46,15 @@ func TestInputByName_SubnetAndSecurityGroup(t *testing.T) {
 		}
 		byID, _ := call(c.id)
 		byName, _ := call(c.name)
-		if byName != byID {
+		normID, normName := byID, byName
+		if c.tool == "provision" {
+			if !previewTokenJSON.MatchString(byID) || !previewTokenJSON.MatchString(byName) {
+				t.Errorf("%s %s=%s: expected valid preview_token in both answers:\nby id:   %.400s\nby name: %.400s", c.tool, c.arg, c.name, byID, byName)
+			}
+			normID = previewTokenJSON.ReplaceAllString(byID, `${1}<preview-token>${2}`)
+			normName = previewTokenJSON.ReplaceAllString(byName, `${1}<preview-token>${2}`)
+		}
+		if normName != normID {
 			t.Errorf("%s %s=%s: the answer differs from the call by id:\nby id:   %.400s\nby name: %.400s", c.tool, c.arg, c.name, byID, byName)
 		}
 		if w := world.rt.takeWrites(); len(w) > 0 {

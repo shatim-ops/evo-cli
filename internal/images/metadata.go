@@ -55,6 +55,9 @@ type Inputs struct {
 	// empty PublicKey the key fields count as filled for Missing but are
 	// left out of meta, for the caller to fill.
 	KeyLater bool
+	// ValidateOwnerKey validates explicit public keys when the caller uses
+	// them to decide whether the VM needs a separate access password.
+	ValidateOwnerKey bool
 	// Values are explicit values by field name (--meta, image_metadata).
 	// They win over everything evo fills itself and may set any field
 	// except the status flags.
@@ -88,6 +91,10 @@ type Result struct {
 	// KeyUsed says whether the key was actually put in meta.
 	KeyFields []string
 	KeyUsed   bool
+	// CallerKey and CallerPassword describe access supplied explicitly in
+	// a field the image uses for that purpose.
+	CallerKey      bool
+	CallerPassword bool
 	// Missing are the mandatory groups still unsatisfied, in field order.
 	Missing []MissingGroup
 	// Sensitive are the fields sent (or to be sent) whose value is a secret.
@@ -148,24 +155,40 @@ var loginPreference = []string{"name", "user", "username", "default_user"}
 // " authentication" with a leading space and mixed case.
 func NormGroup(g string) string { return strings.ToLower(strings.TrimSpace(g)) }
 
+func classifyField(f provision.ImageMetadataField) kind {
+	switch {
+	case statusFields[f.Name]:
+		return kindStatus
+	case f.FieldType == TypePlainPassword, f.FieldType == TypeFlag, f.FieldType == TypeInfo:
+		// plain_password is decided in classify; flags and info are only
+		// ever sent with their default or an explicit value.
+		return kindOther
+	default:
+		if k, ok := typedKinds[f.FieldType]; ok {
+			return k
+		}
+		return nameKinds[f.Name]
+	}
+}
+
+// IsKeyMetadataField reports whether f is classified as a public SSH key field
+// by FillMetadata (by field_type or, for non-special field types, by name).
+func IsKeyMetadataField(f provision.ImageMetadataField) bool {
+	return classifyField(f) == kindKey
+}
+
+// IsKeyMetadataFieldName reports whether name is a well-known public SSH key
+// metadata field name used by FillMetadata when field_type is not a dedicated
+// role type.
+func IsKeyMetadataFieldName(name string) bool {
+	return nameKinds[name] == kindKey
+}
+
 func classify(fields []provision.ImageMetadataField) []kind {
 	kinds := make([]kind, len(fields))
 	hasAccess := false
 	for i, f := range fields {
-		switch {
-		case statusFields[f.Name]:
-			kinds[i] = kindStatus
-			continue
-		case f.FieldType == TypePlainPassword, f.FieldType == TypeFlag, f.FieldType == TypeInfo:
-			// plain_password is decided below; flags and info are only
-			// ever sent with their default or an explicit value.
-		default:
-			if k, ok := typedKinds[f.FieldType]; ok {
-				kinds[i] = k
-			} else {
-				kinds[i] = nameKinds[f.Name]
-			}
-		}
+		kinds[i] = classifyField(f)
 		if kinds[i] == kindKey || kinds[i] == kindPassword {
 			hasAccess = true
 		}
@@ -235,9 +258,7 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 				i18n.Tf("the image declares no metadata field %q", "в образе нет поля метаданных %q", k),
 				fieldsHint(fields))
 		case strings.TrimSpace(in.Values[k]) == "":
-			return nil, res, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("image metadata field %q: empty value", "поле метаданных образа %q: пустое значение", k),
-				fieldsHint(fields))
+			return nil, res, emptyMetadataFieldError(k, fieldsHint(fields))
 		}
 	}
 
@@ -258,8 +279,25 @@ func FillMetadata(fields []provision.ImageMetadataField, in Inputs) (map[string]
 		}
 		if v, ok := in.Values[f.Name]; ok {
 			meta[f.Name] = v
-			if kinds[i] == kindLogin {
+			switch kinds[i] {
+			case kindLogin:
 				loginFrom[f.Name] = true
+			case kindKey:
+				if in.ValidateOwnerKey {
+					key, ok := ParseOwnerPublicKeyLine(v)
+					if !ok {
+						if ContainsUnsupportedDSAKey(v, true) {
+							return nil, res, ErrUnsupportedDSAMetadataField(f.Name)
+						}
+						return nil, res, ErrInvalidMetadataPublicKey(f.Name)
+					}
+					meta[f.Name] = key
+				} else if ContainsUnsupportedDSAKey(v, true) {
+					return nil, res, ErrUnsupportedDSAMetadataField(f.Name)
+				}
+				res.CallerKey = true
+			case kindPassword:
+				res.CallerPassword = true
 			}
 			continue
 		}
@@ -425,4 +463,31 @@ func MissingError(code string, missing []MissingGroup, howTo string) error {
 		i18n.Tf("Give one field of each group (a | b: either): %s. The fields: evo image get <image>.",
 			"Задайте по одному полю из каждой группы (a | b — любое из них): %s. Поля образа: evo image get <образ>.",
 			fmt.Sprintf(howTo, first)))
+}
+
+func emptyMetadataFieldError(field, hint string) error {
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.Tf("image metadata field %q: empty value", "поле метаданных образа %q: пустое значение", field),
+		hint)
+}
+
+// RejectEmptyMetadataValues rejects empty/whitespace-only image_metadata values
+// with USAGE when image schema fields are unavailable.
+func RejectEmptyMetadataValues(values map[string]string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if strings.TrimSpace(values[k]) == "" {
+			return emptyMetadataFieldError(k,
+				i18n.T("Pass a non-empty value or omit the field from image_metadata.",
+					"Передайте непустое значение или уберите поле из image_metadata."))
+		}
+	}
+	return nil
 }

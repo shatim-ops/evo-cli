@@ -104,14 +104,14 @@ func TestDoctor_ChecksTheEntryOfAClientOfFullPath(t *testing.T) {
 	writeDesktopEntry(t, this, "--profile", "ghost", "mcp")
 	// A profile of CLOUDRU_CONFIG_DIR is not the app's: it starts evo
 	// without the shell's variables (docs/mcp.md).
-	if err := config.SaveProfile("ghost", config.Profile{}, config.Credentials{KeyID: "k", Secret: "s"}); err != nil {
+	if err := config.SaveProfile("ghost", config.Profile{}, config.Credentials{KeyID: "k", Secret: "fixture-doctor-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	if ch, ok := one(t); !ok || ch.Status != tools.CheckWarn || !strings.Contains(ch.Detail, config.DefaultDir()) {
 		t.Errorf("a profile only in CLOUDRU_CONFIG_DIR: %+v, want a warning naming the directory the app reads", ch)
 	}
 	t.Setenv(config.EnvConfigDir, "")
-	if err := config.SaveProfile("ghost", config.Profile{}, config.Credentials{KeyID: "k", Secret: "s"}); err != nil {
+	if err := config.SaveProfile("ghost", config.Profile{}, config.Credentials{KeyID: "k", Secret: "fixture-doctor-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	if ch, ok := one(t); !ok || ch.Status != tools.CheckOK || !strings.Contains(ch.Detail, "ghost") {

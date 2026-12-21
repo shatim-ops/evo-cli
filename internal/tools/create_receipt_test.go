@@ -184,7 +184,7 @@ func TestCutCallWarning_PriceIsTheRules(t *testing.T) {
 		if !rule.made {
 			continue
 		}
-		msg, _ := cutCallWarning(tool, cut)
+		msg, _ := cutCallWarning(t.Context(), tool, cut)
 		if billed := strings.Contains(msg, "billed"); billed == rule.notBilled {
 			t.Errorf("%s: notBilled %v, and the question says «billed» %v: %s", tool, rule.notBilled, billed, msg)
 		}

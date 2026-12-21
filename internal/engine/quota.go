@@ -13,7 +13,7 @@ import (
 
 // ErrQuotasForbidden is the error of Engine.QuotaProbe for a key the
 // quota API refuses (403): a key of a project reads no quotas (P37).
-var ErrQuotasForbidden = errors.New("quotas: the key reads no quotas (403)")
+var ErrQuotasForbidden = i18n.Err("quotas: the key reads no quotas (403)", "квоты: ключ не имеет доступа к чтению квот (403)")
 
 // Why the preview did not check the quotas (QuotaCheck.Reason).
 const (
@@ -33,9 +33,7 @@ const (
 type QuotaCheck struct {
 	Checked bool   `json:"checked"`
 	Reason  string `json:"reason,omitempty"`
-	// Note is the reason as text — what the human preview says; the agent
-	// reads --json and the answer of MCP, not the code alone (agent run
-	// C2, Ц-1).
+	// Note describes the result or explains why the check was skipped.
 	Note string `json:"note,omitempty"`
 }
 
@@ -65,9 +63,9 @@ func (e *Engine) quotaCheck(ctx context.Context, projectID string) *QuotaCheck {
 	}
 }
 
-// line is the quota line of the human preview, "" without a check.
+// line renders the available quota note in the human preview.
 func (q *QuotaCheck) line() string {
-	if q == nil || q.Checked {
+	if q == nil || q.Note == "" {
 		return ""
 	}
 	return previewLabel("quota", "квота") + q.Note

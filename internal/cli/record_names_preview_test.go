@@ -95,7 +95,13 @@ func TestCutCall_RecordNamesWhatThePreviewNamed(t *testing.T) {
 		if rec.Name == "" && id == "" {
 			t.Errorf("%s: the record of the cut call names neither a resource nor a target: the question after it cannot say what it is about", c.path)
 		}
-		if rec.Name != "" && !strings.Contains(preview, strconv.Quote(rec.Name)) {
+		if c.tool.Name == "dns_record_create" {
+			name, typ, ok := strings.Cut(rec.Name, "\x00")
+			will, _ := parseObject(preview)["will_create"].(map[string]any)
+			if !ok || will["name"] != name || will["type"] != typ {
+				t.Errorf("DNS record key %q differs from preview %v", rec.Name, will)
+			}
+		} else if rec.Name != "" && !strings.Contains(preview, strconv.Quote(rec.Name)) {
 			t.Errorf("%s: the record names %q, the preview of the same call does not: %.400s", c.path, rec.Name, preview)
 		}
 		if id != "" && !strings.Contains(preview, id) {

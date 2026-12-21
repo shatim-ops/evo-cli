@@ -151,8 +151,8 @@ func roStackPlanNext(ro, plain string) (string, string, string) {
 	if next, _ := r["next"].(string); !strings.Contains(next, "--read-only") {
 		why = append(why, "the read-only next does not name --read-only")
 	}
-	if next, _ := p["next"].(string); !strings.Contains(next, "confirmed=true") {
-		why = append(why, "next without --read-only asks for no consent")
+	if next, _ := p["next"].(string); !strings.Contains(next, "explicit approval") || strings.Contains(next, "confirmed=true") {
+		why = append(why, "next without --read-only must ask for explicit approval without confirmed=true")
 	}
 	for _, m := range []map[string]any{r, p} {
 		if m["message"] != m["next"] {
@@ -352,7 +352,8 @@ func first(a roAnswer, _ []string) roAnswer { return a }
 func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[string]any, takeWrites func() []string) []string {
 	t.Helper()
 	var bad []string
-	call := func(confirmed bool, do func(params any) roAnswer) (roAnswer, []string) {
+	var deployToken string
+	callWith := func(confirmed bool, extraArgs map[string]any, do func(params any) roAnswer) (roAnswer, []string) {
 		a := copyArgs(args)
 		teardown := func() {}
 		if setup := paritySetup[tl.Name]; setup != nil {
@@ -362,8 +363,14 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 			}
 			teardown = done
 		}
+		for k, v := range extraArgs {
+			a[k] = v
+		}
 		if confirmed {
 			a["confirmed"] = true
+			if deployToken != "" {
+				a["preview_token"] = deployToken
+			}
 		}
 		takeWrites()
 		ans := do(map[string]any{"name": tl.Name, "arguments": a})
@@ -371,12 +378,18 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 		teardown()
 		return ans, writes
 	}
+	call := func(confirmed bool, do func(params any) roAnswer) (roAnswer, []string) {
+		return callWith(confirmed, nil, do)
+	}
 	plainCall := func(params any) roAnswer { return first(srv.stdio(t, srv.plain, "tools/call", params)) }
 	roStdio := func(params any) roAnswer { return first(srv.stdio(t, srv.ro, "tools/call", params)) }
 	roHTTP := func(params any) roAnswer { return first(srv.http(t, "tools/call", params)) }
 
 	needs := tools.NeedsConsent(tl, args)
 	plain, plainWrites := call(false, plainCall)
+	if tl.Name == "deploy" {
+		deployToken, _ = parseObject(plain.text)["preview_token"].(string)
+	}
 	if gated := parseObject(plain.text)["status"] == "confirmation_required"; gated != needs {
 		bad = append(bad, fmt.Sprintf("%s: without confirmed the handler gates: %v, tools.NeedsConsent: %v: %s", tl.Name, gated, needs, clipLine(plain.text)))
 	}
@@ -436,7 +449,11 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 		}
 		return bad
 	}
-	if a, _ := call(true, plainCall); parseObject(a.text)["status"] == "confirmation_required" || roRefused(a) {
+	var confirmExtra map[string]any
+	if pid, _ := parseObject(plain.text)["preview_id"].(string); pid != "" {
+		confirmExtra = map[string]any{"preview_id": pid}
+	}
+	if a, _ := callWith(true, confirmExtra, plainCall); parseObject(a.text)["status"] == "confirmation_required" || roRefused(a) {
 		bad = append(bad, tl.Name+": with confirmed=true and without --read-only it does not go past its gate: the refusal below proves nothing: "+clipLine(a.text))
 	}
 	for _, confirmed := range []bool{false, true} {

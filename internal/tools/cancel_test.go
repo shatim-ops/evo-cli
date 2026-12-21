@@ -11,12 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/stack"
@@ -47,6 +49,10 @@ func (*cancelCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskTyp
 	return nil, errors.New("no disk types in this fake")
 }
 
+func (*cancelCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{ID: id}, nil
+}
+
 func (c *cancelCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	if c.fipErr != nil {
 		return nil, c.fipErr
@@ -69,7 +75,7 @@ func (*cancelCloud) ListFlavors(context.Context) ([]*provision.Flavor, error) {
 	return []*provision.Flavor{{ID: "fl-1", Name: "lowcost10-1-1", VCPUs: 1, RAMGB: 1, Share: "1:10", GPU: new(int), Type: &provision.FlavorType{}}}, nil
 }
 func (*cancelCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
-	return &provision.ImageDetail{ID: "img-1", Name: "ubuntu"}, nil
+	return &provision.ImageDetail{ID: "img-1", Name: "ubuntu", MetadataFields: []provision.ImageMetadataField{{Name: "public_key"}}}, nil
 }
 func (*cancelCloud) ListImages(context.Context, ...provision.ImageFilter) ([]*provision.Image, error) {
 	return []*provision.Image{{ID: "img-1", Name: "ubuntu"}}, nil
@@ -179,7 +185,7 @@ func TestCancel_ProvisionAfterCreateNamesAndRecordsVM(t *testing.T) {
 
 // ВМ не создана: зарезервированный под неё IP не остаётся оплачиваться.
 func TestProvision_CreateFails_ReleasesBootFIP(t *testing.T) {
-	cloud := &cancelCloud{cancel: func() {}, createErr: errors.New("422 quota")}
+	cloud := &cancelCloud{cancel: func() {}, createErr: &provision.StatusError{Status: 422, Body: "quota"}}
 	r, _ := cancelRegistry(t, cloud)
 	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr || !strings.Contains(text, "422") {
@@ -191,19 +197,22 @@ func TestProvision_CreateFails_ReleasesBootFIP(t *testing.T) {
 }
 
 func TestCancel_DeployApplyAfterCreateRecordsVMAndKeepsPlan(t *testing.T) {
+	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
+	const madeID = "00000000-0000-4000-8000-0000000000d2"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cloud := &cancelCloud{cancel: cancel}
+	cloud := &deployUUIDCancelCloud{cancelCloud: &cancelCloud{cancel: cancel}, id: madeID}
 	r, dir := cancelRegistry(t, cloud)
-	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour), VM: deployplan.VMSpec{Name: "web"}}
+	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", ExpiresAt: time.Now().Add(time.Hour),
+		VM: deployplan.VMSpec{Name: "web"}, MetaFields: []string{"linux_password"}})
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}
 	text, isErr := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID, "confirmed": true})
-	if !isErr || !strings.Contains(text, "vm-made") {
+	if !isErr || !strings.Contains(text, madeID) {
 		t.Fatalf("ответ не называет ВМ: %s", text)
 	}
-	if rec := stateHasVM(t, dir, "vm-made"); rec.Status != "creating" {
+	if rec := stateHasVM(t, dir, madeID); rec.Status != "creating" {
 		t.Errorf("status в state = %q", rec.Status)
 	}
 	// План остаётся: повтор с тем же plan_id подхватывает ВМ по имени.
@@ -249,7 +258,11 @@ func TestCancel_StackStepInterruptedReconcilesByName(t *testing.T) {
 	j := planJob(t, `{"name":"i","postgres":{"name":"p"}}`)
 	ctx, cancel := context.WithCancel(context.Background())
 	creates := 0
-	r.handlers["pg_create"] = func(context.Context, map[string]any) (string, bool) {
+	r.handlers["pg_create"] = func(ctx context.Context, _ map[string]any) (string, bool) {
+		// Record the send exactly where the HTTP transport would.
+		if err := httpretry.NoteWrite(ctx); err != nil {
+			t.Fatal(err)
+		}
 		creates++
 		cancel()
 		return errResult(context.Canceled), true
@@ -262,8 +275,12 @@ func TestCancel_StackStepInterruptedReconcilesByName(t *testing.T) {
 		}
 		return toJSON(map[string]any{"clusters": []any{map[string]any{"name": "p", "id": "pg-1"}}}), false
 	}
-	r.handlers["pg_get"] = fakeOK(map[string]any{"status": "CREATING"})
+	r.handlers["pg_get"] = fakeOK(map[string]any{"id": "pg-1", "name": "p", "status": "CREATING"})
 	r.gated("stack_apply", r.planStackApply)(ctx, map[string]any{"job_id": j.ID, "confirmed": true})
+	saved, err := stack.LoadJob(j.ID)
+	if err != nil || !saved.Steps[0].WriteSent || !saved.Steps[0].UnknownOutcome {
+		t.Fatal("sent create was not retained for reconciliation")
+	}
 	r.gated("stack_apply", r.planStackApply)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
 	job, _ := stack.LoadJob(j.ID)
 	if creates != 1 || job.Steps[0].ResourceID != "pg-1" || job.Steps[0].Status != "waiting" {
@@ -288,15 +305,39 @@ func TestProvision_FIPQuota_CreatesNothing(t *testing.T) {
 func TestProvision_StateNotWritable_Warns(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cloud := &cancelCloud{cancel: cancel}
+	cloud := &cancelCloud{}
 	r, dir := cancelRegistry(t, cloud)
-	if err := os.MkdirAll(filepath.Dir(state.DefaultPath(dir)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(state.DefaultPath(dir), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
+	var (
+		mu       sync.Mutex
+		setupErr error
+		ran      bool
+	)
+	cloud.cancel = func() {
+		// Corrupt state right after CreateVM succeeds so boot FIP persistence
+		// passes while saving the newly created VM fails.
+		err := os.MkdirAll(filepath.Dir(state.DefaultPath(dir)), 0o700)
+		if err == nil {
+			err = os.WriteFile(state.DefaultPath(dir), []byte("{not json"), 0o600)
+		}
+		mu.Lock()
+		ran = true
+		if err != nil {
+			setupErr = err
+		}
+		mu.Unlock()
+		cancel()
 	}
 	text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
+	mu.Lock()
+	err := setupErr
+	didRun := ran
+	mu.Unlock()
+	if !didRun {
+		t.Fatal("state corruption hook did not run after CreateVM")
+	}
+	if err != nil {
+		t.Fatalf("failed to prepare corrupt state fixture: %v", err)
+	}
 	if !isErr || !strings.Contains(text, "vm-made") || !strings.Contains(text, "NOT in the state") {
 		t.Fatalf("ответ не предупреждает о state: %s", text)
 	}

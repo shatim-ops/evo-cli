@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/dbaas"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -77,16 +78,30 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	return dbaas.ReadAPIResponse(req, resp)
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+const failedDeleteMessage = `service with "FAILED" status may be delete only with force flag`
+
+var ErrDeleteRequiresForce error = &clierrors.CloudError{
+	Service: "postgresql",
+	Status:  http.StatusInternalServerError,
+	Body:    failedDeleteMessage,
+}
+
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+		}
+		decoded := json.Unmarshal([]byte(clean), &e) == nil
+		if status == http.StatusInternalServerError && ((decoded && e.Message == failedDeleteMessage) || strings.TrimSpace(clean) == failedDeleteMessage) {
+			return ErrDeleteRequiresForce
+		}
+		if decoded && e.Message != "" {
+			msg = e.Message
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	return fmt.Errorf("postgresql API %d: %s", status, msg)
+	return clierrors.CloudWithExtra("postgresql", status, msg, c.token)
 }
 
 // Operation is the async result of create/delete/backup/switchover.
@@ -135,7 +150,7 @@ func (c *Client) getList(ctx context.Context, path string, query url.Values, fie
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(status, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(status, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
 		page, next, err := pager.ObjectPage[map[string]any](data, field, "next_page_token")
@@ -167,7 +182,7 @@ func (c *Client) getObject(ctx context.Context, path string, query url.Values) (
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -182,7 +197,7 @@ func (c *Client) doOperation(ctx context.Context, method, path string, body any)
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -228,7 +243,7 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*Operation, error
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -265,7 +280,7 @@ func (c *Client) CreateDatabase(ctx context.Context, clusterID string, body map[
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	// The receipt names the database (Database.name, required).
 	return receipt.Decode(data, receipt.Text("name"))
@@ -277,7 +292,7 @@ func (c *Client) DeleteDatabase(ctx context.Context, clusterID, name string) err
 		return err
 	}
 	if status < 200 || status >= 300 {
-		return apiError(status, data)
+		return c.apiError(status, data)
 	}
 	return nil
 }
@@ -294,7 +309,7 @@ func (c *Client) CreateUser(ctx context.Context, clusterID string, body map[stri
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	// The receipt names the user (User.name, required).
 	return receipt.Decode(data, receipt.Text("name"))
@@ -306,7 +321,7 @@ func (c *Client) DeleteUser(ctx context.Context, clusterID, name string) error {
 		return err
 	}
 	if status < 200 || status >= 300 {
-		return apiError(status, data)
+		return c.apiError(status, data)
 	}
 	return nil
 }

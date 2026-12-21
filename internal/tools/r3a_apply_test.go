@@ -25,7 +25,7 @@ func TestDeployApply_OverlapRefused(t *testing.T) {
 	prev := deployplan.SSHPortWait
 	deployplan.SSHPortWait = time.Millisecond
 	t.Cleanup(func() { deployplan.SSHPortWait = prev })
-	if err := deployplan.Save(dir, faultPlan()); err != nil {
+	if err := deployplan.Save(dir, withOwnerSSHKey(faultPlan())); err != nil {
 		t.Fatal(err)
 	}
 	apply := func() (string, bool) {
@@ -42,7 +42,11 @@ func TestDeployApply_OverlapRefused(t *testing.T) {
 		text1, _ = apply()
 		close(done)
 	}()
-	<-note
+	select {
+	case <-note:
+	case <-done:
+		t.Fatalf("first deploy_apply returned before reaching GetVMDetail: %s", text1)
+	}
 	text2, isErr2 := apply()
 	release()
 	<-done

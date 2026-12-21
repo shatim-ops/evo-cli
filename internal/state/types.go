@@ -7,6 +7,7 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -17,7 +18,29 @@ type DeploymentRecord struct {
 	ID           string `json:"id"`
 	VMID         string `json:"vm_id"`
 	VMIP         string `json:"vm_ip"`
+	ExpectedVMIP string `json:"expected_vm_ip,omitempty"` // last expected public IP kept while VMIP is cleared on unconfirmed/partial FIP
 	FloatingIPID string `json:"floating_ip_id,omitempty"` // released by destroy
+	// FloatingIPOwned records positive proof that evo created or verified
+	// ownership of FloatingIPID (authorizing default release by destroy).
+	FloatingIPOwned bool `json:"floating_ip_owned,omitempty"`
+	// PendingFloatingIPID tracks a floating IP ID only to resume an unfinished
+	// apply without granting default destroy release rights (e.g. an older
+	// plan's attach_fip_id whose evo provenance is not proved).
+	PendingFloatingIPID string `json:"pending_floating_ip_id,omitempty"`
+	// FloatingIPExternal records that VMIP was already attached to the VM when
+	// evo resumed/continued it and was not proved to be created by evo: destroy
+	// keeps it by default and only releases it when release_ip=true is explicit.
+	FloatingIPExternal bool `json:"floating_ip_external,omitempty"`
+	// FloatingIPConflict records that FloatingIPID (or PendingFloatingIPID) was
+	// observed bound to another VM or NAT gateway. A subsequent 404 on that ID
+	// keeps the conflict and original ID intact until explicit reconciliation
+	// instead of creating a new floating IP.
+	FloatingIPConflict    bool `json:"floating_ip_conflict,omitempty"`
+	FloatingIPUnconfirmed bool `json:"floating_ip_unconfirmed,omitempty"` // held/boot FIP binding not yet verified on this VM
+	// PlannedFloatingIP records the floating IP selection agreed in preview
+	// before a creating VM was paused (wait=false or call budget) without an
+	// upfront floating IP (for example after an upfront reserve refusal).
+	PlannedFloatingIP *PlannedFloatingIP `json:"planned_floating_ip,omitempty"`
 	// A legacy receipt that was ambiguous stays pending across empty lists.
 	LegacyFloatingIPPending bool `json:"legacy_floating_ip_pending,omitempty"`
 	// Each entry records the human's independent evidence for one exact receipt.
@@ -41,7 +64,7 @@ type DeploymentRecord struct {
 	VMName      string `json:"vm_name,omitempty"`
 	ZoneName    string `json:"zone_name,omitempty"`
 	FlavorName  string `json:"flavor_name,omitempty"`
-	Status      string `json:"status"` // creating, provisioned, deploying, running, error, ssh_timeout, ssh_auth_failed, ssh_host_key_changed, docker_failed, upload_failed, compose_failed, destroying, destroyed
+	Status      string `json:"status"` // creating, provisioned, deploying, running, error, ssh_timeout, ssh_auth_failed, ssh_host_key_changed, ssh_host_key_unsupported, docker_failed, upload_failed, compose_failed, destroying, destroyed
 	ComposeHash string `json:"compose_hash"`
 	// DeployedHash is the hash of the compose file whose 'docker compose
 	// up' finished on the VM, written with "running" after it. ComposeHash
@@ -100,12 +123,76 @@ type DeploymentRecord struct {
 	SSHWait   *SSHWait  `json:"ssh_wait,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+
+	vmAccessID                   string
+	vmAccessIntent               string
+	vmAccessPlanID               string
+	clearVMAccess                bool
+	floatingIPOwnedExplicitFalse bool
+}
+
+// PlannedFloatingIP records the floating IP choice agreed in preview before
+// a creating provision VM was paused without a reserved FloatingIPID.
+type PlannedFloatingIP struct {
+	Name   string `json:"name,omitempty"`
+	ID     string `json:"id,omitempty"`
+	Reused bool   `json:"reused,omitempty"`
+	Base   string `json:"base,omitempty"`
+}
+
+// ExplicitForeignFloatingIP reports that the record explicitly marks its
+// floating IP as not evo-owned (either via floating_ip_external=true or an
+// explicit floating_ip_owned=false in state), distinguishing it from older
+// legacy records written before floating_ip_owned existed.
+func (d *DeploymentRecord) ExplicitForeignFloatingIP() bool {
+	if d == nil || d.FloatingIPOwned {
+		return false
+	}
+	return d.FloatingIPExternal || d.floatingIPOwnedExplicitFalse
+}
+
+// MarkFloatingIPNotOwned marks the record's floating IP as explicitly not
+// evo-owned so destroy keeps it by default and state.Write preserves
+// "floating_ip_owned": false.
+func (d *DeploymentRecord) MarkFloatingIPNotOwned() {
+	if d == nil {
+		return
+	}
+	d.FloatingIPOwned = false
+	d.floatingIPOwnedExplicitFalse = true
+}
+
+// ClearExplicitForeignFloatingIP clears an explicit non-ownership marker when
+// the caller explicitly requests release_ip=true.
+func (d *DeploymentRecord) ClearExplicitForeignFloatingIP() {
+	if d == nil {
+		return
+	}
+	d.floatingIPOwnedExplicitFalse = false
 }
 
 // RuleScanReceipt identifies the project and principal of an unfinished search.
 type RuleScanReceipt struct {
 	ProjectID string `json:"project_id"`
 	StartedBy *Maker `json:"started_by,omitempty"`
+}
+
+// ExpectedPublicIP returns the known expected public IP for this deployment:
+// VMIP when set, otherwise ExpectedVMIP.
+func (d *DeploymentRecord) ExpectedPublicIP() string {
+	if d == nil {
+		return ""
+	}
+	if ip := strings.TrimSpace(d.VMIP); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(d.ExpectedVMIP)
+}
+
+// NeedsFIPReleaseCheck reports whether cleanup must prove the binding again.
+// A saved expected address survives even if the unconfirmed flag is missing.
+func (d *DeploymentRecord) NeedsFIPReleaseCheck() bool {
+	return d.FloatingIPUnconfirmed || d.ExpectedVMIP != ""
 }
 
 // RecordedCleanupProject returns the project recorded at deploy or established
@@ -172,6 +259,20 @@ type File struct {
 	// Keep the receipt until its own address is identified and adopted or
 	// confirmed gone.
 	LostFloatingIPs []LostFloatingIP `json:"lost_floating_ips,omitempty"`
+	// DeployAttemptResolutions preserves operator-verified closure outcomes and
+	// evidence references for unresolved Engine.Deploy attempt receipts.
+	DeployAttemptResolutions []FloatingIPResolution `json:"deploy_attempt_resolutions,omitempty"`
+
+	pendingAccess        map[string]accessAttempt
+	pendingDeploy        map[string]deployAttempt
+	destroyLostApprovals map[string]destroyLostApproval
+}
+
+type destroyLostApproval struct {
+	ProjectID string `json:"project_id"`
+	VMID      string `json:"vm_id"`
+	ReleaseIP bool   `json:"release_ip"`
+	Sig       string `json:"sig"`
 }
 
 // LostFloatingIP records a create that may have reached the cloud.
@@ -192,8 +293,23 @@ type LostFloatingIP struct {
 	// address while this one is not found, and said it: the next deploy
 	// reserves one without asking again. The mark stays all the same —
 	// the first address may still come and be billed.
-	Answered  bool   `json:"answered,omitempty"`
+	Answered bool `json:"answered,omitempty"`
+	// Conflict records that pre-delete verification observed conflicting or
+	// unconfirmed ownership for this address (for example, in_use without
+	// confirmed VM binding); automatic release stays blocked until reconciled.
+	Conflict  bool   `json:"conflict,omitempty"`
 	CreatedBy *Maker `json:"created_by,omitempty"`
+	// storedProject retains the original receipt identity in a project view.
+	storedProject string
+}
+
+// Stored returns the persisted identity of a receipt copied into a project view.
+func (m LostFloatingIP) Stored() LostFloatingIP {
+	if m.storedProject != "" {
+		m.ProjectID = m.storedProject
+		m.storedProject = ""
+	}
+	return m
 }
 
 // Maker is the key that made a deployment record: the service account of

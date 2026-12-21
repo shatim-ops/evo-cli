@@ -19,6 +19,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // The world of the Administration API, from its public specification
@@ -336,6 +337,11 @@ func TestLists_RefuseRowsThatCannotIdentifyTheKeyPermissionRoleOrAction(t *testi
 		call       func(*Client) error
 	}{
 		{"permissions", `{"permissions":[{}]}`, func(c *Client) error { _, e := c.RolePermissions(t.Context(), project, saID, "viewer"); return e }},
+		{"permission primaryRoleId number", `{"permissions":[{"id":"p1","roleName":"viewer","primaryRoleId":123,"enabled":true}]}`, func(c *Client) error { _, e := c.RolePermissions(t.Context(), project, saID, "viewer"); return e }},
+		{"permission primaryRoleId bool", `{"permissions":[{"id":"p1","roleName":"viewer","primaryRoleId":true,"enabled":true}]}`, func(c *Client) error { _, e := c.RolePermissions(t.Context(), project, saID, "viewer"); return e }},
+		{"permission primaryRoleId object", `{"permissions":[{"id":"p1","roleName":"viewer","primaryRoleId":{"id":"r1"},"enabled":true}]}`, func(c *Client) error { _, e := c.RolePermissions(t.Context(), project, saID, "viewer"); return e }},
+		{"permission primaryRoleId null", `{"permissions":[{"id":"p1","roleName":"viewer","primaryRoleId":null,"enabled":true}]}`, func(c *Client) error { _, e := c.RolePermissions(t.Context(), project, saID, "viewer"); return e }},
+		{"permission primary_role_id wrong type", `{"permissions":[{"id":"p1","role_name":"viewer","primary_role_id":42,"enabled":true}]}`, func(c *Client) error { _, e := c.Permissions(t.Context(), project, saID); return e }},
 		{"access keys", `{"accessKeys":[{"id":"one","key_id":null}]}`, func(c *Client) error { _, e := c.AccessKeys(t.Context(), saID); return e }},
 		{"access-key continuation", `{"accessKeys":[],"next_page_token":"later"}`, func(c *Client) error { _, e := c.AccessKeys(t.Context(), saID); return e }},
 		{"actions", `{"actions":[{"name":" "}]}`, func(c *Client) error { _, e := c.Actions(t.Context()); return e }},
@@ -424,6 +430,39 @@ func TestPermissionsClientTimeoutWhileReadingBody(t *testing.T) {
 			var apiErr *clerrors.CLIError
 			if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &apiErr) || StatusOf(err) != 0 {
 				t.Fatalf("client deadline during body read: %T %v", err, err)
+			}
+		})
+	}
+}
+
+func TestRoleID_MissingRoleLocalizedPlainErrorInBothLanguages(t *testing.T) {
+	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"roles":[]}`)
+	}))
+	defer srv.Close()
+	c := New(staticToken{}, srv.URL)
+
+	for _, tc := range []struct {
+		lang string
+		want string
+	}{
+		{lang: i18n.EN, want: "iam: no product role platform.project.admin"},
+		{lang: i18n.RU, want: "iam: продуктовая роль platform.project.admin не найдена"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			_, err := c.RoleID(t.Context(), "customer", "platform.project.admin")
+			if err == nil {
+				t.Fatalf("want error, got nil")
+			}
+			var ce *clerrors.CLIError
+			if errors.As(err, &ce) {
+				t.Fatalf("want plain error so login refused() preserves API_ERROR and hint, got *CLIError(%q): %v", ce.Code, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %q, want substring %q", err.Error(), tc.want)
 			}
 		})
 	}

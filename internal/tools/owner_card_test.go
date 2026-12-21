@@ -18,13 +18,7 @@ import (
 // cardPending are the reads by id whose kind has no card yet: "tool" →
 // whose it is. It only shrinks; a new kind with a read by id comes with
 // its card. The class is «Процесс · 1.9 (инварианты)»'s (FB19I-20). Closes by 1.10.
-var cardPending = map[string]string{
-	"kafka_get":      "«разработка B»: Kafka — the list of the project tells it",
-	"redis_get":      "«разработка B»: Redis — the list of the project tells it",
-	"vm_get":         "«разработка A»: a VM by id or by name",
-	"dns_zone_get":   "«разработка C»: DNS — public and private zones",
-	"dns_record_get": "«разработка C»: DNS — a record of a zone",
-}
+var cardPending = map[string]string{}
 
 func TestOwnerKinds_AReadByIDDeclaresTheCard(t *testing.T) {
 	seen := 0

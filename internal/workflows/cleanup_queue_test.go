@@ -14,7 +14,7 @@ import (
 
 // deletes is a call of a cleanup step that removes a cloud resource: a
 // deleting tool or command of evo, a raw DELETE, a script of the cleanup.
-var deletes = regexp.MustCompile(`tools call (destroy|release_floating_ip|\w*delete\w*)|evo [^|\n]*\b(destroy|delete)\b [^|\n]*"\$|-X DELETE|dbaas-delete\.sh|cloud-live\.sh sweep|e2e_rules_sweep\.sh`)
+var deletes = regexp.MustCompile(`tools call (destroy|release_floating_ip|\w*delete\w*)|evo [^|\n]*\b(destroy|delete)\b [^|\n]*"\$|-X DELETE|(?:dbaas|k8s)-delete\.sh|cloud-live\.sh sweep|e2e_rules_sweep\.sh`)
 
 // stepScript is a script of .github/scripts a step runs.
 var stepScript = regexp.MustCompile(`\.github/scripts/([a-z0-9_-]+\.sh)`)
@@ -98,6 +98,38 @@ func TestWorkflows_CleanupTouchesOnlyFinishedRuns(t *testing.T) {
 	for name, text := range texts {
 		if arg.MatchString(text) {
 			t.Errorf("%s: %s inside an argument — its failure is lost and the cleanup deletes everything", name, filter)
+		}
+	}
+}
+
+func TestWorkflows_CleanupRechecksNamedResources(t *testing.T) {
+	jobs := readWorkflows(t)["cloud-e2e.yml"].Jobs
+	for name, job := range jobs {
+		for _, step := range job.Steps {
+			// Only the answers action uploads its checked catalogue. A
+			// direct upload of runner.temp could also publish the receipts.
+			if strings.HasPrefix(step.Uses, "actions/upload-artifact@") {
+				t.Errorf("%s uploads files directly from the live runner", name)
+			}
+		}
+	}
+	job := jobs["cleanup"]
+	for _, call := range []string{
+		"cloud-live.sh sweep evo-e2e- cleanupvm",
+		"cloud-live.sh sweep evo-e2e- cleanupfip",
+		"k8s-delete.sh 'evo-e2e-*'",
+	} {
+		found := false
+		for _, step := range job.Steps {
+			if strings.Contains(step.Run, call) {
+				found = true
+				if step.Env["PROJECT"] != "${{ secrets.CLOUDRU_PROJECT_ID }}" {
+					t.Errorf("%s: missing cleanup project", call)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("cleanup does not use the verified deletion path %s", call)
 		}
 	}
 }

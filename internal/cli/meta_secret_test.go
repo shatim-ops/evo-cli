@@ -25,7 +25,7 @@ func TestVMCreate_MetaFromStdinAndFile(t *testing.T) {
 	if err := os.WriteFile(pass, []byte("@file-secret=x\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out, errOut := runCLI(t, "stdin secret\n", "--yes", "vm", "create", "dash", "--image", "OpensearchDashboards", "--no-public-ip",
+	code, out, errOut := runCLI(t, "stdin secret\n", "--yes", "vm", "create", "dash", "--image", "OpensearchDashboards", "--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip",
 		"--meta", "opensearch_host=-", "--meta", "opensearch_password=@"+pass)
 	if code != 0 || len(cloud.creates) != 1 {
 		t.Fatalf("exit %d, creates %d:\n%s\n%s", code, len(cloud.creates), out, errOut)

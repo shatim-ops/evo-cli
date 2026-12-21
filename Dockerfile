@@ -8,13 +8,13 @@
 # k8s_kubectl/k8s_apply/k8s_helm отвечают ошибкой «недоступно в этом режиме».
 
 # Та же версия Go, что в ci.yml и release.yml; поднимать вместе.
-ARG GO_VERSION=1.26.11
+ARG GO_VERSION=1.26.12
 
 # Базовые образы закреплены по digest (индекс всех платформ): тег можно
 # переписать в реестре, digest — нет. Поднимая GO_VERSION, обновите и digest
 # (это делает Dependabot):
 #   docker buildx imagetools inspect golang:<версия> --format '{{.Manifest.Digest}}'
-FROM golang:${GO_VERSION}@sha256:7af425da11f4fc1a9308eb704369e3f6d1c44e35bac0f874a59ade3f20fdc07e AS build
+FROM golang:${GO_VERSION}@sha256:2c0eaf6743e8e92dbd002be17345b4abe0579a4c76cb393d2bd7cf1c6d23f8bb AS build
 # При теге и digest Docker берёт образ по digest, тег не сверяет: забытый
 # digest дал бы сборку на прежнем Go с уже закрытой уязвимостью (#1228).
 ARG GO_VERSION

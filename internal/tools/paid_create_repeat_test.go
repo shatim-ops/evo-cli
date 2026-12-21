@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 )
@@ -65,6 +67,10 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 		}
 		ran++
 		t.Run(c.tool, func(t *testing.T) {
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			oldNow := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = oldNow })
 			api, r, dir, k, ctx := paidCreateWorld(t, c, 1000)
 			api.failAt(k, faultLost)
 			r.handlers[c.tool](ctx, maps.Clone(c.args))
@@ -78,6 +84,16 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 			tl, _ := r.Lookup(c.tool)
 			if props, _ := tl.InputSchema["properties"].(map[string]any); props["description"] != nil {
 				other["description"] = "another"
+			}
+			if networkCreate(c.tool) {
+				earlyText, earlyErr := r.handlers[c.tool](context.Background(), other)
+				var early map[string]any
+				_ = json.Unmarshal([]byte(earlyText), &early)
+				earlyCut, _ := early["interrupted"].(map[string]any)
+				if !earlyErr || early["status"] != "confirmation_required" || early["reason"] != "CONFIRMATION_REQUIRED" || earlyCut["wait_seconds"] == nil || stringArg(earlyCut, "retry_confirmation") != "" || creates(api) != sent {
+					t.Fatalf("within visibility window: create requests %d (were %d)\n%s", creates(api), sent, earlyText)
+				}
+				now = now.Add(networkVisibilityWindow + time.Second)
 			}
 			text, isErr := r.handlers[c.tool](context.Background(), other)
 			var m map[string]any
@@ -94,15 +110,29 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 			if strings.Contains(msg, "lags") || strings.Contains(msg, "delay") {
 				t.Errorf("the question states of the platform what no run has shown: %s", msg)
 			}
-			// The person was asked (MCP): the next consented call is sent.
-			r.handlers[c.tool](context.Background(), maps.Clone(c.args))
+			// Only a new decision on the displayed arguments permits a guarded retry.
+			retry := maps.Clone(c.args)
+			if c.tool == "dns_record_create" || c.tool == "vpc_route_create" || c.tool == "snat_create" || c.tool == "disk_create" {
+				retry = maps.Clone(other)
+				recovery := m["interrupted"].(map[string]any)
+				token := stringArg(recovery, "retry_confirmation")
+				if token == "" {
+					t.Fatal("missing one-use retry confirmation")
+				}
+				r.handlers[c.tool](context.Background(), retry)
+				if creates(api) != sent {
+					t.Fatal("replayed consent sent another request")
+				}
+				retry["retry_confirmation"] = token
+			}
+			r.handlers[c.tool](context.Background(), retry)
 			if creates(api) != sent+1 {
 				t.Errorf("the consented call after the question: create requests %d, want %d", creates(api), sent+1)
 			}
 		})
 	}
-	if ran < 11 {
-		t.Errorf("%d creates billed at the price of a cluster are in the matrix, want the eleven of D107 (the six of #1640 and the five of the owner's decision of 13.11)", ran)
+	if ran < 14 {
+		t.Errorf("%d creates billed at the price of a cluster are in the matrix, want at least fourteen", ran)
 	}
 }
 
@@ -124,8 +154,8 @@ func TestPaidCreate_OneCallOneCreateRequest(t *testing.T) {
 			}
 		})
 	}
-	if ran < 11 {
-		t.Errorf("%d declared creates checked, want 11", ran)
+	if ran < 14 {
+		t.Errorf("%d declared creates checked, want at least 14", ran)
 	}
 }
 
@@ -205,10 +235,7 @@ func TestPaidCreate_NoRequestSentLeavesNoRecord(t *testing.T) {
 }
 
 // Why the repeat of a create is not asked about after a lost answer.
-const (
-	repeatMeasured = "one of the three of the eight the owner left to 1.10 (release plan 1.9, «Правило повтора платного создания (D107) — ещё на пять созданий»): a known limit of 1.9, a line of the backlog (listLagsPending names it)"
-	repeatOutside  = "not a create billed at the price of a cluster (D107): its repeat is held by the check of the name and by the fault matrix"
-)
+const repeatOutside = "covered by the name check and the fault matrix"
 
 // repeatNotAsked is the closed list of the creates that are not in
 // everySendIsAChange, each with the reason. A new create joins one of the
@@ -216,9 +243,8 @@ const (
 // declaration of how its outcome is read fails the build («Риск»,
 // conclusion 179, У8).
 var repeatNotAsked = map[string]string{
-	"dns_record_create": repeatMeasured, "snat_create": repeatMeasured, "vpc_route_create": repeatMeasured,
 	"ca_deploy": repeatOutside, "cert_issue_le": repeatOutside, "deploy": repeatOutside, "deploy_apply": repeatOutside,
-	"disk_create": repeatOutside, "dns_zone_create": repeatOutside, "image_create": repeatOutside, "k8s_add_addon": repeatOutside,
+	"dns_zone_create": repeatOutside, "image_create": repeatOutside, "k8s_add_addon": repeatOutside,
 	"provision": repeatOutside, "s3_bucket_create": repeatOutside,
 	"s3_put": repeatOutside, "secret_create": repeatOutside, "subnet_create": repeatOutside,
 }
@@ -237,12 +263,6 @@ func TestPaidCreate_EveryCreateIsDeclaredOrNamedWithAReason(t *testing.T) {
 	for tool := range repeatNotAsked {
 		if _, ok := createdOf(tool); !ok {
 			t.Errorf("repeatNotAsked names %s, which creates nothing (Decl.Created)", tool)
-		}
-	}
-	// The measured eight are the ones the fault matrix still finds.
-	for tool, reason := range repeatNotAsked {
-		if _, pending := listLagsPending[tool]; pending != (reason == repeatMeasured) {
-			t.Errorf("%s: in listLagsPending %v, its reason here %q — the two lists tell the same eight", tool, pending, reason)
 		}
 	}
 	// A create that asks tells its resource by the name its plan makes it
@@ -266,8 +286,7 @@ func TestPaidCreate_EveryCreateIsDeclaredOrNamedWithAReason(t *testing.T) {
 func TestIntent_ACutCallIsOfTheProjectOfTheCall(t *testing.T) {
 	const a, b = "00000000-0000-0000-0000-0000000000a2", "00000000-0000-0000-0000-0000000000b2"
 	const tool = "disk_create" // stands for a create of the list, with project_id
-	everySendIsAChange[tool] = changeRule{read: "disk_list"}
-	t.Cleanup(func() { delete(everySendIsAChange, tool) })
+	// Exercise the real disk creation rule and its project scope.
 	r := ownerRegistry(t, &ownerFake{}, true, a, b) // the profile's own project is not allowed
 	if eng, err := r.newEngine(nil); err == nil || eng != nil {
 		t.Fatal("the world builds an engine without a project: it is not a server without its own project")
@@ -319,10 +338,17 @@ func TestPaidCreate_TheQuestionOfAConsentedRepeatCarriesThePreview(t *testing.T)
 			// The repeat of each kind in a world of its own, after the
 			// same lost answer.
 			repeat := func(consented bool) (map[string]any, int) {
+				now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				oldNow := clock.Now
+				clock.Now = func() time.Time { return now }
+				defer func() { clock.Now = oldNow }()
 				api, r, _, k, ctx := paidCreateWorld(t, c, 1000)
 				api.failAt(k, faultLost)
 				r.handlers[c.tool](ctx, maps.Clone(c.args))
 				api.disarm()
+				if networkCreate(c.tool) {
+					now = now.Add(networkVisibilityWindow + time.Second)
+				}
 				args := maps.Clone(c.args)
 				if !consented {
 					delete(args, "confirmed")

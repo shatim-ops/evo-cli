@@ -39,6 +39,7 @@ const (
 // that must say what it waits for and in which state the resource is
 // (CLAUDE.md §6, axis 2), listed with its work item until it does.
 var silentWaits = map[string]struct{ why, item string }{
+	"internal/intent/create_lock.go\tLockCreate":           {why: silentLock},
 	"internal/config/profile.go\tlockProfiles":             {why: silentLock},
 	"internal/journal/journal.go\tlock":                    {why: silentLock},
 	"internal/state/lock.go\tFileLock":                     {why: silentLock},

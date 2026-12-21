@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +53,9 @@ func (previewCloud) SetToken(string) {}
 func (previewCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
 	return nil, nil
 }
+func (previewCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
 func (previewCloud) ListFlavors(context.Context) ([]*provision.Flavor, error) {
 	return []*provision.Flavor{
 		{ID: "00000000-0000-0000-0000-0000000000f0", Name: "free-tier1", VCPUs: 1, RAMGB: 1, FreeTier: true, Share: "1:1", GPU: new(int), Type: &provision.FlavorType{},
@@ -66,7 +70,7 @@ func (previewCloud) ListAvailabilityZones(context.Context) ([]*provision.Availab
 	return []*provision.AvailabilityZone{{ID: pvZone, Name: "ru.AZ-1"}}, nil
 }
 func (previewCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
-	return &provision.ImageDetail{ID: id, Name: "Ubuntu 22.04", MinDisk: 20}, nil
+	return &provision.ImageDetail{ID: id, Name: "Ubuntu 22.04", MinDisk: 20, MetadataFields: []provision.ImageMetadataField{{Name: "public_key", FieldType: "public_key", MandatoryGroup: "authentication"}}}, nil
 }
 func (previewCloud) ListImages(context.Context, ...provision.ImageFilter) ([]*provision.Image, error) {
 	return []*provision.Image{{ID: pvImage, Name: "Ubuntu 22.04"}}, nil
@@ -182,9 +186,9 @@ func TestVMCreatePreview_Russian(t *testing.T) {
 		"  образ:      Ubuntu 22.04 (" + pvImage + ")\n",
 		"  диск:       загрузочный, 20 ГБ (цена по тарифу SSD)\n", // raised to the image's min_disk
 		"  внешний IP: будет создан и привязан floating IP\n",
-		"  цена:       ~1090.65 RUB в месяц (вычисления 712.92 + диск 228.40 + floating IP 149.33), оценка по тарифной карте evo, а не счёт\n",
+		"  цена:       ~1090.65 RUB в месяц (вычисления 712.92, 0.98 в час + диск 228.40 + floating IP 149.33), оценка по тарифной карте evo, а не счёт\n",
 		"  цена API:   не получена (price-calculation: not in this fake), показана оценка\n",
-		"provision не выполняется: нужно подтверждение, а stdin — не терминал",
+		"evo vm create не выполняется: нужно подтверждение, а stdin — не терминал",
 	})
 	assertNoJargon(t, errOut)
 	if strings.Contains(errOut, "project:") || strings.Contains(errOut, "billable") {
@@ -194,7 +198,7 @@ func TestVMCreatePreview_Russian(t *testing.T) {
 
 func TestVMCreatePreview_English(t *testing.T) {
 	withPreviewCloud(t)
-	out, _, code := execCLI(t, "vm", "create", "web", "--no-public-ip", "--dry-run")
+	out, _, code := execCLI(t, "vm", "create", "web", "--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--dry-run")
 	if code != 0 {
 		t.Fatalf("exit %d", code)
 	}
@@ -207,7 +211,7 @@ func TestVMCreatePreview_English(t *testing.T) {
 		"  image:     Ubuntu 22.04 (" + pvImage + ")\n",
 		"  disk:      20 GB boot disk (priced at the SSD rate)\n",
 		"  public IP: none (private VM, no floating IP)\n",
-		"  cost:      ~941.32 RUB/month (compute 712.92 + disk 228.40), evo rate-card estimate, not a bill\n",
+		"  cost:      ~941.32 RUB/month (compute 712.92, 0.98/hour + disk 228.40), evo rate-card estimate, not a bill\n",
 		"  API price: none (price-calculation: not in this fake), the estimate is shown\n",
 	})
 	assertNoJargon(t, out)
@@ -291,7 +295,7 @@ func TestDiskCreatePreview_Russian(t *testing.T) {
 		"  проект:     " + pvProject + " (из CLOUDRU_PROJECT_ID)\n",
 		"  зона:       ru.AZ-1 (" + pvZone + ")\n",
 		"  диск:       20 ГБ, тип SSD\n",
-		"  цена:       ~228.40 RUB в месяц (диск), оценка по тарифной карте evo, а не счёт\n",
+		"  цена:       ~228.40 RUB в месяц (диск), оценка по тарифной карте evo, а не счёт. Общая цена в час (total_hourly_rub) недоступна, вычисления в час (hourly_rub) 0 RUB.\n",
 		"  цена API:   не получена (price-calculation: not in this fake), показана оценка\n",
 	})
 	assertNoJargon(t, errOut)
@@ -305,6 +309,32 @@ func TestDiskCreatePreview_Russian(t *testing.T) {
 type noDisksCloud struct{ previewCloud }
 
 func (noDisksCloud) ListDisks(context.Context, string) ([]map[string]any, error) { return nil, nil }
+
+type multilineDiskZoneCloud struct{ noDisksCloud }
+
+func (multilineDiskZoneCloud) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {
+	return []*provision.AvailabilityZone{{ID: pvZone, Name: "ru.AZ-2\nZONE-INJECT"}}, nil
+}
+
+func TestDiskCreatePreview_EscapesZoneName(t *testing.T) {
+	withCloud(t, multilineDiskZoneCloud{})
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	for _, tc := range []struct{ lang, label string }{{"ru", "зона"}, {"en", "zone"}} {
+		t.Run(tc.lang, func(t *testing.T) {
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+			out, errOut, code := execCLI(t, "disk", "create", "data", "--size-gb", "20", "--dry-run")
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, errOut)
+			}
+			line := diskPreviewValue(out, tc.label)
+			if line != `"ru.AZ-2\nZONE-INJECT" (`+pvZone+")" || strings.Contains(out, "\nZONE-INJECT") {
+				t.Errorf("zone name and ID must fit on one preview line:\n%s", out)
+			}
+		})
+	}
+}
 
 // A billable command without a rate card: header, project, zone and the
 // key parameters, and that the cluster is paid, with its tariff — not a
@@ -325,8 +355,8 @@ func TestK8sCreatePreview_NoPrice(t *testing.T) {
 		"План: создать кластер Kubernetes k-1 в зоне ru.AZ-1\n",
 		"  Будет создано: кластер Managed Kubernetes k-1\n",
 		"  проект:     " + pvProject + " (из CLOUDRU_PROJECT_ID)\n",
-		"  зона:       ru.AZ-1\n",
-		"  flavor:     gen-2-4\n",
+		"  зона:       ru.AZ-1 (" + pvZone + ")\n",
+		"  flavor:     gen-2-4 (" + pvFlavor + ")\n",
 		"  vCPU:       2\n",
 		"  RAM:        4 ГБ\n",
 		"  версия:     v1.31.4\n",
@@ -351,15 +381,22 @@ type noCloud struct{ provision.CloudAPI }
 func TestDeployApplyPreview_ShowsThePlan(t *testing.T) {
 	russian(t)
 	dir := t.TempDir()
+	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
 	plan := &deployplan.Plan{PlanID: "plan-0123456789ab", ProjectID: pvProject, ExpiresAt: time.Now().Add(time.Hour),
 		VM: deployplan.VMSpec{Name: "web",
 			Flavor: deployplan.FlavorSpec{ID: pvFlavor, Name: "lowcost10-2-4", VCPUs: 2, RAMGB: 4, Share: "1:10"},
 			Image:  deployplan.RefSpec{ID: pvImage, Name: "Ubuntu 22.04"},
 			Zone:   deployplan.RefSpec{ID: pvZone, Name: "ru.AZ-1"},
 			Disk:   deployplan.DiskSpec{SizeGB: 20, Type: "SSD"}},
-		Network: deployplan.NetworkSpec{FloatingIP: true},
-		Ports:   []int{80, 443},
-		Cost:    pricing.Estimate{Currency: "RUB", ComputeMonthlyRub: 1000, DiskMonthlyRub: 234.5, TotalMonthlyRub: 1234.5, Source: "estimate: rate-card"}}
+		Network:            deployplan.NetworkSpec{FloatingIP: true},
+		Ports:              []int{80, 443},
+		PublicKey:          vmCreateOwnerKey,
+		CallerSSHKey:       true,
+		MetaSchemaVerified: true,
+		SSHKeyFields:       []string{"public_key"},
+		SSHKeyFingerprint:  deployplan.KeyFingerprint(vmCreateOwnerKey),
+		MetaStatic:         map[string]string{"public_key": vmCreateOwnerKey},
+		Cost:               pricing.Estimate{Currency: "RUB", ComputeMonthlyRub: 1000, DiskMonthlyRub: 234.5, TotalMonthlyRub: 1234.5, Source: "estimate: rate-card"}}
 	if err := deployplan.Save(dir, plan); err != nil {
 		t.Fatal(err)
 	}

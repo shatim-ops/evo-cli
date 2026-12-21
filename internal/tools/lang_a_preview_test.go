@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
@@ -27,7 +28,9 @@ func TestLangA_DestroyPreviewSpeaksTheCLILanguage(t *testing.T) {
 	}
 	preview := func() map[string]any {
 		return destroyTargetPreview(&provision.VM{ID: faultID(0x41), Name: "web"}, false, "p", false, true,
-			&state.DeploymentRecord{VMIP: "203.0.113.10"}, "203.0.113.10", i18n.T("evo did not make it", "его создал не evo"), rules)
+			&state.DeploymentRecord{VMIP: "203.0.113.10"},
+			engine.DestroyFIPPreviewDecision{Action: engine.DestroyFIPKeep, Address: "203.0.113.10", Reason: i18n.T("evo did not make it", "его создал не evo")},
+			rules)
 	}
 	i18n.SetLang(i18n.RU)
 	ru := preview()

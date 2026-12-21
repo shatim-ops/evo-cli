@@ -14,8 +14,10 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/output"
 )
 
 // Completion of argument values by Tab (release plan 1.5, dogfood 28.10):
@@ -38,6 +40,9 @@ type completion struct {
 	// byName: the argument takes a name as well as an id (vm_get, D:
 	// ownerKind.byName), so names are offered too.
 	byName bool
+	// foldName: secondary names match case-insensitively (strings.EqualFold)
+	// when filtering ambiguous candidates (e.g. subnets and images).
+	foldName bool
 }
 
 // valueRefs complete an argument by its name, in every tool that has it,
@@ -49,25 +54,47 @@ var valueRefs = map[string]completion{
 	"availability_zone_id": {list: "list_zones", field: "id"},
 	"flavor":               {list: "list_flavors", field: "name"},
 	"image":                {list: "image_list", field: "name"},
-	"image_id":             {list: "image_list", field: "id"},
+	"image_id":             {list: "image_list", field: "id", foldName: true},
 	"bucket":               {list: "s3_buckets", field: "name"},
 	"path":                 {list: "secret_list", field: "path"},
 	"project_id":           {list: "org_projects", field: "id"},
 	"vm_id":                {list: "vm_list", field: "id", byName: true},
-	"subnet_id":            {list: "list_subnets", field: "id"},
+	"subnet_id":            {list: "list_subnets", field: "id", foldName: true},
 	"vpc_id":               {list: "vpc_list", field: "id"},
 	"disk_id":              {list: "disk_list", field: "id"},
 	"security_group_id":    {list: "list_security_groups", field: "id"},
 }
 
 // completionOf is how (tool, arg) is completed, if it is; an argument of
-// Decl.RefArgs takes a name (D57), so names are offered too.
+// Decl.RefArgs takes a name (D57), so names are offered too. An argument
+// whose schema declares a strict format (such as format:uuid) never inserts
+// resource names as values: only the formatted value is offered, with the
+// resource name kept in Candidate.Note.
 func (r *Registry) completionOf(tool, arg string) (completion, bool) {
 	c, ok := r.completionDeclared(tool, arg)
-	if ok && takesName(tool, arg) {
+	if !ok {
+		return completion{}, false
+	}
+	if takesName(tool, arg) {
 		c.byName = true
 	}
-	return c, ok
+	if r.argHasFormat(tool, arg) {
+		c.byName = false
+	}
+	return c, true
+}
+
+// argHasFormat reports whether (tool, arg) declares a schema format
+// enforced by CheckArgs (such as uuid, cidr, plan-id, or stack-job-id).
+func (r *Registry) argHasFormat(tool, arg string) bool {
+	t, ok := r.Lookup(tool)
+	if !ok {
+		return false
+	}
+	props, _ := t.InputSchema["properties"].(map[string]any)
+	p, _ := props[arg].(map[string]any)
+	f, _ := p["format"].(string)
+	return f != ""
 }
 
 func (r *Registry) completionDeclared(tool, arg string) (completion, bool) {
@@ -128,6 +155,38 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 	if !ok {
 		return nil
 	}
+	return r.completeWith(ctx, tool, arg, c, prefix)
+}
+
+// CompleteAny completes a CLI positional slot that routes values across
+// multiple tool arguments (such as "vm_id|name" or "subnet_id|name"): when
+// a single argument is given it delegates to Complete; when two arguments
+// are given where the first completes IDs and the second is an unformatted
+// name argument, both IDs (with name notes) and names (with ID notes) are
+// offered.
+func (r *Registry) CompleteAny(ctx context.Context, tool string, args []string, prefix string) []Candidate {
+	if len(args) == 0 {
+		return nil
+	}
+	if len(args) == 1 {
+		return r.Complete(ctx, tool, args[0], prefix)
+	}
+	c, ok := r.completionOf(tool, args[0])
+	if !ok {
+		for _, name := range args[1:] {
+			if r.Completes(tool, name) {
+				return r.Complete(ctx, tool, name, prefix)
+			}
+		}
+		return nil
+	}
+	if c.field != "name" && !r.argHasFormat(tool, args[1]) {
+		c.byName = true
+	}
+	return r.completeWith(ctx, tool, args[0], c, prefix)
+}
+
+func (r *Registry) completeWith(ctx context.Context, tool, arg string, c completion, prefix string) []Candidate {
 	eng, err := r.newEngine(nil)
 	if err != nil || eng.Config.KeyID == "" {
 		return nil
@@ -148,10 +207,45 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 		items = completionItems(text, c.field)
 		writeCompletionCache(path, items)
 	}
+	primaryVals := make(map[string]bool, len(items))
+	var nameCounts map[string]int
+	foldName := completionNameFold(tool, arg, c)
+	nameKey := func(name string) string {
+		if foldName {
+			return equalFoldKey(name)
+		}
+		return name
+	}
+	if c.byName && c.field != "name" {
+		nameCounts = make(map[string]int, len(items))
+	}
+	for _, it := range items {
+		if v := it[c.field]; v != "" {
+			primaryVals[equalFoldKey(v)] = true
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				primaryVals[equalFoldKey(trimmed)] = true
+			}
+		}
+		if nameCounts != nil {
+			if name := it["name"]; name != "" {
+				nameCounts[nameKey(name)]++
+			}
+		}
+	}
 	var out []Candidate
-	low := strings.ToLower(prefix)
+	low := equalFoldKey(prefix)
 	add := func(v, note string) {
-		if v != "" && strings.HasPrefix(strings.ToLower(v), low) {
+		// Never mutate Candidate.Value: rewriting control/tab/separator
+		// characters or letting Cobra trim leading/trailing whitespace
+		// would change the inserted shell argument and could collide with
+		// or select a different resource. Skip unsafe values (ID-backed
+		// resources remain completable by their safe ID) and sanitize only
+		// the human-readable Note.
+		if v == "" || strings.TrimSpace(v) != v || output.SanitizeCell(v) != v {
+			return
+		}
+		note = strings.TrimSpace(output.SanitizeCell(note))
+		if strings.HasPrefix(equalFoldKey(v), low) {
 			out = append(out, Candidate{Value: v, Note: note})
 		}
 	}
@@ -161,13 +255,73 @@ func (r *Registry) Complete(ctx context.Context, tool, arg, prefix string) []Can
 		if c.field == "name" {
 			note = ""
 		}
-		add(v, note)
+		if !r.primaryCandidateRefused(tool, arg, v) {
+			add(v, note)
+		}
 		if c.byName && c.field != "name" {
-			add(it["name"], v)
+			name := it["name"]
+			// Omit secondary name candidates that collide with any item's
+			// primary value (where ID matching wins) or are shared by
+			// multiple items; each item stays unambiguously selectable by
+			// its primary value.
+			if name != "" && !primaryVals[equalFoldKey(name)] && nameCounts[nameKey(name)] == 1 {
+				add(name, v)
+			}
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Value < out[j].Value })
 	return out
+}
+
+// equalFoldKey canonicalizes s to a key that agrees with strings.EqualFold:
+// each rune is replaced by the smallest rune in its unicode.SimpleFold orbit,
+// so two strings produce identical keys iff strings.EqualFold(a, b) is true.
+func equalFoldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		minR := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < minR {
+				minR = f
+			}
+		}
+		b.WriteRune(minR)
+	}
+	return b.String()
+}
+
+// primaryCandidateRefused reports whether a primary Tab candidate would be
+// refused by CheckArgs for (tool, arg)'s schema format (or UUID format for
+// the root --project-id flag), so Tab never offers a malformed ID from a list.
+func (r *Registry) primaryCandidateRefused(tool, arg, v string) bool {
+	if tool == "" && arg == "project_id" {
+		return CheckUUIDArg(arg, v) != nil
+	}
+	return r.argRefused(tool, arg, v)
+}
+
+// completionNameFold reports whether (tool, arg) resolves secondary names
+// case-insensitively: Decl.RefArgs (refByName), Decl.Completes entries with
+// byName (such as list_interfaces filters), list_filters filterRef (listed),
+// and subnet/image lookups completed via CompleteAny (such as subnet_delete
+// and image_get) use strings.EqualFold, whereas VM name lookups from
+// valueRefs / kindVM (resolveVM / listedVM) use exact case-sensitive equality.
+func completionNameFold(tool, arg string, c completion) bool {
+	if c.foldName || takesName(tool, arg) {
+		return true
+	}
+	if decl, ok := decls[tool].Completes[arg]; ok && decl.byName {
+		return true
+	}
+	if spec, ok := listSpecs[tool]; ok {
+		for _, f := range spec.filters {
+			if f.arg == arg && f.kind == filterRef {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // completionItems are the id, name and path of each item of the list in a

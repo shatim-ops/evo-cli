@@ -45,7 +45,7 @@ func TestRequestID_OneForTheAttemptsOfAnOperation(t *testing.T) {
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult><Owner><ID>o</ID></Owner><Buckets></Buckets></ListAllMyBucketsResult>`)
 	}))
 	defer srv.Close()
-	cli, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"})
+	cli, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret"})
 	if err != nil {
 		t.Fatal(err)
 	}

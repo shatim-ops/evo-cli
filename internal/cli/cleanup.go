@@ -26,6 +26,7 @@ func newCleanupCmd() *cobra.Command {
 		Use: "receipts", Args: noArgs,
 		Short: i18n.T("List the exact floating IP receipts that still need verification",
 			"Показать точные квитанции плавающих IP, исход которых нужно проверить"),
+		Long: destroyReviewHelp(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, err := toolEngine(map[string]any{})
 			if err != nil {
@@ -36,11 +37,22 @@ func newCleanupCmd() *cobra.Command {
 				return err
 			}
 			p := cmdPrinter(cmd)
+			var hints []string
+			if deploymentID == "" {
+				hints = destroyReviewHints(eng)
+			}
 			if p.IsJSON() {
 				if items == nil {
 					items = []engine.FloatingIPReceipt{}
 				}
-				return p.JSON(map[string]any{"receipts": items, "_untrusted": []string{"receipts"}})
+				result := map[string]any{"receipts": items, "_untrusted": []string{"receipts"}}
+				if len(hints) > 0 {
+					result["hints"], result["_untrusted"] = hints, []string{"receipts", "hints"}
+				}
+				return p.JSON(result)
+			}
+			for _, hint := range hints {
+				p.Hint(hint)
 			}
 			if len(items) == 0 {
 				p.Success(i18n.T("No pending floating IP receipts.", "Незакрытых квитанций плавающих IP нет."))
@@ -48,7 +60,7 @@ func newCleanupCmd() *cobra.Command {
 			}
 			for _, r := range items {
 				rows := [][]string{{"receipt_id", r.ReceiptID}, {"deployment_id", r.DeploymentID}, {"kind", r.Kind}}
-				for _, field := range [][]string{{"project_id", r.ProjectID}, {"vm_id", r.VMID}, {"vm_name", r.VMName}, {"name", r.Name}, {"attempt", r.Attempt}, {"address_id", r.AddressID}, {"address", r.Address}} {
+				for _, field := range [][]string{{"project_id", r.ProjectID}, {"vm_id", r.VMID}, {"region", r.Region}, {"vm_name", r.VMName}, {"name", r.Name}, {"attempt", r.Attempt}, {"address_id", r.AddressID}, {"address", r.Address}} {
 					if field[1] != "" {
 						rows = append(rows, field)
 					}
@@ -80,8 +92,8 @@ func newCleanupResolveCmd() *cobra.Command {
 		Use: "resolve <receipt-id>", Args: cobra.ExactArgs(1),
 		Short: i18n.T("Record an independently verified outcome for one floating IP receipt",
 			"Записать независимо проверенный исход одной квитанции плавающего IP"),
-		Long: i18n.T("For --evidence, supply an independent operation or audit reference, including for --dry-run. A receipt that reopens after a conflicting address binding needs fresh evidence. Use not_created when it confirms that no address was allocated, or released with the independently identified address ID. For released, evo reads that ID and requires the service to confirm its absence. This action records the outcome locally. It only reads cloud resources. Run evo destroy again to complete the remaining cleanup.",
-			"Для --evidence укажите ссылку или номер независимой записи о результате исходной операции. Это нужно и для --dry-run. Если квитанция вновь открылась из-за противоречия в привязке адреса, получите новое свидетельство. Выберите not_created, если операция подтверждает, что адрес не выделялся. Для released укажите независимо установленный ID освобождённого адреса: evo проверит отсутствие адреса по ответу сервиса на чтение этого ID. Команда записывает результат на этой машине. К облачным ресурсам она обращается только для чтения. Затем повторите evo destroy для завершения уборки."),
+		Long: i18n.T("For --evidence, supply an independent operation or audit reference, including for --dry-run. A receipt that reopens after a conflicting address binding needs fresh evidence. Use not_created when it confirms that no resource was created (for a deploy_attempt receipt with a held floating IP, not_created verifies that the address is not bound, attaching, or on a NAT gateway and does not release the address automatically: inspect with 'evo vpc fips' and release with 'evo vpc fip-release' if no longer needed), or released with the independently identified address ID. For released, evo reads that ID and requires the service to confirm its absence. This action records the outcome and evidence locally. It only reads cloud resources. Run evo destroy again for cleanup receipts, or evo deploy after closing a deploy_attempt receipt.",
+			"Для --evidence укажите ссылку или номер независимой записи о результате исходной операции. Это нужно и для --dry-run. Если квитанция вновь открылась из-за противоречия в привязке адреса, получите новое свидетельство. Выберите not_created, если операция подтверждает, что ресурс не создавался (для квитанции deploy_attempt с удерживаемым floating IP исход not_created проверяет, что адрес не привязан, не в переходном состоянии attaching и не на NAT-шлюзе, и не освобождает адрес автоматически: проверьте 'evo vpc fips' и при необходимости освободите его через 'evo vpc fip-release'). Для released укажите независимо установленный ID освобождённого адреса: evo проверит отсутствие адреса по ответу сервиса на чтение этого ID. Команда записывает результат и свидетельство локально. К облачным ресурсам она обращается только для чтения. Затем повторите evo destroy для квитанций уборки либо evo deploy после закрытия квитанции deploy_attempt.") + "\n\n" + destroyReviewHelp(),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			req.ReceiptID = args[0]
 			if err := req.Validate(); err != nil {
@@ -106,6 +118,17 @@ func newCleanupResolveCmd() *cobra.Command {
 				details["address_id"] = req.AddressID
 				lines = append(lines, i18n.Tf("The service confirms that address %q is absent. It will be checked again before recording the outcome.", "Сервис подтвердил отсутствие адреса %q. Перед записью исхода evo повторит проверку.", output.SanitizeCell(req.AddressID)))
 			}
+			heldFIPWarning := ""
+			if item.Kind == "deploy_attempt" && item.AddressID != "" && req.Outcome == "not_created" {
+				heldFIPWarning = i18n.Tf("The held floating IP %s is not released automatically and may still be billed: check 'evo vpc fips' and release it with 'evo vpc fip-release %s' if no longer needed, or run 'evo deploy' when ready.",
+					"Удерживаемый floating IP %s не освобождается автоматически и может тарифицироваться: проверьте 'evo vpc fips' и при необходимости освободите его ('evo vpc fip-release %s') или повторите 'evo deploy'.",
+					output.SanitizeCell(item.AddressID), output.SanitizeCell(item.AddressID))
+				details["held_floating_ip_id"] = item.AddressID
+				details["floating_ip_released"] = false
+				details["warning"] = heldFIPWarning
+				details["_untrusted"] = append(details["_untrusted"].([]string), "held_floating_ip_id", "warning")
+				lines = append(lines, heldFIPWarning)
+			}
 			ok, err := confirm.Ask(cmd.Context(), confirm.Preview{Action: "cleanup resolve", Summary: summary, Lines: lines, Details: details}, confirm.Options{
 				Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON, Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr(),
 			})
@@ -117,9 +140,36 @@ func newCleanupResolveCmd() *cobra.Command {
 			}
 			p := cmdPrinter(cmd)
 			if p.IsJSON() {
-				return p.JSON(map[string]any{"status": "reconciled", "deployment_id": req.DeploymentID, "receipt_id": req.ReceiptID, "outcome": req.Outcome, "_untrusted": []string{"deployment_id"}})
+				out := map[string]any{
+					"status":        "reconciled",
+					"kind":          item.Kind,
+					"deployment_id": req.DeploymentID,
+					"receipt_id":    req.ReceiptID,
+					"outcome":       req.Outcome,
+				}
+				untrusted := []string{"deployment_id"}
+				if heldFIPWarning != "" {
+					out["warning"] = heldFIPWarning
+					out["held_floating_ip_id"] = item.AddressID
+					out["floating_ip_released"] = false
+					untrusted = append(untrusted, "held_floating_ip_id", "warning")
+				} else if item.Kind == "deploy_attempt" {
+					out["hint"] = i18n.T("The pending deploy attempt receipt is closed. Run 'evo deploy' when ready.",
+						"Квитанция незавершённой попытки deploy закрыта. При необходимости запустите 'evo deploy'.")
+				}
+				out["_untrusted"] = untrusted
+				return p.JSON(out)
 			}
 			p.Success(i18n.Tf("Recorded %s for receipt %q.", "Записан исход %s для квитанции %q.", req.Outcome, output.SanitizeCell(req.ReceiptID)))
+			if item.Kind == "deploy_attempt" {
+				if heldFIPWarning != "" {
+					p.Warning(heldFIPWarning)
+				} else {
+					p.Hint(i18n.T("The pending deploy attempt receipt is closed. Run 'evo deploy' when ready.",
+						"Квитанция незавершённой попытки deploy закрыта. При необходимости запустите 'evo deploy'."))
+				}
+				return nil
+			}
 			p.Hint(i18n.T("Run 'evo destroy' again to finish cleanup.", "Повторите «evo destroy» для завершения уборки."))
 			return nil
 		},

@@ -7,18 +7,107 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+func extractEngineWarnings(text string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		for _, prefix := range []string{"Warning: ", "Предупреждение: "} {
+			if rest, ok := strings.CutPrefix(line, prefix); ok {
+				out = append(out, rest)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func TestDeployGateWarnsAboutSSHWhenPreviewTokenFails(t *testing.T) {
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			e, _ := newTestEngine(t, &mockCloudAPI{}, newMockDeployer())
+			e.Auth = &mockTokenProvider{err: errors.New("token unavailable")}
+			var out bytes.Buffer
+			e.Printer = output.NewWithWriter(&out, output.ModePlain, false)
+			network := vmNetwork{SecurityGroupID: "sg", group: &provision.SecurityGroup{
+				ID: "sg", Name: "web", Rules: []provision.SGRule{
+					{Direction: "ingress", IPProtocol: "tcp", PortRange: "80:80"},
+					{Direction: "egress", IPProtocol: "any", RemoteIPPrefix: "0.0.0.0/0"},
+				},
+			}}
+			ctx := context.WithValue(t.Context(), deployNetworkKey{}, &network)
+			p := &CreatePreview{ProjectID: "p", VM: &deployplan.VMSpec{}}
+			if err := e.previewNetwork(ctx, p, nil, nil, ""); err != nil {
+				t.Fatalf("previewNetwork: %v", err)
+			}
+			fullOut := out.String()
+			wantMsg := provision.GroupNoSSHWarning("web")
+			got := extractEngineWarnings(fullOut)
+			want := []string{wantMsg}
+			if !slices.Equal(got, want) {
+				t.Fatalf("SSH warnings = %q, want exact %q\nfull output:\n%s", got, want, fullOut)
+			}
+			if n := strings.Count(fullOut, wantMsg); n != 1 {
+				t.Fatalf("SSH warning count in full output = %d, want 1\nfull output:\n%s", n, fullOut)
+			}
+			if !strings.Contains(fullOut, "security_group") {
+				t.Errorf("missing separate deploy hint for security_group:\n%s", fullOut)
+			}
+		})
+	}
+
+	t.Run("json", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		e, _ := newTestEngine(t, &mockCloudAPI{}, newMockDeployer())
+		e.Auth = &mockTokenProvider{err: errors.New("token unavailable")}
+		var out bytes.Buffer
+		e.Printer = output.NewWithWriter(&out, output.ModeJSON, false)
+		network := vmNetwork{SecurityGroupID: "sg", group: &provision.SecurityGroup{
+			ID: "sg", Name: "web", Rules: []provision.SGRule{
+				{Direction: "ingress", IPProtocol: "tcp", PortRange: "80:80"},
+				{Direction: "egress", IPProtocol: "any", RemoteIPPrefix: "0.0.0.0/0"},
+			},
+		}}
+		ctx := context.WithValue(t.Context(), deployNetworkKey{}, &network)
+		p := &CreatePreview{ProjectID: "p", VM: &deployplan.VMSpec{}}
+		if err := e.previewNetwork(ctx, p, nil, nil, ""); err != nil {
+			t.Fatalf("previewNetwork: %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &got); err != nil {
+			t.Fatalf("invalid JSON warning %q: %v", out.String(), err)
+		}
+		if fields, _ := got["_untrusted"].([]any); len(fields) != 1 || fields[0] != "warning" {
+			t.Fatalf("JSON warning marker = %v, want [warning]", got["_untrusted"])
+		}
+		if !slices.Equal(p.Warnings, []string{provision.GroupNoSSHWarning("web")}) {
+			t.Fatalf("preview warnings after token failure = %v", p.Warnings)
+		}
+		if want := provision.GroupNoSSHWarning("web"); got["warning"] != want {
+			t.Fatalf("JSON warning = %q, want exact %q", got["warning"], want)
+		}
+	})
+}
 
 // The create API answers 500 to UUIDs and to a request without an interface
 // (seen live on 2026-10-14), so deploy must send names and a zone-matched
@@ -73,6 +162,14 @@ func TestDeploy_CreateRequestUsesNamesAndZoneNetwork(t *testing.T) {
 	}
 }
 
+func resolveNetworkForTest(ctx context.Context, eng *Engine, projectID, zoneRef string) (vmNetwork, error) {
+	n, err := eng.selectNetwork(ctx, projectID, zoneRef)
+	if err == nil {
+		n.warnGroupRules(ctx, eng)
+	}
+	return n, err
+}
+
 func TestResolveNetwork_NoSubnetInZone(t *testing.T) {
 	cloud := &mockCloudAPI{
 		listAvailabilityZonesFn: func(context.Context) ([]*provision.AvailabilityZone, error) {
@@ -83,7 +180,7 @@ func TestResolveNetwork_NoSubnetInZone(t *testing.T) {
 		},
 	}
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
-	if _, err := eng.resolveNetwork(context.Background(), "p", "z3"); err == nil {
+	if _, err := resolveNetworkForTest(context.Background(), eng, "p", "z3"); err == nil {
 		t.Fatal("want an error when no subnet matches the zone, a VM in another zone's subnet does not boot")
 	}
 }
@@ -102,7 +199,7 @@ func TestResolveNetwork_ClosedZone(t *testing.T) {
 		},
 	}
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
-	_, err := eng.resolveNetwork(context.Background(), "p", "z1")
+	_, err := resolveNetworkForTest(context.Background(), eng, "p", "z1")
 	var ce *clerrors.CLIError
 	if !errors.As(err, &ce) || ce.Code != clerrors.CodeConfigInvalid || !strings.Contains(ce.Hint, "ru.AZ-2") {
 		t.Errorf("err = %v", err)
@@ -125,7 +222,7 @@ func TestResolveNetwork_ZoneByName(t *testing.T) {
 		},
 	}
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
-	n, err := eng.resolveNetwork(context.Background(), "p", "ru.AZ-2")
+	n, err := resolveNetworkForTest(context.Background(), eng, "p", "ru.AZ-2")
 	if err != nil || n.ZoneID != "z2" || n.ZoneName != "ru.AZ-2" || n.SubnetID != "sn-2" || n.SecurityGroupID != "sg-2" {
 		t.Errorf("network %+v, err %v", n, err)
 	}
@@ -153,7 +250,7 @@ func TestResolveNetwork_SubnetDefaultAndDNSWarning(t *testing.T) {
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
 	var buf bytes.Buffer
 	eng.Printer = output.NewWithWriter(&buf, output.ModePlain, false)
-	n, err := eng.resolveNetwork(context.Background(), "p", "z2")
+	n, err := resolveNetworkForTest(context.Background(), eng, "p", "z2")
 	if err != nil || n.SubnetID != "sn-main" {
 		t.Fatalf("subnet = %q, %v; want the zone's main subnet", n.SubnetID, err)
 	}
@@ -166,20 +263,103 @@ func TestResolveNetwork_SubnetDefaultAndDNSWarning(t *testing.T) {
 // поднимется, без исходящего системного трафика ВМ не получит IP (с 07.2026).
 // Предупреждение, не отказ.
 func TestResolveNetwork_GroupRulesWarning(t *testing.T) {
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, tc := range []struct {
+			name     string
+			rules    []provision.SGRule
+			wantWarn bool
+		}{
+			{"группа по умолчанию", []provision.SGRule{
+				{Direction: "ingress", IPProtocol: "tcp", PortRange: "22:22", RemoteIPPrefix: "0.0.0.0/0"},
+				{Direction: "egress", IPProtocol: "any", RemoteIPPrefix: "0.0.0.0/0"},
+			}, false},
+			{"только порт 80", []provision.SGRule{
+				{Direction: "ingress", IPProtocol: "tcp", PortRange: "80:80", RemoteIPPrefix: "0.0.0.0/0"},
+			}, true},
+		} {
+			t.Run(lang+"/"+tc.name, func(t *testing.T) {
+				i18n.SetLang(lang)
+				cloud := &mockCloudAPI{
+					listAvailabilityZonesFn: func(context.Context) ([]*provision.AvailabilityZone, error) {
+						return []*provision.AvailabilityZone{{ID: "z2", Name: "ru.AZ-2"}}, nil
+					},
+					listSubnetsFn: func(context.Context, string) ([]*provision.Subnet, error) {
+						return []*provision.Subnet{{ID: "sn", Name: "main", AvailabilityZoneID: "z2"}}, nil
+					},
+					listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+						return []*provision.SecurityGroup{{ID: "sg", Name: "SSH-access_ru.AZ-2", AvailabilityZoneID: "z2", Rules: tc.rules}}, nil
+					},
+				}
+				eng, _ := newTestEngine(t, cloud, newMockDeployer())
+				var buf bytes.Buffer
+				eng.Printer = output.NewWithWriter(&buf, output.ModePlain, false)
+				if _, err := resolveNetworkForTest(context.Background(), eng, "p", "z2"); err != nil {
+					t.Fatal(err)
+				}
+				out := buf.String()
+				if !tc.wantWarn {
+					if out != "" {
+						t.Errorf("unexpected warning: %q", out)
+					}
+					return
+				}
+				got := extractEngineWarnings(out)
+				want := []string{
+					provision.GroupNoSSHWarning("SSH-access_ru.AZ-2"),
+					provision.GroupNoEgressWarning("SSH-access_ru.AZ-2"),
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("warnings = %q, want exact %q\nfull output:\n%s", got, want, out)
+				}
+				for _, lit := range []string{"TCP 22", "169.254.169.254/32"} {
+					if !strings.Contains(out, lit) {
+						t.Errorf("no %q in output:\n%s", lit, out)
+					}
+				}
+			})
+		}
+	}
+}
+
+// When a zone has several non-default security groups, every group name in
+// the list and the chosen group name are quoted with strconv.Quote so commas
+// and quotes inside a name keep exact boundaries.
+func TestResolveNetwork_MultipleSecurityGroupsQuotesNames(t *testing.T) {
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+
+	const (
+		nameWithComma = "alpha, beta"
+		nameWithQuote = `gamma"delta`
+	)
+	allOKRules := []provision.SGRule{
+		{Direction: "ingress", IPProtocol: "tcp", PortRange: "22:22", RemoteIPPrefix: "0.0.0.0/0"},
+		{Direction: "egress", IPProtocol: "any", RemoteIPPrefix: "0.0.0.0/0"},
+	}
+
+	wantList := strconv.Quote(nameWithComma) + ", " + strconv.Quote(nameWithQuote)
+	wantChosen := strconv.Quote(nameWithComma)
+
 	for _, tc := range []struct {
-		name  string
-		rules []provision.SGRule
-		want  []string
+		lang string
+		want string
 	}{
-		{"группа по умолчанию", []provision.SGRule{
-			{Direction: "ingress", IPProtocol: "tcp", PortRange: "22:22", RemoteIPPrefix: "0.0.0.0/0"},
-			{Direction: "egress", IPProtocol: "any", RemoteIPPrefix: "0.0.0.0/0"},
-		}, nil},
-		{"только порт 80", []provision.SGRule{
-			{Direction: "ingress", IPProtocol: "tcp", PortRange: "80:80", RemoteIPPrefix: "0.0.0.0/0"},
-		}, []string{"TCP 22", "169.254.169.254"}},
+		{
+			i18n.EN,
+			fmt.Sprintf("several security groups in zone ru.AZ-2 (%s), none is the zone's default group: took %s; deploy opens the compose ports in it. Set security_group in .evo.yaml to choose",
+				wantList, wantChosen),
+		},
+		{
+			i18n.RU,
+			fmt.Sprintf("в зоне ru.AZ-2 несколько групп безопасности (%s), группы по умолчанию среди них нет: взята %s, в ней deploy откроет порты compose. Выбрать другую — security_group в .evo.yaml",
+				wantList, wantChosen),
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
 			cloud := &mockCloudAPI{
 				listAvailabilityZonesFn: func(context.Context) ([]*provision.AvailabilityZone, error) {
 					return []*provision.AvailabilityZone{{ID: "z2", Name: "ru.AZ-2"}}, nil
@@ -188,23 +368,25 @@ func TestResolveNetwork_GroupRulesWarning(t *testing.T) {
 					return []*provision.Subnet{{ID: "sn", Name: "main", AvailabilityZoneID: "z2"}}, nil
 				},
 				listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
-					return []*provision.SecurityGroup{{ID: "sg", Name: "SSH-access_ru.AZ-2", AvailabilityZoneID: "z2", Rules: tc.rules}}, nil
+					return []*provision.SecurityGroup{
+						{ID: "sg-2", Name: nameWithQuote, AvailabilityZoneID: "z2", Rules: allOKRules},
+						{ID: "sg-1", Name: nameWithComma, AvailabilityZoneID: "z2", Rules: allOKRules},
+					}, nil
 				},
 			}
 			eng, _ := newTestEngine(t, cloud, newMockDeployer())
 			var buf bytes.Buffer
 			eng.Printer = output.NewWithWriter(&buf, output.ModePlain, false)
-			if _, err := eng.resolveNetwork(context.Background(), "p", "z2"); err != nil {
+			n, err := resolveNetworkForTest(context.Background(), eng, "p", "z2")
+			if err != nil {
 				t.Fatal(err)
 			}
-			out := buf.String()
-			if tc.want == nil && out != "" {
-				t.Errorf("unexpected warning: %q", out)
+			if n.SecurityGroup != nameWithComma {
+				t.Fatalf("chosen group = %q, want %q", n.SecurityGroup, nameWithComma)
 			}
-			for _, w := range tc.want {
-				if !strings.Contains(out, w) {
-					t.Errorf("no %q in %q", w, out)
-				}
+			got := extractEngineWarnings(buf.String())
+			if !slices.Equal(got, []string{tc.want}) {
+				t.Fatalf("warnings = %q, want exact %q\nfull output:\n%s", got, []string{tc.want}, buf.String())
 			}
 		})
 	}
@@ -280,7 +462,7 @@ func TestResolveNetwork_SecurityGroupChoice(t *testing.T) {
 			}
 			eng, _ := newTestEngine(t, cloud, newMockDeployer())
 			eng.Config.SecurityGroup = tc.configured
-			n, err := eng.resolveNetwork(context.Background(), "p", "z2")
+			n, err := resolveNetworkForTest(context.Background(), eng, "p", "z2")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("want an error, got group %s", n.SecurityGroupID)
@@ -323,7 +505,7 @@ func TestResolveNetwork_SecurityGroupFromProjectFile(t *testing.T) {
 	}
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
 	eng.Config.SecurityGroup = cfg.SecurityGroup
-	n, err := eng.resolveNetwork(context.Background(), "p", "z2")
+	n, err := resolveNetworkForTest(context.Background(), eng, "p", "z2")
 	if err != nil || n.SecurityGroupID != "sg-web" {
 		t.Fatalf("group = %q, %v; want sg-web from .evo.yaml", n.SecurityGroupID, err)
 	}
@@ -348,7 +530,7 @@ func TestDeploy_ZoneByName(t *testing.T) {
 		},
 		createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 			fipZone = req.AvailabilityZoneID
-			return &provision.FloatingIP{ID: "fip-1", Name: req.Name, IPAddress: "127.0.0.1", State: "in_use"}, nil
+			return &provision.FloatingIP{ID: "fip-1", Name: req.Name, IPAddress: "127.0.0.1", State: "available"}, nil
 		},
 	}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())

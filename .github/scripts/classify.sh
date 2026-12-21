@@ -64,6 +64,7 @@ while IFS= read -r p; do
 	internal/mcp/*) area mcp ;;
 	internal/mk8s/* | internal/kubetools/* | internal/tools/tools_k8s*.go | internal/tools/tools_kube.go) area k8s ;;
 	internal/postgresql/* | internal/dbaas/* | internal/tools/tools_pg.go | internal/tools/tools_kafka.go | internal/tools/tools_redis.go) area dbaas ;;
+	internal/tools/tools_backup.go) area opsevo ;;
 	esac
 done
 

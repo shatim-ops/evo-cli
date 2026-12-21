@@ -41,17 +41,17 @@ var logTimeKeys = []string{"timestamp", "lastTimestamp", "firstTimestamp"}
 func renderLogLines(_ *output.Printer, w io.Writer, text string) error {
 	var a logLinesAnswer
 	if err := json.Unmarshal([]byte(text), &a); err != nil || (a.Logs == nil && a.Note == "") {
-		fmt.Fprintln(w, text)
+		fmt.Fprintln(w, output.SanitizeTerminalText(text))
 		return nil
 	}
 	if len(a.Logs) == 0 && a.Note == "" {
 		fmt.Fprintln(w, i18n.T("No log lines.", "Строк журнала нет."))
 	}
 	for _, e := range a.Logs {
-		fmt.Fprintln(w, output.SanitizeCell(logLine(e)))
+		fmt.Fprintln(w, logLine(e))
 	}
 	if a.Note != "" {
-		fmt.Fprintln(w, i18n.T("note: ", "Примечание: ")+output.SanitizeCell(a.Note))
+		fmt.Fprintln(w, i18n.T("note: ", "Примечание: ")+output.SanitizeTerminalText(a.Note))
 	}
 	return nil
 }
@@ -62,25 +62,46 @@ func logLine(e map[string]any) string {
 	msg, ok := e["message"].(string)
 	if !ok {
 		b, _ := json.Marshal(e)
-		return string(b)
+		return output.SanitizeTerminalText(string(b))
 	}
+	// A truncated command in the timestamp cannot swallow the message.
+	msg = output.SanitizeTerminalText(msg)
 	for _, k := range logTimeKeys {
 		if t, ok := e[k].(string); ok && t != "" {
-			return t + " " + msg
+			return output.SanitizeTerminalText(t) + " " + msg
 		}
 	}
 	return msg
 }
 
 // renderExposition prints the "exposition" of a metrics_scrape answer: the
-// Prometheus text, line by line.
-func renderExposition(_ *output.Printer, w io.Writer, text string) error {
+// Prometheus text, line by line, with the scrape scope on stderr so stdout
+// stays raw Prometheus exposition for grep and parsers.
+func renderExposition(p *output.Printer, w io.Writer, text string) error {
 	var a struct {
+		Project    string  `json:"project"`
+		Match      string  `json:"match"`
+		Format     string  `json:"format"`
 		Exposition *string `json:"exposition"`
 	}
 	if err := json.Unmarshal([]byte(text), &a); err != nil || a.Exposition == nil {
 		fmt.Fprintln(w, text)
 		return nil
+	}
+	if p != nil {
+		var meta []string
+		if a.Project != "" {
+			meta = append(meta, i18n.Tf("project %s", "проект %s", output.SanitizeCell(a.Project)))
+		}
+		if a.Match != "" {
+			meta = append(meta, i18n.Tf("match %s", "селектор %s", output.SanitizeCell(a.Match)))
+		}
+		if a.Format != "" {
+			meta = append(meta, i18n.Tf("format %s", "формат %s", output.SanitizeCell(a.Format)))
+		}
+		if len(meta) > 0 {
+			fmt.Fprintf(p.OnStderr().Writer(), "# %s\n", strings.Join(meta, ", "))
+		}
 	}
 	if strings.TrimSpace(*a.Exposition) == "" {
 		fmt.Fprintln(w, i18n.T("No metrics.", "Метрик нет."))

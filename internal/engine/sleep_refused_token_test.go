@@ -173,7 +173,8 @@ var sleepPaths = []sleepPath{
 			return vm
 		},
 		run: func(e *Engine, c *faultCloud, made any) bool {
-			return e.waitVMGone(context.Background(), made.(*provision.VM).ID)
+			gone, _, err := e.waitVMGone(context.TODO(), made.(*provision.VM).ID)
+			return gone && err == nil
 		},
 	},
 	{

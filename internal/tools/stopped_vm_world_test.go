@@ -94,7 +94,7 @@ func stoppedVMWorld(t *testing.T, vmState string, unreadable bool) (*Registry, f
 	dir := t.TempDir()
 	compose := writeTestCompose(t)
 	writeRecords(t, dir, state.DeploymentRecord{ID: vm.ID, VMID: vm.ID, VMName: "web", VMIP: "203.0.113.9",
-		SSHUser: "user1", Status: "running", ComposePath: compose, ExposedPorts: []int{80}})
+		SSHUser: "user1", SSHHostKeyFingerprint: "SHA256:known", Status: "running", ComposePath: compose, ExposedPorts: []int{80}})
 	seen := &reached{}
 	var api provision.CloudAPI = cloud
 	if unreadable {

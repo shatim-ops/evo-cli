@@ -11,19 +11,37 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spf13/cobra"
 
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
+var (
+	treeGroupsCacheMu sync.Mutex
+	treeGroupsCache   = map[string][]treeGroup{}
+)
+
 // allTreeGroups are the command trees the CLI builds from the registry's
-// CLISpecs.
-func allTreeGroups() []treeGroup { return treeGroupsOf(tools.New(nil)) }
+// CLISpecs, cached per language because tree definitions are static.
+func allTreeGroups() []treeGroup {
+	lang := i18n.Lang()
+	treeGroupsCacheMu.Lock()
+	defer treeGroupsCacheMu.Unlock()
+	if cached, ok := treeGroupsCache[lang]; ok {
+		return cached
+	}
+	groups := treeGroupsOf(tools.New(nil))
+	treeGroupsCache[lang] = groups
+	return groups
+}
 
 // treeCmdOf is the command verb of the tree group.
 func treeCmdOf(t *testing.T, group, verb string) treeCmd {
@@ -239,11 +257,30 @@ func TestTreeArgs(t *testing.T) {
 		t.Errorf("helm: %v", got)
 	}
 	got = parse("s3", "bucket-create", "b1", "--s3-region", "ru-central-1")
-	if got["region"] != "ru-central-1" {
-		t.Errorf("s3 region rename: %v", got)
+	if got["s3_region"] != "ru-central-1" {
+		t.Errorf("s3 region flag: %v", got)
 	}
 	if got := parse("vpc", "fip-release"); len(got) != 0 {
 		t.Errorf("optional positional: %v", got)
+	}
+}
+
+func TestCell_TruncatesAfterSanitizing(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"ёж\x1b[31mик\x1b[0m", "ёжик"},
+		{"ёж\u009b31mики", "ёжи…"},
+		{"ab\x1b[", "ab"},
+		{"ab\x1b[31", "ab"},
+		{"ab\x1b", "ab"},
+		{"ёж\x1b]0;title\x07ики", "ёжи…"},
+	} {
+		if got := cell(tc.input, 4); got != tc.want {
+			t.Errorf("cell(%q, 4) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+	values := []any{map[string]any{"name": "first\x1b]0;cut"}, map[string]any{"id": "second\x1b]0;cut"}, "third"}
+	if got := cell(values, 40); got != "first,second,third" {
+		t.Errorf("an unterminated command crossed a value boundary: %q", got)
 	}
 }
 
@@ -506,7 +543,7 @@ func TestRenderAnswer_RussianTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(buf.String(), "\n")
-	if h := strings.Join(strings.Fields(lines[0]), " "); h != "Имя vCPU Доля vCPU RAM, ГБ GPU Spot ≈ руб./мес Бесплатный уровень" {
+	if h := strings.Join(strings.Fields(lines[0]), " "); h != "Имя vCPU Доля vCPU RAM, ГБ GPU Spot ≈ руб./мес Бесплатный уровень Зоны" {
 		t.Errorf("header: %q", h)
 	}
 	if r := strings.Fields(lines[1]); strings.Join(r, " ") != "gen-1-1 1 1 512.3 нет" {
@@ -659,5 +696,44 @@ func TestRenderAnswer_KeyHoldingTheID(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, "ru.AZ-1 (z1)") || strings.Contains(out, "region_name") {
 		t.Errorf("object:\n%s", out)
+	}
+}
+
+func TestSecurityGroups_TableShowsRuleIDs(t *testing.T) {
+	for _, lang := range []string{"ru", "en"} {
+		t.Run(lang, func(t *testing.T) {
+			withJSONWorld(t)
+			beforeLang := i18n.Lang()
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+			t.Cleanup(func() { i18n.SetLang(beforeLang) })
+			before := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := before(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Cloud = &cliDestroyUntrustedCloud{sgID: parityVM, sgName: "web", rules: []*provision.SGRule{
+					{ID: pvImage, Direction: "ingress", IPProtocol: "tcp", PortRange: "443:443", RemoteIPPrefix: "192.0.2.0/24"},
+					{ID: pvFlavor, Direction: "egress", IPProtocol: "udp", PortRange: "53:53", RemoteSecurityGroup: &provision.SGRuleGroup{ID: pvZone}},
+				}}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = before })
+			header := map[string]string{"en": "RULE ID", "ru": "ID правила"}[lang]
+			code, out, errOut := runCLI(t, "", "vpc", "security-groups", "--rules")
+			if code != 0 {
+				t.Fatal(errOut)
+			}
+			for _, want := range []string{header, "web", parityVM, pvImage, pvFlavor, "443:443", "192.0.2.0/24", "53:53", pvZone} {
+				if !strings.Contains(out, want) {
+					t.Errorf("want %q in %q", want, out)
+				}
+			}
+			code, out, errOut = runCLI(t, "", "vpc", "security-groups")
+			if code != 0 || !strings.Contains(out, "web") || strings.Contains(out, header) || strings.Contains(out, pvImage) {
+				t.Fatalf("ordinary group table changed: %d %s%s", code, out, errOut)
+			}
+		})
 	}
 }

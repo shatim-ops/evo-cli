@@ -50,6 +50,9 @@ func TestWhoami_KeyTerm(t *testing.T) {
 	} {
 		w := &rolesWorld{perms: `[]`, keys: c.keys}
 		m := whoami(t, rolesRegistry(t, w, rolesProject, subToken{"sa-1"}))
+		if !strings.Contains(toJSON(m["_untrusted"]), `"key_expires_at"`) {
+			t.Errorf("%s: key expiry is missing from _untrusted", name)
+		}
 		if m["key_expires_at"] != c.want || (m["key_expires_soon"] == true) != c.soon {
 			t.Errorf("%s: key_expires_at %v, soon %v; want %s, %v", name, m["key_expires_at"], m["key_expires_soon"], c.want, c.soon)
 		}
@@ -95,7 +98,8 @@ func TestDoctor_KeyTerm(t *testing.T) {
 	at(t, "2026-11-05T12:00:00Z")
 	check := func(keys string) (DoctorCheck, bool) {
 		r := rolesRegistry(t, &rolesWorld{perms: `[]`, keys: keys}, rolesProject, subToken{"sa-1"})
-		for _, c := range r.doctorChecks(t.Context(), false) {
+		checks, _ := r.doctorChecks(t.Context(), false)
+		for _, c := range checks {
 			if c.Name == "key term" {
 				return c, doctorVerdict([]DoctorCheck{c}) == nil
 			}

@@ -53,7 +53,7 @@ func TestS3BucketCreate_ListRefusedGoesOnAndForeignIsNotYours(t *testing.T) {
 				var buf bytes.Buffer
 				return &engine.Engine{
 					Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
-						S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s", Region: "ru-central-1"}},
+						S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret", Region: "ru-central-1"}},
 					Auth:    staticToken{},
 					Printer: output.NewWithWriter(&buf, output.ModeText, false),
 				}, nil
@@ -119,7 +119,7 @@ func TestS3BucketCreate_LostAnswerDoesNotDisownTheBucket(t *testing.T) {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
-				S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s", Region: "ru-central-1"}},
+				S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret", Region: "ru-central-1"}},
 			Auth:    staticToken{},
 			Printer: output.NewWithWriter(&buf, output.ModeText, false),
 		}, nil

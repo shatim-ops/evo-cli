@@ -81,6 +81,7 @@ var previewCalls = map[string]map[string]any{
 	"pg_user_create":    {"name": "app-new", "password": "Preview-Pass-0"},
 	"pg_backup_create":  {"name": "nightly"},
 	"dns_record_create": {"name": "www", "record_type": "A", "value": "192.0.2.10"},
+	"dns_zone_unlink":   {"vpc_id": resMine},
 	"vpc_route_create":  {"subnet": "192.0.2.0/24", "next_hop_vip_id": resMine},
 	"disk_resize":       {"size_gb": 100},
 	"vm_resize":         {"flavor": "gen-2-4"},
@@ -91,10 +92,12 @@ var previewCalls = map[string]map[string]any{
 	"k8s_add_nodepool":  {"name": "pool", "zone": "ru.AZ-1"},
 	// Fewer nodes than the pool of the world has: the preview, whatever
 	// the status of the pool.
-	"k8s_nodepool_scale": {"count": 1},
-	"pg_db_delete":       {"name": ownerChild},
-	"pg_user_delete":     {"name": ownerChild},
-	"vpc_route_delete":   {"route_id": ownerRoute},
+	"k8s_nodepool_scale":   {"count": 1},
+	"k8s_upgrade":          {"version": "v1.32.1"},
+	"k8s_nodepool_upgrade": {"version": "v1.31.4"},
+	"pg_db_delete":         {"name": ownerChild},
+	"pg_user_delete":       {"name": ownerChild},
+	"vpc_route_delete":     {"route_id": ownerRoute},
 	// The tools that run a command in the cluster: a call that needs
 	// consent. Without it nothing runs: the preview only.
 	"k8s_kubectl": {"args": "delete pod web"},
@@ -109,6 +112,7 @@ var previewCalls = map[string]map[string]any{
 // like any other.
 var foreignRefused = map[string]string{
 	"dns_record_create": "the zone is looked up in the call's project: a zone of another is NOT_FOUND before any preview",
+	"dns_zone_unlink":   "the zone's project must match the selected project before unlinking a VPC",
 }
 
 // With a key of the organization and no --allow-project, the preview of a
@@ -137,6 +141,9 @@ func TestPreviewProject_NamesWhereTheWriteLands(t *testing.T) {
 			if c.tool == "disk_detach" {
 				// A detach has a preview only of a disk that is attached.
 				f.diskOn = resMine
+			}
+			if c.tool == "dns_zone_unlink" {
+				f.zoneVPC = resMine
 			}
 			r := ownerRegistry(t, f, false, ownProject, ownOther, ownForeign)
 			args := c.args(id)
@@ -254,7 +261,7 @@ func TestPreviewProject_ConfirmedCallReadsNothingMore(t *testing.T) {
 		{"pg_delete", "id", []string{
 			"GET postgresql.api.cloud.ru/v1/clusters/" + resForeign,
 			"DELETE postgresql.api.cloud.ru/v1/clusters/" + resForeign,
-			"GET postgresql.api.cloud.ru/v1/operations/op-new",
+			"GET postgresql.api.cloud.ru/v1/operations/" + opNew,
 		}},
 		{"cert_renew", "certificate_id", []string{
 			"POST certificatemanager.api.cloud.ru/v1/certificate/" + resForeign + ":renew",

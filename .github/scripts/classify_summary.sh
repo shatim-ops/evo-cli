@@ -20,6 +20,7 @@ flags() { # области → флажки cloud-e2e; e2e — основной 
 	for a in $1; do
 		case $a in
 		e2e) out+="${out:+, }основной прогон (флажки не нужны)" ;;
+		opsevo) out+="${out:+, }\`probes: opsevo\`" ;;
 		*) out+="${out:+, }\`${a}_smoke\`" ;;
 		esac
 	done
