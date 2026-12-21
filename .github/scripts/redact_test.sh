@@ -57,6 +57,9 @@ check "диск 0b5e9a6c-1111-2222-3333-444455556666abc и disk_0b5e9a6c-1111-22
 check "GET https://evo-e2e-bucket.s3.cloud.ru/key" "GET https://<bucket>.s3.cloud.ru/key"
 check "endpoint https://s3.cloud.ru, region ru-central-1" "endpoint https://s3.cloud.ru, region ru-central-1"
 check "app https://my-app-1a2b.containers.cloud.ru готово" "app https://<host>.cloud.ru готово"
+check "app https://my-app-1a2b.containerapps.ru готово" "app https://<host>.containerapps.ru готово"
+check "MyApp.ContainerApps.RU и app.zone.containerapps.ru" "<host>.containerapps.ru и <host>.containerapps.ru"
+check "my-app-0b5e9a6c-1111-2222-3333-444455556666.containerapps.ru" "<host>.containerapps.ru"
 check "db pg-123.private.${brand}:5432" "db <host>.cloud.ru:5432"
 check "POST https://compute.api.cloud.ru/api/v1/vms и https://foundation-models.api.cloud.ru/v1" \
       "POST https://compute.api.cloud.ru/api/v1/vms и https://foundation-models.api.cloud.ru/v1"
