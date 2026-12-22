@@ -275,6 +275,28 @@ var (
 	d134Ref = regexp.MustCompile(`\bD134\b`)
 )
 
+// Only a missing fragment may fall back to the folded release. A mention in
+// another version (including Unreleased) cannot satisfy a 1.10.0 check.
+func readRelease110Doc(t *testing.T, root, rel string) (source, body string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err == nil {
+		return rel, string(b)
+	}
+	if !os.IsNotExist(err) || !strings.HasPrefix(rel, "changelog.d/") {
+		t.Fatal(err)
+	}
+	b, err = os.ReadFile(filepath.Join(root, "CHANGELOG.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	section := regexp.MustCompile(`(?ms)^## \[1\.10\.0\][^\n]*\n(.*?)(?:^## |\z)`).FindSubmatch(b)
+	if section == nil {
+		t.Fatalf("CHANGELOG.md: missing [1.10.0] after folding %s", rel)
+	}
+	return "CHANGELOG.md [1.10.0]", string(section[1])
+}
+
 func checkD134Migration(decisionsMD, fragmentMD string) error {
 	row := d134Row.FindString(decisionsMD)
 	if row == "" {
@@ -288,7 +310,7 @@ func checkD134Migration(decisionsMD, fragmentMD string) error {
 	}
 	items := migrationItems(fragmentMD)
 	if len(items) == 0 {
-		return fmt.Errorf("changelog.d/deps-xcrypto-0590.md: missing ### Миграция section citing D134")
+		return fmt.Errorf("missing ### Миграция section citing D134")
 	}
 	var titles []string
 	for title, item := range items {
@@ -297,11 +319,11 @@ func checkD134Migration(decisionsMD, fragmentMD string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("changelog.d/deps-xcrypto-0590.md: «Миграция» items %q must explicitly cite D134 for DSA (ssh-dss)", titles)
+	return fmt.Errorf("«Миграция» items %q must explicitly cite D134 for DSA (ssh-dss)", titles)
 }
 
 // TestDocs_D134_MigrationCitesExactDecision pins the breaking DSA (ssh-dss)
-// migration entry in changelog.d/deps-xcrypto-0590.md specifically to D134
+// migration entry before and after the 1.10.0 fold specifically to D134
 // (replacing D134 with another breaking decision such as D131 must fail).
 func TestDocs_D134_MigrationCitesExactDecision(t *testing.T) {
 	root := filepath.Join("..", "..")
@@ -309,16 +331,13 @@ func TestDocs_D134_MigrationCitesExactDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fragment, err := os.ReadFile(filepath.Join(root, "changelog.d", "deps-xcrypto-0590.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := checkD134Migration(string(table), string(fragment)); err != nil {
-		t.Fatal(err)
+	source, entry := readRelease110Doc(t, root, "changelog.d/deps-xcrypto-0590.md")
+	if err := checkD134Migration(string(table), entry); err != nil {
+		t.Fatalf("%s: %v", source, err)
 	}
 
 	// Mutant guard: substituting (D134) -> (D131) must fail and mention D134.
-	mutated := strings.ReplaceAll(string(fragment), "D134", "D131")
+	mutated := strings.ReplaceAll(entry, "D134", "D131")
 	mutErr := checkD134Migration(string(table), mutated)
 	if mutErr == nil || !strings.Contains(mutErr.Error(), "D134") {
 		t.Fatalf("mutant D134->D131 did not fail mentioning D134: err=%v", mutErr)
@@ -343,7 +362,7 @@ func checkD135WindowsPublicVMScope(body string) error {
 }
 
 // TestDocs_D135_WindowsPublicVMScopeConsistent checks that user-facing docs
-// (README, guide, release notes, changelog fragment) agree with D135 and RELEASING.md
+// (README, guide, release notes, changelog entry) agree with D135 and RELEASING.md
 // that the Windows personal-CLI CONFIG_INVALID refusal applies specifically to
 // public VMs created with a generated password and no SSH key.
 func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
@@ -362,21 +381,32 @@ func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
 			t.Fatal("the guide must distinguish the public VM SSH key requirement from private VM password delivery on Windows")
 		}
 	})
+	const previewEntry = "changelog.d/preview-body-unnamed-tail.md"
 	paths := []string{
 		"README.md",
 		"docs/release-notes/v1.10.0.md",
-		"changelog.d/preview-body-unnamed-tail.md",
+		previewEntry,
 		"docs/RELEASING.md",
 		"docs/internal/standalone/DECISIONS.md",
 	}
 	for _, rel := range paths {
-		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-		if err != nil {
-			t.Fatal(err)
+		source, body := readRelease110Doc(t, root, rel)
+		if rel == previewEntry {
+			// A similar warning in another migration cannot stand in for D135.
+			found := false
+			for _, item := range migrationItems(body) {
+				title, _, _ := strings.Cut(item, "\n")
+				if strings.Contains(title, "(D135)") && checkD135WindowsPublicVMScope(item) == nil {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("%s: missing D135 migration with the Windows public VM refusal", source)
+			}
 		}
-		body := string(b)
 		if err := checkD135WindowsPublicVMScope(body); err != nil {
-			t.Fatalf("%s: %v", rel, err)
+			t.Fatalf("%s: %v", source, err)
 		}
 		// The two reference tables use the shorter wording "(без SSH-ключа)".
 		withKey := strings.NewReplacer(
@@ -384,7 +414,7 @@ func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
 			"без SSH-ключа", "с SSH-ключом",
 		).Replace(body)
 		if withKey == body || checkD135WindowsPublicVMScope(withKey) == nil {
-			t.Fatalf("%s: refusal with an SSH key unexpectedly passed", rel)
+			t.Fatalf("%s: refusal with an SSH key unexpectedly passed", source)
 		}
 		if rel == "README.md" {
 			overbroad := strings.ReplaceAll(body, "создание публичной ВМ с генерируемым паролем", "на Windows создание ВМ с генерируемым паролем")
