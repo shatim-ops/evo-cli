@@ -670,11 +670,12 @@ func TestDocs_DocumentedMCPToolsExistInRegistry(t *testing.T) {
 	}
 
 	root := filepath.Join("..", "..")
+	hintsEntry := filepath.Join(root, "changelog.d", "cli-error-language-and-vm-left-hints.md")
 	docPaths := []string{
 		filepath.Join(root, "README.md"),
 		filepath.Join(root, "docs", "internal", "standalone", "DECISIONS.md"),
 		filepath.Join(root, "docs", "RELEASING.md"),
-		filepath.Join(root, "changelog.d", "cli-error-language-and-vm-left-hints.md"),
+		hintsEntry,
 		filepath.Join(root, "docs", "release-notes", "v1.10.0.md"),
 	}
 	// Known MCP protocol status values that may appear as "MCP `<status>`" in
@@ -685,6 +686,26 @@ func TestDocs_DocumentedMCPToolsExistInRegistry(t *testing.T) {
 	re := regexp.MustCompile("MCP `([a-z][a-z0-9_]*)`")
 	for _, p := range docPaths {
 		data, err := os.ReadFile(p)
+		if p == hintsEntry && os.IsNotExist(err) {
+			// After the fold check every MCP mention in this release only.
+			p = filepath.Join(root, "CHANGELOG.md")
+			data, err = os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			section := regexp.MustCompile(`(?ms)^## \[1\.10\.0\][^\n]*\n(.*?)(?:^## |\z)`).FindSubmatch(data)
+			if section == nil {
+				t.Fatalf("%s: missing [1.10.0] after folding %s", p, hintsEntry)
+			}
+			p += " [1.10.0]"
+			data = section[1]
+			// Unrelated MCP mentions must not mask a missing FIP migration.
+			migration := regexp.MustCompile(`(?ms)^### Миграция\n(.*?)(?:^### |\z)`).FindSubmatch(data)
+			fip := regexp.MustCompile("(?m)^- .*`evo verify`.*MCP `logs`.*\\(D107\\)")
+			if migration == nil || !fip.Match(migration[1]) {
+				t.Errorf("%s: missing D107 migration for CLI evo verify and MCP logs", p)
+			}
+		}
 		if err != nil {
 			t.Fatalf("read %s: %v", p, err)
 		}
