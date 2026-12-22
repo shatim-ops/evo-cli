@@ -6,7 +6,8 @@
 # (cmd/, internal/ без тестов и тестовых данных, go.mod, go.sum),
 # документы пользователя (README.md, LICENSE, NOTICE, CHANGELOG.md, SECURITY.md,
 # docs/ без docs/internal/ и без docs/RELEASING.md — процесс разработки),
-# установка (install.sh, install.ps1, .goreleaser.yaml). Всё прочее —
+# установка (install.sh, install.ps1, .goreleaser.yaml), плагины и интеграции
+# (.cursor-plugin/, assets/, plugins/, mcp.json). Всё прочее —
 # changelog.d/, .github/, срезы, брифы, планы — в снимок не идёт.
 #
 # Снимок — один коммит без истории («evo РЕВИЗИЯ») в новом репозитории
@@ -51,7 +52,7 @@ out=$(cd "$out" && pwd -P)
 [ -n "$out" ] && [ "$out" != / ] || { echo "release_export: каталог «${out}» не годится" >&2; exit 2; }
 
 # Список включения: каталоги и файлы верхнего уровня.
-include=(cmd internal go.mod go.sum README.md LICENSE NOTICE CHANGELOG.md SECURITY.md docs install.sh install.ps1 .goreleaser.yaml)
+include=(cmd internal go.mod go.sum README.md LICENSE NOTICE CHANGELOG.md SECURITY.md docs install.sh install.ps1 .goreleaser.yaml .cursor-plugin assets plugins mcp.json)
 present=()
 for p in "${include[@]}"; do
 	if git -C "$src" cat-file -e "$sha:$p" 2>/dev/null; then present+=("$p"); fi

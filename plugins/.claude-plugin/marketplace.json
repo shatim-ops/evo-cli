@@ -1,0 +1,15 @@
+{
+  "name": "cloudru-evo",
+  "owner": {
+    "name": "Cloud.ru"
+  },
+  "description": "Плагины Cloud.ru для работы с платформой Evolution.",
+  "plugins": [
+    {
+      "name": "cloudru-evolution",
+      "displayName": "Cloud.ru Evolution cMCP",
+      "source": "./cloudru-evolution",
+      "description": "Управляйте инфраструктурой Cloud.ru Evolution в чате. Развёртывайте приложения, находите причины сбоев и отслеживайте расходы проекта."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "cloudru-evolution",
+  "displayName": "Cloud.ru Evolution cMCP",
+  "version": "0.3.0",
+  "description": "Управляйте инфраструктурой Cloud.ru Evolution в чате. Развёртывайте приложения, находите причины сбоев и отслеживайте расходы проекта.",
+  "author": {
+    "name": "Cloud.ru"
+  },
+  "logo": "assets/cloudru.png",
+  "skills": "./skills/"
+}

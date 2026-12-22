@@ -21,14 +21,17 @@ import (
 // rootDirs and rootFiles are the directories and files at the root of the
 // repository.
 var rootDirs = map[string]bool{
-	".github":     true,
-	"changelog.d": true,
-	"cmd":         true,
-	"docs":        true,
-	"internal":    true,
-	"scripts":     true,
-	"skills":      true,
-	"specs":       true,
+	".cursor-plugin": true,
+	".github":        true,
+	"assets":         true,
+	"changelog.d":    true,
+	"cmd":            true,
+	"docs":           true,
+	"internal":       true,
+	"plugins":        true,
+	"scripts":        true,
+	"skills":         true,
+	"specs":          true,
 }
 
 var rootFiles = map[string]bool{
@@ -45,6 +48,7 @@ var rootFiles = map[string]bool{
 	"go.mod":           true,
 	"go.sum":           true,
 	"install.sh":       true,
+	"mcp.json":         true,
 }
 
 // apiSpecs are the OpenAPI and Swagger files kept in the repository: "path"

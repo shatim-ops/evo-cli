@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "evo": {
+      "command": "evo",
+      "args": [
+        "--profile",
+        "agent",
+        "mcp",
+        "--toolsets",
+        "all"
+      ]
+    }
+  }
+}
