@@ -31,7 +31,7 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
 **Впервые работаете с evo?** [Скопируйте промпт для AI-агента](docs/agent-setup.md).
 Агент проверит установку, при необходимости установит evo и поможет настроить доступ.
 В Codex, Cursor на macOS, Claude Code и VS Code с Copilot агент также может
-предложить [плагин Cloud.ru Evolution cMCP](docs/agent-plugin.md).
+предложить [плагин Cloud.ru Evolution CMCP](docs/agent-plugin.md).
 Его навык помогает выбрать инструменты, проверить результат и разобраться в ошибках.
 Плагин использует существующее подключение. Без него MCP тоже работает.
 
@@ -403,7 +403,7 @@ MCP-сервер (`evo mcp`) всегда отвечает по-английск
 | [docs/auth.md](docs/auth.md) | сервисный аккаунт и ключ, роли, профили, все переменные окружения, что хранится на диске, ротация ключа |
 | [docs/mcp.md](docs/mcp.md) | MCP по stdio и HTTP, конфиги Claude Code и Cursor, Docker-образ |
 | [docs/agent-setup.md](docs/agent-setup.md) | подключить evo к агенту одной вставкой: промпт для агента |
-| [docs/agent-plugin.md](docs/agent-plugin.md) | плагин Cloud.ru Evolution cMCP с навыком `evo-guide` |
+| [docs/agent-plugin.md](docs/agent-plugin.md) | плагин Cloud.ru Evolution CMCP с навыком `evo-guide` |
 | [docs/commands.md](docs/commands.md) | справка по всем командам; у команд без инструмента MCP — пометка «Локальная команда» с причиной |
 | [docs/tools.md](docs/tools.md) | каталог всех инструментов MCP и `evo tools`: группа, команда CLI, меняет ли, обязательные аргументы, описание по-английски и по-русски |
 | [docs/exit-codes.md](docs/exit-codes.md) | коды выхода и формат ошибок `--json` |

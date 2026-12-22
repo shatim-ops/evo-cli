@@ -74,8 +74,9 @@ func TestNoBareCMCP(t *testing.T) {
 	root := filepath.Join("..", "..")
 	bare := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_-])cmcp\b`)
 	// Exactly two whole forms (D34 and its amendment 05.11): «evo CMCP»,
-	// and «Evolution CMCP» of the sign-in pages.
-	whole := regexp.MustCompile(`evo CMCP|Evolution CMCP`)
+	// and «Evolution CMCP» of the sign-in pages, plus the fixed CDN path
+	// segment of the published Cloud.ru PDF manual.
+	whole := regexp.MustCompile(`evo CMCP|Evolution CMCP|https://cdn\.cloud\.ru/docs/files/cmcp/`)
 	var bad []string
 	check := func(path string) {
 		b, err := os.ReadFile(path)
