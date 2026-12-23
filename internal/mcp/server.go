@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/jsoncheck"
 	"github.com/shatim-ops/evo-cli/internal/product"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -278,10 +279,11 @@ func (s *Server) SetToolsets(groups []string) error {
 // --- JSON-RPC 2.0 wire types ---
 
 type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
+	JSONRPC   string          `json:"jsonrpc"`
+	ID        json.RawMessage `json:"id,omitempty"`
+	Method    string          `json:"method"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	paramsErr error
 
 	// Result and Error mark a response from the client. The server sends
 	// no requests, so there is nothing to match it to: it is ignored.
@@ -588,6 +590,15 @@ func decodeMessage(raw json.RawMessage) incoming {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return incoming{answer: errorResponse(nullID, codeInvalidReq, "invalid request: not a JSON-RPC message object")}
 	}
+	// Params is still raw. Reject invalid escapes before decoding any tool
+	// arguments. Only a tool call with a usable ID can get a tool error.
+	if jsoncheck.LoneSurrogate(raw) {
+		if req.Method != "tools/call" || jsoncheck.LoneSurrogate(req.ID) || !jsoncheck.LoneSurrogate(req.Params) {
+			return incoming{answer: errorResponse(nullID, codeParseError, "parse error")}
+		}
+		req.Params = nil
+		req.paramsErr = tools.JSONEncodingError()
+	}
 	if req.Method == "" {
 		if len(req.Result) > 0 || len(req.Error) > 0 {
 			return incoming{} // the client's response; the server sends no requests
@@ -763,6 +774,9 @@ func withProgress(ctx context.Context, token json.RawMessage) context.Context {
 
 // handleToolCall dispatches a tools/call request to the matching handler.
 func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcResponse {
+	if req.paramsErr != nil {
+		return s.toolResult(req, tools.ErrResult(req.paramsErr), true)
+	}
 	var p struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`

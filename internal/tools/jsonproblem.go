@@ -11,6 +11,13 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// JSONEncodingError is the same refusal for CLI and MCP arguments. Never
+// include the input, which can contain secrets even in object keys.
+func JSONEncodingError() error {
+	return usageErr("JSON arguments must use UTF-8 and contain no unpaired UTF-16 surrogates",
+		"Аргументы JSON должны быть в кодировке UTF-8 без непарных суррогатов UTF-16")
+}
+
 // JSONProblem words an error of decoding the arguments of a call by its
 // kind and place, never by its text: encoding/json quotes the literal it
 // could not take («number 27183650904512e999»), and the literal may be a

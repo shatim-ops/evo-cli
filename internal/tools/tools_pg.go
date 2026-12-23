@@ -961,8 +961,9 @@ const pgPasswordSpecials = `!$%&()*+-,./:;<>=?@[\]^_{|}#`
 // preview and the question, without echoing the password.
 func pgPasswordRule(password string) error {
 	if !utf8.ValidString(password) || strings.IndexByte(password, 0) >= 0 {
-		return usageErr("password must be UTF-8 without NUL bytes",
-			"Пароль должен быть в кодировке UTF-8 без нулевых байтов")
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("password must be UTF-8 without NUL bytes", "Пароль должен быть в кодировке UTF-8 без нулевых байтов"),
+			i18n.T("Check the password encoding and remove any NUL bytes.", "Проверьте кодировку пароля и удалите нулевые байты."))
 	}
 	if strings.ContainsAny(password, pgPasswordSpecials) {
 		return nil

@@ -133,8 +133,8 @@ func TestSecretFiles_SameArgumentAsValueFlag(t *testing.T) {
 func TestPasswordFile_InvalidUTF8BeforeConsentAndNetwork(t *testing.T) {
 	const (
 		canary = "SyntheticPgCanary84"
-		en     = "--password-file input must be UTF-8 without NUL bytes"
-		ru     = "Данные из --password-file должны быть в кодировке UTF-8 без нулевых байтов"
+		en     = "password must be UTF-8 without NUL bytes"
+		ru     = "Пароль должен быть в кодировке UTF-8 без нулевых байтов"
 	)
 	for _, tc := range []struct {
 		name, raw, mode string
@@ -189,8 +189,14 @@ func TestPasswordFile_InvalidUTF8BeforeConsentAndNetwork(t *testing.T) {
 			}
 			if tc.mode == "json" {
 				e, ok := errorEnvelope(stderr)
-				if !ok || e.Code != clerrors.ExitGeneral || e.Reason != clerrors.CodeUsage || e.Message != en {
-					t.Error("want USAGE with the English UTF-8 error")
+				if !ok || e.Code != clerrors.ExitGeneral || e.Reason != clerrors.CodeUsage || e.Message != en || e.Hint == "" {
+					t.Error("want USAGE with the English UTF-8 error and hint")
+				}
+				newProcess()
+				code, out, stderr := runCLI(t, "", "pg", "user-create", parityVM, "app", "--password", secretText(tc.raw), "--json")
+				direct, ok := errorEnvelope(stderr)
+				if code != clerrors.ExitGeneral || out != "" || !ok || direct.Reason != e.Reason || direct.Message != e.Message || direct.Hint != e.Hint || rt.calls.Load() != 0 {
+					t.Error("--password and --password-file must give the same refusal before any HTTP request")
 				}
 				return
 			}

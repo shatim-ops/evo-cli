@@ -223,12 +223,21 @@ func TestSecretChannels_EveryIntakeWalked(t *testing.T) {
 func TestPgUserCreate_InvalidPasswordArgs(t *testing.T) {
 	const canary = "Synthetic!PgCanary84"
 	const password = canary + "\xff"
+	const prefix = `{"cluster_id":"` + parityVM + `","name":"app","password":"` + canary
+	path := filepath.Join(t.TempDir(), "args.json")
+	if err := os.WriteFile(path, []byte(prefix+"\xff"+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name string
 		args []string
 	}{
 		{"flag", []string{"pg", "user-create", parityVM, "app", "--password", password, "--json"}},
 		{"arg", []string{"tools", "call", "pg_user_create", "--arg", "cluster_id=" + parityVM, "--arg", "name=app", "--arg", "password=" + password, "--yes", "--json"}},
+		{"args-file", []string{"tools", "call", "pg_user_create", "--args-file", path, "--json"}},
+		{"args-json high surrogate", []string{"tools", "call", "pg_user_create", "--args-json", prefix + `\ud800"}`, "--json"}},
+		{"args-json low surrogate", []string{"tools", "call", "pg_user_create", "--args-json", prefix + `\uDFFF"}`, "--yes", "--json"}},
+		{"args-json NUL", []string{"tools", "call", "pg_user_create", "--args-json", prefix + `\u0000"}`, "--json"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupCLI(t)
@@ -240,13 +249,50 @@ func TestPgUserCreate_InvalidPasswordArgs(t *testing.T) {
 
 			code, out, stderr := runCLI(t, "", tc.args...)
 			e, ok := errorEnvelope(stderr)
-			if code != clerrors.ExitGeneral || !ok || e.Reason != clerrors.CodeUsage || !strings.Contains(e.Message, "UTF-8") || rt.calls.Load() != 0 {
+			if code != clerrors.ExitGeneral || out != "" || !ok || e.Reason != clerrors.CodeUsage || !strings.Contains(e.Message, "UTF-8") || rt.calls.Load() != 0 {
 				t.Error("want USAGE before consent and network")
 			}
 			if leaks(out+stderr, canary) != "" || leaks(out+stderr, password) != "" || strings.Contains(out+stderr, "\xff") {
 				t.Fatal("password data in CLI output")
 			}
 		})
+	}
+}
+
+func TestPgUserCreate_MCPInvalidPasswordJSON(t *testing.T) {
+	const canary = "Synthetic!PgCanary84"
+	for _, suffix := range []string{`\ud800`, `\uDFFF`, `\u0000`} {
+		t.Run(suffix, func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", pvProject)
+			rt := &countingFailRT{}
+			base := httpretry.DefaultBase
+			httpretry.DefaultBase = rt
+			t.Cleanup(func() { httpretry.DefaultBase = base })
+
+			// Keep the escape on the wire. json.Marshal would escape the backslash.
+			req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pg_user_create","arguments":{"cluster_id":"` + parityVM + `","name":"app","password":"` + canary + suffix + `"}}}`
+			code, out, stderr := runCLI(t, stdioInit+req+"\n", "mcp")
+			if leaks(out+stderr, canary) != "" || strings.Contains(out+stderr, "--password-file") {
+				t.Fatal("MCP exposed the password or a CLI flag")
+			}
+			_, reply, _ := strings.Cut(out, "\n")
+			a, _ := roDecode(t, []byte(reply))
+			m := parseObject(a.text)
+			if code != 0 || !a.isErr || m["reason"] != clerrors.CodeUsage || m["preview"] != nil || rt.calls.Load() != 0 {
+				t.Error("want MCP USAGE before consent and network")
+			}
+		})
+	}
+}
+
+func TestMergeJSONArgs_PreservesUnicode(t *testing.T) {
+	args := map[string]any{}
+	if err := mergeJSONArgs(args, []byte(`{"password":"!\ud83d\uDE00\\ud800\ufffd"}`), "--args-json"); err != nil {
+		t.Fatal(err)
+	}
+	if args["password"] != "!😀\\ud800\ufffd" {
+		t.Fatal("valid Unicode or literal escape changed")
 	}
 }
 

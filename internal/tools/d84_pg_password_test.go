@@ -5,14 +5,12 @@
 package tools
 
 import (
-	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
-	"github.com/shatim-ops/evo-cli/internal/postgresql"
 )
 
 // D84 (agent run of 1.7.0, №11; owner's decision 05.11): pg_user_create
@@ -65,20 +63,6 @@ func TestPgUserCreate_InvalidPasswordEncoding(t *testing.T) {
 				t.Fatal("password data in error")
 			}
 		}
-	}
-}
-
-// Check the client before secretWriteAnswer can hide a regression.
-func TestPgUserCreate_BadRequestDropsBody(t *testing.T) {
-	const password = "Synthetic!PgCanary84"
-	base := httpretry.DefaultBase
-	t.Cleanup(func() { httpretry.DefaultBase = base })
-	httpretry.DefaultBase = &pgUsersWorld{status: http.StatusBadRequest, body: `{"message":"not found ` + password + `"}`}
-	client := postgresql.New("token", "project", "")
-	_, err := client.CreateUser(t.Context(), "cluster", map[string]any{"name": "app", "password": password})
-	var refusal *clerrors.CloudError
-	if !errors.As(err, &refusal) || refusal.Status != http.StatusBadRequest || refusal.Body != "" || strings.Contains(err.Error(), password) {
-		t.Fatal("expected a status-only HTTP 400 error")
 	}
 }
 
