@@ -362,7 +362,7 @@ func TestReleaseExport_ScriptIncludesNoticeAndBundleInputs(t *testing.T) {
 		t.Fatal("release_export.sh: include=(...) list not found")
 	}
 	included := strings.Fields(m[1])
-	for _, want := range []string{"NOTICE", "LICENSE", "go.mod", "internal"} {
+	for _, want := range []string{"NOTICE", "LICENSE", "go.mod", "internal", ".cursor-plugin", "assets", "plugins", "mcp.json"} {
 		if !slices.Contains(included, want) {
 			t.Errorf("release_export.sh: include list %v misses required entry %q", included, want)
 		}

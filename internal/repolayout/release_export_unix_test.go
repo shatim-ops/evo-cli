@@ -58,7 +58,18 @@ func TestReleaseExport_HEADSnapshotNoticesAndFonts(t *testing.T) {
 		exportLoginPagesPath,
 		exportFontNoticePath,
 	}, requiredExportFontFiles...)
-	for _, rel := range append([]string{"README.md"}, requiredTracked...) {
+	for _, rel := range append([]string{
+		"README.md",
+		"mcp.json",
+		"assets/cloudru.png",
+		"docs/agent-plugin.md",
+		".cursor-plugin/plugin.json",
+		"plugins/.agents/plugins/marketplace.json",
+		"plugins/.claude-plugin/marketplace.json",
+		"plugins/cloudru-evolution/.claude-plugin/plugin.json",
+		"plugins/cloudru-evolution/.cursor-plugin/plugin.json",
+		"plugins/cloudru-evolution/skills/evo-guide/SKILL.md",
+	}, requiredTracked...) {
 		if !tracked[rel] {
 			t.Errorf("exported HEAD snapshot commit does not track %s", rel)
 		}

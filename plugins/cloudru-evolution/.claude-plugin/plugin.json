@@ -1,0 +1,13 @@
+{
+  "name": "cloudru-evolution",
+  "displayName": "Cloud.ru Evolution cMCP",
+  "version": "0.3.0",
+  "description": "Управляйте инфраструктурой Cloud.ru Evolution в чате. Развёртывайте приложения, находите причины сбоев и отслеживайте расходы проекта.",
+  "author": {
+    "name": "Cloud.ru"
+  },
+  "homepage": "https://github.com/cloud-ru/evo-cmcp",
+  "repository": "https://github.com/cloud-ru/evo-cmcp",
+  "license": "Apache-2.0",
+  "icon": "./assets/cloudru.png"
+}

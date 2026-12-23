@@ -81,18 +81,25 @@ func TestAgentSetup_DocClientsAndPrintSchemas(t *testing.T) {
 	}
 
 	setupAgent(t)
-	wantArgs := []string{"--profile", "agent", "mcp", "--toolsets", strings.Join(defaultToolsets, ",")}
+	fullArgs := []string{"--profile", "agent", "mcp"}
+	defaultArgs := []string{"--profile", "agent", "mcp", "--toolsets", strings.Join(defaultToolsets, ",")}
 
 	for _, cmdLine := range []struct {
-		cmd  string
-		kind string
+		cmd        string
+		kind       string
+		wantArgs   []string
+		mustInDocs bool
 	}{
-		{"evo agent setup --profile agent --print json", "mcpServers"},
-		{"evo agent setup --client vscode --profile agent --print json", "servers"},
-		{"evo agent setup --client opencode --profile agent --print json", "mcp.servers"},
-		{"evo agent setup --profile agent --print toml", "toml"},
+		{"evo agent setup --profile agent --toolsets all --print json", "mcpServers", fullArgs, true},
+		{"evo agent setup --client vscode --profile agent --toolsets all --print json", "servers", fullArgs, true},
+		{"evo agent setup --client opencode --profile agent --toolsets all --print json", "mcp.servers", fullArgs, true},
+		{"evo agent setup --profile agent --toolsets all --print toml", "toml", fullArgs, true},
+		{"evo agent setup --profile agent --print json", "mcpServers", defaultArgs, false},
+		{"evo agent setup --client vscode --profile agent --print json", "servers", defaultArgs, false},
+		{"evo agent setup --client opencode --profile agent --print json", "mcp.servers", defaultArgs, false},
+		{"evo agent setup --profile agent --print toml", "toml", defaultArgs, false},
 	} {
-		if !strings.Contains(raw, "`"+cmdLine.cmd+"`") {
+		if cmdLine.mustInDocs && !strings.Contains(raw, "`"+cmdLine.cmd+"`") {
 			t.Errorf("docs/agent-setup.md does not show command %q", cmdLine.cmd)
 		}
 		code, stdout, stderr := runCLI(t, "", strings.Fields(cmdLine.cmd)[1:]...)
@@ -125,8 +132,8 @@ func TestAgentSetup_DocClientsAndPrintSchemas(t *testing.T) {
 			for _, v := range evoEntry["command"].([]any) {
 				got = append(got, v.(string))
 			}
-			if !slices.Equal(got, append([]string{"evo"}, wantArgs...)) {
-				t.Errorf("opencode command = %v, want %v", got, append([]string{"evo"}, wantArgs...))
+			if !slices.Equal(got, append([]string{"evo"}, cmdLine.wantArgs...)) {
+				t.Errorf("opencode command = %v, want %v", got, append([]string{"evo"}, cmdLine.wantArgs...))
 			}
 		} else {
 			if cmdLine.kind == "servers" && evoEntry["type"] != "stdio" {
@@ -136,7 +143,7 @@ func TestAgentSetup_DocClientsAndPrintSchemas(t *testing.T) {
 			for _, v := range evoEntry["args"].([]any) {
 				got = append(got, v.(string))
 			}
-			if evoEntry["command"] != "evo" || !slices.Equal(got, wantArgs) {
+			if evoEntry["command"] != "evo" || !slices.Equal(got, cmdLine.wantArgs) {
 				t.Errorf("%s entry = %+v", cmdLine.kind, evoEntry)
 			}
 		}

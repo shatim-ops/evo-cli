@@ -1,0 +1,21 @@
+{
+  "name": "cloud.ru-evolution",
+  "displayName": "Cloud.ru Evolution",
+  "version": "0.2.0",
+  "description": "Подключает к Cursor все группы инструментов evo CMCP для работы с Cloud.ru Evolution, включая виртуальные машины, Kubernetes, базы данных и Object Storage. Нужны консольная утилита evo и профиль agent.",
+  "author": {
+    "name": "Cloud.ru"
+  },
+  "homepage": "https://github.com/cloud-ru/evo-cmcp",
+  "repository": "https://github.com/cloud-ru/evo-cmcp",
+  "keywords": [
+    "cloud.ru",
+    "evolution",
+    "evo",
+    "cmcp",
+    "mcp"
+  ],
+  "logo": "assets/cloudru.png",
+  "mcpServers": "mcp.json",
+  "license": "Apache-2.0"
+}

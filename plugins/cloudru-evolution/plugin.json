@@ -1,0 +1,35 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "cloudru-evolution",
+  "version": "0.3.0",
+  "description": "Управляйте инфраструктурой Cloud.ru Evolution в чате. Развёртывайте приложения, находите причины сбоев и отслеживайте расходы проекта.",
+  "author": {
+    "name": "Cloud.ru",
+    "url": "https://cloud.ru"
+  },
+  "homepage": "https://github.com/cloud-ru/evo-cmcp",
+  "repository": "https://github.com/cloud-ru/evo-cmcp",
+  "license": "Apache-2.0",
+  "keywords": ["cloud.ru", "evolution", "evo", "cmcp", "mcp"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Cloud.ru Evolution cMCP",
+        "shortDescription": "Управляйте инфраструктурой Cloud.ru Evolution в чате",
+        "longDescription": "Узнайте, почему выросли расходы, проверьте доступность виртуальной машины или подготовьте запуск приложения с базой данных. Агент подберёт инструменты подключённого сервера evo и покажет, что изменится, прежде чем запросить подтверждение.",
+        "developerName": "Cloud.ru",
+        "category": "Developer Tools",
+        "websiteURL": "https://cloud.ru",
+        "privacyPolicyURL": "https://cloud.ru/documents/security/topics/policies",
+        "termsOfServiceURL": "https://cloud.ru/documents",
+        "defaultPrompt": [
+          "Покажи работающие ВМ в текущем проекте Cloud.ru.",
+          "Сравни расходы Cloud.ru за две последние полные недели и объясни, что изменилось.",
+          "Подготовь план развёртывания этого приложения в Cloud.ru с PostgreSQL. Пока ничего не создавай."
+        ],
+        "composerIcon": "./assets/cloudru.png",
+        "logo": "./assets/cloudru.png"
+      }
+    }
+  }
+}
