@@ -808,6 +808,14 @@ func (s *Registry) planPgUserCreate(ctx context.Context, args map[string]any) (*
 			err = noReceipt(err, i18n.Tf("The user may have been made: pg_users cluster_id=%s shows it — read it before any repeat.",
 				"Пользователь мог быть создан: его покажет evo pg users %s — прочитайте до любого повтора.", cid))
 			err = fmt.Errorf(i18n.T("create user: %w", "создание пользователя: %w"), err)
+			// A user confirmed by the list below takes precedence over this hint.
+			var refusal *clierrors.CloudError
+			if errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest {
+				hint := i18n.T(
+					"Check that the password meets the platform requirements and the cluster is READY. If you use --password-file, save the file in UTF-8.",
+					"Проверьте, что пароль соответствует требованиям платформы и кластер в статусе READY. Если используете --password-file, сохраните файл в кодировке UTF-8.")
+				err = clierrors.Wrap(clierrors.CodeAPIError, err.Error(), hint, err)
+			}
 			return errResult(pgCreateOfExisting(ctx, pgUser, name, users, err)), true
 		}
 		// Never echo the password back.

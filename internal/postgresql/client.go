@@ -308,6 +308,11 @@ func (c *Client) CreateUser(ctx context.Context, clusterID string, body map[stri
 	if err != nil {
 		return nil, err
 	}
+	if status == http.StatusBadRequest {
+		// The service may echo the password. Keep the status alone,
+		// before apiError can decode or classify any of the response.
+		return nil, &clierrors.CloudError{Service: "postgresql", Status: status}
+	}
 	if status < 200 || status >= 300 {
 		return nil, c.apiError(status, data)
 	}
