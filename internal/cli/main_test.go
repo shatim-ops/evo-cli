@@ -38,8 +38,8 @@ import (
 // Tests of the Russian output (ru_test.go, docs/commands.md) set the
 // language themselves.
 func TestMain(m *testing.M) {
-	if cfgPath := os.Getenv("EVO_TEST_FAKE_KUBE_CFG"); cfgPath != "" && isFakeKubeArg0(os.Args[0]) {
-		runCLIFakeKubeHelper(cfgPath)
+	if isFakeKubeArg0(os.Args[0]) {
+		runCLIFakeKubeHelper(filepath.Join(filepath.Dir(os.Args[0]), "fake-kube.json"))
 		return
 	}
 	i18n.SetLang("en")
@@ -241,11 +241,12 @@ func putFakeKubeHelper(t *testing.T, cfg fakeKubeConfig) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfgPath := filepath.Join(t.TempDir(), "fake-kube.json")
+	// kubetools does not forward test variables. Keep the fixture next to the executable.
+	cfgPath := filepath.Join(binDir, "fake-kube.json")
 	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("EVO_TEST_FAKE_KUBE_CFG", cfgPath)
+	t.Cleanup(func() { _ = os.Remove(cfgPath) })
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 

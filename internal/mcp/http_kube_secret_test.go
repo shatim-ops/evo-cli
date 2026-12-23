@@ -26,10 +26,9 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
-func installFakeKubeBin(t *testing.T, mode string) {
+func installFakeKubeBin(t *testing.T) {
 	t.Helper()
 	bin := ensureMCPFakeKubeBinDir(t)
-	t.Setenv("EVO_TEST_FAKE_KUBE", mode)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
@@ -171,7 +170,7 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 		crossRevSec   = "CANARY_U1_CROSS_REV_405"
 	)
 
-	installFakeKubeBin(t, "repo-sleep")
+	installFakeKubeBin(t)
 
 	origBin := binaryAvailable
 	binaryAvailable = func(string) bool { return true }

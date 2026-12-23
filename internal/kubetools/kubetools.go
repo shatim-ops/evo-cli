@@ -93,10 +93,8 @@ func run(ctx context.Context, kubeconfig, stdin string, timeout time.Duration, n
 	return string(out), err
 }
 
-// childEnv drops the server's own secrets from env: kubectl and helm (and
-// their plugins) get the cluster token through KUBECONFIG and need neither
-// the Cloud.ru access key (CLOUDRU_*, or the EVOLUTION_SERVICE_ACCOUNT_KEY_*
-// of the AI Agents platform), module credentials nor bearer tokens.
+// childEnv only forwards system, proxy and CA settings to kubectl and helm.
+// run supplies its own KUBECONFIG with the cluster credentials.
 //
 // KUBERC=off turns off kubectl's preferences file (~/.kube/kuberc): its
 // aliases and flag defaults would change what evo's kubectl commands do,
@@ -104,11 +102,20 @@ func run(ctx context.Context, kubeconfig, stdin string, timeout time.Duration, n
 func childEnv(env []string) []string {
 	out := make([]string, 0, len(env)+1)
 	for _, kv := range env {
-		name, _, _ := strings.Cut(kv, "=")
-		name = strings.ToUpper(name)
-		if strings.HasPrefix(name, "CLOUDRU_") || strings.HasPrefix(name, "EVOLUTION_SERVICE_ACCOUNT_KEY_") ||
-			strings.HasPrefix(name, "EVO_MODULE_") || name == "EVO_TOKEN" || name == "MCP_BEARER_TOKEN" || name == "KUBERC" {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok {
 			continue
+		}
+		name = strings.ToUpper(name)
+		switch name {
+		case "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP",
+			"SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT",
+			"LANG", "TERM", "TZ", "NO_COLOR", "COLORTERM",
+			"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE":
+		default:
+			if !strings.HasPrefix(name, "LC_") && !strings.HasPrefix(name, "XDG_") {
+				continue
+			}
 		}
 		out = append(out, kv)
 	}
