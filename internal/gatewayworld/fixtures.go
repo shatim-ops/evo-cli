@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package gatewayworld
@@ -56,6 +58,8 @@ const (
 type Mutant string
 
 const (
+	// ReadBeforeCheck reads a moved object before rejecting the stale
+	// lookup. A direct denial still stops before any lookup.
 	ReadBeforeCheck    Mutant = "readBeforeCheck"
 	EchoedFalseProject Mutant = "echoedFalseProject"
 )

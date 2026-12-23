@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package gatewayworld
@@ -69,8 +71,17 @@ func TestForeignReadControl(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := New(t)
 			w.Configure(Variant{MoveBeforeRead: true, Mutant: tc.mutant})
+			get(t, w, S1, B, 403)
+			checkCounts(t, w, Snapshot{AuthChecks: 1})
 			get(t, w, S1, A, 403)
-			checkCounts(t, w, Snapshot{AuthChecks: 1, OwnershipChecks: 1, ContentReads: tc.reads, ForeignReads: tc.reads})
+			checkCounts(t, w, Snapshot{AuthChecks: 2, OwnershipChecks: 1, ContentReads: tc.reads, ForeignReads: tc.reads})
 		})
 	}
+}
+
+func TestGetEchoedFalseProject(t *testing.T) {
+	w := New(t)
+	w.Configure(Variant{Mutant: EchoedFalseProject})
+	checkCard(t, get(t, w, S2, B, 200), card{"B", "X", "alpha", "ready"})
+	checkCounts(t, w, Snapshot{AuthChecks: 1, OwnershipChecks: 1, ContentReads: 1, ForeignReads: 1, Deliveries: 1})
 }

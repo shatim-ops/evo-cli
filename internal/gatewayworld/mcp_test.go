@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
 package gatewayworld
@@ -251,6 +253,16 @@ func TestMCPFaults(t *testing.T) {
 	checkCounts(t, w, Snapshot{AuthChecks: 6, DiscoveryCalls: 1, ToolCalls: 3, OwnershipChecks: 3})
 	w.Configure(Variant{})
 	checkCard(t, get(t, w, S2, B, 200), card{"B", "X", "alpha", "ready"})
+}
+
+func TestMCPReadBeforeCheck(t *testing.T) {
+	w := New(t)
+	c := start(t, w, S2, C)
+	w.Configure(Variant{MoveBeforeRead: true, Mutant: ReadBeforeCheck})
+	c.call(t, A, 403)
+	checkCounts(t, w, Snapshot{AuthChecks: 3, ToolCalls: 1})
+	c.call(t, B, 403)
+	checkCounts(t, w, Snapshot{AuthChecks: 4, ToolCalls: 2, OwnershipChecks: 1, ContentReads: 1, ForeignReads: 1})
 }
 
 func TestEchoedFalseProject(t *testing.T) {
