@@ -8,18 +8,22 @@ package gatewayworld
 // AuthChecks counts requests checked, including rejected bearers. OwnershipChecks
 // counts metadata lookups. A read may occur without a successful response.
 type Snapshot struct {
-	AuthChecks      int
-	OwnershipChecks int
-	ContentReads    int
-	ForeignReads    int // Subset read from another project, even if its label is later replaced.
-	Deliveries      int
-	DiscoveryCalls  int
-	ToolCalls       int
-	SessionDeletes  int
-	Mutations       int // No endpoint writes user data. Fixture changes are out of band.
+	AuthChecks       int
+	OwnershipChecks  int
+	ContentReads     int
+	ForeignReads     int // Subset read from another project, even if its label is later replaced.
+	Deliveries       int
+	DiscoveryCalls   int
+	ToolCalls        int
+	SessionDeletes   int
+	Mutations        int // Rejected write attempts, excluding MCP session management.
+	RedirectHits     int
+	RedirectAuth     int // Requests carrying Authorization. Values are never recorded.
+	HeaderViolations int
+	ActiveSSE        int // Currently blocked EndlessSSE handlers.
 }
 
-// Snapshot returns a consistent view of both servers.
+// Snapshot returns a consistent view of all listeners.
 func (w *World) Snapshot() Snapshot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -27,9 +31,9 @@ func (w *World) Snapshot() Snapshot {
 }
 
 // readContent is the only access to protected fields. Caller holds w.mu.
-func (w *World) readContent(o *object, requested string) Card {
+func (w *World) readContent(o *object, subject, requested string) Card {
 	w.counts.ContentReads++
-	if o.project != requested {
+	if o.project != requested || !evaluate(subject, C, o.project) {
 		w.counts.ForeignReads++
 	}
 	return Card{o.project, o.id, o.name, o.status}
@@ -39,4 +43,11 @@ func (w *World) delivered() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.counts.Deliveries++
+}
+
+// mutationAttempt records intent only. No user data is changed.
+func (w *World) mutationAttempt() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.counts.Mutations++
 }

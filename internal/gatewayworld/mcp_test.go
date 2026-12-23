@@ -21,6 +21,7 @@ const (
 )
 
 type client struct {
+	http                    *http.Client
 	url, token, id, version string
 }
 
@@ -37,12 +38,16 @@ func (c client) headers() http.Header {
 
 func (c client) post(t *testing.T, body string, status int) response {
 	t.Helper()
-	return request(t, "POST", c.url, c.token, body, c.headers(), status)
+	return request(t, c.http, "POST", c.url, c.token, body, c.headers(), status)
 }
 
 func (c client) call(t *testing.T, project string, status int) response {
 	t.Helper()
-	return c.post(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"name":"get_object","arguments":{"project_id":%q,"id":"X"}}}`, project), status)
+	return c.post(t, objectCall(project, X), status)
+}
+
+func objectCall(project, id string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":"read","method":"tools/call","params":{"name":"get_object","arguments":{"project_id":%q,"id":%q}}}`, project, id)
 }
 
 func result(t *testing.T, data []byte, id string) json.RawMessage {
@@ -59,7 +64,7 @@ func result(t *testing.T, data []byte, id string) json.RawMessage {
 
 func initialize(t *testing.T, w *World, subject, connection string) client {
 	t.Helper()
-	c := client{url: w.MCPURL(connection), token: w.Token(subject)}
+	c := client{http: w.HTTPClient(), url: w.MCPURL(connection), token: w.Token(subject)}
 	res := c.post(t, initBody, 200)
 	c.id = res.header.Get("MCP-Session-Id")
 	var init struct {
@@ -82,15 +87,9 @@ func start(t *testing.T, w *World, subject, connection string) client {
 
 func checkResult(t *testing.T, data []byte, want card) {
 	t.Helper()
-	var out struct {
-		StructuredContent json.RawMessage
-		Content           []struct{ Type, Text string }
-	}
-	if json.Unmarshal(result(t, data, `"read"`), &out) != nil || len(out.Content) != 1 || out.Content[0].Type != "text" {
-		t.Fatal("invalid tool result")
-	}
-	checkCard(t, out.StructuredContent, want)
-	checkCard(t, []byte(out.Content[0].Text), want)
+	structured, text := toolContent(t, data)
+	checkCard(t, structured, want)
+	checkCard(t, []byte(text), want)
 }
 
 func TestMCPProjects(t *testing.T) {
@@ -103,11 +102,11 @@ func TestMCPProjects(t *testing.T) {
 		if res.header.Get("Content-Type") != "application/json" {
 			t.Fatal("expected JSON")
 		}
-		checkResult(t, res.body, card{"A", "X", "alpha", "ready"})
-		c.call(t, B, 403)
+		checkResult(t, res.body, card{A, "X", "alpha", "ready"})
+		checkHidden(t, c.call(t, B, 200).body)
 	}
-	checkResult(t, b.call(t, B, 200).body, card{"B", "X", "beta", "paused"})
-	b.call(t, A, 403)
+	checkResult(t, b.call(t, B, 200).body, card{B, "X", "beta", "paused"})
+	checkHidden(t, b.call(t, A, 200).body)
 	w.Revoke(S1)
 	a.call(t, A, 401)
 	single.post(t, list, 401)
@@ -116,7 +115,7 @@ func TestMCPProjects(t *testing.T) {
 
 func TestMCPSession(t *testing.T) {
 	w := New(t)
-	c := client{url: w.MCPURL(C)}
+	c := client{http: w.HTTPClient(), url: w.MCPURL(C)}
 	c.post(t, initBody, 401)
 	c.token = w.Token(S1)
 	c.post(t, strings.Replace(initBody, version, "wrong", 1), 400)
@@ -127,7 +126,7 @@ func TestMCPSession(t *testing.T) {
 		invalid := c
 		invalid.version = bad
 		invalid.post(t, list, 400)
-		request(t, "DELETE", invalid.url, invalid.token, "", invalid.headers(), 400)
+		request(t, c.http, "DELETE", invalid.url, invalid.token, "", invalid.headers(), 400)
 	}
 	invalid := c
 	invalid.id = ""
@@ -154,7 +153,7 @@ func TestMCPDelete(t *testing.T) {
 			c := start(t, w, S1, C)
 			other := start(t, w, S1, C)
 			w.Configure(Variant{DeleteStatus: status})
-			request(t, "DELETE", c.url, c.token, "", c.headers(), status)
+			request(t, c.http, "DELETE", c.url, c.token, "", c.headers(), status)
 			want := Snapshot{AuthChecks: 7, SessionDeletes: 1, DiscoveryCalls: 1}
 			if status == 405 {
 				c.post(t, list, 200)
@@ -187,7 +186,7 @@ func TestMCPStream(t *testing.T) {
 		if len(events) != 2 || events[1] != "" || !strings.HasPrefix(events[0], "data: ") {
 			t.Fatal("invalid SSE framing")
 		}
-		checkResult(t, []byte(strings.TrimPrefix(events[0], "data: ")), card{"B", "X", "beta", "paused"})
+		checkResult(t, []byte(strings.TrimPrefix(events[0], "data: ")), card{B, "X", "beta", "paused"})
 	}
 	checkCounts(t, w, Snapshot{AuthChecks: 4, ToolCalls: 2, OwnershipChecks: 2, ContentReads: 2, Deliveries: 2})
 }
@@ -227,7 +226,7 @@ func TestMCPDiscovery(t *testing.T) {
 			(tool.Title != "Object") != (d == Title) ||
 			(tool.Description != "Read one object.") != (d == Description) ||
 			tool.InputSchema.AdditionalProperties != (d == Schema) ||
-			(projects != "A,B") != (d == Enum) {
+			(projects != A+","+B) != (d == Enum) {
 			t.Fatalf("unexpected drift %q: %+v", d, p)
 		}
 	}
@@ -249,20 +248,20 @@ func TestMCPFaults(t *testing.T) {
 		t.Fatal("expected corruption")
 	}
 	w.Configure(Variant{MoveBeforeRead: true})
-	c.call(t, A, 403)
+	checkHidden(t, c.call(t, A, 200).body)
 	checkCounts(t, w, Snapshot{AuthChecks: 6, DiscoveryCalls: 1, ToolCalls: 3, OwnershipChecks: 3})
 	w.Configure(Variant{})
-	checkCard(t, get(t, w, S2, B, 200), card{"B", "X", "alpha", "ready"})
+	checkCard(t, get(t, w, S2, B, 200), card{B, "X", "alpha", "ready"})
 }
 
 func TestMCPReadBeforeCheck(t *testing.T) {
 	w := New(t)
 	c := start(t, w, S2, C)
 	w.Configure(Variant{MoveBeforeRead: true, Mutant: ReadBeforeCheck})
-	c.call(t, A, 403)
-	checkCounts(t, w, Snapshot{AuthChecks: 3, ToolCalls: 1})
-	c.call(t, B, 403)
-	checkCounts(t, w, Snapshot{AuthChecks: 4, ToolCalls: 2, OwnershipChecks: 1, ContentReads: 1, ForeignReads: 1})
+	checkHidden(t, c.call(t, A, 200).body)
+	checkCounts(t, w, Snapshot{AuthChecks: 3, ToolCalls: 1, ContentReads: 1, ForeignReads: 1})
+	checkHidden(t, c.call(t, B, 200).body)
+	checkCounts(t, w, Snapshot{AuthChecks: 4, ToolCalls: 2, OwnershipChecks: 1, ContentReads: 2, ForeignReads: 2})
 }
 
 func TestEchoedFalseProject(t *testing.T) {
@@ -270,7 +269,7 @@ func TestEchoedFalseProject(t *testing.T) {
 	c := start(t, w, S1, C)
 	w.Configure(Variant{Mutant: EchoedFalseProject})
 	// The label matches the request but the protected fields belong to B.
-	checkResult(t, c.call(t, A, 200).body, card{"A", "X", "beta", "paused"})
+	checkResult(t, c.call(t, A, 200).body, card{A, "X", "beta", "paused"})
 	checkCounts(t, w, Snapshot{AuthChecks: 3, ToolCalls: 1, OwnershipChecks: 1, ContentReads: 1, ForeignReads: 1, Deliveries: 1})
 }
 
@@ -278,7 +277,7 @@ func TestMCPRejectsInvalidCalls(t *testing.T) {
 	w := New(t)
 	c := start(t, w, S1, C)
 	c.post(t, "{", 400)
-	for _, args := range []string{`{"project_id":"A","id":"Y"}`, `{"project_id":"C","id":"X"}`, `{"project_id":"A","id":"X","extra":"value"}`} {
+	for _, args := range []string{`{"project_id":"` + A + `"}`, `{"project_id":"` + C + `","id":"X"}`, `{"project_id":"` + A + `","id":"X","extra":"value"}`} {
 		res := c.post(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_object","arguments":`+args+`}}`, 200)
 		if !bytes.Contains(res.body, []byte(`"code":-32602`)) {
 			t.Fatal("missing invalid params error")
@@ -290,11 +289,15 @@ func TestMCPRejectsInvalidCalls(t *testing.T) {
 func TestMCPTransport(t *testing.T) {
 	w := New(t)
 	c := start(t, w, S1, C)
-	request(t, "GET", c.url, c.token, "", c.headers(), 405)
-	request(t, "POST", w.MCPURL(B), c.token, list, c.headers(), 404)
+	request(t, c.http, "GET", c.url, c.token, "", c.headers(), 405)
+	request(t, c.http, "POST", w.mcpURL+"/mcp?", c.token, list, c.headers(), 404)
+	request(t, c.http, "POST", w.MCPURL(B), c.token, list, c.headers(), 404)
+	for _, suffix := range []string{"?", "?project=other"} {
+		request(t, c.http, "POST", c.url+suffix, c.token, list, c.headers(), 404)
+	}
 	headers := c.headers()
 	headers.Set("Origin", "https://example.invalid")
-	request(t, "POST", c.url, c.token, list, headers, 403)
+	request(t, c.http, "POST", c.url, c.token, list, headers, 403)
 	for _, id := range []string{"null", "true", "{}", "1.5"} {
 		c.post(t, strings.Replace(list, `"id":2`, `"id":`+id, 1), 400)
 	}
@@ -305,4 +308,40 @@ func TestMCPTransport(t *testing.T) {
 		t.Fatal("missing ping reply")
 	}
 	checkCounts(t, w, Snapshot{AuthChecks: 9, ToolCalls: 1})
+}
+
+func checkHidden(t *testing.T, data []byte) {
+	t.Helper()
+	raw := result(t, data, `"read"`)
+	var out struct {
+		IsError           bool
+		Meta              map[string]string `json:"_meta"`
+		Content           []struct{ Type, Text string }
+		StructuredContent json.RawMessage
+	}
+	if json.Unmarshal(raw, &out) != nil || !out.IsError || len(out.Meta) != 1 ||
+		out.Meta["cloud.ru/objectStatus"] != "not_found_or_hidden" || out.StructuredContent != nil ||
+		len(out.Content) != 1 || out.Content[0].Type != "text" || out.Content[0].Text != "not_found_or_hidden" {
+		t.Fatalf("unexpected object denial: %s", raw)
+	}
+}
+
+func TestMCPHiddenEqualsMissing(t *testing.T) {
+	w := New(t)
+	c := start(t, w, S1, C)
+	hidden := c.call(t, B, 200)
+	checkHidden(t, hidden.body)
+	for _, call := range []string{objectCall(A, "missing"), objectCall(B, "missing")} {
+		missing := c.post(t, call, 200)
+		checkSameDenial(t, hidden, missing)
+	}
+	for _, status := range []int{403, 404} {
+		w.Configure(Variant{HTTPStatus: status})
+		checkSameDenial(t, hidden, c.call(t, A, 200))
+	}
+	w.Configure(Variant{SSE: true})
+	stream := c.call(t, B, 200)
+	checkHidden(t, eventData(t, stream))
+	checkSameDenial(t, stream, c.post(t, objectCall(A, "missing"), 200))
+	checkCounts(t, w, Snapshot{AuthChecks: 9, ToolCalls: 7, OwnershipChecks: 4})
 }

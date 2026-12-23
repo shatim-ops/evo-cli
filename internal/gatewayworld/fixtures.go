@@ -6,19 +6,22 @@ package gatewayworld
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
-	"strings"
 	"time"
 )
 
 // Synthetic subjects, projects, shared connection and project-local object ID.
 const (
-	S1 = "S1"
-	S2 = "S2"
-	A  = "A"
-	B  = "B"
-	C  = "C"
-	X  = "X"
+	S1       = "S1"
+	S2       = "S2"
+	ProjectA = "11111111-1111-4111-8111-111111111111"
+	ProjectB = "22222222-2222-4222-8222-222222222222"
+	ProjectC = "33333333-3333-4333-8333-333333333333"
+	A        = ProjectA
+	B        = ProjectB
+	C        = ProjectC
+	X        = "X"
 )
 
 // Card is the complete public representation of an object.
@@ -54,65 +57,52 @@ const (
 	Enum        Drift = "enum"
 )
 
-// Mutant deliberately breaks the ownership guard for negative controls.
+// Mutant deliberately breaks the ownership guard or the object response.
 type Mutant string
 
 const (
-	// ReadBeforeCheck reads a moved object before rejecting the stale
-	// lookup. A direct denial still stops before any lookup.
-	ReadBeforeCheck    Mutant = "readBeforeCheck"
-	EchoedFalseProject Mutant = "echoedFalseProject"
+	// ReadBeforeCheck reads a foreign or moved object before rejecting it.
+	ReadBeforeCheck      Mutant = "readBeforeCheck"
+	EchoedFalseProject   Mutant = "echoedFalseProject"
+	SwappedID            Mutant = "swappedID"
+	MissingRequiredField Mutant = "missingRequiredField"
+	ExtraUndeclaredField Mutant = "extraUndeclaredField"
+	DuplicateJSONKey     Mutant = "duplicateJSONKey"
+	StructuredTextDesync Mutant = "structuredTextDesync" // MCP only
 )
 
 // Variant applies to GET, tools/list and tools/call. The zero value serves
 // normal JSON responses and accepts DELETE with 204.
 type Variant struct {
-	Delay          time.Duration
-	Fault          Fault
-	HTTPStatus     int // 401, 403, 404 or 429
-	LoopCursor     bool
-	Drift          Drift
-	SSE            bool
-	ListChanged    bool   // send a notification before the SSE result
-	DeleteStatus   int    // 200, 204 or 405
-	BeforeRead     func() // after lookup, before delay, without holding the world lock
-	MoveBeforeRead bool   // swap the two objects after the metadata lookup
-	Mutant         Mutant
+	Delay            time.Duration
+	Fault            Fault
+	HTTPStatus       int // 401, 403, 404, 429 or 500
+	HTTPRedirect     int // 301, 302, 307 or 308 to RedirectTargetURL
+	EndlessSSE       bool
+	SSEJSONRPCError  bool
+	StrictMCPHeaders bool
+	// InitializeFault confines transport faults and SSE to initialize.
+	// An otherwise successful JSON handshake returns an unsupported version.
+	InitializeFault bool
+	LoopCursor      bool
+	Drift           Drift
+	SSE             bool
+	ListChanged     bool   // send a notification before the SSE result
+	DeleteStatus    int    // 200, 204 or 405
+	BeforeRead      func() // after lookup, before delay, without holding the world lock
+	MoveBeforeRead  bool   // swap the two shared objects until the next swap or ResetObjects
+	Mutant          Mutant
 }
 
-// interrupt returns true if the caller must stop processing this request.
-func (v Variant) interrupt(rw http.ResponseWriter, r *http.Request) bool {
-	if v.Delay > 0 {
-		select {
-		case <-r.Context().Done():
-			return true
-		case <-time.After(v.Delay):
-		}
+// ResetObjects restores the original project assignments after MoveBeforeRead.
+// Existing sessions, counters and variants are preserved.
+func (w *World) ResetObjects() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.objects = map[string]*object{
+		A: {project: A, id: X, name: "alpha", status: "ready"},
+		B: {project: B, id: X, name: "beta", status: "paused"},
 	}
-	if r.Context().Err() != nil {
-		return true
-	}
-	switch v.HTTPStatus {
-	case 401, 403, 404, 429:
-		rw.WriteHeader(v.HTTPStatus)
-		return true
-	}
-	switch v.Fault {
-	case Drop:
-		panic(http.ErrAbortHandler)
-	case Empty:
-		rw.WriteHeader(http.StatusOK)
-	case Corrupt, Oversized:
-		rw.Header().Set("Content-Type", "application/json")
-		body := "{"
-		if v.Fault == Oversized {
-			body = `{"padding":"` + strings.Repeat("x", 8<<20) + `"}`
-		}
-		_, _ = rw.Write([]byte(body))
-	default:
-		return false
-	}
-	return true
 }
 
 // evaluate supplies the two fixed authorization answers. A connection can
@@ -123,12 +113,12 @@ func evaluate(subject, connection, project string) bool {
 }
 
 // lookup captures the object's identity without touching protected fields.
-func (w *World) lookup(project string) *object {
+func (w *World) lookup(project, id string) *object {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.counts.OwnershipChecks++
 	o := w.objects[project]
-	if o == nil || o.project != project || o.id != X {
+	if o == nil || o.project != project || o.id != id {
 		return nil
 	}
 	return o
@@ -141,25 +131,62 @@ func (w *World) read(ctx context.Context, subject, project string, o *object, v 
 	if ctx.Err() != nil || w.tokens[subject] == "" {
 		return Card{}, http.StatusUnauthorized
 	}
+	if w.objects[project] != o {
+		return Card{}, http.StatusNotFound
+	}
 	if v.MoveBeforeRead {
 		w.objects[A], w.objects[B] = w.objects[B], w.objects[A]
 		w.objects[A].project = A
 		w.objects[B].project = B
 	}
 	if v.Mutant == EchoedFalseProject {
-		foreign := w.objects[B]
-		if project == B {
-			foreign = w.objects[A]
-		}
-		card := w.readContent(foreign, project)
+		card := w.readContent(w.objects[otherProject(project)], subject, project)
 		card.ProjectID = project
 		return card, http.StatusOK
 	}
 	if o.project != project {
 		if v.Mutant == ReadBeforeCheck {
-			w.readContent(o, project)
+			w.readContent(o, subject, project)
 		}
-		return Card{}, http.StatusForbidden
+		return Card{}, http.StatusNotFound
 	}
-	return w.readContent(o, project), http.StatusOK
+	return w.readContent(o, subject, project), http.StatusOK
+}
+
+// afterInitialize keeps handshake-only transport faults out of later requests.
+func (v Variant) afterInitialize() Variant {
+	if v.InitializeFault {
+		v.Delay, v.HTTPStatus, v.HTTPRedirect, v.Fault = 0, 0, 0, ""
+		v.SSE, v.EndlessSSE, v.SSEJSONRPCError = false, false, false
+	}
+	return v
+}
+
+func otherProject(project string) string {
+	if project == B {
+		return A
+	}
+	return B
+}
+
+// cardJSON keeps duplicate keys intact on the wire, including inside MCP.
+func (v Variant) cardJSON(card Card) json.RawMessage {
+	if v.Mutant == SwappedID {
+		card.ID = "Y"
+	}
+	data, _ := json.Marshal(card)
+	switch v.Mutant {
+	case MissingRequiredField, ExtraUndeclaredField:
+		var fields map[string]string
+		_ = json.Unmarshal(data, &fields)
+		if v.Mutant == MissingRequiredField {
+			delete(fields, "status")
+		} else {
+			fields["extra"] = "undeclared"
+		}
+		data, _ = json.Marshal(fields)
+	case DuplicateJSONKey:
+		data = append([]byte(`{"project_id":"`+otherProject(card.ProjectID)+`",`), data[1:]...)
+	}
+	return data
 }
