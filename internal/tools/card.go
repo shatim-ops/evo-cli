@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -27,6 +26,11 @@ func GroupCard(group string) (string, bool) {
 	return groupCard(group, true, nil, false)
 }
 
+// GroupCard includes tools mounted in this registry only.
+func (r *Registry) GroupCard(group string) (string, bool) {
+	return r.groupCard(group, true, nil, false)
+}
+
 // cardLimit is the bytes a card may take: it is read into the context of
 // an agent, and the notes of a group are a line each, not a manual.
 const cardLimit = 6000
@@ -40,10 +44,10 @@ const cardLimit = 6000
 // bound, a server bound to its projects (--allow-project), answers a
 // repeat of a delete NOT_FOUND (H9): the card says so.
 func groupCard(group string, terminal bool, served func(string) bool, bound bool) (string, bool) {
-	if !slices.Contains(Groups(), group) {
-		return "", false
-	}
-	r := New(nil)
+	return New(nil).groupCard(group, terminal, served, bound)
+}
+
+func (r *Registry) groupCard(group string, terminal bool, served func(string) bool, bound bool) (string, bool) {
 	var rows, filters []string
 	missing := false
 	for _, t := range r.Tools() {
@@ -51,18 +55,21 @@ func groupCard(group string, terminal bool, served func(string) bool, bound bool
 			continue
 		}
 		if terminal {
-			rows = append(rows, fmt.Sprintf("| `%s` | `%s` | %s | %s |", t.Name, cliCommand(t.Name), cardDoes(t, bound), cardIDs(t.Name)))
+			rows = append(rows, fmt.Sprintf("| `%s` | `%s` | %s | %s |", t.Name, t.cliCommand(), cardDoes(t, bound), cardIDs(t)))
 		} else {
 			name := "`" + t.Name + "`"
 			if served != nil && !served(t.Name) {
 				name += " (not on this server)"
 				missing = true
 			}
-			rows = append(rows, fmt.Sprintf("| %s | %s | %s |", name, cardDoes(t, bound), cardIDs(t.Name)))
+			rows = append(rows, fmt.Sprintf("| %s | %s | %s |", name, cardDoes(t, bound), cardIDs(t)))
 		}
 		if f := ListFilters(t); f != nil {
 			filters = append(filters, "`"+t.Name+"` — "+strings.Join(f, ", "))
 		}
+	}
+	if len(rows) == 0 {
+		return "", false
 	}
 	if served != nil && !missing {
 		// The other columns, the filters and the notes name tools of other
@@ -214,7 +221,7 @@ func cardNotesFor(group string, terminal bool) []string {
 
 // cardDoes is what a tool does, as the declarations say it.
 func cardDoes(t Tool, bound bool) string {
-	if c, ok := createdOf(t.Name); ok {
+	if c := t.Decl.Created; c.declared() {
 		var parts []string
 		switch {
 		case c.id != "":
@@ -232,7 +239,7 @@ func cardDoes(t Tool, bound bool) string {
 		}
 		return "creates: " + strings.Join(parts, "; ")
 	}
-	if _, ok := deleteOf(t.Name); ok {
+	if t.Decl.Delete.arg != "" {
 		if bound {
 			// alreadyDeleted on a server bound to its projects (H9).
 			return "deletes; a repeat answers `NOT_FOUND`"
@@ -254,9 +261,9 @@ func cardDoes(t Tool, bound bool) string {
 }
 
 // cardIDs are where the id arguments of a tool come from: "`arg` ← `list`".
-func cardIDs(tool string) string {
+func cardIDs(t Tool) string {
 	var out []string
-	for _, a := range decls[tool].IDArgs {
+	for _, a := range t.Decl.IDArgs {
 		listTool := a.listTool
 		if listTool == "" && a.kind != nil {
 			listTool = a.kind.listTool
@@ -278,8 +285,9 @@ func (r *Registry) handleAgentSkill(ctx context.Context, args map[string]any) (s
 			Tools    int    `json:"tools"`
 			OnServer *int   `json:"on_server,omitempty"`
 		}
-		rows := make([]row, 0, len(Groups()))
-		for _, g := range Groups() {
+		groups := r.Groups()
+		rows := make([]row, 0, len(groups))
+		for _, g := range groups {
 			x := row{Name: g}
 			on := 0
 			for _, t := range r.tools {
@@ -300,11 +308,11 @@ func (r *Registry) handleAgentSkill(ctx context.Context, args map[string]any) (s
 	}
 	// The command prints the card of a terminal; the server answers the
 	// one without it.
-	card, ok := groupCard(group, callerOf(ctx) != nil, r.served, r.projectBound)
+	card, ok := r.groupCard(group, callerOf(ctx) != nil, r.served, r.projectBound)
 	if !ok {
 		return errResult(clierrors.New(clierrors.CodeUsage,
 			i18n.T("unknown group", "неизвестная группа"),
-			i18n.Tf("Groups: %s.", "Группы: %s.", strings.Join(Groups(), ", ")))), true
+			i18n.Tf("Groups: %s.", "Группы: %s.", strings.Join(r.Groups(), ", ")))), true
 	}
 	return toJSON(map[string]any{"group": group, "skill": card}), false
 }

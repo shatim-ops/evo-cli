@@ -18,10 +18,10 @@ import (
 // без учёта регистра, в написании схемы; чужое значение — USAGE.
 func TestCheckedArgs(t *testing.T) {
 	var got map[string]any
-	h := checkedArgs("dns_zone_create", objSchema(map[string]any{
+	h := checkedArgs(Tool{Name: "dns_zone_create", InputSchema: objSchema(map[string]any{
 		"domain": strProp("d"),
 		"type":   enumProp("t", "public", "private"),
-	}, "domain"), func(_ context.Context, args map[string]any) (string, bool) {
+	}, "domain")}, func(_ context.Context, args map[string]any) (string, bool) {
 		got = args
 		return "ok", false
 	})
@@ -81,14 +81,14 @@ func TestSchemas_EnumsAreStrings(t *testing.T) {
 // обработчики принимают их в нескольких видах.
 func TestCheckedArgs_ScalarTypes(t *testing.T) {
 	var got map[string]any
-	h := checkedArgs("disk_create", objSchema(map[string]any{
+	h := checkedArgs(Tool{Name: "disk_create", InputSchema: objSchema(map[string]any{
 		"name":      strProp("n"),
 		"size_gb":   intProp("s"),
 		"ratio":     map[string]any{"type": "number"},
 		"ports":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
 		"config":    map[string]any{"type": "object"},
 		"confirmed": confirmedProp(),
-	}), func(_ context.Context, args map[string]any) (string, bool) {
+	})}, func(_ context.Context, args map[string]any) (string, bool) {
 		got = args
 		return "ok", false
 	})

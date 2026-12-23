@@ -330,10 +330,10 @@ const dnsRecordsVerb = "records"
 // cliCommand is the command of the CLI that runs tool («evo disk attach»):
 // what a Russian text of the CLI names where the English one names the
 // tool (D6, #1834). A tool with no command is named as it is.
-func cliCommand(tool string) string {
-	spec, ok := commandOf(tool)
-	if !ok {
-		return tool
+func (t Tool) cliCommand() string {
+	spec := t.Decl.CLI
+	if spec.Verb == "" && spec.Group == "" {
+		return t.Name
 	}
 	return strings.Join(slices.DeleteFunc([]string{"evo", spec.Group, spec.Verb}, func(s string) bool { return s == "" }), " ")
 }

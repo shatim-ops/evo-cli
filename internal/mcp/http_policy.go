@@ -27,7 +27,7 @@ var binaryAvailable = kubetools.Available
 // The server settings an HTTP client meets are listed too (StdioToo:
 // --allow-project, --read-only).
 type Restriction struct {
-	ID string // H1…H16, the row in docs/mcp.md
+	ID string // H1…H18, the row in docs/mcp.md
 	// Tools are the tools whose handler restrictForHTTP wraps for the
 	// entry; AllTools wraps every tool. With neither, the difference is
 	// not in a tool handler and Where says where it is.
@@ -104,6 +104,8 @@ var HTTPRestrictions = []Restriction{
 		Summary: "the project and the zone are the server's from its start (or from the first call with a key, when it started without one): a config edited later does not move the session (a call's own project_id or zone does), every answer then carries config_changed, and the key is read anew on each call; a CLI call reads the config it runs with"},
 	{ID: "H17", Where: "internal/mcp/http_policy.go", Symbol: "tools.VMAccessHTTP",
 		Summary: "VM creation requires an explicit owner SSH key or other caller-supplied login credentials when the server holds the only means of access"},
+	{ID: "H18", Where: "internal/mcp/http.go", Symbol: "t.Decl.External",
+		Summary: "external module calls over HTTP get USAGE before the provider is contacted"},
 }
 
 // wording words the refusals (and the mask of H7) of a restriction a
