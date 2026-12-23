@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -767,6 +768,13 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			v, err := secretFileArg(cmd, name)
 			if err != nil {
 				return nil, err
+			}
+			// JSON would replace invalid bytes in the password with U+FFFD.
+			// Other secret files can carry binary data for base64 encoding.
+			if t.Name == "pg_user_create" && p.Name == "password" && !utf8.Valid([]byte(v)) {
+				return nil, clerrors.New(clerrors.CodeUsage,
+					i18n.T("--password-file input is not valid UTF-8", "Данные из --password-file не в кодировке UTF-8"),
+					i18n.T("Save the password file in UTF-8.", "Сохраните файл с паролем в кодировке UTF-8."))
 			}
 			out[p.Name] = v
 			continue

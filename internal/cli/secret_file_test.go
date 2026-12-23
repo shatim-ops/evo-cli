@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/journal"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -124,6 +126,104 @@ func TestSecretFiles_SameArgumentAsValueFlag(t *testing.T) {
 			if strings.Contains(out+errOut, secret) {
 				t.Errorf("%s %v: the secret is in the preview:\n%s\n%s", sc.tool.Name, extra, out, errOut)
 			}
+		}
+	}
+}
+
+func TestPasswordFile_InvalidUTF8BeforeConsentAndNetwork(t *testing.T) {
+	const (
+		canary = "SyntheticPgCanary84"
+		en     = "--password-file input is not valid UTF-8"
+		ru     = "Данные из --password-file не в кодировке UTF-8"
+	)
+	for _, tc := range []struct {
+		name, raw, mode string
+		stdin, yes      bool
+	}{
+		{"special", "\xff\xfe" + canary + "!", "ru", false, false},
+		{"no special", canary + "\xc0", "en", false, true},
+		{"after BOM", utf8BOM + canary + "!\xff\r\n", "json", false, true},
+		{"stdin", canary + "\xfe", "json", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", pvProject)
+			if tc.mode != "en" {
+				russian(t)
+			}
+			if code, _, _ := runCLI(t, "", "diag", "on"); code != 0 || !journal.Active() {
+				t.Fatal("could not enable the journal")
+			}
+			rt := &countingFailRT{}
+			base := httpretry.DefaultBase
+			httpretry.DefaultBase = rt
+			t.Cleanup(func() { httpretry.DefaultBase = base })
+
+			path, stdin := "-", tc.raw
+			if !tc.stdin {
+				path, stdin = filepath.Join(t.TempDir(), "app.pass"), ""
+				if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := []string{"pg", "user-create", parityVM, "app", "--password-file", path}
+			if tc.yes {
+				args = append(args, "--yes")
+			}
+			if tc.mode == "json" {
+				args = append(args, "--json")
+			}
+			code, out, stderr := runCLI(t, stdin, args...)
+			if n := rt.calls.Load(); n != 0 {
+				t.Errorf("made %d HTTP requests, want none", n)
+			}
+			for _, secret := range []string{canary, tc.raw} {
+				if leaks(out+stderr, secret) != "" {
+					t.Fatal("password data in CLI output")
+				}
+				secretOnlyIn(t, tc.name, os.Getenv("HOME"), secret)
+			}
+			if code != clerrors.ExitGeneral || out != "" {
+				t.Errorf("want exit 1 and empty stdout, got exit %d and %d bytes", code, len(out))
+			}
+			if tc.mode == "json" {
+				e, ok := errorEnvelope(stderr)
+				if !ok || e.Code != clerrors.ExitGeneral || e.Reason != clerrors.CodeUsage || e.Message != en {
+					t.Error("want USAGE with the English UTF-8 error")
+				}
+				return
+			}
+			want := en
+			if tc.mode == "ru" {
+				want = ru
+			}
+			if !strings.Contains(stderr, want) {
+				t.Error("missing localized UTF-8 error")
+			}
+		})
+	}
+}
+
+func TestPasswordFile_UTF8BOMAndBinarySecret(t *testing.T) {
+	const password = " Пароль!84 "
+	for _, tc := range []struct {
+		group, verb, arg, raw, want string
+		args                        []string
+	}{
+		{"pg", "user-create", "password", utf8BOM + password + "\r\n", password, []string{parityVM, "app", "--password-file"}},
+		{"secret", "create", "value", "\xff\xfe\x00", "\xff\xfe\x00", []string{"app/db", "--value-file"}},
+	} {
+		path := filepath.Join(t.TempDir(), "secret")
+		if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd, c, tl := findLeaf(t, tc.group, tc.verb)
+		if err := cmd.ParseFlags(append(tc.args, path)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := treeArgs(cmd, c, tl, parsePositionals(c.Args), c.flagArgs(tl), cmd.Flags().Args())
+		if err != nil || got[tc.arg] != tc.want {
+			t.Errorf("%s %s: secret rejected or altered", tc.group, tc.verb)
 		}
 	}
 }
