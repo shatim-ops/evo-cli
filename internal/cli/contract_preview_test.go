@@ -846,13 +846,15 @@ func healthyProbe(_ context.Context, _ string, ports []int, _ time.Duration) []v
 // parityTimings are the waits of the parity worlds' engines: every field
 // set, since a zero one is the production wait, which the fakes answering
 // at once only turn into sleep (TestParityWorlds_NoProductionWaits).
+// Allow the full fixture ceiling for a real-clock confirmation (e.g. over
+// loopback HTTP). Tests exercising the deadline use virtual time instead.
 var parityTimings = engine.Timings{
 	VMPollInterval: 2 * time.Millisecond, VMPollTimeout: 50 * time.Millisecond, VMProgressInterval: time.Second,
 	IfacePollInterval: time.Millisecond, FIPRetryInterval: time.Millisecond, FIPLookupInterval: time.Millisecond,
 	FIPPollInterval: time.Millisecond, FIPSettleTimeout: 20 * time.Millisecond, SSHRetryInterval: time.Millisecond, SSHSlowNote: time.Second,
 	SettleDelay: time.Millisecond, VerifyTimeout: 50 * time.Millisecond,
 	DockerPollInterval: time.Millisecond, DockerWaitTimeout: 50 * time.Millisecond, StagePollInterval: time.Millisecond,
-	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: 50 * time.Millisecond,
+	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: time.Second,
 	DeletableWaitTimeout: 50 * time.Millisecond, DeletablePollInterval: time.Millisecond,
 	StatusRefreshTimeout: 50 * time.Millisecond,
 }
