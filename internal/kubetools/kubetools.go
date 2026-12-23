@@ -96,7 +96,7 @@ func run(ctx context.Context, kubeconfig, stdin string, timeout time.Duration, n
 // childEnv drops the server's own secrets from env: kubectl and helm (and
 // their plugins) get the cluster token through KUBECONFIG and need neither
 // the Cloud.ru access key (CLOUDRU_*, or the EVOLUTION_SERVICE_ACCOUNT_KEY_*
-// of the AI Agents platform) nor the MCP bearer token.
+// of the AI Agents platform), module credentials nor bearer tokens.
 //
 // KUBERC=off turns off kubectl's preferences file (~/.kube/kuberc): its
 // aliases and flag defaults would change what evo's kubectl commands do,
@@ -105,7 +105,9 @@ func childEnv(env []string) []string {
 	out := make([]string, 0, len(env)+1)
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(name, "CLOUDRU_") || strings.HasPrefix(name, "EVOLUTION_SERVICE_ACCOUNT_KEY_") || name == "MCP_BEARER_TOKEN" || name == "KUBERC" {
+		name = strings.ToUpper(name)
+		if strings.HasPrefix(name, "CLOUDRU_") || strings.HasPrefix(name, "EVOLUTION_SERVICE_ACCOUNT_KEY_") ||
+			strings.HasPrefix(name, "EVO_MODULE_") || name == "EVO_TOKEN" || name == "MCP_BEARER_TOKEN" || name == "KUBERC" {
 			continue
 		}
 		out = append(out, kv)

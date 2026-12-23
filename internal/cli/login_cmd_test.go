@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,43 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/loginworld"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
+
+func TestBrowserCommandEnv(t *testing.T) {
+	const u = "https://example.org/login?a=1&b=2"
+	system := []string{
+		"PATH=/usr/bin", "HOME=/home/u", "USER=u", "TMPDIR=/tmp", "DISPLAY=:0",
+		"WAYLAND_DISPLAY=wayland-0", "XAUTHORITY=/home/u/.Xauthority", "XDG_RUNTIME_DIR=/run/user/1",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1/bus", "LANG=C", "LC_CTYPE=C",
+		`SystemRoot=C:\Windows`, `WINDIR=C:\Windows`, "ComSpec=cmd.exe",
+		`USERPROFILE=C:\Users\u`, "APPDATA=Roaming", "LOCALAPPDATA=Local",
+	}
+	private := []string{
+		"CLOUDRU_KEY_SECRET=s", "cloudru_key_id=k", "EVO_TOKEN=t", "EVO_MODULE_WS_TOKEN=t",
+		"eVo_Secret=s", "AWS_ACCESS_KEY_ID=k", "GITHUB_TOKEN=t", "HTTP_PROXY=p", "https_proxy=p",
+		"EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET=s", "MCP_BEARER_TOKEN=t", "OTHER_SECRET=s",
+	}
+	for _, tc := range []struct {
+		goos string
+		args []string
+	}{
+		{"darwin", []string{"open", u}},
+		{"windows", []string{"rundll32", "url.dll,FileProtocolHandler", u}},
+		{"linux", []string{"xdg-open", u}},
+	} {
+		t.Run(tc.goos, func(t *testing.T) {
+			cmd := browserCommand(tc.goos, u, slices.Concat(system, private))
+			if !slices.Equal(cmd.Args, tc.args) {
+				t.Errorf("args = %q, want %q", cmd.Args, tc.args)
+			}
+			if !slices.Equal(cmd.Env, system) {
+				t.Error("browser must receive only the system settings, unchanged")
+			}
+			if env := browserCommand(tc.goos, u, private).Env; env == nil || len(env) != 0 {
+				t.Error("expected an explicit empty environment when no settings are allowed")
+			}
+		})
+	}
+}
 
 // evo login and evo logout on the world of B-2: the key the person grants
 // is kept in the profile with what logout needs (R-25), no secret reaches
