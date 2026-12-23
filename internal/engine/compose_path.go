@@ -67,20 +67,27 @@ func composeUnknown(rec *state.DeploymentRecord, file string) string {
 		rec.ID, composePath(file))
 }
 
+// OutsideDeployProject identifies an explicit project mismatch. A restricted
+// server also verifies membership before admitting a record (CheckDeployTarget).
+func (e *Engine) OutsideDeployProject(rec *state.DeploymentRecord) bool {
+	return rec != nil && rec.ProjectID != "" && e.Config.ProjectID != "" && rec.ProjectID != e.Config.ProjectID
+}
+
 func (e *Engine) composeCheck(rec *state.DeploymentRecord, file string) (string, error) {
 	return e.composeCheckTarget(rec, file, false)
 }
 
 func (e *Engine) composeCheckTarget(rec *state.DeploymentRecord, file string, fromPendingAttempt bool) (string, error) {
+	foreign := e.DeploymentView == nil && e.OutsideDeployProject(rec)
 	if err := composeRefusal(rec, file); err != nil {
-		if e.DeploymentView != nil {
+		if e.DeploymentView != nil || foreign {
 			return "", clerrors.New(clerrors.CodeUsage,
 				i18n.T("the deployment runs a different Compose file", "развёртывание использует другой Compose-файл"),
 				i18n.T("Ask the server operator to select the original Compose file.", "Попросите оператора сервера выбрать исходный Compose-файл."))
 		}
 		return "", err
 	}
-	if rec != nil && rec.ComposePath == "" {
+	if rec != nil && rec.ComposePath == "" && !foreign {
 		if fromPendingAttempt {
 			if e.DeploymentView != nil {
 				return i18n.T("The pending deploy receipt does not record its original Compose file. Confirm that the selected file is the intended project before deploying to this VM.",

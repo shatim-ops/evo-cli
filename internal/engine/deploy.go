@@ -242,6 +242,18 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		e.Printer.Warning(w)
 	}
 
+	// Preserve the original refusal code without disclosing a foreign
+	// deployment's identifiers in the CLI (including --dry-run).
+	if e.DeploymentView == nil && !isNewDeploy && e.OutsideDeployProject(existing) {
+		code := clerrors.CodeConfigInvalid
+		if existing.Status == "destroying" || existing.Status == "error" {
+			code = clerrors.CodeVMProvisionFailed
+		}
+		return clerrors.New(code,
+			i18n.T("The deployment is outside the selected project.", "Развёртывание за пределами выбранного проекта."),
+			i18n.T("Select the deployment's project with --project-id.", "Выберите проект развёртывания с помощью --project-id."))
+	}
+
 	// A destroy that stopped half-way (VM deleted, floating IP not yet
 	// released) keeps the record for its retry; there is no VM to reuse.
 	if !isNewDeploy && existing.Status == "destroying" {
@@ -256,16 +268,6 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	if !isNewDeploy && existing.Status == "error" {
 		return DeployErrorStateError(existing, reconciledMatch != nil)
 	}
-	// One directory holds one deployment: never send this compose file to
-	// a VM of another project, nor open its ports there.
-	if e.DeploymentView == nil && !isNewDeploy && existing.ProjectID != "" && e.Config.ProjectID != "" && existing.ProjectID != e.Config.ProjectID {
-		return clerrors.New(clerrors.CodeConfigInvalid,
-			i18n.Tf("this directory already has deployment %s in project %s, not in %s",
-				"в этом каталоге уже есть развёртывание %s в проекте %s, а не в %s", existing.ID, existing.ProjectID, e.Config.ProjectID),
-			i18n.Tf("Update it with --project-id %s; to deploy to the new project instead, ask the person whether to delete it first ('evo destroy').",
-				"Обновите его с --project-id %s; чтобы развернуть в новом проекте, спросите человека, удалить ли его сначала ('evo destroy').", existing.ProjectID))
-	}
-
 	// A stopped VM takes no upload and runs nothing: refused with the cause
 	// before the question (axis 1), not asked and then timed out on SSH —
 	// and before «nothing to deploy», which would say the service runs.
@@ -1205,7 +1207,7 @@ func (e *Engine) deployUpdateFrom(sf *state.File, force bool, project *compose.P
 		u.ComposeChanged = &changed
 		// As Deploy skips it: a record of another project is refused
 		// before, so it is not "unchanged".
-		otherProject := existing.ProjectID != "" && e.Config.ProjectID != "" && existing.ProjectID != e.Config.ProjectID
+		otherProject := e.OutsideDeployProject(existing)
 		u.Unchanged = existing.UpToDate(project.Hash) && !force && !otherProject
 	}
 	return u

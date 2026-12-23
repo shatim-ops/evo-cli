@@ -262,7 +262,6 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 			return nil, err
 		}
 	}
-	p.PortRules = unavailablePortPreview(project, cidr)
 	if err := e.previewNetwork(ctx, p, sf, project, cidr); err != nil {
 		return nil, err
 	}
@@ -815,7 +814,12 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	if p.VM == nil || p.ProjectID == "" || e.Auth == nil || e.Cloud == nil {
+	if p.VM == nil || p.ProjectID == "" || e.Cloud == nil {
+		p.PortRules = unavailablePortPreview(project, cidr, sgrules.PortMissingParameters)
+		return nil
+	}
+	if e.Auth == nil {
+		p.PortRules = unavailablePortPreview(project, cidr, sgrules.PortAuthOrPermission)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, networkCheckTimeout)
@@ -835,6 +839,7 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 		}
 	}
 	if err != nil {
+		p.PortRules = unavailablePortPreview(project, cidr, portReadReason(err))
 		return parent.Err()
 	}
 	quiet := *e
@@ -869,6 +874,8 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 		// preview does, before the question (D35, G13-3). A list that
 		// could not be read stays the call's to meet.
 		return err
+	default:
+		p.PortRules = unavailablePortPreview(project, cidr, portReadReason(err))
 	}
 	if dt, err := quiet.resolveDiskType(ctx, p.ProjectID, defaultDiskTypeName); err == nil {
 		p.VM.Disk.TypeID = dt.ID
@@ -876,50 +883,67 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	return parent.Err()
 }
 
-func unavailablePortPreview(project *compose.Project, cidr string) *sgrules.PortPreview {
-	if project != nil && len(project.Ports)+len(project.UDPPorts) == 0 {
+// Use only typed errors (including wrapped IAM and 401/403 refusals).
+// Untrusted API messages cannot select a reason or reach preview text.
+func portReadReason(err error) sgrules.PortReason {
+	if isAuthLookupErr(err) {
+		return sgrules.PortAuthOrPermission
+	}
+	return sgrules.PortCloudReadFailed
+}
+
+// A readable Compose snapshot with no published ports needs no rule check,
+// even if an independent network lookup for the new VM failed.
+func unavailablePortPreview(project *compose.Project, cidr string, reason sgrules.PortReason) *sgrules.PortPreview {
+	if project == nil {
+		return sgrules.UncheckedPorts(cidr, sgrules.PortComposeUnreadable)
+	}
+	if len(project.Ports)+len(project.UDPPorts) == 0 {
 		return sgrules.NoPortChanges(cidr)
 	}
-	return sgrules.UncheckedPorts(cidr)
+	return sgrules.UncheckedPorts(cidr, reason)
 }
 
 func (n *vmNetwork) portPreview(ctx context.Context, cloud provision.CloudAPI, sf *state.File, rec *state.DeploymentRecord, project *compose.Project, cidr string) *sgrules.PortPreview {
 	if project == nil || len(project.Ports)+len(project.UDPPorts) == 0 || n.SecurityGroupID == "" {
-		return unavailablePortPreview(project, cidr)
+		return unavailablePortPreview(project, cidr, sgrules.PortMissingParameters)
 	}
 	rules, err := n.fullRules(ctx, cloud)
 	if err != nil {
-		return sgrules.UncheckedPorts(cidr)
+		return sgrules.UncheckedPorts(cidr, portReadReason(err))
 	}
 	return sgrules.PreviewPorts(sf, rec, n.SecurityGroupID, rules, project.Ports, project.UDPPorts, cidr)
 }
 
-// UpdatePortPreview reads the recorded group only for a deployment this call
-// may inspect. An unreadable compose file leaves the port step unknown.
+// UpdatePortPreview checks scope before revealing state, then state before
+// Compose, then applicability before prerequisites and cloud reads. The first
+// match wins. In particular a missing group on an accessible update is normal.
 func (e *Engine) UpdatePortPreview(parent context.Context, u *DeployUpdate, cidr string, projectBound bool) (*sgrules.PortPreview, error) {
 	rec := &u.Deployment
 	if err := parent.Err(); err != nil {
 		return nil, err
 	}
-	if u.compose == nil || rec.Status == "destroying" || rec.Status == "error" ||
-		(rec.ProjectID != "" && e.Config.ProjectID != "" && rec.ProjectID != e.Config.ProjectID) ||
-		(projectBound && (rec.ProjectID == "" || rec.ProjectID != e.Config.ProjectID)) {
-		return sgrules.UncheckedPorts(cidr), nil
-	}
-	if len(u.compose.Ports)+len(u.compose.UDPPorts) == 0 {
+	switch {
+	case e.OutsideDeployProject(rec) || projectBound && (rec.ProjectID == "" || rec.ProjectID != e.Config.ProjectID):
+		return sgrules.UncheckedPorts(cidr, sgrules.PortProjectBoundary), nil
+	case rec.Status == "destroying" || rec.Status == "error":
+		return sgrules.UncheckedPorts(cidr, sgrules.PortInvalidVMState), nil
+	case u.compose == nil:
+		return sgrules.UncheckedPorts(cidr, sgrules.PortComposeUnreadable), nil
+	case len(u.compose.Ports)+len(u.compose.UDPPorts) == 0:
 		return sgrules.NoPortChanges(cidr), nil
-	}
-	if rec.SecurityGroupID == "" {
+	case rec.SecurityGroupID == "":
 		return sgrules.NoRecordedGroup(cidr), nil
-	}
-	if e.Auth == nil || e.Cloud == nil {
-		return sgrules.UncheckedPorts(cidr), nil
+	case e.Cloud == nil:
+		return sgrules.UncheckedPorts(cidr, sgrules.PortMissingParameters), nil
+	case e.Auth == nil:
+		return sgrules.UncheckedPorts(cidr, sgrules.PortAuthOrPermission), nil
 	}
 	ctx, cancel := context.WithTimeout(parent, networkCheckTimeout)
 	defer cancel()
 	tok, err := e.Auth.Token(ctx)
 	if err != nil {
-		return sgrules.UncheckedPorts(cidr), parent.Err()
+		return sgrules.UncheckedPorts(cidr, portReadReason(err)), parent.Err()
 	}
 	e.Cloud.SetToken(tok.Value)
 	n := vmNetwork{SecurityGroupID: rec.SecurityGroupID}
