@@ -2530,7 +2530,10 @@ func parseToolsets(groups []string, tools []Tool) ([]string, error) {
 	var external bool
 	for i, g := range groups {
 		g = strings.ToLower(strings.TrimSpace(g))
-		if g == "" || seen[g] {
+		if g == "" {
+			return nil, fmt.Errorf(i18n.T("empty toolset (item %d of the list)", "пустой набор инструментов (элемент %d списка)"), i+1)
+		}
+		if seen[g] {
 			continue
 		}
 		isExternal, ok := externalGroup[g]

@@ -53,7 +53,11 @@ func TestSetToolsets(t *testing.T) {
 		t.Errorf("pg_list outside the toolsets: %s", b)
 	}
 
-	for _, reset := range [][]string{{"all"}, nil, {""}} {
+	// No selection resets the server. An explicit empty item is invalid.
+	if err := s.SetToolsets([]string{""}); err == nil || len(s.ListTools()) != len(got) {
+		t.Error("an empty item must fail without changing the selected groups")
+	}
+	for _, reset := range [][]string{{"all"}, nil, {}} {
 		if err := s.SetToolsets(reset); err != nil || len(s.ListTools()) != all {
 			t.Errorf("SetToolsets(%q): %d tools, %v; want all %d", reset, len(s.ListTools()), err, all)
 		}

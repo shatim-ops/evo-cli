@@ -27,6 +27,23 @@ func TestParseToolsetsValidatesAfterAll(t *testing.T) {
 	}
 }
 
+func TestParseToolsetsRejectsEmptyItems(t *testing.T) {
+	for _, tc := range []struct {
+		spec, position string
+	}{
+		{"", "item 1"}, {",", "item 1"}, {" ", "item 1"},
+		{"all,", "item 2"}, {",all", "item 1"}, {"all,,", "item 2"},
+		{"all, ", "item 2"}, {"vm,,vpc", "item 2"}, {"vm,vm,\t", "item 3"},
+	} {
+		if got, err := ParseToolsets(strings.Split(tc.spec, ",")); err == nil || !strings.Contains(err.Error(), tc.position) {
+			t.Errorf("ParseToolsets(%q) = %v, %v, want refusal at %s", tc.spec, got, err, tc.position)
+		}
+	}
+	if got, err := ParseToolsets(strings.Split("vm, deploy", ",")); err != nil || !slices.Equal(got, []string{"vm", "deploy"}) {
+		t.Errorf("valid spaced list: %v, %v", got, err)
+	}
+}
+
 func TestDeclExplicitInstanceWins(t *testing.T) {
 	// Even a non-external instance with a built-in name owns its rules.
 	tl := Tool{Name: "vm_get", Decl: Decl{Group: "sample"}}
