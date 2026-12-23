@@ -22,6 +22,8 @@ import (
 )
 
 const (
+	defaultConnectTimeout = 10 * time.Second
+
 	defaultKeepAlive = 15 * time.Second
 	keepAliveMissed  = 3
 )
@@ -34,7 +36,7 @@ type SSHDeployer struct {
 	client          *ssh.Client
 	hostFingerprint string
 	hostKeyLine     string        // "<type> <base64>" of the key seen on Connect
-	connectTimeout  time.Duration // per-attempt timeout (default 10s)
+	connectTimeout  time.Duration // per-attempt timeout, non-positive uses defaultConnectTimeout
 
 	// keepAliveInterval is how often the connection is probed; after
 	// keepAliveMissed unanswered probes it is closed. Zero means 15 s.
@@ -56,8 +58,16 @@ type streamSession interface {
 // NewSSHDeployer creates a new SSHDeployer with default settings.
 func NewSSHDeployer() *SSHDeployer {
 	return &SSHDeployer{
-		connectTimeout: 10 * time.Second,
+		connectTimeout: defaultConnectTimeout,
 	}
+}
+
+func (d *SSHDeployer) connectContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := d.connectTimeout
+	if timeout <= 0 {
+		timeout = defaultConnectTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 // Connect establishes an SSH connection to host:port using Ed25519 key authentication.
@@ -81,7 +91,7 @@ func (d *SSHDeployer) Connect(ctx context.Context, host string, port int, user s
 
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 
-	attempt, cancel := context.WithTimeout(ctx, d.connectTimeout)
+	attempt, cancel := d.connectContext(ctx)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(attempt, "tcp", addr)
 	if err == nil {
