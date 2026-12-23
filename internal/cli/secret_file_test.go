@@ -133,8 +133,8 @@ func TestSecretFiles_SameArgumentAsValueFlag(t *testing.T) {
 func TestPasswordFile_InvalidUTF8BeforeConsentAndNetwork(t *testing.T) {
 	const (
 		canary = "SyntheticPgCanary84"
-		en     = "--password-file input is not valid UTF-8"
-		ru     = "Данные из --password-file не в кодировке UTF-8"
+		en     = "--password-file input must be UTF-8 without NUL bytes"
+		ru     = "Данные из --password-file должны быть в кодировке UTF-8 без нулевых байтов"
 	)
 	for _, tc := range []struct {
 		name, raw, mode string
@@ -144,6 +144,7 @@ func TestPasswordFile_InvalidUTF8BeforeConsentAndNetwork(t *testing.T) {
 		{"no special", canary + "\xc0", "en", false, true},
 		{"after BOM", utf8BOM + canary + "!\xff\r\n", "json", false, true},
 		{"stdin", canary + "\xfe", "json", true, false},
+		{"NUL", canary + "\x00!", "json", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupCLI(t)

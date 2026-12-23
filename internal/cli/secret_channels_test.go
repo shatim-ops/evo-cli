@@ -220,12 +220,42 @@ func TestSecretChannels_EveryIntakeWalked(t *testing.T) {
 	}
 }
 
+func TestPgUserCreate_InvalidPasswordArgs(t *testing.T) {
+	const canary = "Synthetic!PgCanary84"
+	const password = canary + "\xff"
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"flag", []string{"pg", "user-create", parityVM, "app", "--password", password, "--json"}},
+		{"arg", []string{"tools", "call", "pg_user_create", "--arg", "cluster_id=" + parityVM, "--arg", "name=app", "--arg", "password=" + password, "--yes", "--json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", pvProject)
+			rt := &countingFailRT{}
+			base := httpretry.DefaultBase
+			httpretry.DefaultBase = rt
+			t.Cleanup(func() { httpretry.DefaultBase = base })
+
+			code, out, stderr := runCLI(t, "", tc.args...)
+			e, ok := errorEnvelope(stderr)
+			if code != clerrors.ExitGeneral || !ok || e.Reason != clerrors.CodeUsage || !strings.Contains(e.Message, "UTF-8") || rt.calls.Load() != 0 {
+				t.Error("want USAGE before consent and network")
+			}
+			if leaks(out+stderr, canary) != "" || leaks(out+stderr, password) != "" || strings.Contains(out+stderr, "\xff") {
+				t.Fatal("password data in CLI output")
+			}
+		})
+	}
+}
+
 func TestPgUserCreate_ReflectedPassword(t *testing.T) {
 	const (
 		password = "Synthetic!PgCanary84"
 		marker   = "opaqueRefusal84"
-		ru       = "Проверьте, что пароль соответствует требованиям платформы и кластер в статусе READY. Если используете --password-file, сохраните файл в кодировке UTF-8."
-		en       = "Check that the password meets the platform requirements and the cluster is READY. If you use --password-file, save the file in UTF-8."
+		ru       = "Не повторяйте тот же вызов без изменений. Проверьте имя пользователя и убедитесь, что кластер в статусе READY. Проверьте, что пароль в кодировке UTF-8 и соответствует требованиям платформы."
+		en       = "Do not repeat the same call unchanged. Check the username and make sure the cluster is READY. Verify that the password is encoded in UTF-8 and meets the platform requirements."
 	)
 	for _, mode := range []string{"ru", "en", "json", "mcp"} {
 		for _, shape := range []string{"message", "plain"} {
@@ -286,6 +316,9 @@ func TestPgUserCreate_ReflectedPassword(t *testing.T) {
 				switch mode {
 				case "mcp":
 					_, reply, _ := strings.Cut(out, "\n")
+					if strings.Contains(reply, "--password-file") {
+						t.Error("MCP reply mentions a CLI flag")
+					}
 					a, _ := roDecode(t, []byte(reply))
 					if code != 0 || !a.isErr || parseObject(a.text)["hint"] != en {
 						t.Errorf("MCP exit=%d, want the English hint in an error", code)

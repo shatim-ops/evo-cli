@@ -771,9 +771,9 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			}
 			// JSON would replace invalid bytes in the password with U+FFFD.
 			// Other secret files can carry binary data for base64 encoding.
-			if t.Name == "pg_user_create" && p.Name == "password" && !utf8.Valid([]byte(v)) {
+			if t.Name == "pg_user_create" && p.Name == "password" && (!utf8.ValidString(v) || strings.IndexByte(v, 0) >= 0) {
 				return nil, clerrors.New(clerrors.CodeUsage,
-					i18n.T("--password-file input is not valid UTF-8", "Данные из --password-file не в кодировке UTF-8"),
+					i18n.T("--password-file input must be UTF-8 without NUL bytes", "Данные из --password-file должны быть в кодировке UTF-8 без нулевых байтов"),
 					i18n.T("Save the password file in UTF-8.", "Сохраните файл с паролем в кодировке UTF-8."))
 			}
 			out[p.Name] = v

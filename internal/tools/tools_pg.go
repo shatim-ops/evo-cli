@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -812,8 +813,8 @@ func (s *Registry) planPgUserCreate(ctx context.Context, args map[string]any) (*
 			var refusal *clierrors.CloudError
 			if errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest {
 				hint := i18n.T(
-					"Check that the password meets the platform requirements and the cluster is READY. If you use --password-file, save the file in UTF-8.",
-					"Проверьте, что пароль соответствует требованиям платформы и кластер в статусе READY. Если используете --password-file, сохраните файл в кодировке UTF-8.")
+					"Do not repeat the same call unchanged. Check the username and make sure the cluster is READY. Verify that the password is encoded in UTF-8 and meets the platform requirements.",
+					"Не повторяйте тот же вызов без изменений. Проверьте имя пользователя и убедитесь, что кластер в статусе READY. Проверьте, что пароль в кодировке UTF-8 и соответствует требованиям платформы.")
 				err = clierrors.Wrap(clierrors.CodeAPIError, err.Error(), hint, err)
 			}
 			return errResult(pgCreateOfExisting(ctx, pgUser, name, users, err)), true
@@ -956,10 +957,13 @@ func pgNameTaken(ctx context.Context, k pgNamed, name, cluster string, list func
 // platform's 400, API_ERROR, as before.
 const pgPasswordSpecials = `!$%&()*+-,./:;<>=?@[\]^_{|}#`
 
-// pgPasswordRule refuses, before the preview and the question, a password
-// without a character of pgPasswordSpecials: USAGE with the rule and its
-// source, never the password itself (У-4).
+// pgPasswordRule checks the encoding and special character before the
+// preview and the question, without echoing the password.
 func pgPasswordRule(password string) error {
+	if !utf8.ValidString(password) || strings.IndexByte(password, 0) >= 0 {
+		return usageErr("password must be UTF-8 without NUL bytes",
+			"Пароль должен быть в кодировке UTF-8 без нулевых байтов")
+	}
 	if strings.ContainsAny(password, pgPasswordSpecials) {
 		return nil
 	}

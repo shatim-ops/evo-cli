@@ -48,6 +48,26 @@ func TestPgUserCreate_PasswordWithoutSpecialCharRefusedBeforeTheQuestion(t *test
 	}
 }
 
+func TestPgUserCreate_InvalidPasswordEncoding(t *testing.T) {
+	const canary = "Synthetic!PgCanary84"
+	for _, suffix := range []string{"\xff", "\x00"} {
+		for _, confirmed := range []bool{false, true} {
+			f := &fakeDbaas{}
+			r := dbaasRegistry(t, f, "")
+			m, text, isErr := callNamed(t, r, "pg_user_create", map[string]any{
+				"cluster_id": "00000000-0000-4000-8000-0000000000e1", "name": "app",
+				"password": canary + suffix, "confirmed": confirmed,
+			})
+			if !isErr || m["reason"] != clerrors.CodeUsage || !strings.Contains(text, "UTF-8") || len(f.reqs) != 0 {
+				t.Errorf("confirmed=%v: want USAGE before consent and network", confirmed)
+			}
+			if strings.Contains(text, canary) || strings.Contains(text, suffix) {
+				t.Fatal("password data in error")
+			}
+		}
+	}
+}
+
 // Check the client before secretWriteAnswer can hide a regression.
 func TestPgUserCreate_BadRequestDropsBody(t *testing.T) {
 	const password = "Synthetic!PgCanary84"
@@ -68,7 +88,7 @@ func TestPgUserCreate_BadRequestHint(t *testing.T) {
 		password = "Synthetic!PgCanary84"
 		echo     = "opaqueRefusal84"
 		body     = `{"message":"` + echo + " " + password + `"}`
-		want     = "Check that the password meets the platform requirements and the cluster is READY. If you use --password-file, save the file in UTF-8."
+		want     = "Do not repeat the same call unchanged. Check the username and make sure the cluster is READY. Verify that the password is encoded in UTF-8 and meets the platform requirements."
 	)
 	for _, tc := range []struct {
 		name   string
@@ -109,7 +129,7 @@ func TestPgUserCreate_BadRequestHint(t *testing.T) {
 				if hint != want || m["details"] != nil {
 					t.Errorf("expected only the static 400 hint, got %q, details=%v", hint, m["details"])
 				}
-			case strings.Contains(hint, "--password-file"):
+			case strings.Contains(hint, "UTF-8"):
 				t.Errorf("unexpected 400 hint for HTTP %d", tc.status)
 			}
 		})
