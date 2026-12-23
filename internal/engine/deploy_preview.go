@@ -828,10 +828,10 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	if err == nil {
 		e.Cloud.SetToken(tok.Value)
 	}
-	// The live deploy has already authenticated and selected the VM's
-	// group. Its SSH warning still applies if the token refresh fails.
-	n, selected := ctx.Value(deployNetworkKey{}).(*vmNetwork)
-	if selected {
+	// The CLI can also pass a failed group lookup on a dry run. Only
+	// a selected group can produce SSH warnings, even after a failed refresh.
+	n, fromGate := ctx.Value(deployNetworkKey{}).(*vmNetwork)
+	if fromGate && n.groupListReason == "" {
 		n.warnGroupRules(ctx, e)
 		// In the live human CLI the printer already gave these warnings.
 		if e.Printer.IsJSON() {
@@ -844,7 +844,7 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	}
 	quiet := *e
 	quiet.Printer = output.NewWithWriter(io.Discard, output.ModeJSON, false)
-	if !selected {
+	if !fromGate {
 		var picked vmNetwork
 		picked, err = quiet.selectNetwork(ctx, p.ProjectID, p.VM.Zone.ID)
 		n = &picked
@@ -854,11 +854,13 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	}
 	var ce *clerrors.CLIError
 	switch {
+	case n.groupListReason != "":
+		p.PortRules = unavailablePortPreview(project, cidr, n.groupListReason)
 	case err == nil:
 		p.SubnetID, p.SubnetName = n.SubnetID, n.SubnetName
 		p.SecurityGroup = &NetworkRef{ID: n.SecurityGroupID, Name: n.SecurityGroup}
 		p.PortRules = n.portPreview(ctx, e.Cloud, sf, nil, project, cidr)
-		if !selected {
+		if !fromGate {
 			// A standalone preview only uses embedded rules or the list
 			// already read for published ports. DNS is independent of both.
 			if len(n.group.Rules) > 0 || n.listed {

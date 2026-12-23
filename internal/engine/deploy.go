@@ -1705,6 +1705,15 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		return state.DeploymentRecord{}, ctx.Err()
 	}
 	if err != nil {
+		// A failed group list leaves the preview incomplete. Reuse this
+		// read in the tool preview and stop even if the gate returns yes.
+		// A successful list with no matching group is still a refusal.
+		if opts.DryRun && opts.Gate != nil && network.groupListReason != "" {
+			if _, gateErr := opts.Gate(context.WithValue(ctx, deployNetworkKey{}, &network), nil); gateErr != nil {
+				return state.DeploymentRecord{}, gateErr
+			}
+			return state.DeploymentRecord{}, errDryRun
+		}
 		return state.DeploymentRecord{}, err
 	}
 	if want := opts.ExpectedTarget; want != nil && want.Action == "create" {

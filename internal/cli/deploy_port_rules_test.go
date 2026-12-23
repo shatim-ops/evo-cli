@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -274,5 +275,88 @@ func TestDeployPortForeignProjectRefusal(t *testing.T) {
 		if code != tc.exit || !strings.Contains(out+stderr, tc.reason) || strings.Contains(out+stderr, canary) || len(w.rt.takeWrites()) != 0 {
 			t.Fatalf("foreign %s: exit %d: %s %s", tc.status, code, out, stderr)
 		}
+	}
+}
+
+// Route the list through the real Compute adapter, including error decoding
+// and HTTP retries. The default previewCloud supplies a successful group.
+type portGroupHTTPCloud struct{ parityCloud }
+
+func (c portGroupHTTPCloud) ListSecurityGroups(ctx context.Context, project string) ([]*provision.SecurityGroup, error) {
+	return c.previewCloud.CloudAPI.ListSecurityGroups(ctx, project)
+}
+
+func TestDeployPortGroupListHTTPParity(t *testing.T) {
+	const body = `{"message":"FOREIGN_PROJECT_CANARY_3013","detail":"RAW_CLOUD_SECRET_BODY_3013"}`
+	for _, tc := range []struct {
+		status   int
+		reason   string
+		liveExit int
+	}{
+		{http.StatusForbidden, "auth_or_permission", clerrors.ExitAuth},
+		{http.StatusInternalServerError, "cloud_read_failed", clerrors.ExitAPI},
+		{http.StatusServiceUnavailable, "cloud_read_failed", clerrors.ExitAPI},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			w := withParityWorld(t)
+			t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
+			t.Setenv("CLOUDRU_SECRET", fakeSecret)
+			writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n    ports: [\"80:80\"]\n")
+			original := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := original(o)
+				if err == nil {
+					e.Cloud = portGroupHTTPCloud{e.Cloud.(parityCloud)}
+				}
+				return e, err
+			}
+			t.Cleanup(func() { toolEngine = original })
+			var reads atomic.Int32
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups" && r.URL.Query().Get("project_id") == pvProject {
+					reads.Add(1)
+					return contractRT{status: tc.status, body: body}.RoundTrip(r)
+				}
+				if strings.HasSuffix(r.URL.Path, "/rules") {
+					t.Error("read rules without selecting a security group")
+				}
+				return nil, nil
+			}
+			check := func(surface, text string) int32 {
+				t.Helper()
+				if strings.Contains(text, "FOREIGN_PROJECT_CANARY") || strings.Contains(text, "RAW_CLOUD_SECRET_BODY") {
+					t.Errorf("%s leaked the group list error body", surface)
+				}
+				if writes := w.rt.takeWrites(); len(writes) != 0 {
+					t.Errorf("%s wrote to the cloud: %v", surface, writes)
+				}
+				return reads.Swap(0)
+			}
+			raw := stdioRaw(t, newParityServer(), "deploy", map[string]any{})
+			wantReads := check("MCP", string(raw))
+			mcp := toolTextDetails(t, "deploy", raw)
+			ports, ok := mcp["port_rules"].(map[string]any)
+			if wantReads == 0 || !ok || ports["status"] != "not_checked" || ports["reason"] != tc.reason || !reflect.DeepEqual(ports["rules"], []any{}) {
+				t.Fatalf("MCP group reads %d, port_rules %v", wantReads, ports)
+			}
+			newProcess()
+			code, out, stderr := runCLI(t, "", "deploy", "--dry-run", "--json")
+			got, ok := dryRunDetails(out)
+			if n := check("CLI JSON", out+stderr); code != 0 || !ok || n != wantReads || !reflect.DeepEqual(got["port_rules"], ports) {
+				t.Errorf("CLI JSON exit %d, reads %d (MCP %d), port_rules %v", code, n, wantReads, got["port_rules"])
+			}
+			newProcess()
+			code, out, stderr = runCLI(t, "", "deploy", "--dry-run")
+			if n := check("CLI text", out+stderr); code != 0 || n != wantReads || !strings.Contains(out+stderr, "not checked") || !strings.Contains(out+stderr, tc.reason) {
+				t.Errorf("CLI text exit %d, reads %d (MCP %d), expected unchecked preview with %s", code, n, wantReads, tc.reason)
+			}
+			// Outside dry-run the same read must still stop deployment
+			// before consent, with the original exit code and no API body.
+			newProcess()
+			code, out, stderr = runCLI(t, "", "deploy", "--json")
+			if n := check("live CLI", out+stderr); code != tc.liveExit || n != wantReads {
+				t.Errorf("live CLI exit %d (want %d), reads %d (want %d)", code, tc.liveExit, n, wantReads)
+			}
+		})
 	}
 }
