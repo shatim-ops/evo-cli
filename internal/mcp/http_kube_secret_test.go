@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -26,11 +27,15 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
-func installFakeKubeBin(t *testing.T, mode string) {
+func installFakeKubeBin(t *testing.T) {
 	t.Helper()
 	bin := ensureMCPFakeKubeBinDir(t)
-	t.Setenv("EVO_TEST_FAKE_KUBE", mode)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, name := range []string{"kubectl", "helm"} {
+		if p, err := exec.LookPath(name); err != nil || filepath.Dir(p) != bin {
+			t.Fatalf("fake %s is not first on PATH: %q, %v", name, p, err)
+		}
+	}
 }
 
 // The HTTP policy names a refused kubectl flag or misplaced argument by its
@@ -171,7 +176,7 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 		crossRevSec   = "CANARY_U1_CROSS_REV_405"
 	)
 
-	installFakeKubeBin(t, "repo-sleep")
+	installFakeKubeBin(t)
 
 	origBin := binaryAvailable
 	binaryAvailable = func(string) bool { return true }

@@ -2132,7 +2132,10 @@ func (t *Tool) deriveText() {
 	ru := t.Decl.RU
 	t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
 	if t.UntrustedOutput {
-		t.DescriptionRU += " " + untrustedOutputNoteRU
+		if t.DescriptionRU != "" {
+			t.DescriptionRU += " "
+		}
+		t.DescriptionRU += untrustedOutputNoteRU
 	}
 	t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
 }

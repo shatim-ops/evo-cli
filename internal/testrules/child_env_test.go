@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,17 @@ func unsafeChildCommands(f *ast.File) []token.Pos {
 	if local["."] == "os/exec" {
 		return []token.Pos{f.Pos()}
 	}
+	usesExec := false
+	for _, path := range local {
+		if path == "os/exec" {
+			usesExec = true
+		}
+	}
+	if !usesExec {
+		return nil
+	}
 	safe := map[ast.Expr]bool{}
+	allowedWrites := map[*ast.AssignStmt]bool{}
 	var bad []token.Pos
 	for node := range ast.Preorder(f) {
 		switch n := node.(type) {
@@ -47,6 +58,23 @@ func unsafeChildCommands(f *ast.File) []token.Pos {
 				}
 				if pkg, ok := fn.X.(*ast.Ident); ok && local[pkg.Name] == "github.com/shatim-ops/evo-cli/internal/config" {
 					safe[create.Fun] = true
+					allowedWrites[set] = true
+					// kubetools may append exactly its two local settings
+					// immediately after filtering. Never bless arbitrary append.
+					if f.Name.Name == "kubetools" && i+1 < len(n.List) {
+						if extra, ok := n.List[i+1].(*ast.AssignStmt); ok && kubeEnvSettings(extra, id.Name) {
+							allowedWrites[extra] = true
+						}
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			// Check writes even through another variable or a closure.
+			if !allowedWrites[n] {
+				for _, lhs := range n.Lhs {
+					if sel, ok := ast.Unparen(lhs).(*ast.SelectorExpr); ok && sel.Sel.Name == "Env" {
+						bad = append(bad, sel.Pos())
+					}
 				}
 			}
 		case *ast.SelectorExpr:
@@ -56,6 +84,12 @@ func unsafeChildCommands(f *ast.File) []token.Pos {
 		}
 	}
 	return bad
+}
+
+func kubeEnvSettings(set *ast.AssignStmt, name string) bool {
+	return set.Tok == token.ASSIGN && len(set.Lhs) == 1 && len(set.Rhs) == 1 &&
+		types.ExprString(set.Lhs[0]) == name+".Env" &&
+		types.ExprString(set.Rhs[0]) == "append("+name+`.Env, "KUBERC=off", "KUBECONFIG=" + f.Name())`
 }
 
 func TestChildEnv_AllCommands(t *testing.T) {
@@ -76,7 +110,7 @@ func TestChildEnv_AllCommands(t *testing.T) {
 			return err
 		}
 		for _, pos := range unsafeChildCommands(f) {
-			t.Errorf("%s: set cmd.Env = config.ChildEnv() immediately after construction", fset.Position(pos))
+			t.Errorf("%s: set cmd.Env = config.ChildEnv() immediately after construction and do not overwrite it", fset.Position(pos))
 		}
 		return nil
 	})
@@ -87,6 +121,12 @@ func TestChildEnv_AllCommands(t *testing.T) {
 
 func TestChildEnv_Mutants(t *testing.T) {
 	for _, body := range []string{
+		"", // positive control: only the clean command below
+		`clean.Env = os.Environ()`,
+		`if retry {clean.Env = nil}`,
+		`alias := clean; alias.Env = os.Environ()`,
+		`clean.Env = append(clean.Env, os.Environ()...)`,
+		`clean.Env, err = os.Environ(), nil`,
 		`ex.Command("raw").Start()`,
 		`cmd := ex.CommandContext(ctx,"raw"); other.Env = config.ChildEnv()`,
 		`cmd := ex.Command("raw"); cmd.Start(); cmd.Env = config.ChildEnv()`,
@@ -100,7 +140,7 @@ var launch = func(){ clean := ex.Command("ok"); clean.Env = config.ChildEnv(); `
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := unsafeChildCommands(f); len(got) != 1 {
+		if got := unsafeChildCommands(f); (len(got) == 0) != (body == "") {
 			t.Errorf("%s: found %d unsafe calls", body, len(got))
 		}
 	}

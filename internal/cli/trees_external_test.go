@@ -39,7 +39,10 @@ func TestExternalReadHelp(t *testing.T) {
 					return "", true
 				},
 			}
-			reg, err := tools.NewWithExternal(nil, []tools.ExternalRead{read})
+			other := read
+			other.Name, other.Verb = "sample_read", "read"
+			other.FieldNotesEN, other.FieldNotesRU = []string{"Read details." + suffix}, []string{"Подробности." + suffix}
+			reg, err := tools.NewWithExternal(nil, []tools.ExternalRead{read, other})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -48,10 +51,12 @@ func TestExternalReadHelp(t *testing.T) {
 				if cmd.Name() != read.Group {
 					continue
 				}
-				leaf, _, err := cmd.Find([]string{read.Verb})
-				want := i18n.T(read.FieldNotesEN[0], read.FieldNotesRU[0])
-				if err != nil || cmd.Short != i18n.T(read.GroupHelpEN, read.GroupHelpRU) || !strings.Contains(leaf.Long, want) {
-					t.Fatalf("missing localized help %q", want)
+				for _, e := range []tools.ExternalRead{read, other} {
+					leaf, _, err := cmd.Find([]string{e.Verb})
+					want := i18n.T(e.FieldNotesEN[0], e.FieldNotesRU[0])
+					if err != nil || cmd.Short != i18n.T(e.GroupHelpEN, e.GroupHelpRU) || leaf.Name() != e.Verb || !strings.Contains(leaf.Long, want) {
+						t.Fatalf("missing localized help %q", want)
+					}
 				}
 				found = true
 			}

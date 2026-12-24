@@ -18,11 +18,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/minio/minio-go/v7"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -38,8 +38,10 @@ import (
 // Tests of the Russian output (ru_test.go, docs/commands.md) set the
 // language themselves.
 func TestMain(m *testing.M) {
-	if cfgPath := os.Getenv("EVO_TEST_FAKE_KUBE_CFG"); cfgPath != "" && isFakeKubeArg0(os.Args[0]) {
-		runCLIFakeKubeHelper(cfgPath)
+	// kubetools resolves the binary before exec and filters the environment.
+	// A missing fixture must fail the helper, never start another test suite.
+	if isFakeKubeArg0(os.Args[0]) {
+		runCLIFakeKubeHelper(filepath.Join(filepath.Dir(os.Args[0]), "fake-kube.json"))
 		return
 	}
 	i18n.SetLang("en")
@@ -76,7 +78,6 @@ func TestMain(m *testing.M) {
 		_ = os.RemoveAll(runCLIDir)
 	}
 	removeFakeEvos()
-	removeFakeKubeBins()
 	if leaks := guard.leaks(); len(leaks) > 0 {
 		fmt.Fprintf(os.Stderr, "FAIL: %d request(s) of the tests went off this machine; give the world its answer (CLAUDE.md §5):\n  %s\n",
 			len(leaks), strings.Join(leaks, "\n  "))
@@ -166,64 +167,21 @@ func runCLIFakeKubeHelper(cfgPath string) {
 	os.Exit(0)
 }
 
-var fakeKubeBins struct {
-	once sync.Once
-	dir  string
-	err  error
-}
-
-func ensureFakeKubeBinDir(t *testing.T) string {
-	t.Helper()
-	fakeKubeBins.once.Do(func() {
-		exe, err := os.Executable()
-		if err != nil {
-			fakeKubeBins.err = err
-			return
-		}
-		dir, err := os.MkdirTemp("", "evo-cli-fake-kube-*")
-		if err != nil {
-			fakeKubeBins.err = err
-			return
-		}
-		ext := ""
-		if runtime.GOOS == "windows" {
-			ext = ".exe"
-		}
-		for _, name := range []string{"kubectl", "helm"} {
-			dst := filepath.Join(dir, name+ext)
-			if runtime.GOOS != "windows" {
-				if err := os.Symlink(exe, dst); err != nil {
-					_ = os.RemoveAll(dir)
-					fakeKubeBins.err = err
-					return
-				}
-			} else if err := copyExeFile(exe, dst); err != nil {
-				_ = os.RemoveAll(dir)
-				fakeKubeBins.err = err
-				return
-			}
-		}
-		fakeKubeBins.dir = dir
-	})
-	if fakeKubeBins.err != nil {
-		t.Fatal(fakeKubeBins.err)
+func linkFakeKubeExe(src, dst string) error {
+	if runtime.GOOS != "windows" {
+		return os.Symlink(src, dst)
 	}
-	return fakeKubeBins.dir
-}
-
-func removeFakeKubeBins() {
-	if fakeKubeBins.dir != "" {
-		_ = os.RemoveAll(fakeKubeBins.dir)
+	// Windows may not allow symlinks. Copy only if a hard link is unavailable.
+	dst += ".exe"
+	if err := os.Link(src, dst); err == nil {
+		return nil
 	}
-}
-
-func copyExeFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
 	if err != nil {
 		return err
 	}
@@ -236,17 +194,48 @@ func copyExeFile(src, dst string) error {
 
 func putFakeKubeHelper(t *testing.T, cfg fakeKubeConfig) {
 	t.Helper()
-	binDir := ensureFakeKubeBinDir(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	for _, name := range []string{"kubectl", "helm"} {
+		if err := linkFakeKubeExe(exe, filepath.Join(binDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfgPath := filepath.Join(t.TempDir(), "fake-kube.json")
+	cfgPath := filepath.Join(binDir, "fake-kube.json")
 	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("EVO_TEST_FAKE_KUBE_CFG", cfgPath)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, name := range []string{"kubectl", "helm"} {
+		if p, err := exec.LookPath(name); err != nil || filepath.Dir(p) != binDir {
+			t.Fatalf("fake %s is not first on PATH: %q, %v", name, p, err)
+		}
+	}
+}
+
+func TestKubeHelper_MissingConfigFailsWithoutRunningTests(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helm := filepath.Join(t.TempDir(), "helm")
+	if err := linkFakeKubeExe(exe, helm); err != nil {
+		t.Fatal(err)
+	}
+	// If TestMain falls through, select no tests instead of recursing.
+	cmd := exec.CommandContext(t.Context(), helm, "-test.run=^$")
+	cmd.Env = config.ChildEnv()
+	out, err := cmd.CombinedOutput()
+	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 || !bytes.Contains(out, []byte("fake-kube.json")) {
+		t.Fatalf("want missing helper config (exit 2), got %v, output %q", err, out)
+	}
 }
 
 func TestHandleError_WrappedCLIErrorKeepsHint(t *testing.T) {

@@ -51,7 +51,9 @@ func TestExternalReadRegistration(t *testing.T) {
 			return `{"module_answer":{"id":"abc"}}`, false
 		},
 	}
-	r, err := tools.NewWithExternal(factory, []tools.ExternalRead{read})
+	other := read
+	other.Name, other.Verb, other.Title = m.Group+"_details", "details", "Read details"
+	r, err := tools.NewWithExternal(factory, []tools.ExternalRead{read, other})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,15 +92,17 @@ func TestExternalReadRegistration(t *testing.T) {
 		t.Fatalf("calls=%d factories=%d", calls, factories)
 	}
 	server := mcp.NewWithRegistry(r, "test")
-	listed := func(tool mcp.Tool) bool { return tool.Name == op.Name }
+	listed := func(tool mcp.Tool) bool { return tool.Name == op.Name || tool.Name == other.Name }
 	if slices.ContainsFunc(server.ListTools(), listed) {
 		t.Fatal("module enabled by default")
 	}
 	if err := server.SetToolsets([]string{m.Group}); err != nil {
 		t.Fatal(err)
 	}
-	i := slices.IndexFunc(server.ListTools(), listed)
-	if i < 0 || server.ListTools()[i].Title != op.Title || server.ListTools()[i].Description != tool.Description {
-		t.Fatal("MCP lost registered read")
+	for _, e := range []tools.ExternalRead{read, other} {
+		i := slices.IndexFunc(server.ListTools(), func(t mcp.Tool) bool { return t.Name == e.Name })
+		if i < 0 || server.ListTools()[i].Title != e.Title || server.ListTools()[i].Description != tool.Description {
+			t.Fatalf("MCP lost registered read %s", e.Name)
+		}
 	}
 }

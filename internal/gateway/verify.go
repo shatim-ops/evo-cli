@@ -7,6 +7,7 @@
 package gateway
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -151,7 +152,7 @@ func (result *Result) checkFiles(entries []entry, files []io.Reader, names Names
 		if a.Module != b.Module {
 			return strings.Compare(a.Module, b.Module)
 		}
-		return strings.Compare(a.Cause.Error(), b.Cause.Error())
+		return cmp.Or(strings.Compare(a.Cause.Error(), b.Cause.Error()), cmp.Compare(a.FileIndex, b.FileIndex))
 	})
 }
 

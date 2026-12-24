@@ -197,20 +197,40 @@ func TestNewWithExternalRegistration(t *testing.T) {
 	}
 	other := read
 	other.Name, other.Verb = "sample_read", "read"
-	for _, conflict := range []ExternalRead{read, other} {
+	other.DescriptionEN, other.DescriptionRU = "Read details.", "Прочитать подробности"
+	conflictRU, conflictEN := other, other
+	conflictRU.GroupHelpRU = "Иная группа"
+	conflictEN.GroupHelpEN = "Another group"
+	for _, conflict := range []ExternalRead{read, conflictRU, conflictEN} {
 		if reg, err := NewWithExternal(nil, []ExternalRead{read, conflict}); err == nil || reg != nil {
-			t.Fatal("duplicate external name or group")
+			t.Fatal("accepted duplicate name or conflicting group metadata")
 		}
 	}
-	r, err := NewWithExternal(nil, []ExternalRead{read})
+	r, err := NewWithExternal(nil, []ExternalRead{read, other})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tl, ok := r.Lookup(read.Name)
-	if !ok || !tl.Decl.ProjectScopedIDs() || !strings.HasSuffix(tl.Description, untrustedOutputNote) ||
-		!strings.HasSuffix(tl.DescriptionRU, untrustedOutputNoteRU) {
-		t.Fatalf("missing declaration for %s", tl.Name)
+	card, ok := r.GroupCard(read.Group)
+	if !ok || strings.Count(card, read.GroupHelpEN) != 1 {
+		t.Fatalf("missing shared group help: %s", card)
 	}
+	skill, _ := r.Lookup("agent_skill")
+	serverCard, failed := skill.Handler(t.Context(), map[string]any{"group": read.Group})
+	if failed {
+		t.Fatal(serverCard)
+	}
+	for _, e := range []ExternalRead{read, other} {
+		tl, ok := r.Lookup(e.Name)
+		if !ok || !tl.Decl.ProjectScopedIDs() || !strings.HasSuffix(tl.Description, untrustedOutputNote) ||
+			tl.DescriptionRU != untrustedOutputNoteRU || tl.CLI.Group != e.Group || tl.CLI.Verb != e.Verb {
+			t.Fatalf("missing declaration for %s", e.Name)
+		}
+		if !strings.Contains(card, "evo "+e.Group+" "+e.Verb) || !strings.Contains(card, e.Name) ||
+			!strings.Contains(serverCard, e.Name) || !strings.Contains(serverCard, e.DescriptionEN) {
+			t.Fatalf("missing %s from CLI or MCP card", e.Name)
+		}
+	}
+	tl, _ := r.Lookup(read.Name)
 	if _, ok := New(nil).Lookup(read.Name); ok || slices.Contains(Groups(), read.Group) {
 		t.Fatal("changed built-ins")
 	}

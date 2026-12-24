@@ -16,14 +16,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // TestMain runs the tests in English, as 'evo mcp' runs the server: tool
 // results, the engine's log in them and errors are English for agents.
 func TestMain(m *testing.M) {
-	if mode := os.Getenv("EVO_TEST_FAKE_KUBE"); mode != "" && isFakeMCPKubeArg0(os.Args[0]) {
-		runFakeKubeHelper(mode)
+	// ChildEnv strips test-only variables. A fake binary must never run m.Run,
+	// even when the caller's budget would eventually kill the nested suite.
+	if isFakeMCPKubeArg0(os.Args[0]) {
+		runFakeKubeHelper()
 		return
 	}
 	i18n.SetLang("en")
@@ -32,14 +35,15 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func runFakeKubeHelper(mode string) {
-	if os.Getenv("KUBE_WARMUP") == "1" {
-		os.Exit(0)
-	}
-	switch mode {
-	case "repo-sleep":
+func runFakeKubeHelper() {
+	switch {
+	case len(os.Args) == 2 && os.Args[1] == "-test.run=^$":
+		fmt.Println("ready")
+	case len(os.Args) >= 3 && os.Args[1] == "repo" && os.Args[2] == "add":
 		fmt.Printf("repo progress: %s\n", strings.Join(os.Args[1:], " "))
 		time.Sleep(60 * time.Second)
+	default:
+		os.Exit(2)
 	}
 	os.Exit(0)
 }
@@ -81,9 +85,15 @@ func ensureMCPFakeKubeBinDir(t *testing.T) string {
 				return
 			}
 		}
-		warm := exec.Command(filepath.Join(dir, "helm"+ext))
-		warm.Env = append(os.Environ(), "EVO_TEST_FAKE_KUBE=warmup", "KUBE_WARMUP=1")
-		_ = warm.Run()
+		// If dispatch regresses, the test runner selects no tests and cannot
+		// accidentally satisfy the budget assertion by running the suite.
+		warm := exec.Command(filepath.Join(dir, "helm"+ext), "-test.run=^$")
+		warm.Env = config.ChildEnv()
+		if out, err := warm.Output(); err != nil || strings.TrimSpace(string(out)) != "ready" {
+			_ = os.RemoveAll(dir)
+			mcpFakeKubeBins.err = fmt.Errorf("fake helm warmup failed: %v, output %q", err, out)
+			return
+		}
 		mcpFakeKubeBins.dir = dir
 	})
 	if mcpFakeKubeBins.err != nil {

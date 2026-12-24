@@ -27,12 +27,17 @@ func TestPublic(t *testing.T) {
 		"::ffff:127.0.0.1", "::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::a9fe:a9fe",
 		"64:ff9b:1:a9fe:a9:fe00::", "2002:7f00:1::", "2001:0:808:808::80ff:fffe",
 		"2001:0:7f00:1::f7f7:f7f7", "2606:4700:4700::1111%lo0",
+		// RFC 8215 allows longer prefixes. Even a public-looking /48
+		// interpretation can point at a private address under /56 or /64.
+		"64:ff9b:1:80a:0:100::", "64:ff9b:1:808:a9:fe00::", "64:ff9b:1::8.8.8.8",
+		"64:ff9b:1:808:8:800::", "::8.8.8.8", "2002:0808:0808::1", "2002:808:808::",
+		"2001:0000:4136:e378:8000:63bf:3fff:fdd2", "2001:0:101:101::f7f7:f7f7",
 	} {
 		if Public(netip.MustParseAddr(raw)) {
 			t.Errorf("accepted %s", raw)
 		}
 	}
-	for _, raw := range []string{"8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8", "::808:808", "64:ff9b::808:808", "64:ff9b:1:808:8:800::", "2002:808:808::", "2001:0:101:101::f7f7:f7f7"} {
+	for _, raw := range []string{"8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"} {
 		if !Public(netip.MustParseAddr(raw)) {
 			t.Errorf("rejected %s", raw)
 		}

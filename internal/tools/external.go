@@ -44,19 +44,24 @@ func NewWithExternal(factory EngineFactory, ext []ExternalRead) (*Registry, erro
 		return newRegistry(factory, templates, idx), nil
 	}
 	templates, idx = slices.Clone(templates), maps.Clone(idx)
-	taken := map[string]bool{"all": true, "help": true, "completion": true}
+	builtinGroups := map[string]bool{"all": true, "help": true, "completion": true}
 	for _, t := range templates {
 		prefix, _, _ := strings.Cut(t.Name, "_")
-		taken[prefix], taken[t.Group], taken[t.CLI.Group] = true, true, true
+		builtinGroups[prefix], builtinGroups[t.Group], builtinGroups[t.CLI.Group] = true, true, true
 		if t.CLI.Group == "" {
-			taken[t.CLI.Verb] = true
+			builtinGroups[t.CLI.Verb] = true
 		}
 	}
+	// One module can have several verbs, all sharing a single group card.
+	type groupHelp struct{ ru, en string }
+	externalGroups := map[string]groupHelp{}
 	for _, e := range ext {
-		if _, exists := idx[e.Name]; exists || taken[e.Group] || !e.valid() {
+		help := groupHelp{e.GroupHelpRU, e.GroupHelpEN}
+		prior, registered := externalGroups[e.Group]
+		if _, exists := idx[e.Name]; exists || builtinGroups[e.Group] || !e.valid() || (registered && prior != help) {
 			return nil, i18n.Err("invalid or conflicting external read", "неполная или конфликтующая декларация внешнего чтения")
 		}
-		taken[e.Group] = true
+		externalGroups[e.Group] = help
 		idx[e.Name] = len(templates)
 		templates = append(templates, e.tool())
 	}

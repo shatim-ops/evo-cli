@@ -291,15 +291,24 @@ func TestIndexEntryWithUnusableHash(t *testing.T) {
 
 func TestRejectionFileIndex(t *testing.T) {
 	f := newFixture(t, sample(t))
-	f.files = append(f.files, []byte("unsigned"), nil)
+	f.files = append(f.files, []byte("unsigned"), nil, []byte("extra"))
 	got, err := f.verify(f.sign(t, "first"))
-	if err != nil || len(got.Modules) != 1 || len(got.Rejected) != 2 {
+	if err != nil || len(got.Modules) != 1 || len(got.Rejected) != 3 {
 		t.Fatalf("file rejection: %v %v", err, got.Rejected)
 	}
+	var unbound []int
 	for _, r := range got.Rejected {
-		if r.Module != "" || !(r.FileIndex == 2 && r.Cause == errBinding || r.FileIndex == 3 && r.Cause == errSize) {
+		if r.Module != "" {
+			t.Fatalf("unverified name: %+v", r)
+		}
+		if r.Cause == errBinding {
+			unbound = append(unbound, r.FileIndex)
+		} else if r.Cause != errSize || r.FileIndex != 3 {
 			t.Fatalf("unidentified file: %+v", r)
 		}
+	}
+	if !slices.Equal(unbound, []int{2, 4}) {
+		t.Fatalf("binding refusals out of order: %v", unbound)
 	}
 }
 
