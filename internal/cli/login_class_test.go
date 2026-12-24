@@ -24,13 +24,15 @@ type loginFlagCheck struct {
 // the flag → its check. A new flag without a line here fails
 // TestLogin_EveryLocalCheckBeforeTheBrowser.
 var loginFlagChecks = map[string]loginFlagCheck{
-	"project":    {bad: [][]string{{"--project", "   "}, {"--project", "a\nb"}, {"--project", strings.Repeat("p", 300)}}},
-	"for":        {bad: [][]string{{"--for", ""}, {"--for", "root"}}},
-	"key-ttl":    {bad: [][]string{{"--key-ttl", "365d"}, {"--key-ttl", "0"}, {"--key-ttl", "7"}, {"--key-ttl", "-7d"}}},
-	"profile":    {bad: [][]string{{"--profile", "../x"}, {"--profile", "a/b"}, {"--profile", "a b"}}},
-	"dry-run":    {bad: [][]string{{"--dry-run"}}},
-	"project-id": {bad: [][]string{{"--project-id", "not-a-uuid"}}},
-	"region":     {bad: [][]string{{"--region", "a\nb"}}},
+	"modules":             {bad: [][]string{{"--modules", ""}}},
+	"module-token-source": {bad: [][]string{{"--module-token-source", ""}}},
+	"project":             {bad: [][]string{{"--project", "   "}, {"--project", "a\nb"}, {"--project", strings.Repeat("p", 300)}}},
+	"for":                 {bad: [][]string{{"--for", ""}, {"--for", "root"}}},
+	"key-ttl":             {bad: [][]string{{"--key-ttl", "365d"}, {"--key-ttl", "0"}, {"--key-ttl", "7"}, {"--key-ttl", "-7d"}}},
+	"profile":             {bad: [][]string{{"--profile", "../x"}, {"--profile", "a/b"}, {"--profile", "a b"}}},
+	"dry-run":             {bad: [][]string{{"--dry-run"}}},
+	"project-id":          {bad: [][]string{{"--project-id", "not-a-uuid"}}},
+	"region":              {bad: [][]string{{"--region", "a\nb"}}},
 
 	"no-browser": {none: "a switch: the link is printed instead of opening the browser"},
 	"yes":        {none: "hidden from the help of evo login: the consent is the page's"},

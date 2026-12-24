@@ -194,11 +194,11 @@ func runContext(ctx context.Context, args []string) int {
 		defer i18n.SetLang(i18n.Lang())
 		i18n.SetLang(i18n.EN)
 	}
-	rootCmd := newRootCmd()
+	rootCmd := newRootCmd(args...)
 	rootCmd.SetArgs(args)
 	if i18n.Lang() != i18n.EN && mcpCommand(rootCmd, args) {
 		i18n.SetLang(i18n.EN)
-		rootCmd = newRootCmd()
+		rootCmd = newRootCmd(args...)
 		rootCmd.SetArgs(args)
 	}
 	if legacyAliasRun {
@@ -463,10 +463,11 @@ func noArgs(cmd *cobra.Command, args []string) error {
 // a deployment and the records of the calls are of the same directory.
 var stateDir = os.Getwd
 
-func newRootCmd() *cobra.Command {
+func newRootCmd(argv ...string) *cobra.Command {
 	// One registry for the run: the trees, the completions and the
 	// command that runs read the same one (registryOf).
-	reg := newRegistry()
+	var reg *tools.Registry
+	var checks []tools.DoctorCheck
 	cmd := &cobra.Command{
 		Use: "evo",
 		Short: product.Name + i18n.T(": CLI and MCP server for VMs, networks, k8s, PostgreSQL and deploy of compose projects",
@@ -491,7 +492,8 @@ func newRootCmd() *cobra.Command {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			cmd.SetContext(withRegistry(ctx, reg))
+			cmd.SetContext(withModuleChecks(withRegistry(ctx, reg), checks))
+			cmd.Root().SetContext(withRegistry(ctx, reg))
 			if err := emptyFlagGiven(cmd); err != nil {
 				return err
 			}
@@ -532,7 +534,7 @@ func newRootCmd() *cobra.Command {
 				}
 				if cwd != "" {
 					var notes []string
-					if flagDryRun {
+					if flagDryRun || isExternalCommand(reg, cmd, args) {
 						notes = reg.PendingNotesReadOnlyCLI(cwd)
 					} else {
 						notes = reg.PendingNotesCLI(cwd)
@@ -561,6 +563,7 @@ func newRootCmd() *cobra.Command {
 	cmd.PersistentFlags().BoolVar(&flagDryRun, "dry-run", false, i18n.T("Show what would be created or deleted (with a cost estimate) and exit",
 		"Показать, что будет создано или удалено (с оценкой цены), и выйти"))
 	addScopeFlags(cmd)
+	moduleFlags(cmd)
 
 	cmd.AddCommand(
 		newDeployCmd(),
@@ -583,10 +586,10 @@ func newRootCmd() *cobra.Command {
 		newDoctorCmd(),
 		newIntentCmd(),
 		newHistoryCmd(),
-		newToolsCmd(),
-		newAgentCmd(),
 		newDiagCmd(),
 	)
+	reg, checks = mountCLI(cmd, earlyModules(cmd, argv))
+	cmd.AddCommand(newToolsCmd(reg), newAgentCmd())
 	cmd.AddCommand(newTreeCmds(cmd, reg)...)
 	registerEngineCompletions(cmd, reg)
 	applyExamples(cmd)

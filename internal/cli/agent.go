@@ -106,7 +106,9 @@ CLI: их пишет 'evo agent setup --read-only --skill'.
 		"Напечатать карточку группы инструментов: инструменты, команды, откуда id, чем удаляется созданное"))
 	cmd.Flags().BoolVar(&readOnly, "read-only", false, i18n.T("The rules of an agent that changes nothing in the cloud, through the CLI too",
 		"Правила агента, который ничего не меняет в облаке, в том числе через CLI"))
-	_ = cmd.RegisterFlagCompletionFunc("group", cobra.FixedCompletions(tools.Groups(), cobra.ShellCompDirectiveNoFileComp))
+	_ = cmd.RegisterFlagCompletionFunc("group", func(cmd *cobra.Command, _ []string, _ string) ([]cobra.Completion, cobra.ShellCompDirective) {
+		return registryOf(cmd).Groups(), cobra.ShellCompDirectiveNoFileComp
+	})
 	return engineCmd(cmd, "agent_skill")
 }
 
@@ -842,10 +844,12 @@ func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry,
 	if !sf.whole {
 		return out, nil
 	}
+	reg := registryOf(rules)
 	if toolsets == nil {
-		toolsets = tools.Groups()
+		toolsets = reg.Groups()
 	}
 	for _, g := range toolsets {
+		// Setup writes only built-in groups. It never persists module settings.
 		card, ok := tools.GroupCard(g)
 		if !ok {
 			continue

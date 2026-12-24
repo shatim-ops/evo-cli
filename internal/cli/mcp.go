@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/journal"
@@ -245,8 +246,24 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 				"--read-only не отдаёт секреты: с --allow-secret-export он несовместим"),
 			i18n.T("Drop one of the two flags.", "Уберите один из двух флагов."))
 	}
-	srv := newMCPServer(allowProjects)
-	attachMCPUpdateCheck(cmd.Context(), srv)
+	var snapshot gateway.Result
+	var reads []tools.ExternalRead
+	// Defer all module I/O until Cobra has selected stdio. A built-in-only
+	// selection (including all) needs no catalog.
+	if httpAddr == "" && cmd.Flags().Changed("modules") {
+		if _, err := tools.ParseToolsets(toolsets); err != nil {
+			dir, _ := cmd.Flags().GetString("modules")
+			source, _ := cmd.Flags().GetString("module-token-source")
+			snapshot, reads, err = (moduleOptions{dir, source}).load(cmd.Root())
+			if err != nil {
+				return clerrors.New(clerrors.CodeUsage, err.Error(), "")
+			}
+		}
+	}
+	srv, err := moduleServer(allowProjects, reads)
+	if err != nil {
+		return err
+	}
 	if err := srv.SetToolsets(toolsets); err != nil {
 		return clerrors.Wrap(clerrors.CodeUsage, i18n.Tf("--toolsets: %v", "--toolsets: %v", err),
 			i18n.T("Groups are listed by 'evo tools list'.", "Группы — в выводе 'evo tools list'."), err)
@@ -267,6 +284,15 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 					"--auth и --allow-secret-export действуют только для транспорта HTTP"),
 				i18n.T("Add --http ADDR, e.g. --http 127.0.0.1:8080", "Добавьте --http ADDR, например --http 127.0.0.1:8080"))
 		}
+		for _, mod := range snapshot.Modules {
+			for _, g := range toolsets {
+				if mod.Group == strings.ToLower(strings.TrimSpace(g)) {
+					fmt.Fprintln(cmd.ErrOrStderr(), moduleDetail(mod))
+					break
+				}
+			}
+		}
+		attachMCPUpdateCheck(cmd.Context(), srv)
 		journal.Begin(journal.SurfaceMCPStdio, currentVersion().Version)
 		return runMCPStdio(cmd.Context(), srv)
 	}
@@ -283,6 +309,7 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 		logger.Warn("no --allow-project: a client can pass project_id to deploy/provision and work in any project the key sees; " +
 			"limit it with --allow-project <UUID> or use a project-level key")
 	}
+	attachMCPUpdateCheck(cmd.Context(), srv)
 	journal.Begin(journal.SurfaceMCPHTTP, currentVersion().Version)
 	return srv.ListenAndServe(cmd.Context(), httpAddr, mcp.HTTPOptions{
 		BearerToken:       token,
@@ -311,12 +338,32 @@ func newMCPServer(allowProjects []string) *mcp.Server {
 	policy := projectscope.New(allowProjects)
 	targets := startTargets(policy)
 	srv := mcp.New(mcpEngineFactory(policy, targets), version)
+	configureServer(srv, targets)
+	return srv
+}
+
+func moduleServer(allowProjects []string, reads []tools.ExternalRead) (*mcp.Server, error) {
+	if len(reads) == 0 {
+		return newMCPServer(allowProjects), nil
+	}
+	policy := projectscope.New(allowProjects)
+	targets := &sessionTargets{policy: policy, modules: true}
+	targets.targets()
+	reg, err := tools.NewWithExternal(mcpEngineFactory(policy, targets), reads)
+	if err != nil {
+		return nil, err
+	}
+	srv := mcp.NewWithRegistry(reg, version)
+	configureServer(srv, targets)
+	return srv, nil
+}
+
+func configureServer(srv *mcp.Server, targets *sessionTargets) {
 	declareStateDir(srv)
 	srv.SetConfigNote(targets.note)
-	if policy.Bound() {
-		srv.SetProjectPolicy(policy)
+	if targets.policy.Bound() {
+		srv.SetProjectPolicy(targets.policy)
 	}
-	return srv
 }
 
 // attachMCPUpdateCheck reads the local update cache synchronously before the
@@ -375,6 +422,7 @@ type sessionTargets struct {
 	policy          projectscope.Policy
 	mu              sync.Mutex
 	set             bool
+	modules         bool
 	project, region string
 }
 
@@ -385,7 +433,7 @@ func startTargets(policy projectscope.Policy) *sessionTargets {
 }
 
 // targets are the session's project and zone; ok is false while the
-// configuration has not resolved once with a key, and for no targets (nil).
+// configuration has not resolved (a key is optional for module sessions).
 func (t *sessionTargets) targets() (project, region string, ok bool) {
 	if t == nil {
 		return "", "", false
@@ -393,9 +441,9 @@ func (t *sessionTargets) targets() (project, region string, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.set {
-		// No key yet is no configuration of a session: nothing is taken.
+		// Module calls work without a cloud key. Pin their project at startup.
 		cfg, err := configOf(scopeOverrides())
-		if err != nil || cfg.KeyID == "" {
+		if err != nil || !t.modules && cfg.KeyID == "" {
 			return "", "", false
 		}
 		t.project, t.region, t.set = cfg.ProjectID, cfg.Region, true

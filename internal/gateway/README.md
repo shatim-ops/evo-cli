@@ -41,9 +41,9 @@ Unicode (включая bidi), разделители строк и абзаце
    (целое от 1 до 2⁶⁴−1), `issued_at`, `expires_at` и `entries` (1–64 записи).
    Время задаётся в UTC по RFC 3339 с суффиксом Z и точностью до наносекунд.
    Проверяется `issued_at ≤ now < expires_at`, срок не более суток.
-   Монотонность номера обеспечивает издатель. Локально возможен откат к
-   действительному снимку до истечения срока. Срочный отзыв прав остаётся
-   обязанностью сервиса.
+   Монотонность номера обеспечивает издатель. После перезапуска процесса
+   возможен откат к действительному снимку до истечения срока. Срочный отзыв
+   прав остаётся обязанностью сервиса.
 4. Каждая запись содержит имя `module`, `contract`, `version`,
    `endpoint` и `credential_ref` (точное совпадение с `auth`).
    `manifest_sha256` уникален и охватывает исходные байты манифеста, включая
@@ -70,6 +70,27 @@ Unicode (включая bidi), разделители строк и абзаце
 что соответствующего файла нет.
 При коллизии из `Result.Modules` исключаются все конфликтующие внешние модули.
 Модули упорядочены по имени. Порядок массивов манифеста сохраняется.
+
+## Подключение каталога
+
+`Mount` принимает только явно выбранный каталог. В нём должны быть `index.json`,
+`index.sig` и до 64 манифестов `*.json`. Символические ссылки запрещены.
+На Unix каталог и файлы принадлежат текущему пользователю или root без
+права записи для группы и остальных. На Windows менять их могут пользователь,
+SYSTEM и Administrators. Секреты хранятся [отдельно](../../docs/auth.md#токен-внешнего-модуля).
+
+Срок проверяется при каждом вызове. При истечении допуска заново читаются
+корень, индекс, подпись и манифесты. Процесс отклоняет уменьшение `sequence`.
+После перезапуска локального счётчика нет. Замена версии с прежними описаниями,
+операциями и адресом допустима. Чтобы принять изменённый контракт или адрес,
+перезапустите сервер и проверьте список хостов.
+
+Сессия рассчитана на один запрос объекта. На каждой сессии клиент заново
+сверяет `tools/list`, уведомление `notifications/tools/list_changed` игнорирует.
+Отсутствие или неоднозначность имени закрывает модуль, изменение обязательных
+входов закрывает соответствующую операцию. На один ответ выделено до 1 МиБ
+после распаковки, до 64 событий SSE. В списке до 16 страниц. Закрытие
+сессии с идентификатором занимает до секунды в пределах остатка бюджета.
 
 ## Установка корня доверия в Windows
 
@@ -157,3 +178,66 @@ Unicode и разделители строк и абзацев отобража�
 0600 на Unix, на Windows доступ ограничен пользователем, SYSTEM и Administrators.
 До 8192 байт, печатный ASCII без пробелов, допускается одно окончание строки.
 Источник из окружения для CI выбирается отдельно.
+
+## Проверки на локальном стенде
+
+Локальное сопоставление сценариев с Go-тестами приведено ниже. Имена
+без пакета относятся к `gateway`. Для HTTPS тесты подключают корень
+стенда и адрес его слушателя только внутри процесса. Для CLI отдельно
+проверяется разбор команд на зарегистрированной декларации. Путь от
+stdio до TLS проходит через подписанный каталог.
+
+| Сценарий | Что проверяется | Go-тесты |
+| --- | --- | --- |
+| V01 | Именная команда и общий вызов | `cli.TestModulesCLIParity` |
+| V02 | Выбор каталога, повторы, границы аргументов | `cli.TestModulesEarlyFlagsAndIsolation` |
+| V03 | Безопасные файлы и каталог | `TestUnsafeDirectoryAndFiles` |
+| V04 | Подпись, версии ядра и контракт | `TestA03SignatureAndRotation`, `TestIndexEntryIsolation` |
+| V05 | Срок, перечитывание корня, версия и откат | `TestMountRefreshAndRollback` |
+| V06 | Файловый источник и явный выбор окружения | `TestTokenSources`, `cli.TestModulesCLIParity` |
+| V07 | Ротация токена и смена проекта | `TestMountedReadAndRotation` |
+| V08 | Аргументы до выбора проекта, отказ без проекта | `tools.TestNewWithExternalRegistration`, `cli.TestModulesMissingProject` |
+| V09 | Инициализация, JSON, SSE и закрытие | `TestMountedReadAndRotation` |
+| V10 | Обход страниц и проверка обязательных входов | `TestDiscoveryBoundaries` |
+| V11 | Сверка объекта, удаление проекта и пометка данных | `TestA06ArgumentsAndResponse`, `TestStdioToTLS` |
+| V12 | Точный отказ в доступе к объекту и ошибки транспорта | `TestMCPNotFoundOrHidden`, `TestProviderFailureMatrix` |
+| V13 | Описания и карточки на обоих языках | `cli.TestExternalReadHelp`, `TestX12CoreIndependentModule` |
+| V14 | Оба порядка all с группой, режим чтения и протокол stdio | `cli.TestModulesStdioSelectionAndProjectPin`, `TestStdioToTLS` |
+| B01 | Размер после распаковки и события SSE | `TestRPCBoundaries`, `TestDecompressedBound` |
+| B02 | Глубина JSON, размер курсора и число страниц | `TestRPCStructuralLimits`, `TestDiscoveryBoundaries` |
+| B03 | Длина идентификатора, возраст сессии и бюджеты времени | `TestSessionAgeAndID`, `TestCallBudgets` |
+| B04 | Общий предел и предел хоста без ожидания | `TestSaturation`, `TestProviderBusyDoesNotQueue` |
+| B05 | Обрыв бесконечного потока и выход CLI | `TestEndlessSSECancellation`, `cli.TestModulesCancelCLI` |
+| Δ1 | Совместимые записи и глобальная уникальность хеша | `TestIndexEntryIsolation` |
+| Δ2 | Обходы запуска дочерних процессов | `testrules.TestChildEnv_Bypasses`, `testrules.TestChildEnv_AllCommands` |
+| Δ3 | Рабочее окружение без ключей и токенов | `config.TestChildEnvWorkspace` |
+| Δ4 | Пустые значения, видимое экранирование и строгие ключи | `TestFreeTextAndStrictIdentity` |
+| Δ5 | Зарезервированные имена и отсутствие утечки между реестрами | `TestReservedCommands`, `tools.TestNewWithExternalRegistration` |
+| Δ6 | Имя проблемного поля без значения | `cli.TestModulesCLIParity`, `TestFreeTextAndStrictIdentity` |
+| X01 | Подмена файлов символьными ссылками | `TestUnsafeDirectoryAndFiles`, `TestTokenSources` |
+| X02 | Непубличный IP после DNS, имя TLS и прокси | `TestClientPolicy` |
+| X03 | Перенаправления без передачи полномочий | `TestProviderFailureMatrix` |
+| X04 | Дубли ключей, неверный id ответа, скрытые символы | `TestRPCBoundaries` |
+| X05 | Отражение токена и отсутствие повторной отправки | `TestCallNoReplayOrReflectedToken` |
+| X06 | Исчезновение, неоднозначность и изменение описания операции | `TestDiscoveryBoundaries`, `TestMountedReadAndRotation` |
+| X07 | Чужой проект и перенос объекта во время чтения | `TestProviderFailureMatrix`, `gatewayworld.TestMCPReadBeforeCheck` |
+| X08 | Ложная принадлежность объекта у поставщика | `gatewayworld.TestEchoedFalseProject` |
+| X09 | Расхождение текста и объекта, лишние и пропущенные поля | `TestMountedReadAndRotation`, `TestProviderFailureMatrix` |
+| X10 | Изоляция журнала изменений и сохранность незавершённых намерений | `cli.TestModulesReadOnlyReceiptsAndJournal` |
+| X11 | Подсказки без вызова облака и без чтения токена | `cli.TestModulesEarlyFlagsAndIsolation`, `tools.TestCompletion_EveryReferenceIsCompletedOrSaysWhy` |
+| X12-core | Независимый [манифест](testdata/widget.json), невидимость без выбора группы, отказ при прямом вызове | `TestX12CoreIndependentModule`, `TestStdioToTLS` |
+
+Проверки [политики HTTP](../../docs/mcp.md) выполняются вместе с тестами
+пакета `mcp`. H1–H7, H10 и H11 охватывает `mcp.TestHTTPPolicy_ClosedList`.
+Для H8 используется `mcp.TestSec_HTTPConcurrentToolCallsLimited`, для H9 и H16
+с модулями — `cli.TestModulesStdioSelectionAndProjectPin`. H12 проверяют
+`mcp.TestAudit_HTTPBodySizeLimited` и `mcp.TestContract_LineLimitBoundary`, H13 —
+`mcp.TestProgress_HTTP`, H14 — `mcp.TestP77H14Families`, H15 —
+`mcp.TestDestroy_PreviewByNameRequiresVMIDAndBlocksNameSwapOverStdioAndHTTP`,
+H17 — `mcp.TestSec_ProvisionPasswordMaskedOverHTTP`. Для H18 проверяются оба
+рубежа в `cli.TestModulesEarlyFlagsAndIsolation` и `mcp.TestExternalDeclToolsetsAndH18`.
+
+Стенд считает чтения чужих данных внутри поставщика. Если поставщик
+прочитал чужую запись и подставил ожидаемые идентификаторы, клиентская
+сверка не обнаружит обман. Проверка прав в момент чтения и контроль
+этих счётчиков обязательны при испытаниях поставщика.
