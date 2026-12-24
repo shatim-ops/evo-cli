@@ -229,7 +229,7 @@ func TestKubeHelper_MissingConfigFailsWithoutRunningTests(t *testing.T) {
 	}
 	// If TestMain falls through, select no tests instead of recursing.
 	cmd := exec.CommandContext(t.Context(), helm, "-test.run=^$")
-	cmd.Env = config.ChildEnv()
+	cmd.Env = config.KubeChildEnv()
 	out, err := cmd.CombinedOutput()
 	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 || !bytes.Contains(out, []byte("fake-kube.json")) {
 		t.Fatalf("want missing helper config (exit 2), got %v, output %q", err, out)

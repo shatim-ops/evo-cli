@@ -20,8 +20,8 @@ import (
 // "file<TAB>function" → what they run and why. Anything else that starts
 // one fails the build.
 var execSites = map[string]string{
-	"internal/cli/login.go\tbrowserCommand": "system browser opener for the login URL, with config.ChildEnv",
-	"internal/kubetools/kubetools.go\trun":  "kubectl or helm (execTools), with KUBECONFIG and an env without evo's secrets (config.ChildEnv)",
+	"internal/cli/login.go\tbrowserCommand": "system browser opener for the login URL, with config.BrowserChildEnv",
+	"internal/kubetools/kubetools.go\trun":  "kubectl or helm (execTools), with KUBECONFIG and an env without evo's secrets (config.KubeChildEnv)",
 }
 
 // execTools are the programs evo runs, by the name the site above is
@@ -35,7 +35,7 @@ var processStarts = map[string]map[string]bool{
 	"os/exec":                  {"Command": true, "CommandContext": true},
 	"os":                       {"StartProcess": true},
 	"syscall":                  {"Exec": true, "ForkExec": true, "StartProcess": true},
-	"golang.org/x/sys/unix":    {"Exec": true},
+	"golang.org/x/sys/unix":    {"Exec": true, "ForkExec": true},
 	"golang.org/x/sys/windows": {"CreateProcess": true, "CreateProcessAsUser": true},
 }
 
@@ -92,23 +92,41 @@ func TestExec_NoForeignFileFromPATH(t *testing.T) {
 	}
 }
 
+// Only the actual result node is allowed. A parameter, local type or
+// nested function mentioning Cmd has a different node, even in login.go.
+func browserResult(f *ast.File, path string) *ast.SelectorExpr {
+	if path != "internal/cli/login.go" {
+		return nil
+	}
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Name.Name != "browserCommand" || fn.Type.Results == nil || len(fn.Type.Results.List) != 1 {
+			continue
+		}
+		field := fn.Type.Results.List[0]
+		ptr, ok := field.Type.(*ast.StarExpr)
+		if !ok || len(field.Names) > 1 {
+			return nil
+		}
+		sel, _ := ptr.X.(*ast.SelectorExpr)
+		return sel
+	}
+	return nil
+}
+
 // A package initializer, including a function stored in a variable,
 // has no approved function site. Inspect the whole file, not just bodies.
 func collectExecSites(fset *token.FileSet, f *ast.File, rel string, found map[string][]string) {
 	local := importNames(f)
+	result := browserResult(f, rel)
 	ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
 		var what string
 		switch x := n.(type) {
-		case *ast.CallExpr:
-			if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
-				if id, ok := sel.X.(*ast.Ident); ok && processStarts[local[id.Name]][sel.Sel.Name] {
-					what = local[id.Name] + "." + sel.Sel.Name
-				}
-			}
-		case *ast.CompositeLit:
-			if sel, ok := x.Type.(*ast.SelectorExpr); ok {
-				if id, ok := sel.X.(*ast.Ident); ok && local[id.Name] == "os/exec" && sel.Sel.Name == "Cmd" {
-					what = "exec.Cmd{}"
+		case *ast.SelectorExpr:
+			if id, ok := x.X.(*ast.Ident); ok {
+				pkg := local[id.Name]
+				if processStarts[pkg][x.Sel.Name] || pkg == "os/exec" && x.Sel.Name == "Cmd" && x != result {
+					what = pkg + "." + x.Sel.Name
 				}
 			}
 		}
@@ -120,11 +138,43 @@ func collectExecSites(fset *token.FileSet, f *ast.File, rel string, found map[st
 					break
 				}
 			}
+			if what == "os/exec.Cmd" {
+				// No constructor approval permits a raw command, even
+				// within an approved function.
+				site = "<package>"
+			}
 			key := rel + "\t" + site
 			found[key] = append(found[key], fset.Position(n.Pos()).String()+": "+what)
 		}
 		return true
 	})
+}
+
+func TestExec_CommandType(t *testing.T) {
+	const src = `package cli
+import ex "os/exec"
+func browserCommand() *ex.Cmd {
+  var c ex.Cmd
+  _ = new(ex.Cmd)
+  _ = func() *ex.Cmd {return nil}
+  return &ex.Cmd{}
+}`
+	fs := token.NewFileSet()
+	f, err := parser.ParseFile(fs, "login.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"internal/cli/login.go", "internal/kubetools/kubetools.go", "internal/other.go"} {
+		found := map[string][]string{}
+		collectExecSites(fs, f, path, found)
+		want := 5
+		if path == "internal/cli/login.go" {
+			want = 4
+		}
+		if len(found[path+"\t<package>"]) != want || len(unsafeChildCommands(f, path)) != want {
+			t.Errorf("%s: %v", path, found)
+		}
+	}
 }
 
 func TestExec_PackageInitializers(t *testing.T) {

@@ -74,7 +74,7 @@ func run(ctx context.Context, kubeconfig, stdin string, timeout time.Duration, n
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, resolve(name), args...)
-	cmd.Env = config.ChildEnv()
+	cmd.Env = config.KubeChildEnv()
 	// Disable ~/.kube/kuberc aliases and defaults after argument checks (R-05).
 	cmd.Env = append(cmd.Env, "KUBERC=off", "KUBECONFIG="+f.Name())
 	if stdin != "" {

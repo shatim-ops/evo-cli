@@ -58,7 +58,7 @@ func browserCommand(u string) *exec.Cmd {
 		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", u}
 	}
 	cmd := exec.Command(name, args...)
-	cmd.Env = config.ChildEnv()
+	cmd.Env = config.BrowserChildEnv()
 	return cmd
 }
 

@@ -488,11 +488,14 @@ SYSTEM и Administrators. В файле до 8192 байт печатного AS
 токен в аргументах команды, индексе или манифесте. Поставщику отправляется
 только целевой токен. Входной bearer MCP и ключ Cloud.ru остаются у evo.
 
-Дочерние процессы браузера, `kubectl` и `helm` получают только разрешённые
-переменные. Среди них `HELM_REGISTRY_CONFIG`, `HELM_REPOSITORY_CONFIG`,
-`HELM_CACHE_HOME`, `HELM_PLUGINS`, `DOCKER_CONFIG`, `ALL_PROXY`, `BROWSER`
-и `KDE_SESSION_VERSION`. Переменные `CLOUDRU_*`, `EVO_MODULE_*` и
-`MCP_BEARER_TOKEN` **не передаются** независимо от регистра.
+Браузер получает настройки рабочего стола, в том числе `BROWSER`,
+`KDE_SESSION_VERSION`, `DISPLAY`, `XAUTHORITY` и `DBUS_SESSION_BUS_ADDRESS`.
+Только `kubectl` и `helm` получают `HELM_REGISTRY_CONFIG`,
+`HELM_REPOSITORY_CONFIG`, `HELM_CACHE_HOME`, `HELM_PLUGINS` и `DOCKER_CONFIG`.
+В обоих случаях evo исключает `CLOUDRU_*`, `EVO_MODULE_*` и `MCP_BEARER_TOKEN`
+независимо от регистра. Переменные `ALL_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`
+и `NO_PROXY` со знаком `@` не передаются дочерним процессам, чтобы имя и
+пароль из адреса прокси не попали в сообщения об ошибках.
 
 Переменные установщика (`CLOUDRU_VM_VERSION`, `INSTALL_DIR`,
 `CLOUDRU_VM_BASE_URL`) — в [install.md](install.md#linux-и-macos-installsh).

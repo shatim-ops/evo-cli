@@ -11,7 +11,7 @@ import (
 )
 
 func TestOpenBrowserChildEnv(t *testing.T) {
-	for _, key := range []string{"EVO_MODULE_SAMPLE_TOKEN", "evo_module_sample_token", "cloudru_key_id", "CLOUDRU_SECRET", "Mcp_bearer_token", "EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET", "OTHER_SECRET"} {
+	for _, key := range []string{"HELM_REGISTRY_CONFIG", "HELM_PLUGINS", "DOCKER_CONFIG", "EVO_MODULE_SAMPLE_TOKEN", "evo_module_sample_token", "cloudru_key_id", "CLOUDRU_SECRET", "Mcp_bearer_token", "EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET", "OTHER_SECRET"} {
 		t.Setenv(key, "browser-test-canary")
 	}
 	t.Setenv("LANG", "C")
