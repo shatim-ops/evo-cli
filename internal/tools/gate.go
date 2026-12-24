@@ -486,10 +486,10 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		return next
 	}
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		if t.Name == "subnet_delete" && stringArg(args, "name") != "" {
+		if resolve := t.Decl.ResolveIntentName; resolve != nil && stringArg(args, "name") != "" {
 			confirmed, _ := args["confirmed"].(bool)
 			var err error
-			args, err = r.subnetDeleteArgs(ctx, args, confirmed)
+			args, err = resolve(r, ctx, args, confirmed)
 			if err != nil {
 				return errResult(err), true
 			}
@@ -501,7 +501,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		depth, _ := ctx.Value(journalDepthKey{}).(int)
 		if depth > 1 {
 			if !networkCreate(t.Name) {
-				if t.Name == "destroy" {
+				if t.Decl.IsolateNestedRecords {
 					ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
 				}
 				return next(ctx, args)

@@ -191,7 +191,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
 		}
-		if name == "deploy" && out.ResourceID != "" {
+		if decls[name].IntentZoneFromRegion && out.ResourceID != "" {
 			var parsed struct {
 				Region string `json:"region"`
 			}
@@ -4136,9 +4136,9 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 			tool, label, where, started, quoteCloud(in.Surface), in.PID), false
 	}
 	outcome := i18n.T("the cloud did not answer, the outcome is unknown", "облако не ответило, исход неизвестен")
-	if in.Tool == "ca_delete" {
-		// The DELETE may have answered before cancellation interrupted the poll.
-		outcome = i18n.T("deletion has not been confirmed", "удаление не подтверждено")
+	var followUp string
+	if pending := decls[in.Tool].PendingOutcome; pending != nil {
+		outcome, followUp = pending()
 	}
 	head := i18n.Tf("%s %s%s, started %s (%s, pid %d): %s",
 		"%s %s%s, начат %s (%s, pid %d): %s",
@@ -4163,9 +4163,8 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 		return head + i18n.Tf(" — sent with another key (%s): a call with this key does not close the record; run evo doctor with that key",
 			" — отправлено другим ключом (%s): вызов этим ключом запись не закроет; запустите evo doctor с тем ключом", quoteCloud(in.Key.KeyID)), false
 	}
-	if in.Tool == "ca_delete" {
-		return head + i18n.T(" — check the app by name with ca_get (evo ca get in the CLI)",
-			" — проверьте приложение по имени через ca_get (в CLI — evo ca get)"), false
+	if followUp != "" {
+		return head + followUp, false
 	}
 	// List-checkable creates with their own retry review explain both
 	// discovery and the fresh approval below. Other changes need a read.
@@ -4837,15 +4836,11 @@ func backupSourceTypeForArg(targetArg string) string {
 	}
 }
 
-// listToolOf is the read that names what tool may have made: <service>_list
-// of a <service>_create, vm_list of the VM tools, else the tool itself
-// (its preview names the resource).
+// listToolOf prefers the declared list or status tool, then the service
+// list or the delete target's list, then the tool's own preview.
 func (r *Registry) listToolOf(tool string) string {
-	switch tool {
-	case "provision", "deploy", "deploy_apply", "destroy":
-		return "vm_list"
-	case "stack_apply", "stack_destroy":
-		return "stack_status"
+	if list := decls[tool].IntentListTool; list != "" {
+		return list
 	}
 	if c, ok := createdOf(tool); ok && c.list != "" {
 		return c.list
