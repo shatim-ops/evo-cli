@@ -10,13 +10,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/shatim-ops/evo-cli/internal/netguard"
 )
 
 var (
-	label         = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
-	fixedPath     = regexp.MustCompile(`^(/[a-zA-Z0-9._~-]+)*/?$`)
-	numericHost   = regexp.MustCompile(`(?i)^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+))*$`)
-	sharedNetwork = netip.MustParsePrefix("100.64.0.0/10")
+	label       = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	fixedPath   = regexp.MustCompile(`^(/[a-zA-Z0-9._~-]+)*/?$`)
+	numericHost = regexp.MustCompile(`(?i)^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+))*$`)
 )
 
 // This is a syntax and literal-address check only. No DNS resolution.
@@ -45,8 +46,7 @@ func validEndpoint(raw string) bool {
 		if addr.Is4() && strings.HasPrefix(u.Host, "[") {
 			return false
 		}
-		addr = addr.Unmap()
-		return addr.IsGlobalUnicast() && !addr.IsPrivate() && !sharedNetwork.Contains(addr)
+		return netguard.Public(addr)
 	}
 	if strings.HasPrefix(u.Host, "[") || len(host) > 253 || numericHost.MatchString(host) {
 		return false

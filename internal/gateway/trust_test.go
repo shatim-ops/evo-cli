@@ -73,6 +73,9 @@ func TestA03SignatureAndRotation(t *testing.T) {
 	g.signing = second
 	g.commonFailure(t, g.sign(t, "first"), errSignature)
 	for _, revoked := range [][]string{nil, {"first"}} {
+		if len(revoked) > 0 {
+			delete(keys, "first")
+		}
 		g.root = trusted(t, keys, revoked...)
 		result, err := g.verify(g.sign(t, "second"))
 		if err != nil || len(result.Modules) != 1 || result.KeyID != "second" {
@@ -97,7 +100,6 @@ func TestA03SignatureAndRotation(t *testing.T) {
 
 func TestA03Index(t *testing.T) {
 	f := newFixture(t, sample(t))
-	hash := fmt.Sprintf("%x", sha256.Sum256(f.files[0]))
 	for _, tc := range []struct {
 		name, from, to string
 		want           error
@@ -115,13 +117,7 @@ func TestA03Index(t *testing.T) {
 		{"zone", "01T00:00:00Z", "01T00:00:00+01:00", errTime},
 		{"bad time", "01T00:00:00Z", "01T0:00:00Z", errTime},
 		{"lifetime", "02T00:00:00Z", "02T00:00:01Z", errTime},
-		{"hash length", hash, hash[1:], errIndex},
-		{"uppercase", hash, strings.ToUpper(hash), errIndex},
-		{"passport", strings.Repeat("a", 64), "bad", errIndex},
 		{"bypass", `"entries":`, `"trusted":true,"entries":`, errIndex},
-		{"unverifiable", `"contract":`, `"h9_basis":"text","contract":`, errIndex},
-		{"interval", "1.12.0", "1.11.0", errIndex},
-		{"short version", "1.12.0", "1.12", errIndex},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := f
@@ -147,7 +143,7 @@ func TestA03Boundaries(t *testing.T) {
 		version string
 		ok      bool
 	}{
-		{"1.10.99", false}, {"1.11.0-rc.1", false}, {"1.11.0", true}, {"v1.11.0+build", true}, {"1.11.10", true}, {"1.12.0-rc.1", true}, {"1.12.0", false}, {"1.13.0", false}, {"1.11", false}, {"1.11.00", false}, {"dev", false},
+		{"1.10.99", false}, {"1.11.0-rc.1", true}, {"1.11.0", true}, {"v1.11.0+build", true}, {"1.11.10", true}, {"1.12.0-rc.1", false}, {"1.12.0", false}, {"1.13.0", false}, {"1.11", false}, {"1.11.00", false}, {"dev", false},
 	} {
 		got, err := f.root.Verify(bytes.NewReader(f.index), bytes.NewReader(f.sign(t, "first")), []io.Reader{bytes.NewReader(f.files[0])}, tc.version, now, f.names)
 		if (err == nil && len(got.Modules) == 1) != tc.ok {
@@ -160,7 +156,7 @@ func TestA03Boundaries(t *testing.T) {
 			t.Errorf("time %v: %v", d, err)
 		}
 	}
-	for _, tc := range [][2]string{{"sample.invalid", "other.invalid"}, {"SAMPLE_TOKEN", "OTHER_TOKEN"}, {"1.2.0", "1.2.1"}, {`"module":"sample"`, `"module":"other"`}, {`"contract":"1.0"`, `"contract":"1.1"`}} {
+	for _, tc := range [][2]string{{"sample.invalid", "other.invalid"}, {"SAMPLE_TOKEN", "OTHER_TOKEN"}, {"1.2.0", "1.2.1"}, {`"module":"sample"`, `"module":"other"`}} {
 		g := f
 		g.index = change(t, f.index, tc[0], tc[1])
 		g.isolatedFailure(t, errBinding)
@@ -236,5 +232,93 @@ func TestA03Limits(t *testing.T) {
 		if _, err := readDocument(r, int64(limit)); err != errSize || r.Len() != 19 {
 			t.Fatal("read beyond overflow byte")
 		}
+	}
+}
+
+func TestIndexEntryIsolation(t *testing.T) {
+	b := sample(t)
+	f := newFixture(t, b, rename(t, b, "other"))
+	for _, tc := range []struct {
+		from, to string
+		want     error
+	}{
+		{`"contract":"1.0"`, `"contract":"2.0","future":{"flag":true}`, errContract},
+		{`"contract":"1.0"`, `"contract":"1.7"`, errContract},
+		{"1.11.0", "1.11.1", errCore},
+		{"1.11.0", "1.13.0", errCore},
+		{"1.12.0", "1.11.0", errCore},
+		{"1.12.0", "1.12", errCore},
+		{strings.Repeat("a", 64), "bad", errEntry},
+		{`"contract":`, `"h9_basis":"text","contract":`, errEntry},
+	} {
+		g := f
+		g.index = change(t, f.index, tc.from, tc.to)
+		if tc.want != errEntry {
+			g.index = change(t, g.index, `"version":"1.2.0"`, `"version":null`)
+		}
+		got, err := g.verify(g.sign(t, "first"))
+		if err != nil || len(got.Modules) != 1 || got.Modules[0].Module != "other" || len(got.Rejected) != 1 ||
+			got.Rejected[0] != (Rejection{Module: "sample", FileIndex: 1, Cause: tc.want}) {
+			t.Errorf("entry %q: %v, %v", tc.to, err, got.Rejected)
+		}
+	}
+	for _, pair := range [][2]string{{`"module":"other"`, `"module":"sample"`}, {fmt.Sprintf("%x", sha256.Sum256(f.files[1])), fmt.Sprintf("%x", sha256.Sum256(b))}} {
+		g := f
+		g.index = change(t, change(t, f.index, `"contract":"1.0"`, `"contract":"2.0"`), pair[0], pair[1])
+		g.commonFailure(t, g.sign(t, "first"), errIndex)
+	}
+}
+
+func TestIndexEntryWithUnusableHash(t *testing.T) {
+	b := sample(t)
+	f := newFixture(t, b, rename(t, b, "other"))
+	hash := fmt.Sprintf("%x", sha256.Sum256(b))
+	for _, bad := range []string{hash[1:], strings.ToUpper(hash)} {
+		g := f
+		g.index = change(t, f.index, hash, bad)
+		for _, want := range []error{errEntry, errContract} {
+			if want == errContract {
+				g.index = change(t, g.index, `"contract":"1.0"`, `"contract":"2.0"`)
+			}
+			got, err := g.verify(g.sign(t, "first"))
+			if err != nil || len(got.Modules) != 1 || got.Modules[0].Module != "other" || len(got.Rejected) != 2 ||
+				got.Rejected[0] != (Rejection{FileIndex: 1, Cause: errBinding}) || got.Rejected[1] != (Rejection{Module: "sample", Cause: want}) {
+				t.Fatalf("unbound entry: %v, %v", err, got.Rejected)
+			}
+		}
+	}
+}
+
+func TestRejectionFileIndex(t *testing.T) {
+	f := newFixture(t, sample(t))
+	f.files = append(f.files, []byte("unsigned"), nil)
+	got, err := f.verify(f.sign(t, "first"))
+	if err != nil || len(got.Modules) != 1 || len(got.Rejected) != 2 {
+		t.Fatalf("file rejection: %v %v", err, got.Rejected)
+	}
+	for _, r := range got.Rejected {
+		if r.Module != "" || !(r.FileIndex == 2 && r.Cause == errBinding || r.FileIndex == 3 && r.Cause == errSize) {
+			t.Fatalf("unidentified file: %+v", r)
+		}
+	}
+}
+
+func TestRevokedKeyFingerprint(t *testing.T) {
+	pub := key(t).Public().(ed25519.PublicKey)
+	fp := fmt.Sprintf("%x", sha256.Sum256(pub))
+	doc := map[string]any{"keys": []map[string]any{{"key_id": "renamed", "public_key": pub}}, "revoked": []string{"old"}}
+	for _, revoked := range [][]string{{fp}, {"bad"}, {strings.Repeat("0", 64), strings.Repeat("0", 64)}} {
+		doc["revoked_fingerprints"] = revoked
+		if _, err := parseRoot(encode(t, doc)); err != errRoot {
+			t.Fatal("accepted revoked key or malformed fingerprint")
+		}
+	}
+	doc["revoked_fingerprints"] = []string{strings.Repeat("0", 64)}
+	if _, err := parseRoot(encode(t, doc)); err != nil {
+		t.Fatal(err)
+	}
+	doc["revoked"] = []string{"renamed"}
+	if _, err := parseRoot(encode(t, doc)); err != errRoot {
+		t.Fatal("revoked key still installed")
 	}
 }

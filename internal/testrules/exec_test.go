@@ -20,7 +20,8 @@ import (
 // "file<TAB>function" → what they run and why. Anything else that starts
 // one fails the build.
 var execSites = map[string]string{
-	"internal/kubetools/kubetools.go\trun": "kubectl or helm (execTools), with KUBECONFIG and an env without evo's secrets (childEnv)",
+	"internal/cli/login.go\tbrowserCommand": "system browser opener for the login URL, with config.ChildEnv",
+	"internal/kubetools/kubetools.go\trun":  "kubectl or helm (execTools), with KUBECONFIG and an env without evo's secrets (config.ChildEnv)",
 }
 
 // execTools are the programs evo runs, by the name the site above is
@@ -42,7 +43,7 @@ var processStarts = map[string]map[string]bool{
 // the whole environment — the access key went to a file evo does not own.
 // evo runs no file it finds in PATH but the declared tools: a process is
 // started only in execSites (an exec.Cmd literal counts as a start too),
-// and the one site there runs a name of execTools, given as a literal by
+// and the kubetools site runs a name of execTools, given as a literal by
 // every caller. Reading a file (debug/buildinfo) or finding it
 // (exec.LookPath) is not running it.
 func TestExec_NoForeignFileFromPATH(t *testing.T) {

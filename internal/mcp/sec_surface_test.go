@@ -268,6 +268,9 @@ func TestSec_HelmHTTPArgs(t *testing.T) {
 		{"chart": "bitnami/local"}, // exists as a directory: helm would take it
 		{"chart": "file:///etc"},
 		{"chart": "oci://127.0.0.1:5000/app"},
+		{"chart": "oci://[2002:7f00:1::]/app"},
+		{"chart": "https://[64:ff9b::a9fe:a9fe]/app"},
+		{"chart": "https://203.0.113.7/app"},
 		{"chart": "https://localhost/app.tgz"},
 		{"chart": "http://charts.example.com/app.tgz"},
 		{"chart": "app", "repo_url": "http://charts.example.com"},

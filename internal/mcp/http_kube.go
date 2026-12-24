@@ -9,6 +9,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/kubetools"
+	"github.com/shatim-ops/evo-cli/internal/netguard"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
@@ -318,23 +320,13 @@ func publicURL(ctx context.Context, raw string) error {
 			return fmt.Errorf(i18n.T("resolve %s: %w", "разрешение адреса %s: %w"), host, err)
 		}
 	}
+	if len(ips) == 0 {
+		return stderrors.New("the host has no public address")
+	}
 	for _, ip := range ips {
-		if !publicIP(ip) {
-			return fmt.Errorf("%s resolves to %s, a loopback, private or link-local address", host, ip)
+		if addr, ok := netip.AddrFromSlice(ip); !ok || !netguard.Public(addr) {
+			return fmt.Errorf("%s resolves to %s, a loopback, private or other non-public address", host, ip)
 		}
 	}
 	return nil
-}
-
-// publicIP reports whether ip is a global unicast address outside private,
-// shared (100.64/10, CGNAT) and link-local ranges.
-func publicIP(ip net.IP) bool {
-	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || !ip.IsGlobalUnicast() {
-		return false
-	}
-	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1]&0xc0 == 64 {
-		return false
-	}
-	return true
 }

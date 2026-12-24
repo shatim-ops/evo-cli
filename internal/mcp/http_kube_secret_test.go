@@ -180,9 +180,9 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 	origLookup := lookupIP
 	lookupIP = func(_ context.Context, host string) ([]net.IP, error) {
 		if host == "charts.example.com" {
-			return []net.IP{net.ParseIP("203.0.113.7")}, nil
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
 		}
-		return []net.IP{net.ParseIP("203.0.113.8")}, nil
+		return []net.IP{net.ParseIP("8.8.8.8")}, nil
 	}
 	t.Cleanup(func() { lookupIP = origLookup })
 
@@ -785,7 +785,7 @@ func TestK8sHelm_PathologicalYAML_StdioAndHTTP_EarlyUsage(t *testing.T) {
 func TestPublicURL_PortWithAtInPathOrQuery_AndCredentialedURLs(t *testing.T) {
 	origLookup := lookupIP
 	lookupIP = func(_ context.Context, host string) ([]net.IP, error) {
-		return []net.IP{net.ParseIP("203.0.113.7")}, nil
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
 	}
 	t.Cleanup(func() { lookupIP = origLookup })
 

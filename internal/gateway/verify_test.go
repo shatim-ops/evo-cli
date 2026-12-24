@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/tools"
-	"github.com/spf13/cobra"
 )
 
 const (
@@ -96,9 +95,16 @@ func trusted(t *testing.T, keys map[string]ed25519.PrivateKey, revoked ...string
 func newFixture(t *testing.T, files ...[]byte) fixture {
 	t.Helper()
 	k := key(t)
-	root := &cobra.Command{Use: "evo"}
-	root.AddCommand(&cobra.Command{Use: "configure", Aliases: []string{"cfg"}})
-	f := fixture{trusted(t, map[string]ed25519.PrivateKey{"first": k}), k, NewNamespace(tools.New(nil), root), nil, files}
+	var names []string
+	commands := []string{"configure", "cfg"}
+	for _, tool := range tools.New(nil).Tools() {
+		names = append(names, tool.Name)
+		commands = append(commands, tool.Group, tool.CLI.Group)
+		if tool.CLI.Group == "" {
+			commands = append(commands, tool.CLI.Verb)
+		}
+	}
+	f := fixture{trusted(t, map[string]ed25519.PrivateKey{"first": k}), k, NewNamespace(names, commands), nil, files}
 	var entries []map[string]string
 	for _, b := range files {
 		var m struct{ Module, Version, Contract, Endpoint, Auth string }

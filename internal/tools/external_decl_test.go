@@ -165,3 +165,57 @@ func TestExternalDecl(t *testing.T) {
 		t.Fatalf("H9 checks=%d, handler calls=%d, IAM calls=%d", checks, calls, token.calls.Load())
 	}
 }
+
+func TestNewWithExternalRegistration(t *testing.T) {
+	schema := objSchema(map[string]any{"id": strProp("Object ID"), "project_id": uuidProp("Project ID")}, "id")
+	schema["additionalProperties"] = false
+	read := ExternalRead{
+		External: true, Group: "sample", Name: "sample_get", Verb: "get",
+		GroupHelpRU: "Объекты", GroupHelpEN: "Objects", DescriptionRU: "Получить объект", DescriptionEN: "Get object.",
+		IDArgName: "id", InputSchema: schema, ValidateArgs: func(map[string]any) error { return nil },
+		Handler: func(context.Context, map[string]any) (string, bool) { return "{}", false },
+	}
+	for _, change := range []func(*ExternalRead){
+		func(e *ExternalRead) { *e = ExternalRead{} },
+		func(e *ExternalRead) { e.External = false },
+		func(e *ExternalRead) { e.ValidateArgs = nil },
+		func(e *ExternalRead) { e.Handler = nil },
+		func(e *ExternalRead) { e.InputSchema = nil },
+		func(e *ExternalRead) { e.GroupHelpEN = "" },
+		func(e *ExternalRead) { e.DescriptionRU = " " },
+		func(e *ExternalRead) { e.IDArgName = "" },
+		func(e *ExternalRead) { e.Name = "vm_get" },
+		func(e *ExternalRead) { e.Group, e.Name, e.Verb = "vm", "vm_get_other", "get-other" },
+		func(e *ExternalRead) { e.Group, e.Name = "all", "all_get" },
+		func(e *ExternalRead) { e.FieldNotesEN = []string{"unpaired"} },
+	} {
+		bad := read
+		change(&bad)
+		if reg, err := NewWithExternal(nil, []ExternalRead{bad}); err == nil || reg != nil {
+			t.Errorf("accepted incomplete or conflicting %q", bad.Name)
+		}
+	}
+	other := read
+	other.Name, other.Verb = "sample_read", "read"
+	for _, conflict := range []ExternalRead{read, other} {
+		if reg, err := NewWithExternal(nil, []ExternalRead{read, conflict}); err == nil || reg != nil {
+			t.Fatal("duplicate external name or group")
+		}
+	}
+	r, err := NewWithExternal(nil, []ExternalRead{read})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tl, ok := r.Lookup(read.Name)
+	if !ok || !tl.Decl.ProjectScopedIDs() || !strings.HasSuffix(tl.Description, untrustedOutputNote) ||
+		!strings.HasSuffix(tl.DescriptionRU, untrustedOutputNoteRU) {
+		t.Fatalf("missing declaration for %s", tl.Name)
+	}
+	if _, ok := New(nil).Lookup(read.Name); ok || slices.Contains(Groups(), read.Group) {
+		t.Fatal("changed built-ins")
+	}
+	delete(schema, "properties")
+	if tl.InputSchema["properties"] == nil {
+		t.Fatal("shared external schema")
+	}
+}

@@ -293,7 +293,7 @@ func (w *World) call(rw http.ResponseWriter, r *http.Request, req rpcRequest, su
 		reply(rw, req.ID, message{
 			"isError": true,
 			"_meta":   message{"cloud.ru/objectStatus": hidden},
-			"content": []message{{"type": "text", "text": hidden}},
+			"content": []message{},
 		}, v)
 	case http.StatusOK:
 		out := toolResult(v.cardJSON(card))

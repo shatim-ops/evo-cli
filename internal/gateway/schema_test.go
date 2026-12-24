@@ -52,8 +52,13 @@ func TestA06ClosedSchemas(t *testing.T) {
 	provider := op.ProviderOutputSchema()
 	delete(provider.Properties, "project_id")
 	provider.Required = provider.Required[1:]
+	if user.Properties["name"].MaxLength != 10*provider.Properties["name"].MaxLength {
+		t.Fatal("no room for visible escapes")
+	}
+	delete(user.Properties, "name")
+	delete(provider.Properties, "name")
 	if !reflect.DeepEqual(provider, user) {
-		t.Fatal("not an exact projection")
+		t.Fatal("unexpected change to identity or enum")
 	}
 	user.Properties["status"].Enum[0] = "changed"
 	if provider.Properties["status"].Enum[0] != "ready" || op.Fields[1].Enum[0] != "ready" {
@@ -70,7 +75,7 @@ func TestA06ArgumentsAndResponse(t *testing.T) {
 		t.Fatal("project boundary")
 	}
 	out, err := op.ProjectResponse(args, encode(t, reply))
-	if err != nil || !reflect.DeepEqual(out, map[string]any{"id": object, "name": "Пример", "status": "ready"}) {
+	if err != nil || !reflect.DeepEqual(out, map[string]any{"module_answer": map[string]any{"id": object, "name": "Пример", "status": "ready"}, "_untrusted": []string{"module_answer"}}) {
 		t.Fatalf("projection: %v %v", out, err)
 	}
 	for _, s := range []Schema{op.UserInputSchema(), op.ProviderInputSchema(), op.ProviderOutputSchema(), op.UserOutputSchema()} {
@@ -95,8 +100,9 @@ func TestA06ArgumentsAndResponse(t *testing.T) {
 			for _, v := range []any{nil, "", "  ", false, 3, []any{"a"}, "\t", "x\u2066", string([]byte{0xff})} {
 				bad := maps.Clone(valid)
 				bad[k] = v
-				if s.Validate(bad) == nil {
-					t.Errorf("accepted invalid %s", k)
+				visible := s.Properties[k].freeText && (v == "x\u2066" || v == "\t")
+				if (s.Validate(bad) == nil) != visible {
+					t.Errorf("wrong validity of %s for %q", k, v)
 				}
 			}
 		}
@@ -130,8 +136,62 @@ func TestA06ArgumentsAndResponse(t *testing.T) {
 			t.Fatal("ambiguous response")
 		}
 	}
-	if ObjectStatus(403) != NotFoundOrHidden || ObjectStatus(404) != NotFoundOrHidden || ObjectStatus(401) != "" || ObjectStatus(500) != "" || NotFoundOrHidden != "not_found_or_hidden" {
-		t.Fatal("object status")
+}
+
+func TestMCPNotFoundOrHidden(t *testing.T) {
+	const key = "cloud.ru/objectStatus"
+	meta := map[string]any{key: "not_found_or_hidden"}
+	if !IsNotFoundOrHidden(true, meta, false) || IsNotFoundOrHidden(false, meta, false) || IsNotFoundOrHidden(true, meta, true) || IsNotFoundOrHidden(true, nil, false) {
+		t.Fatal("incorrect MCP error predicate")
+	}
+	for _, v := range []any{nil, 401, 403, 404, 429, "NOT_FOUND_OR_HIDDEN", "not_found_or_hidden ", []string{NotFoundOrHidden}} {
+		if IsNotFoundOrHidden(true, map[string]any{key: v}, false) {
+			t.Errorf("accepted %v", v)
+		}
+	}
+}
+
+func TestOptionalAndVisibleResponse(t *testing.T) {
+	b := change(t, sample(t), `"name": "status"`, `"name":"status","optional":true`)
+	op := newFixture(t, b).valid(t).Modules[0].Tools[0]
+	for _, s := range []Schema{op.ProviderOutputSchema(), op.UserOutputSchema()} {
+		if slices.Contains(s.Required, "status") || s.Properties["status"].Type != "string" {
+			t.Fatal("optional field lost or required")
+		}
+	}
+	args := map[string]any{"project_id": project, "id": object}
+	reply := maps.Clone(args)
+	reply["name"] = "a\u200b\u202e\n\t\u001b\u2028\u00ad\U000e0001"
+	out, err := op.ProjectResponse(args, encode(t, reply))
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := out["module_answer"].(map[string]any)
+	if _, ok := answer["status"]; ok || answer["name"] != `a\u200b\u202e\n\t\u001b\u2028\u00ad\U000e0001` || op.UserOutputSchema().Validate(answer) != nil {
+		t.Fatalf("unexpected answer %v", out)
+	}
+	for _, v := range []any{nil, "", "ready\u200b", "other", strings.Repeat("x", 17)} {
+		reply["status"] = v
+		if _, err := op.ProjectResponse(args, encode(t, reply)); err == nil {
+			t.Errorf("accepted optional value %q", v)
+		}
+	}
+	reply["status"] = "ready"
+	reply["name"] = "\n"
+	if out, err := op.ProjectResponse(args, encode(t, reply)); err != nil || out["module_answer"].(map[string]any)["name"] != `\n` {
+		t.Fatal("newline hid the object")
+	}
+	reply["name"] = strings.Repeat("\u200b", 128)
+	if _, err := op.ProjectResponse(args, encode(t, reply)); err != nil {
+		t.Fatal(err)
+	}
+	reply["name"] = strings.Repeat("\u200b", 129)
+	if _, err := op.ProjectResponse(args, encode(t, reply)); err == nil {
+		t.Fatal("unchecked length")
+	}
+	op.ID = Identifier{MinLength: 1, MaxLength: 36}
+	if op.UserInputSchema().Validate(map[string]any{"id": "a\u200b"}) == nil {
+		t.Fatal("invisible ID")
 	}
 }
 

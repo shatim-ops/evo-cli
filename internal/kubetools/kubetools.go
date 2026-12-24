@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
@@ -73,7 +74,9 @@ func run(ctx context.Context, kubeconfig, stdin string, timeout time.Duration, n
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, resolve(name), args...)
-	cmd.Env = append(childEnv(os.Environ()), "KUBECONFIG="+f.Name())
+	cmd.Env = config.ChildEnv()
+	// Disable ~/.kube/kuberc aliases and defaults after argument checks (R-05).
+	cmd.Env = append(cmd.Env, "KUBERC=off", "KUBECONFIG="+f.Name())
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -91,26 +94,6 @@ func run(ctx context.Context, kubeconfig, stdin string, timeout time.Duration, n
 		return string(out), fmt.Errorf(i18n.T("%s timed out after %s: %w", "%s: тайм-аут после %s: %w"), name, timeout, context.DeadlineExceeded)
 	}
 	return string(out), err
-}
-
-// childEnv drops the server's own secrets from env: kubectl and helm (and
-// their plugins) get the cluster token through KUBECONFIG and need neither
-// the Cloud.ru access key (CLOUDRU_*, or the EVOLUTION_SERVICE_ACCOUNT_KEY_*
-// of the AI Agents platform) nor the MCP bearer token.
-//
-// KUBERC=off turns off kubectl's preferences file (~/.kube/kuberc): its
-// aliases and flag defaults would change what evo's kubectl commands do,
-// after evo checked their arguments (release audit, R-05).
-func childEnv(env []string) []string {
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		name, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(name, "CLOUDRU_") || strings.HasPrefix(name, "EVOLUTION_SERVICE_ACCOUNT_KEY_") || name == "MCP_BEARER_TOKEN" || name == "KUBERC" {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return append(out, "KUBERC=off")
 }
 
 // Kubectl runs a kubectl command; stdin optional (for `apply -f -`).

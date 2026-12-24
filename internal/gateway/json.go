@@ -7,6 +7,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -34,13 +35,40 @@ func readDocument(r io.Reader, limit int64) ([]byte, error) {
 	return b, nil
 }
 
+func invisible(r rune) bool {
+	return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
+}
+
+// Only free-form provider values may contain formatting controls. Preserve
+// the object but make the exact control visible, including in terminal text.
+func visibleText(s string) string {
+	var out strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\n':
+			out.WriteString(`\n`)
+		case r == '\r':
+			out.WriteString(`\r`)
+		case r == '\t':
+			out.WriteString(`\t`)
+		case !invisible(r):
+			out.WriteRune(r)
+		case r <= 0xffff:
+			fmt.Fprintf(&out, `\u%04x`, r)
+		default:
+			fmt.Fprintf(&out, `\U%08x`, r)
+		}
+	}
+	return out.String()
+}
+
 func safeText(s string) bool {
 	if !utf8.ValidString(s) || strings.TrimSpace(s) == "" {
 		return false
 	}
 	for _, r := range s {
 		// encoding/json replaces lone UTF-16 surrogates with RuneError.
-		if r == utf8.RuneError || unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+		if r == utf8.RuneError || invisible(r) {
 			return false
 		}
 	}
@@ -70,6 +98,11 @@ func decode[T any](b []byte, dst *T) error {
 }
 
 func checkValue(dec *json.Decoder, typ reflect.Type) bool {
+	// Index entries are checked separately, after authentication and version selection.
+	if typ == reflect.TypeFor[json.RawMessage]() {
+		var raw json.RawMessage
+		return dec.Decode(&raw) == nil
+	}
 	tok, err := dec.Token()
 	if err != nil || tok == nil {
 		return false
@@ -122,6 +155,8 @@ func checkValue(dec *json.Decoder, typ reflect.Type) bool {
 		return err == nil && end == json.Delim(']')
 	default:
 		s, isString := tok.(string)
-		return !isString || safeText(s)
+		// Dynamic object values are checked by Schema.Validate, which
+		// distinguishes free text from identifiers and enumerations.
+		return !isString || typ.Kind() == reflect.Interface || safeText(s)
 	}
 }

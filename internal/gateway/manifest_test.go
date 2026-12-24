@@ -8,7 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"reflect"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -26,6 +26,8 @@ func TestA03OneChange(t *testing.T) {
 		want           error
 	}{
 		{"contract", "1.0", "2.0", errManifest},
+		{"unknown minor", "1.0", "1.7", errManifest},
+		{"optional type", `"name": "status"`, `"name":"status","optional":"true"`, errJSON},
 		{"module", `"module": "sample"`, `"module": "../sample"`, errManifest},
 		{"version", "1.2.0", "1.2", errManifest},
 		{"owner", `"owner": "example-team",`, "", errManifest},
@@ -63,8 +65,6 @@ func TestA03OneChange(t *testing.T) {
 		{"repeat enum", "pending", "ready", errField},
 		{"enum too long", "pending", strings.Repeat("x", 17), errField},
 		{"repeat field", `"name": "status"`, `"name": "name"`, errField},
-		{"missing secret path", `"secret_fields": []`, `"secret_fields": ["absent"]`, errField},
-		{"duplicate path", `"secret_fields": []`, `"secret_fields": ["name","name"]`, errField},
 		{"note incomplete", `"ru": "Состояние записи",`, "", errField},
 		{"note runes", "Состояние записи", strings.Repeat("x", maxNoteRunes+1), errField},
 		{"note bytes", "Record state", strings.Repeat("界", maxNoteBytes/3+1), errField},
@@ -79,7 +79,7 @@ func TestA03OneChange(t *testing.T) {
 	for _, bad := range []string{"none", "CLOUDRU_API_KEY", "EVOLUTION_KEY", "MCP_BEARER_TOKEN", "canary-value", "EVO_MODULE_OTHER_TOKEN", "EVO_MODULE_SAMPLE__TOKEN"} {
 		f.replaceFile(t, change(t, b, "EVO_MODULE_SAMPLE_TOKEN", bad)).isolatedFailure(t, errAuth)
 	}
-	for _, field := range []string{"id", "project_id", "confirmed", "approval", "confirmation_required", "next_tool", "hint", "_untrusted", "user_password", "access_token", "next_args"} {
+	for _, field := range []string{"id", "project_id", "confirmed", "approval", "confirmation_required", "next_tool", "hint", "error", "pending_operations", "config_changed", "module_answer", "_untrusted", "user_password", "access_token", "next_args"} {
 		f.replaceFile(t, change(t, b, `"name": "status"`, `"name": "`+field+`"`)).isolatedFailure(t, errField)
 	}
 	for _, root := range secretsent.Fields {
@@ -91,7 +91,6 @@ func TestA03OneChange(t *testing.T) {
 		f.replaceFile(t, bad).isolatedFailure(t, errJSON)
 	}
 	for _, valid := range [][]byte{
-		change(t, b, `"secret_fields": []`, `"secret_fields": ["name"]`),
 		change(t, b, `"title": "Read a record",`, ""),
 		change(t, b, "Состояние записи", strings.Repeat("я", maxNoteRunes)),
 	} {
@@ -107,6 +106,9 @@ func TestA03Endpoint(t *testing.T) {
 		"https://host.invalid/mcp#", "https://host.invalid/mcp?", "https://host.invalid/mcp?key=1",
 		"https://host.invalid:/mcp", "https://host.invalid:0/mcp", "https://host.invalid:65536/mcp",
 		"https://host.invalid/{id}", "https://host.invalid/../mcp", "https://host.invalid/%0a",
+		"https://[64:ff9b::a9fe:a9fe]/mcp", "https://[2002:7f00:1::]/mcp", "https://[::7f00:1]/mcp",
+		"https://0.1.2.3/mcp", "https://" + netip.AddrFrom4([4]byte{192, 0, 0, 192}).String() + "/mcp", "https://198.18.0.1/mcp",
+		"https://240.0.0.1/mcp", "https://[fec0::1]/mcp", "https://192.0.2.1/mcp", "https://[2001:db8::1]/mcp",
 		"https://localhost/mcp", "https://127.0.0.1/mcp", "https://127.1/mcp", "https://2130706433/mcp",
 		"https://0x7f000001/mcp", "https://[::1]/mcp", "https://[::ffff:127.0.0.1]/mcp", "https://[fe80::1]/mcp",
 		"https://[fc00::1]/mcp", "https://10.1.1.1/mcp", "https://192.168.1.2/mcp", "https://172.16.0.1/mcp",
@@ -116,7 +118,7 @@ func TestA03Endpoint(t *testing.T) {
 			f.replaceFile(t, change(t, b, "https://sample.invalid/mcp", to)).isolatedFailure(t, errEndpoint)
 		})
 	}
-	for _, v := range []string{"https://example.invalid:8443/path/mcp", "https://192.0.2.1/mcp", "https://[2001:db8::1]/mcp"} {
+	for _, v := range []string{"https://example.invalid:8443/path/mcp", "https://8.8.8.8/mcp", "https://[2606:4700:4700::1111]/mcp"} {
 		if !validEndpoint(v) {
 			t.Errorf("rejected %s", v)
 		}
@@ -143,7 +145,9 @@ func TestA06Collisions(t *testing.T) {
 	}
 	slices.Reverse(f.files)
 	next, err := f.verify(f.sign(t, "first"))
-	if err != nil || !reflect.DeepEqual(got, next) {
+	if err != nil || len(next.Modules) != 1 || next.Modules[0].Group != "widget" || len(next.Rejected) != 2 ||
+		got.Rejected[0].Module != next.Rejected[0].Module || got.Rejected[0].FileIndex != 1 || next.Rejected[0].FileIndex != 3 ||
+		got.Rejected[1] != next.Rejected[1] {
 		t.Fatal("collision depends on order")
 	}
 	if _, ok := reg.Lookup("vm_get"); !ok {
