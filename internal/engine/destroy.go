@@ -741,7 +741,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 			out["floating_ip"] = retainedNotice
 		}
 		if len(rules.Failed) > 0 {
-			out["hint"] = sgrules.RuleRetryHint()
+			out["hint"] = rules.CleanupHint(sgrules.RuleRetryHint())
 		}
 		if !rules.Empty() {
 			out["security_group_rules"] = rules
@@ -994,7 +994,9 @@ func (e *Engine) closeRules(ctx context.Context, sf *state.File, ids []string) s
 	for _, k := range res.Kept {
 		e.Printer.StepDone(i18n.T("Kept port ", "Оставлен порт ") + k)
 	}
-	if len(res.Failed) > 0 {
+	if res.NeedsManualCheck() {
+		e.Printer.Warning(i18n.Tf("Port rules kept in state for review: %s", "Правила портов сохранены для проверки: %s", strings.Join(res.Failed, "; ")))
+	} else if len(res.Failed) > 0 {
 		e.Printer.Warning(i18n.Tf("Could not delete the security group rules for ports %s"+
 			". They stay in state: re-run 'evo destroy' to retry, or delete them in the Cloud.ru console.",
 			"Не удалось удалить правила группы безопасности для портов %s"+
@@ -1069,7 +1071,7 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 			out["labelled_rules_unchecked"] = clerrors.Reason(uncheckedErr)
 		}
 		if cleanupPending {
-			out["hint"] = sgrules.RuleRetryHint()
+			out["hint"] = rules.CleanupHint(sgrules.RuleRetryHint())
 		}
 		return e.printDestroyJSON(out)
 	}

@@ -4622,7 +4622,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 				}
 			}
 			if result.RuleCleanupPending {
-				appendCleanupHint(out, destroyRetry(ctx, result.VMID, nil, s.projectBound))
+				appendCleanupHint(out, result.SecurityGroupRules.CleanupHint(destroyRetry(ctx, result.VMID, nil, s.projectBound)))
 			}
 			return toJSON(out), false
 		})
@@ -4701,7 +4701,7 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 		noteDeletedTarget(ctx, result.ProjectID, []string{result.VMName}, "")
 	}
 	if result.RuleCleanupPending {
-		appendCleanupHint(out, sgrules.RuleRetryHint())
+		appendCleanupHint(out, result.SecurityGroupRules.CleanupHint(sgrules.RuleRetryHint()))
 	}
 	return toJSON(out), false
 }
@@ -6689,7 +6689,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		} else {
 			out["cleanup_pending"] = false
 		}
-		if (fipLeft && (fipRec.FloatingIPConflict || fipDeleting)) || (extraPending && (extraDeleting || extraBlocked || extraUnapproved)) {
+		if rules.NeedsManualCheck() || (fipLeft && (fipRec.FloatingIPConflict || fipDeleting)) || (extraPending && (extraDeleting || extraBlocked || extraUnapproved)) {
 			out["status"] = "partial"
 		} else if alreadyGone {
 			out["status"] = "already_deleted"
@@ -6712,7 +6712,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if len(rules.Failed) > 0 || uncheckedErr != nil || fipLeft || extraPending || fipListPending {
 			retry := destroyRetry(ctx, target.ID, args, s.projectBound)
-			appendCleanupHint(out, retry)
+			appendCleanupHint(out, rules.CleanupHint(retry))
 			appendSentence(i18n.T("See hint for the next step.", "Следующий шаг — в поле hint."))
 		}
 		if !rules.Empty() {
@@ -7264,6 +7264,10 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	}
 	var ports []string
 	for _, p := range rules {
+		if p.ManualCheck != "" {
+			ports = append(ports, sgrules.Label(p.Rule.Port)+": "+p.ManualCheck)
+			continue
+		}
 		if p.KeptFor != "" {
 			ports = append(ports, i18n.Tf("keep port %s in security group %s (still needed by deployment %s)",
 				"сохранить порт %s в группе безопасности %s (он ещё нужен развёртыванию %s)", sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID), quoteCloud(p.KeptFor)))
