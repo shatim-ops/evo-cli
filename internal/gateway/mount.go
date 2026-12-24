@@ -7,13 +7,13 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"reflect"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -113,21 +113,24 @@ func (m *mount) register() (Result, []tools.ExternalRead, error) {
 
 // Keep the advertised contract and destination fixed for this registry.
 // A new release with unchanged declarations may renew it in place.
-func (m *mount) admitted(mod Module) (Module, time.Time, error) {
+func (m *mount) admitted(mod Module) (Module, Result, error) {
 	snap, err := m.catalog.snapshot()
 	if err != nil {
-		return Module{}, time.Time{}, err
+		if err == errSize {
+			err = errCatalog
+		}
+		return Module{}, Result{}, err
 	}
 	for _, next := range snap.Modules {
 		if next.Module == mod.Module {
 			mod.Version = next.Version
 			if reflect.DeepEqual(mod.Manifest, next.Manifest) {
-				return next, snap.ExpiresAt, nil
+				return next, snap, nil
 			}
 			break
 		}
 	}
-	return Module{}, time.Time{}, errBinding
+	return Module{}, Result{}, errCatalog
 }
 
 func (m *mount) call(parent context.Context, mod Module, op Operation, args map[string]any) (string, bool) {
@@ -145,7 +148,7 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 		return failure(mod, "", errRate)
 	}
 	defer m.limits.release(host)
-	current, expires, err := m.admitted(mod)
+	current, admission, err := m.admitted(mod)
 	if err != nil {
 		return failure(mod, "", err)
 	}
@@ -153,17 +156,23 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 		return failure(mod, "", ctx.Err())
 	}
 	token, err := m.tokens.Token(ctx, current.Auth)
-	if err != nil {
-		return failure(mod, "", errToken)
+	if parent.Err() != nil {
+		return failure(mod, token, parent.Err())
 	}
-	if _, err := checkToken(token); err != nil {
-		return failure(mod, "", errToken)
+	if ctx.Err() != nil {
+		return failure(mod, token, ctx.Err())
 	}
-	if !validUntil(expires) {
-		return failure(mod, token, errTime)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return failure(mod, token, err)
+	}
+	if _, invalid := checkToken(token); err != nil || invalid != nil {
+		return failure(mod, token, errToken)
 	}
 	started := clock.Now()
-	budget := min(sessionLifetime, expires.Sub(started))
+	if !admission.validAt(started) {
+		return failure(mod, token, errTime)
+	}
+	budget := min(sessionLifetime, admission.ExpiresAt.Sub(started))
 	sessionCtx, stop := context.WithTimeout(ctx, budget)
 	defer stop()
 	s := session{ctx: sessionCtx, client: m.client, endpoint: current.Endpoint, version: m.catalog.core, token: token, end: started.Add(budget)}
@@ -187,19 +196,21 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 func failure(mod Module, token string, err error) (string, bool) {
 	code := clerrors.CodeAPIError
 	why := i18n.T("module request failed", "ошибка запроса к модулю")
-	switch err {
-	case errAbsent:
+	contact := mod.Module + ", owner " + mod.Owner + ", on_call " + mod.OnCall
+	switch {
+	case err == errAbsent:
 		code, why = clerrors.CodeNotFound, i18n.T("object not found or hidden", "объект не найден или скрыт")
-	case errNetwork, context.DeadlineExceeded:
+	case err == errNetwork || errors.Is(err, context.DeadlineExceeded):
 		code, why = clerrors.CodeAPIUnreachable, i18n.T("module unreachable", "модуль недоступен")
-	case context.Canceled:
+	case errors.Is(err, context.Canceled):
 		code, why = clerrors.ReasonInterrupted, i18n.T("interrupted", "вызов прерван")
-	case errRate:
+	case err == errRate:
 		code, why = clerrors.CodeAPIRateLimited, i18n.T("module request limit reached", "достигнут лимит вызовов модуля")
-	case errToken, errTime, errRollback, errDirectory, errRoot, errCatalog, errSignature:
-		why = err.Error()
+	case err == errToken || err == errRoot || err == errTime || err == errRollback || err == errDirectory ||
+		err == errCatalog || err == errSignature || err == errIndex || err == errCore:
+		code, why, contact = clerrors.CodeConfigInvalid, err.Error(), mod.Module
 	}
-	message := why + " (" + mod.Module + ", on_call " + mod.OnCall + ")"
+	message := why + " (" + contact + ")"
 	if token != "" && strings.Contains(message, token) {
 		message = why
 	}

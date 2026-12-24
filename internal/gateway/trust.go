@@ -89,12 +89,12 @@ func parseRoot(b []byte) (TrustRoot, error) {
 }
 
 type admissionIndex struct {
-	Version   string            `json:"index_version"`
-	Sequence  uint64            `json:"sequence"`
-	Issued    string            `json:"issued_at"`
-	Expires   string            `json:"expires_at"`
-	Entries   []json.RawMessage `json:"entries"`
-	expiresAt time.Time
+	Version             string            `json:"index_version"`
+	Sequence            uint64            `json:"sequence"`
+	Issued              string            `json:"issued_at"`
+	Expires             string            `json:"expires_at"`
+	Entries             []json.RawMessage `json:"entries"`
+	issuedAt, expiresAt time.Time
 }
 
 type entry struct {
@@ -136,7 +136,7 @@ func (root TrustRoot) authenticate(payload, signature []byte, now time.Time) (ad
 		now.Before(start) || !now.Before(end) || end.Sub(start) > maxLifetime {
 		return admissionIndex{}, "", errTime
 	}
-	idx.expiresAt = end
+	idx.issuedAt, idx.expiresAt = start, end
 	return idx, sig.ID, nil
 }
 

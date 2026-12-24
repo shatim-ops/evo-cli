@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,7 +86,7 @@ func TestProviderFailureMatrix(t *testing.T) {
 		before := x.Snapshot()
 		text, failed := read(t.Context(), map[string]any{"id": "X"})
 		s := x.Snapshot()
-		if !failed || !strings.Contains(text, tc.code) || !strings.Contains(text, "widget") || !strings.Contains(text, "example-duty") || strings.Contains(text, x.creds.value) || s.ForeignReads+s.Mutations != 0 || s.ToolCalls-before.ToolCalls > 1 || s.SessionDeletes-before.SessionDeletes > 1 {
+		if !failed || !strings.Contains(text, tc.code) || !strings.Contains(text, "widget") || !strings.Contains(text, "(widget, owner widget-team, on_call example-duty)") || strings.Contains(text, x.creds.value) || s.ForeignReads+s.Mutations != 0 || s.ToolCalls-before.ToolCalls > 1 || s.SessionDeletes-before.SessionDeletes > 1 {
 			t.Errorf("%+v: %s %+v", tc.v, text, s)
 		}
 	}
@@ -257,11 +258,20 @@ func (fn budgetToken) Token(ctx context.Context, ref string) (string, error) { r
 // DELETE each see the smaller of their own and their parent's budgets.
 // The virtual clock advances only when every goroutine is blocked.
 func TestCallBudgets(t *testing.T) {
-	mod := newFixture(t, sample(t)).valid(t).Modules[0]
+	f := newFixture(t, sample(t))
+	mod := f.valid(t).Modules[0]
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	synctest.Test(t, func(t *testing.T) {
 		for _, delta := range []time.Duration{-1, 0, 1} {
 			start := clock.Now()
 			lease := sessionLifetime + delta
+			signed := f
+			signed.index = change(t, f.index, "2027-01-01T00:00:00Z", start.UTC().Format(time.RFC3339Nano))
+			signed.index = change(t, signed.index, "2027-01-02T00:00:00Z", start.Add(lease).UTC().Format(time.RFC3339Nano))
+			writeFixture(t, dir, signed)
 			deadline := func(ctx context.Context, expected time.Duration) {
 				t.Helper()
 				end, ok := ctx.Deadline()
@@ -271,7 +281,7 @@ func TestCallBudgets(t *testing.T) {
 			}
 			seen := 0
 			m := mount{
-				catalog: &catalog{core: core, current: Result{Modules: []Module{mod}, ExpiresAt: start.Add(lease)}},
+				catalog: &catalog{dir: dir, core: core, names: f.names, trust: func() (TrustRoot, error) { return f.root, nil }},
 				limits:  &slots{},
 				tokens: budgetToken(func(ctx context.Context, ref string) (string, error) {
 					deadline(ctx, callTimeout)

@@ -7,7 +7,9 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -182,13 +184,18 @@ func TestMountRefreshAndRollback(t *testing.T) {
 	f.index = change(t, change(t, change(t, f.index, "2027-01-02", "2027-01-03"), "2027-01-01", "2027-01-02"), "\"sequence\":7", "\"sequence\":6")
 	writeFixture(t, x.catalog.dir, f)
 	call(false)
-	f.index = change(t, f.index, "\"sequence\":6", "\"sequence\":8")
+	f.index = change(t, f.index, "\"sequence\":6", "\"sequence\":7")
+	writeFixture(t, x.catalog.dir, f)
+	if _, err := x.catalog.snapshot(); err != errRollback {
+		t.Fatalf("renewal reused sequence: %v", err)
+	}
+	f.index = change(t, f.index, "\"sequence\":7", "\"sequence\":8")
 	writeFixture(t, x.catalog.dir, f)
 	x.f.root = TrustRoot{}
 	call(false)
 	x.f.root = f.root
 	call(true)
-	if x.roots != 5 || x.catalog.current.Sequence != 8 {
+	if x.roots != 8 || x.catalog.current.Sequence != 8 {
 		t.Fatalf("reloads %d", x.roots)
 	}
 	x.at = now.Add(2 * maxLifetime)
@@ -199,6 +206,105 @@ func TestMountRefreshAndRollback(t *testing.T) {
 	call(true)
 	if x.Snapshot().SessionDeletes != 3 {
 		t.Fatal("sessions reused across admissions")
+	}
+}
+
+func TestLiveAdmission(t *testing.T) {
+	x := newBench(t)
+	read := x.handler(t)
+	check := func(want error) {
+		t.Helper()
+		auth, tokens := x.Snapshot().AuthChecks, x.creds.calls.Load()
+		res, err := x.catalog.snapshot()
+		if err != want {
+			t.Fatalf("snapshot: %v, want %v", err, want)
+		}
+		if err == nil && !res.IssuedAt.Equal(now) {
+			t.Fatal("missing signed issue time")
+		}
+		text, failed := read(t.Context(), map[string]any{"id": "X"})
+		if want == nil && res.Modules[0].Group == "widget" {
+			if failed {
+				t.Fatalf("valid catalog: %s", text)
+			}
+			return
+		}
+		if !failed || !strings.Contains(text, "CONFIG_INVALID") || x.Snapshot().AuthChecks != auth || x.creds.calls.Load() != tokens {
+			t.Fatalf("revoked admission: %s", text)
+		}
+	}
+	check(nil)
+	active := x.f.root
+	x.f.root = trusted(t, map[string]ed25519.PrivateKey{"replacement": key(t)}, "first")
+	check(errSignature)
+	x.f.root = active
+	check(nil)
+	x.at = now.Add(-time.Nanosecond)
+	check(errTime)
+	x.at = now.Add(time.Hour)
+	for _, index := range [][]byte{
+		append(bytes.Clone(x.f.index), '\n'),
+		change(t, x.f.index, "2027-01-02T00:00:00Z", "2027-01-01T23:59:59Z"),
+	} {
+		dup := x.f
+		dup.index = index
+		writeFixture(t, x.catalog.dir, dup)
+		check(errRollback)
+	}
+	writeFixture(t, x.catalog.dir, x.f)
+	check(nil)
+	// A valid replacement catalog explicitly omits the registered group.
+	next := newFixture(t, sample(t))
+	next.signing = x.f.signing
+	next.index = change(t, next.index, "\"sequence\":7", "\"sequence\":8")
+	writeFixture(t, x.catalog.dir, next)
+	check(nil)
+	writeFixture(t, x.catalog.dir, x.f)
+	check(errRollback)
+	if x.catalog.current.Sequence != 8 {
+		t.Fatal("lost high-water mark")
+	}
+}
+
+func TestLocalFailuresAndTokenCancellation(t *testing.T) {
+	x := newBench(t)
+	read := x.handler(t)
+	mod := x.catalog.current.Modules[0]
+	for _, err := range []error{errToken, errRoot, errDirectory, errCatalog, errSignature, errTime, errRollback, errIndex} {
+		text, failed := failure(mod, "", err)
+		if !failed || !strings.Contains(text, "CONFIG_INVALID") || strings.Contains(text, "on_call") {
+			t.Errorf("%s", text)
+		}
+	}
+	for _, tc := range []struct {
+		err  error
+		code string
+	}{
+		{errToken, "CONFIG_INVALID"},
+		{context.Canceled, "INTERRUPTED"},
+		{context.DeadlineExceeded, "API_UNREACHABLE"},
+	} {
+		x.tokens = budgetToken(func(context.Context, string) (string, error) { return "", fmt.Errorf("canary: %w", tc.err) })
+		text, failed := read(t.Context(), map[string]any{"id": "X"})
+		if !failed || !strings.Contains(text, tc.code) || strings.Contains(text, "canary") {
+			t.Errorf("%v: %s", tc.err, text)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	x.tokens = budgetToken(func(context.Context, string) (string, error) { cancel(); return "", errToken })
+	if text, failed := read(ctx, map[string]any{"id": "X"}); !failed || !strings.Contains(text, "INTERRUPTED") {
+		t.Errorf("cancel during token lookup: %s", text)
+	}
+	x.tokens = budgetToken(func(context.Context, string) (string, error) {
+		x.at = now.Add(-time.Nanosecond)
+		return x.creds.value, nil
+	})
+	if text, failed := read(t.Context(), map[string]any{"id": "X"}); !failed || !strings.Contains(text, "CONFIG_INVALID") {
+		t.Errorf("clock rollback: %s", text)
+	}
+	if x.Snapshot().AuthChecks != 0 {
+		t.Fatal("provider reached after local refusal")
 	}
 }
 

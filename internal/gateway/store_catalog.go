@@ -20,7 +20,7 @@ import (
 
 var (
 	errDirectory = i18n.Err("unavailable or unsafe module directory", "каталог модулей недоступен или небезопасен")
-	errRollback  = i18n.Err("admission sequence decreased", "номер допуска уменьшился")
+	errRollback  = i18n.Err("admission sequence did not advance", "номер допуска не увеличился")
 )
 
 // Keep the directory pinned while enumerating and opening its direct children.
@@ -74,40 +74,47 @@ func readChild(root *os.Root, name string, limit int64, check func(*os.File) err
 	return readDocument(f, limit)
 }
 
+// Retain the bounded signed bytes separately from the semantic Result.
+// Formatting changes also require a new sequence.
+type catalogSnapshot struct {
+	Result
+	index []byte
+}
+
 type catalog struct {
 	dir, core string
 	names     Namespace
 	trust     func() (TrustRoot, error)
 	mu        sync.Mutex
-	current   Result
+	current   catalogSnapshot
 }
 
-func (c *catalog) load() (Result, error) {
+func (c *catalog) load() (catalogSnapshot, error) {
 	dir, err := openDirectory(c.dir)
 	if err != nil {
-		return Result{}, err
+		return catalogSnapshot{}, err
 	}
 	defer dir.Close()
 	f, err := dir.Open(".")
 	if err != nil {
-		return Result{}, errDirectory
+		return catalogSnapshot{}, errDirectory
 	}
 	defer f.Close()
 	names, err := f.Readdirnames(maxModules + 3)
 	if err != nil || len(names) > maxModules+2 || !slices.Contains(names, "index.json") || !slices.Contains(names, "index.sig") {
-		return Result{}, errCatalog
+		return catalogSnapshot{}, errCatalog
 	}
 	root, err := c.trust()
 	if err != nil {
-		return Result{}, err
+		return catalogSnapshot{}, err
 	}
 	index, err := readChild(dir, "index.json", maxIndexBytes, checkCatalogFile)
 	if err != nil {
-		return Result{}, err
+		return catalogSnapshot{}, err
 	}
 	sig, err := readChild(dir, "index.sig", maxSignatureBytes, checkCatalogFile)
 	if err != nil {
-		return Result{}, err
+		return catalogSnapshot{}, err
 	}
 	slices.Sort(names)
 	var files []io.Reader
@@ -116,38 +123,41 @@ func (c *catalog) load() (Result, error) {
 			continue
 		}
 		if !strings.HasSuffix(name, ".json") {
-			return Result{}, errCatalog
+			return catalogSnapshot{}, errCatalog
 		}
 		b, err := readChild(dir, name, maxManifestBytes, checkCatalogFile)
 		if err != nil && err != errSize {
-			return Result{}, err
+			return catalogSnapshot{}, err
 		}
 		files = append(files, bytes.NewReader(b))
 	}
-	return root.Verify(bytes.NewReader(index), bytes.NewReader(sig), files, c.core, clock.Now(), c.names)
+	result, err := root.Verify(bytes.NewReader(index), bytes.NewReader(sig), files, c.core, clock.Now(), c.names)
+	if err != nil {
+		return catalogSnapshot{}, err
+	}
+	return catalogSnapshot{Result: result, index: index}, nil
 }
 
-// A failed refresh never resets the high-water mark or extends a lease.
+// Reauthenticate every call, even for identical bytes. A revoked key or
+// missing manifest must take effect before the next credential lookup.
+// Neither a failed verification nor a rollback resets the high-water mark.
 func (c *catalog) snapshot() (Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !clock.Now().Before(c.current.ExpiresAt) {
-		next, err := c.load()
-		if err != nil {
-			return Result{}, err
-		}
-		if next.Sequence < c.current.Sequence {
-			return Result{}, errRollback
-		}
-		c.current = next
+	next, err := c.load()
+	if err != nil {
+		return Result{}, err
 	}
-	if !validUntil(c.current.ExpiresAt) {
+	if !bytes.Equal(next.index, c.current.index) && next.Sequence <= c.current.Sequence {
+		return Result{}, errRollback
+	}
+	if !next.validAt(clock.Now()) {
 		return Result{}, errTime
 	}
-	return c.current, nil
+	c.current = next
+	return next.Result, nil
 }
 
-func validUntil(end time.Time) bool {
-	left := end.Sub(clock.Now())
-	return left > 0 && left <= maxLifetime
+func (r Result) validAt(now time.Time) bool {
+	return !now.Before(r.IssuedAt) && now.Before(r.ExpiresAt) && r.ExpiresAt.Sub(r.IssuedAt) <= maxLifetime
 }
