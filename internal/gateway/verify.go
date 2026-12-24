@@ -31,7 +31,8 @@ func NewNamespace(toolNames, commandNames []string) Namespace {
 	if len(toolNames) == 0 || len(commandNames) == 0 {
 		return Namespace{}
 	}
-	reserved := map[string]bool{"all": true, "help": true, "completion": true}
+	reserved := map[string]bool{"all": true, "help": true, "completion": true,
+		"login": true, "mcp": true, "version": true, "config": true, "tools": true, "intent": true}
 	for _, name := range toolNames {
 		p, _, _ := strings.Cut(name, "_")
 		reserved[strings.ToLower(p)] = true

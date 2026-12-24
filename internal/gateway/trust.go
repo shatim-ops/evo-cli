@@ -158,7 +158,7 @@ func (idx admissionIndex) entries(core string) ([]entry, error) {
 			e.rejection = errCore
 		}
 
-		// Even a refused entry participates in the two uniqueness checks.
+		// A digest binds a file globally. A name only competes on this core.
 		// Never expose malformed names or use invalid hashes to bind files.
 		if decode(fields["module"], &e.Module) != nil || !moduleName.MatchString(e.Module) {
 			e.Module = ""
@@ -166,10 +166,13 @@ func (idx admissionIndex) entries(core string) ([]entry, error) {
 		if decode(fields["manifest_sha256"], &e.ManifestSHA256) != nil || !digest.MatchString(e.ManifestSHA256) {
 			e.ManifestSHA256 = ""
 		}
-		if (e.Module != "" && modules[e.Module]) || (e.ManifestSHA256 != "" && hashes[e.ManifestSHA256]) {
+		if (e.rejection == nil && e.Module != "" && modules[e.Module]) || (e.ManifestSHA256 != "" && hashes[e.ManifestSHA256]) {
 			return nil, errIndex
 		}
-		modules[e.Module], hashes[e.ManifestSHA256] = true, true
+		if e.rejection == nil {
+			modules[e.Module] = true
+		}
+		hashes[e.ManifestSHA256] = true
 		if e.rejection == nil && (e.Module == "" || e.ManifestSHA256 == "" || decode(raw, &e) != nil || !e.valid()) {
 			e.rejection = errEntry
 		}

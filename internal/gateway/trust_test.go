@@ -262,9 +262,17 @@ func TestIndexEntryIsolation(t *testing.T) {
 			t.Errorf("entry %q: %v, %v", tc.to, err, got.Rejected)
 		}
 	}
-	for _, pair := range [][2]string{{`"module":"other"`, `"module":"sample"`}, {fmt.Sprintf("%x", sha256.Sum256(f.files[1])), fmt.Sprintf("%x", sha256.Sum256(b))}} {
+	for _, bounds := range [][2]string{
+		{`"contract":"1.0"`, `"contract":"2.0"`},
+		{`"max_core_exclusive":"1.12.0","min_core":"1.11.0"`, `"min_core":"1.12.0","max_core_exclusive":"1.13.0"`},
+	} {
 		g := f
-		g.index = change(t, change(t, f.index, `"contract":"1.0"`, `"contract":"2.0"`), pair[0], pair[1])
+		g.index = change(t, change(t, f.index, bounds[0], bounds[1]), `"module":"sample"`, `"module":"other"`)
+		got, err := g.verify(g.sign(t, "first"))
+		if err != nil || len(got.Modules) != 1 || got.Modules[0].Module != "other" || len(got.Rejected) != 1 {
+			t.Fatalf("cross-line catalog: %v %v", err, got.Rejected)
+		}
+		g.index = change(t, g.index, fmt.Sprintf("%x", sha256.Sum256(f.files[1])), fmt.Sprintf("%x", sha256.Sum256(b)))
 		g.commonFailure(t, g.sign(t, "first"), errIndex)
 	}
 }

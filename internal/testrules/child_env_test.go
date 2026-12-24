@@ -11,6 +11,7 @@ import (
 	"go/types"
 	"io/fs"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -18,24 +19,19 @@ import (
 // Require an unconditional assignment on the same command immediately
 // after construction. A filter elsewhere in the function is no evidence.
 // Inspect selectors too so an alias of the constructor cannot bypass this.
-func unsafeChildCommands(f *ast.File) []token.Pos {
+func unsafeChildCommands(f *ast.File, path string) []token.Pos {
 	local := importNames(f)
-	if local["."] == "os/exec" {
-		return []token.Pos{f.Pos()}
-	}
-	usesExec := false
-	for _, path := range local {
-		if path == "os/exec" {
-			usesExec = true
+	allowed := path == "internal/cli/login.go" || path == "internal/kubetools/kubetools.go"
+	for _, imp := range f.Imports {
+		name, _ := strconv.Unquote(imp.Path.Value)
+		if imp.Name != nil && imp.Name.Name == "." && processStarts[name] != nil {
+			return []token.Pos{imp.Pos()}
 		}
-	}
-	if !usesExec {
-		return nil
 	}
 	safe := map[ast.Expr]bool{}
 	allowedWrites := map[*ast.AssignStmt]bool{}
 	var bad []token.Pos
-	for node := range ast.Preorder(f) {
+	ast.PreorderStack(f, nil, func(node ast.Node, stack []ast.Node) bool {
 		switch n := node.(type) {
 		case *ast.BlockStmt:
 			for i := 1; i < len(n.List); i++ {
@@ -56,12 +52,12 @@ func unsafeChildCommands(f *ast.File) []token.Pos {
 				if !ok || recv.Name != id.Name || !sel || fn.Sel.Name != "ChildEnv" {
 					continue
 				}
-				if pkg, ok := fn.X.(*ast.Ident); ok && local[pkg.Name] == "github.com/shatim-ops/evo-cli/internal/config" {
+				if pkg, ok := fn.X.(*ast.Ident); allowed && ok && local[pkg.Name] == "github.com/shatim-ops/evo-cli/internal/config" {
 					safe[create.Fun] = true
 					allowedWrites[set] = true
 					// kubetools may append exactly its two local settings
 					// immediately after filtering. Never bless arbitrary append.
-					if f.Name.Name == "kubetools" && i+1 < len(n.List) {
+					if path == "internal/kubetools/kubetools.go" && i+1 < len(n.List) {
 						if extra, ok := n.List[i+1].(*ast.AssignStmt); ok && kubeEnvSettings(extra, id.Name) {
 							allowedWrites[extra] = true
 						}
@@ -69,20 +65,39 @@ func unsafeChildCommands(f *ast.File) []token.Pos {
 				}
 			}
 		case *ast.AssignStmt:
-			// Check writes even through another variable or a closure.
-			if !allowedWrites[n] {
-				for _, lhs := range n.Lhs {
-					if sel, ok := ast.Unparen(lhs).(*ast.SelectorExpr); ok && sel.Sel.Name == "Env" {
-						bad = append(bad, sel.Pos())
+			if allowedWrites[n] {
+				for x := range ast.Preorder(n) {
+					if sel, ok := x.(*ast.SelectorExpr); ok && sel.Sel.Name == "Env" {
+						safe[sel] = true
 					}
 				}
 			}
 		case *ast.SelectorExpr:
-			if pkg, ok := n.X.(*ast.Ident); ok && local[pkg.Name] == "os/exec" && processStarts["os/exec"][n.Sel.Name] && !safe[n] {
+			if safe[n] {
+				return true
+			}
+			pkg, ok := n.X.(*ast.Ident)
+			if ok {
+				path := local[pkg.Name]
+				if processStarts[path][n.Sel.Name] || path == "os/exec" && n.Sel.Name == "Cmd" && !allowed {
+					bad = append(bad, n.Pos())
+				}
+			}
+			// An Env slice can escape through indexing, taking its address or
+			// copying the slice header, even without importing os/exec.
+			parent := stack[len(stack)-1]
+			if call, ok := parent.(*ast.CallExpr); ok && (types.ExprString(call.Fun) == "len" || types.ExprString(call.Fun) == "cap") {
+				return true
+			}
+			if stmt, ok := parent.(*ast.RangeStmt); ok && stmt.X == n {
+				return true
+			}
+			if n.Sel.Name == "Env" && !(ok && local[pkg.Name] == "github.com/shatim-ops/evo-cli/internal/containerapp") {
 				bad = append(bad, n.Pos())
 			}
 		}
-	}
+		return true
+	})
 	return bad
 }
 
@@ -109,7 +124,8 @@ func TestChildEnv_AllCommands(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		for _, pos := range unsafeChildCommands(f) {
+		rel, _ := filepath.Rel(root, path)
+		for _, pos := range unsafeChildCommands(f, filepath.ToSlash(rel)) {
 			t.Errorf("%s: set cmd.Env = config.ChildEnv() immediately after construction and do not overwrite it", fset.Position(pos))
 		}
 		return nil
@@ -140,8 +156,24 @@ var launch = func(){ clean := ex.Command("ok"); clean.Env = config.ChildEnv(); `
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := unsafeChildCommands(f); (len(got) == 0) != (body == "") {
+		if got := unsafeChildCommands(f, "internal/cli/login.go"); (len(got) == 0) != (body == "") {
 			t.Errorf("%s: found %d unsafe calls", body, len(got))
+		}
+	}
+}
+
+func TestChildEnv_Bypasses(t *testing.T) {
+	for _, body := range []string{"var c ex.Cmd", "c:=new(ex.Cmd)", "c:=&ex.Cmd{Env:raw}", "start:=o.StartProcess", "s.Exec()", "w.CreateProcess()", "ptr:=&cmd.Env", "cmd.Env[0]=secret", "cmd.Env=raw", "alias:=cmd.Env;alias[0]=secret"} {
+		src := "package p\n"
+		if !strings.Contains(body, "cmd.Env") {
+			src += `import (ex "os/exec"; o "os"; s "syscall"; w "golang.org/x/sys/windows")` + "\n"
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), "mutant.go", src+"func launch(){"+body+"}", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(unsafeChildCommands(f, "internal/other.go")) == 0 {
+			t.Errorf("missed %s", body)
 		}
 	}
 }

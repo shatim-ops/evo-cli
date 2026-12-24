@@ -44,7 +44,8 @@ func NewWithExternal(factory EngineFactory, ext []ExternalRead) (*Registry, erro
 		return newRegistry(factory, templates, idx), nil
 	}
 	templates, idx = slices.Clone(templates), maps.Clone(idx)
-	builtinGroups := map[string]bool{"all": true, "help": true, "completion": true}
+	builtinGroups := map[string]bool{"all": true, "help": true, "completion": true,
+		"login": true, "mcp": true, "version": true, "config": true, "tools": true, "intent": true}
 	for _, t := range templates {
 		prefix, _, _ := strings.Cut(t.Name, "_")
 		builtinGroups[prefix], builtinGroups[t.Group], builtinGroups[t.CLI.Group] = true, true, true

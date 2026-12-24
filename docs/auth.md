@@ -470,8 +470,11 @@ profiles:
 `EVO_MODULE_SAMPLE_TOKEN`. Проверка манифеста не читает значение токена.
 Команды CLI и сервер MCP пока не подключают внешние модули.
 
-Переменные `CLOUDRU_*` и `MCP_BEARER_TOKEN` **не передаются** в дочерние
-`kubectl` и `helm`.
+Дочерние процессы браузера, `kubectl` и `helm` получают только разрешённые
+переменные. Среди них `HELM_REGISTRY_CONFIG`, `HELM_REPOSITORY_CONFIG`,
+`HELM_CACHE_HOME`, `HELM_PLUGINS`, `DOCKER_CONFIG`, `ALL_PROXY`, `BROWSER`
+и `KDE_SESSION_VERSION`. Переменные `CLOUDRU_*`, `EVO_MODULE_*` и
+`MCP_BEARER_TOKEN` **не передаются** независимо от регистра.
 
 Переменные установщика (`CLOUDRU_VM_VERSION`, `INSTALL_DIR`,
 `CLOUDRU_VM_BASE_URL`) — в [install.md](install.md#linux-и-macos-installsh).

@@ -32,10 +32,11 @@ var execTools = map[string]bool{"kubectl": true, "helm": true}
 // processStarts are the calls that start a process, by package path.
 // LookPath is not one: finding a file in PATH runs nothing.
 var processStarts = map[string]map[string]bool{
-	"os/exec":               {"Command": true, "CommandContext": true},
-	"os":                    {"StartProcess": true},
-	"syscall":               {"Exec": true, "ForkExec": true, "StartProcess": true},
-	"golang.org/x/sys/unix": {"Exec": true},
+	"os/exec":                  {"Command": true, "CommandContext": true},
+	"os":                       {"StartProcess": true},
+	"syscall":                  {"Exec": true, "ForkExec": true, "StartProcess": true},
+	"golang.org/x/sys/unix":    {"Exec": true},
+	"golang.org/x/sys/windows": {"CreateProcess": true, "CreateProcessAsUser": true},
 }
 
 // The finding on #771 («1.7 — релиз», 03.11; release plan 1.7, block A):
