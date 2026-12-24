@@ -226,7 +226,8 @@ func TestDeprecatedCommands(t *testing.T) {
 
 // codeEnvVars lists the environment variables read by the non-test Go code:
 // arguments of os.Getenv / os.LookupEnv (string literals or string
-// constants), `env:"NAME"` struct tags and the entries of envMapping.
+// constants), the gateway token family, `env:"NAME"` struct tags and
+// the entries of envMapping.
 func codeEnvVars(t *testing.T) map[string][]string {
 	t.Helper()
 	fset := token.NewFileSet()
@@ -305,6 +306,11 @@ func codeEnvVars(t *testing.T) map[string][]string {
 				case *ast.Ident:
 					if s, ok := consts[arg.Name]; ok {
 						add(s, arg.Pos())
+					} else if arg.Name == "ref" && sel.Sel.Name == "Getenv" &&
+						fset.Position(arg.Pos()).Filename == filepath.Join(repoRoot, "internal", "gateway", "token.go") {
+						// EnvTokenSource accepts only the prefix-bound reference.
+						// TestTokenSources checks the boundary with real env lookups.
+						add("EVO_MODULE_<GROUP>_TOKEN", arg.Pos())
 					} else {
 						t.Errorf("%s: os.%s(%s): cannot resolve the variable name", fset.Position(arg.Pos()), sel.Sel.Name, arg.Name)
 					}
@@ -364,7 +370,8 @@ func TestAuthDoc_ListsEveryEnvVar(t *testing.T) {
 	// The scanner must keep finding what we know is there; an empty result
 	// would make the check below pass for nothing.
 	for _, known := range []string{"CLOUDRU_KEY_ID", "CLOUDRU_SECRET", "CLOUDRU_API_KEY", "CLOUDRU_PROFILE",
-		"CLOUDRU_CONFIG_DIR", "CLOUDRU_PROJECT_ID", "CLOUDRU_S3_ENDPOINT", "CLOUDRU_AGREEMENT_ID", "MCP_BEARER_TOKEN"} {
+		"CLOUDRU_CONFIG_DIR", "CLOUDRU_PROJECT_ID", "CLOUDRU_S3_ENDPOINT", "CLOUDRU_AGREEMENT_ID", "MCP_BEARER_TOKEN",
+		"EVO_MODULE_<GROUP>_TOKEN"} {
 		if _, ok := vars[known]; !ok {
 			t.Errorf("scanner did not find %s in the code", known)
 		}

@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package gateway
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+)
+
+func TestTokenSources(t *testing.T) {
+	const ref = "EVO_MODULE_SAMPLE_TOKEN"
+	dir := t.TempDir()
+	path := filepath.Join(dir, ref)
+	file := FileTokenSource{Dir: dir}
+	env := EnvTokenSource{}
+	put := func(s string) {
+		t.Helper()
+		if err := config.WriteFileAtomic(path, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := func(src TokenSource, ref string) {
+		t.Helper()
+		v, err := src.Token(t.Context(), ref)
+		if v != "" || err == nil || strings.Contains(err.Error(), "canary") {
+			t.Fatal("unsafe credential refusal")
+		}
+	}
+	for _, token := range []string{"canary-before", "canary-after"} {
+		put(token + "\n")
+		t.Setenv(ref, token)
+		for _, src := range []TokenSource{file, env} {
+			if v, err := src.Token(t.Context(), ref); err != nil || v != token {
+				t.Fatal("missing or stale token")
+			}
+			for _, bad := range []string{"CLOUDRU_API_KEY", "EVOLUTION_KEY", "MCP_BEARER_TOKEN", "../" + ref, "EVO_MODULE__TOKEN", "none"} {
+				t.Setenv(bad, "canary")
+				refused(src, bad)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if v, err := src.Token(ctx, ref); err == nil || v != "" {
+				t.Fatal("ignored cancellation")
+			}
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(path, 0644); err != nil {
+			t.Fatal(err)
+		}
+		refused(file, ref)
+	}
+	for _, s := range []string{"", "  ", "canary\r\nheader", "canary\n\r\n", "canary\x1b", "canary token", strings.Repeat("x", maxTokenBytes+1)} {
+		put(s)
+		refused(file, ref)
+		t.Setenv(ref, s)
+		refused(env, ref)
+	}
+	put("canary")
+	linkDir := t.TempDir()
+	if err := os.Symlink(path, filepath.Join(linkDir, ref)); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink privilege unavailable")
+		}
+		t.Fatal(err)
+	}
+	refused(FileTokenSource{Dir: linkDir}, ref)
+}

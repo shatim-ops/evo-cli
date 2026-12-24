@@ -1,0 +1,28 @@
+{
+  "contract": "1.0",
+  "module": "sample",
+  "version": "1.2.0",
+  "owner": "example-team",
+  "on_call": "example-duty",
+  "prefix": "sample_",
+  "group": "sample",
+  "group_help": {"ru": "Учебные объекты", "en": "Example records"},
+  "endpoint": "https://sample.invalid/mcp",
+  "auth": "EVO_MODULE_SAMPLE_TOKEN",
+  "tools": [{
+    "name": "sample_get",
+    "profile": "object-get/1",
+    "object_kind": "record",
+    "upstream_name": "get_object",
+    "cli": {"verb": "get"},
+    "title": "Read a record",
+    "description": {"ru": "Получить объект по идентификатору", "en": "Read a record by ID"},
+    "id": {"ru": "Идентификатор", "en": "Record ID", "format": "uuid", "minLength": 36, "maxLength": 36},
+    "fields": [
+      {"name": "name", "ru": "Название", "en": "Name", "maxLength": 128},
+      {"name": "status", "ru": "Состояние", "en": "Status", "maxLength": 16,
+       "enum": ["ready", "pending"], "note": {"ru": "Состояние записи", "en": "Record state"}}
+    ],
+    "secret_fields": []
+  }]
+}

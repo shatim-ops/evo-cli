@@ -95,7 +95,7 @@ case_ windows Windows 0 "" "$rest" "$alone"
 # проходом, internal/tools — вторым, один (решение владельца 13.11); Linux —
 # всё.
 fresh windows-pr
-EVENT=pull_request case_ windows-pr Windows 0 "" "$flags ./internal/cli ./internal/config ./internal/intent ./internal/journal ./internal/engine" "$alone"
+EVENT=pull_request case_ windows-pr Windows 0 "" "$flags ./internal/cli ./internal/config ./internal/gateway ./internal/intent ./internal/journal ./internal/engine" "$alone"
 fresh linux-pr
 EVENT=pull_request case_ linux-pr Linux 0 "" "${together[@]}"
 

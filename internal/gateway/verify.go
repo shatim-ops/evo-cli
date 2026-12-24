@@ -1,0 +1,171 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+// Package gateway verifies signed module catalogs in memory. It neither
+// registers tools nor obtains credentials or contacts providers.
+package gateway
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/tools"
+	"github.com/spf13/cobra"
+)
+
+var (
+	errBinding = i18n.Err("module does not match admission", "модуль не соответствует допуску")
+	errCatalog = i18n.Err("invalid gateway catalog", "некорректный каталог шлюза")
+)
+
+// Namespace snapshots the actual built-in registry and the CLI tree
+// before adding anything external. No calls to handlers or completions.
+type Namespace struct{ reserved map[string]bool }
+
+func NewNamespace(reg *tools.Registry, root *cobra.Command) Namespace {
+	if reg == nil || root == nil || len(reg.Tools()) == 0 || !root.HasSubCommands() {
+		return Namespace{}
+	}
+	reserved := map[string]bool{"all": true, "help": true, "completion": true}
+	for _, t := range reg.Tools() {
+		p, _, _ := strings.Cut(t.Name, "_")
+		reserved[p], reserved[t.Group], reserved[t.CLI.Group] = true, true, true
+		if t.CLI.Group == "" {
+			reserved[t.CLI.Verb] = true
+		}
+	}
+	for _, cmd := range root.Commands() {
+		reserved[strings.ToLower(cmd.Name())] = true
+		for _, a := range cmd.Aliases {
+			reserved[strings.ToLower(a)] = true
+		}
+	}
+	return Namespace{reserved}
+}
+
+// Result separates semantic data from file order and serialization.
+// Rejected never contains raw input, credentials or unauthenticated names.
+type Result struct {
+	KeyID     string
+	Sequence  uint64
+	ExpiresAt time.Time
+	Modules   []Module
+	Rejected  []Rejection
+}
+
+type Module struct {
+	Manifest
+	PassportSHA256 string
+}
+
+type Rejection struct {
+	Module string
+	Cause  error
+}
+
+// Verify authenticates the common index first. Index failures return no
+// snapshot. A missing, extra or invalid module cannot enable any tool.
+// The caller supplies the current core version, UTC instant and built-ins.
+func (root TrustRoot) Verify(index, signature io.Reader, files []io.Reader, core string, now time.Time, names Namespace) (Result, error) {
+	if len(files) == 0 || len(files) > maxModules || names.reserved == nil {
+		return Result{}, errCatalog
+	}
+	core = strings.TrimPrefix(core, "v")
+	if !validVersion(core) {
+		return Result{}, errCore
+	}
+	payload, err := readDocument(index, maxIndexBytes)
+	if err != nil {
+		return Result{}, err
+	}
+	sig, err := readDocument(signature, maxSignatureBytes)
+	if err != nil {
+		return Result{}, err
+	}
+	idx, id, err := root.authenticate(payload, sig, now)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{KeyID: id, Sequence: idx.Sequence, ExpiresAt: idx.expiresAt}
+	result.checkFiles(idx.Entries, files, core, names)
+	return result, nil
+}
+
+func (result *Result) checkFiles(entries []entry, files []io.Reader, core string, names Namespace) {
+	byHash := map[string]entry{}
+	for _, e := range entries {
+		byHash[e.ManifestSHA256] = e
+	}
+	// Count before admitting. Reordering two conflicting files must
+	// never choose a winner, even if a third file conflicts too.
+	groups := map[string]int{}
+	seen := map[string]bool{}
+	var candidates []Module
+	for _, r := range files {
+		b, err := readDocument(r, maxManifestBytes)
+		if err != nil {
+			result.reject("", err)
+			continue
+		}
+		sum := sha256.Sum256(b)
+		e, ok := byHash[hex.EncodeToString(sum[:])]
+		if !ok {
+			result.reject("", errBinding)
+			continue
+		}
+		seen[e.Module] = true
+		m, err := e.verifyManifest(b, core)
+		if err != nil {
+			result.reject(e.Module, err)
+			continue
+		}
+		groups[m.Group]++
+		candidates = append(candidates, m)
+	}
+	for _, e := range entries {
+		if !seen[e.Module] {
+			result.reject(e.Module, errBinding)
+		}
+	}
+	for _, m := range candidates {
+		if names.reserved[m.Group] || groups[m.Group] > 1 {
+			result.reject(m.Module, errCollision)
+			continue
+		}
+		result.Modules = append(result.Modules, m)
+	}
+	slices.SortFunc(result.Modules, func(a, b Module) int { return strings.Compare(a.Module, b.Module) })
+	slices.SortFunc(result.Rejected, func(a, b Rejection) int {
+		if a.Module != b.Module {
+			return strings.Compare(a.Module, b.Module)
+		}
+		return strings.Compare(a.Cause.Error(), b.Cause.Error())
+	})
+}
+
+func (r *Result) reject(name string, err error) {
+	r.Rejected = append(r.Rejected, Rejection{name, err})
+}
+
+func (e entry) verifyManifest(b []byte, core string) (Module, error) {
+	if !e.compatible(core) {
+		return Module{}, errCore
+	}
+	var m Manifest
+	if err := decode(b, &m); err != nil {
+		return Module{}, err
+	}
+	if err := m.validate(); err != nil {
+		return Module{}, err
+	}
+	if m.Module != e.Module || m.Version != e.Version || m.Contract != e.Contract || m.Endpoint != e.Endpoint || m.Auth != e.CredentialRef {
+		return Module{}, errBinding
+	}
+	return Module{m, e.PassportSHA256}, nil
+}
