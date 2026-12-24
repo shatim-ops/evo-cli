@@ -100,6 +100,7 @@ type Plan struct {
 	// matches the resource's real project without altering the delete's own
 	// journal project scope.
 	provenProject string
+	journal       journalTarget
 	// provenNames and provenParent carry the cloud-verified name(s) and
 	// optional parent ("arg=id") of the target read by a delete planner before
 	// deletion so the gate records them on the call context before execution.
@@ -244,6 +245,14 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			out := map[string]any{"status": "confirmation_required"}
 			for k, v := range preview {
 				out[k] = v
+			}
+			if p.journal.id != "" {
+				if card, ok := ctx.Value(journalTargetKey{name}).(*journalTarget); ok {
+					*card = p.journal
+				} else if len(targetArgs(name)) == 0 {
+					// Project-scoped planners already verified the owner.
+					out["provenance"] = r.journalProvenance(name, p.journal)
+				}
 			}
 			if previewExpired {
 				out["warning"] = i18n.T(

@@ -139,16 +139,24 @@ func (s *Registry) planArDelete(ctx context.Context, args map[string]any) (*Plan
 	if err != nil {
 		return nil, err
 	}
-	return s.deletePlan("ar_delete", "ar_delete PERMANENTLY deletes registry %s and its artifacts.",
+	registry, readErr := cli.GetRegistry(ctx, id)
+	if readErr == nil && s.projectBound && (stringArg(registry, "id") != id || !deleteProjectMatches(ctx, registry, cli.ProjectID())) {
+		return nil, boundDeleteNotFound("ar_delete", id)
+	}
+	p := s.deletePlan("ar_delete", "ar_delete PERMANENTLY deletes registry %s and its artifacts.",
 		"ar_delete БЕЗВОЗВРАТНО удаляет реестр %s и его артефакты.",
-		id, func() (map[string]any, error) { return cli.GetRegistry(ctx, id) },
+		id, func() (map[string]any, error) { return registry, readErr },
 		func(ctx context.Context) (string, bool) {
 			op, err := cli.DeleteRegistry(ctx, id)
 			if err != nil {
 				return s.deleteFailed("ar_delete", id, fmt.Errorf(i18n.T("delete registry: %w", "удаление реестра: %w"), err))
 			}
 			return deleteOutcome(ctx, args, opWatch("ar_delete", id, map[string]any{"id": id}, op.ID, "ar_operation", cli.GetOperation))
-		}), nil
+		})
+	if p.journal.project != cli.ProjectID() {
+		p.journal = journalTarget{}
+	}
+	return p, nil
 }
 
 func (s *Registry) handleArOperation(ctx context.Context, args map[string]any) (string, bool) {

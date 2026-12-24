@@ -123,7 +123,7 @@ func TestProjectHistoryInventory(t *testing.T) {
 	if len(cloud.log()) != 0 {
 		t.Fatal(cloud.log())
 	}
-	if p := r.journalProvenance("redis_delete", ownProject, resMine); p.CreatedByEvo != engine.ProvenanceYes {
+	if p := r.journalProvenance("redis_delete", journalTarget{project: ownProject, id: resMine}); p.CreatedByEvo != engine.ProvenanceYes {
 		t.Fatalf("lost creation evidence: %+v", p)
 	}
 	explicit, _ := callHistory(t, r, map[string]any{"project_id": ownProject})
