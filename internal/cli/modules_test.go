@@ -58,7 +58,7 @@ func mountFixture(t *testing.T) *mountedFixture {
 			if len(args) != 2 || args["project_id"] != gatewayworld.A || ctx.Err() != nil {
 				return tools.ErrResult(clerrors.New(clerrors.CodeAPIError, "wrong target", "")), true
 			}
-			if code, ok := map[any]string{"404": "API_ERROR", "429": "API_RATE_LIMITED", "gone": "NOT_FOUND", "offline": "API_UNREACHABLE"}[args["id"]]; ok {
+			if code, ok := map[any]string{"local": "CONFIG_INVALID", "404": "API_ERROR", "429": "API_RATE_LIMITED", "gone": "NOT_FOUND", "offline": "API_UNREACHABLE"}[args["id"]]; ok {
 				return tools.ErrResult(clerrors.New(code, "widget on_call duty", "")), true
 			}
 			return "{\"module_answer\":{\"id\":\"X\",\"name\":\"alpha\"},\"_untrusted\":[\"module_answer\"]}", false
@@ -117,7 +117,7 @@ func TestModulesCLIParity(t *testing.T) {
 			t.Fatal("env not selected")
 		}
 	}
-	for id, want := range map[string]int{"gone": 4, "404": 5, "429": 5, "offline": 1, "canary-value": 1} {
+	for id, want := range map[string]int{"local": 2, "gone": 4, "404": 5, "429": 5, "offline": 1, "canary-value": 1} {
 		code, out, errOut := runCLI(t, "", "--json", "--modules", "catalog", "--project-id", gatewayworld.A, "widget", "item-get", id)
 		if code != want || out != "" || strings.Contains(errOut, id) || id == "canary-value" && !strings.Contains(errOut, "id") {
 			t.Errorf("%q: %d %s %s", id, code, out, errOut)
@@ -150,16 +150,15 @@ func TestModulesEarlyFlagsAndIsolation(t *testing.T) {
 			t.Fatalf("mounted for %v", args)
 		}
 	}
-	_, diagnostic, warnings := runCLI(t, "", "doctor", "--json", "--modules", "catalog", "--module-token-source", "invalid-source-canary")
-	if f.loads.Load() != 0 || !strings.Contains(diagnostic, "--module-token-source") || strings.Contains(diagnostic+warnings, "invalid-source-canary") {
-		t.Fatal("source selector accepted, echoed or replaced an invalid choice")
+	if code, out, diagnostic := runCLI(t, "", "--json", "mcp", "--modules", "bad", "--toolsets", "widget"); code != 2 || out != "" || !strings.Contains(diagnostic, "CONFIG_INVALID") {
+		t.Fatalf("invalid catalog: %d %.120s", code, diagnostic)
 	}
 	code, out, errOut := runCLI(t, "", "--modules", "bad", "version")
 	if code != 0 || out == "" {
 		t.Fatalf("built-in: %d %s", code, errOut)
 	}
 	saveProfile(t, "default", gatewayworld.A)
-	for _, args := range [][]string{{"widget", "item-get", "X"}, {"tools", "call", "widget_item_get"}} {
+	for _, args := range [][]string{{"widget"}, {"widget", "item-get", "X"}, {"tools", "call", "widget_item_get"}} {
 		runCLI(t, "", append(append([]string{"__complete", "--modules", "catalog"}, args...), "--project-id", "")...)
 	}
 	for _, args := range [][]string{{"tools", "list"}, {"agent", "skill"}} {
@@ -176,6 +175,73 @@ func TestModulesEarlyFlagsAndIsolation(t *testing.T) {
 		if dir == "bad" && !strings.Contains(out, "unsafe catalog") || dir == "catalog" && !strings.Contains(out, "host=widget.invalid owner=team on_call=duty") || strings.Contains(out, "/private") {
 			t.Fatalf("doctor %.600s %.140s", out, errOut)
 		}
+	}
+}
+
+func TestModulesFlagValues(t *testing.T) {
+	setupCLI(t)
+	f := mountFixture(t)
+	// Construct the same tree as a real invocation but do not run the
+	// requested workload. Counting mounts catches even an offline probe.
+	for _, args := range [][]string{
+		{"s3", "objects", "--prefix", "--modules", "my-bucket"},
+		{"s3", "ls", "--prefix", "--modules", "my-bucket"},
+		{"vm", "list", "--name", "--modules", "my-vm"},
+		{"logs", "-s", "--modules", "web"},
+		{"logs", "-n", "--modules", "10"},
+		{"deploy", "-f", "--modules", "compose.yml"},
+		{"deploy", "-yf", "--modules", "compose.yml"},
+		{"tools", "call", "vm_list", "--confirm-preview", "--modules", "unused"},
+		{"__complete", "s3", "objects", "--prefix", "--modules", "my-bucket"},
+	} {
+		newRootCmd(args...)
+		if f.loads.Load() != 0 {
+			t.Fatalf("mistook flag value for directory: %v", args)
+		}
+	}
+	for _, args := range [][]string{
+		{"--modules", "catalog", "s3", "objects", "--prefix", "--module-token-source", "env"},
+		{"--modules", "catalog", "s3", "ls", "--prefix", "--module-token-source", "env"},
+		{"widget", "item-get", "--help", "--modules", "catalog"},
+		{"--modules", "catalog", "logs", "-s", "--module-token-source", "env"},
+		{"deploy", "-yfcompose.yml", "--modules", "catalog"},
+		{"logs", "-sweb", "--modules=catalog"},
+		{"s3", "objects", "--prefix=--modules", "--modules", "catalog", "my-bucket"},
+		{"--modules", "catalog", "k8s", "kubectl", "cluster", "--module-token-source", "env"},
+	} {
+		before := f.loads.Load()
+		newRootCmd(args...)
+		_, file := f.tokens.(gateway.FileTokenSource)
+		if !file || f.loads.Load() != before+1 || filepath.Base(f.dir) != "catalog" {
+			t.Fatalf("wrong source or directory: %v", args)
+		}
+	}
+}
+
+func TestModulesRefusedFlags(t *testing.T) {
+	cloud := setupCLI(t)
+	f := mountFixture(t)
+	for _, args := range [][]string{
+		{"version"}, {"tools", "list"}, {"mcp"}, {"mcp", "--toolsets", "all"}, {"doctor"}, {"doctor", "--modules", "catalog"}, {"mcp", "--modules", "catalog", "--toolsets", "widget"},
+	} {
+		code, out, diagnostic := runCLI(t, "", append(append([]string{"--json"}, args...), "--module-token-source", "invalid-source-canary")...)
+		if code != 1 || out != "" || !strings.Contains(diagnostic, "USAGE") || !strings.Contains(diagnostic, "--module-token-source") || strings.Contains(diagnostic, "invalid-source-canary") {
+			t.Fatalf("%v selector: code %d, %.160s", args, code, diagnostic)
+		}
+	}
+	for _, args := range [][]string{
+		{"mcp", "--http", ":0", "--modules", "catalog"},
+		{"mcp", "--http=:0", "--module-token-source=file"},
+		{"--module-token-source=env", "mcp", "--http=:0", "--toolsets", "all"},
+		{"--modules=catalog", "mcp", "--http=:0", "--toolsets", "widget"},
+	} {
+		code, out, diagnostic := runCLI(t, "", append([]string{"--json"}, args...)...)
+		if code != 1 || out != "" || !strings.Contains(diagnostic, "H18") || !strings.Contains(diagnostic, "USAGE") {
+			t.Fatalf("%v HTTP: code %d, %.160s", args, code, diagnostic)
+		}
+	}
+	if f.loads.Load() != 0 || f.calls.Load() != 0 || cloud.iamCalls.Load() != 0 {
+		t.Fatal("rejected flags caused I/O")
 	}
 }
 
@@ -256,6 +322,10 @@ func TestModulesReadOnlyReceiptsAndJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := snapshotDirTreeBytes(t, dir)
+	if code, out, errOut := runCLI(t, "", "--modules", "catalog", "widget"); code != 0 || !strings.Contains(out, "item-get") {
+		t.Fatalf("group: %d %.140s %.140s", code, out, errOut)
+	}
+	assertTreeUnchanged(t, "external group", before, snapshotDirTreeBytes(t, dir))
 	if err := config.SetJournal(true); err != nil {
 		t.Fatal(err)
 	}

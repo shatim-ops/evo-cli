@@ -464,9 +464,17 @@ func noArgs(cmd *cobra.Command, args []string) error {
 var stateDir = os.Getwd
 
 func newRootCmd(argv ...string) *cobra.Command {
-	// One registry for the run: the trees, the completions and the
-	// command that runs read the same one (registryOf).
-	var reg *tools.Registry
+	var opts moduleOptions
+	if hasModuleFlag(argv) {
+		// The offline tree gives early parsing the same command-specific
+		// flags as Cobra. Never execute it or attach an engine to it.
+		opts = earlyModules(buildRootCmd(tools.New(nil), moduleOptions{}), argv)
+	}
+	return buildRootCmd(nil, opts)
+}
+
+// The executable tree, completions and handlers share one registry.
+func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 	var checks []tools.DoctorCheck
 	cmd := &cobra.Command{
 		Use: "evo",
@@ -494,6 +502,9 @@ func newRootCmd(argv ...string) *cobra.Command {
 			}
 			cmd.SetContext(withModuleChecks(withRegistry(ctx, reg), checks))
 			cmd.Root().SetContext(withRegistry(ctx, reg))
+			if err := checkModuleFlags(cmd); err != nil {
+				return err
+			}
 			if err := emptyFlagGiven(cmd); err != nil {
 				return err
 			}
@@ -588,7 +599,9 @@ func newRootCmd(argv ...string) *cobra.Command {
 		newHistoryCmd(),
 		newDiagCmd(),
 	)
-	reg, checks = mountCLI(cmd, earlyModules(cmd, argv))
+	if reg == nil {
+		reg, checks = mountCLI(cmd, opts)
+	}
 	cmd.AddCommand(newToolsCmd(reg), newAgentCmd())
 	cmd.AddCommand(newTreeCmds(cmd, reg)...)
 	registerEngineCompletions(cmd, reg)

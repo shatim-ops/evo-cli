@@ -7153,6 +7153,9 @@ notifications/cancelled отменяют выполняемые вызовы; з
 (уже отправленные вызовы доработают и получат ответ). Подключение к Claude Code:
   claude mcp add --transport stdio --scope project evo -- evo mcp
 
+Экспериментальный --modules DIR работает по stdio с явным --toolsets <группа>.
+По правилу H18 флаги --modules и --module-token-source запрещены с --http.
+
 С --http ADDR сервер работает по MCP Streamable HTTP на http://ADDR/mcp
 (и отвечает на проверку живости без аутентификации на /healthz):
   MCP_BEARER_TOKEN=... evo mcp --http :8080

@@ -33,45 +33,88 @@ func moduleFlags(root *cobra.Command) {
 	noEmptyValue(fs, "modules", "module-token-source")
 }
 
-// Resolve the last occurrence before generating the dynamic command tree.
-// MCP reads only Cobra's final flags, after choosing the transport.
+func hasModuleFlag(args []string) bool {
+	return slices.ContainsFunc(args, func(a string) bool { return a == "--modules" || strings.HasPrefix(a, "--modules=") })
+}
+
+func sourceUsage() error {
+	return clerrors.New(clerrors.CodeUsage, i18n.T("--module-token-source takes file or env", "--module-token-source принимает file или env"), "")
+}
+
+func checkModuleFlags(cmd *cobra.Command) error {
+	if cmd.CommandPath() == "evo mcp" {
+		if err := checkHTTPModules(cmd); err != nil {
+			return err
+		}
+	}
+	if cmd.Flags().Changed("module-token-source") {
+		source, _ := cmd.Flags().GetString("module-token-source")
+		if source != "file" && source != "env" {
+			return sourceUsage()
+		}
+	}
+	return nil
+}
+
+// Resolve the last occurrence without running flag callbacks or consuming
+// arguments passed through to another program. Only Cobra's final flags
+// can select modules for MCP stdio.
 func earlyModules(root *cobra.Command, args []string) moduleOptions {
-	var opts moduleOptions
-	opts.source = "file"
-	if !slices.ContainsFunc(args, func(a string) bool { return a == "--modules" || strings.HasPrefix(a, "--modules=") }) {
-		return opts
+	opts := moduleOptions{source: "file"}
+	if len(args) > 0 && (args[0] == "__complete" || args[0] == "__completeNoDesc") {
+		args = args[1:]
 	}
 	target, _, _ := root.Find(args)
-	if inMCPCommandTree(target) {
+	if target == nil {
+		target = root
+	}
+	if inMCPCommandTree(target) || target.CommandPath() == "evo agent setup" {
 		return moduleOptions{}
 	}
-	first := ""
+	target.InitDefaultHelpFlag()
+	local, inherited := target.Flags(), target.InheritedFlags()
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			break
 		}
 		if !strings.HasPrefix(a, "-") {
-			if a == "__complete" || a == "__completeNoDesc" {
-				continue
-			}
-			if first == "" {
-				first = a
-			}
-			if first == "mcp" || first == "agent" && a == "setup" {
-				return moduleOptions{}
-			}
-			if first == "k8s" && a == "kubectl" {
+			if a == "kubectl" && target.CommandPath() == "evo k8s kubectl" {
 				break
 			}
 			continue
 		}
-		name, v, equals := strings.Cut(strings.TrimPrefix(a, "--"), "=")
-		flag := root.PersistentFlags().Lookup(name)
-		if flag == nil && target != nil {
-			flag = target.Flags().Lookup(name)
+		if !strings.HasPrefix(a, "--") {
+			// As in leadingUnknownFlag, a value-taking shorthand consumes
+			// the remainder of a cluster or the next argument.
+			for j := 1; j < len(a); j++ {
+				f := local.ShorthandLookup(a[j : j+1])
+				if f == nil {
+					f = inherited.ShorthandLookup(a[j : j+1])
+				}
+				if f == nil || f.NoOptDefVal == "" {
+					if j == len(a)-1 {
+						i++
+					}
+					break
+				}
+				if j+1 < len(a) && a[j+1] == '=' {
+					break
+				}
+			}
+			continue
 		}
-		if !equals && (flag != nil && flag.NoOptDefVal == "" || name == "arg" || name == "args-json" || name == "args-file" || name == "group") {
+		name, v, inline := strings.Cut(a[2:], "=")
+		f := local.Lookup(name)
+		if f == nil {
+			f = inherited.Lookup(name)
+		}
+		if f == nil {
+			f = root.PersistentFlags().Lookup(name)
+		}
+		// As in Cobra.Find, an unknown flag may take the following word.
+		// Never interpret that word as a module option on an invalid path.
+		if !inline && (f == nil || f.NoOptDefVal == "") {
 			i++
 			if i == len(args) {
 				return moduleOptions{}
@@ -116,7 +159,7 @@ func (o moduleOptions) load(root *cobra.Command) (gateway.Result, []tools.Extern
 	case "env":
 		tokens = gateway.EnvTokenSource{}
 	default:
-		return gateway.Result{}, nil, clerrors.New(clerrors.CodeUsage, i18n.T("--module-token-source takes file or env", "--module-token-source принимает file или env"), "")
+		return gateway.Result{}, nil, sourceUsage()
 	}
 	return mountModules(dir, currentVersion().Version, moduleNamespace(root), tokens)
 }
@@ -154,8 +197,16 @@ func isExternalCommand(reg *tools.Registry, cmd *cobra.Command, args []string) b
 	if cmd.CommandPath() == "evo tools call" && len(args) > 0 {
 		name = args[0]
 	}
-	t, ok := reg.Lookup(name)
-	return ok && t.Decl.External
+	external := func(name string) bool {
+		if name == "" {
+			return false
+		}
+		t, ok := reg.Lookup(name)
+		return ok && t.Decl.External
+	}
+	return external(name) || slices.ContainsFunc(cmd.Commands(), func(child *cobra.Command) bool {
+		return external(child.Annotations[toolAnnotation])
+	})
 }
 
 func withModuleChecks(ctx context.Context, checks []tools.DoctorCheck) context.Context {

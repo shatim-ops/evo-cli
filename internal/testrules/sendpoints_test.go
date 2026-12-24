@@ -182,7 +182,7 @@ func TestSendPoints_EveryWriteIsCounted(t *testing.T) {
 // context.WithoutCancel, which needs no line here.
 var freshContexts = map[string]string{
 	"internal/cli/main.go\trun":                         "the root of the process; the gate adds the counter per call",
-	"internal/cli/main.go\tnewRootCmd":                  "the root when cobra runs without a context (tests); nothing is sent before the gate",
+	"internal/cli/main.go\tbuildRootCmd":                "the root when cobra runs without a context (tests); nothing is sent before the gate",
 	"internal/cli/doctor.go\tdoctorLocal":               "doctor's local checks run no consented call: read-only HEAD of releases/latest bounded to 2s",
 	"internal/cli/completion.go\tcompleteValues":        "shell completion runs no consented call: reads alone",
 	"internal/cli/trees.go\tsecretRef.readRaw":          "reads a secret from the terminal; sends nothing",

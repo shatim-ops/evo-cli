@@ -122,6 +122,9 @@ SIGINT/SIGTERM and notifications/cancelled cancel running tool calls;
 closing stdin does not (calls already sent finish and are answered). Add it to Claude Code with:
   claude mcp add --transport stdio --scope project evo -- evo mcp
 
+Experimental --modules DIR requires an explicit --toolsets <group> over stdio.
+H18 forbids --modules and --module-token-source with --http.
+
 With --http ADDR it serves the MCP Streamable HTTP transport on
 http://ADDR/mcp (and an unauthenticated liveness probe on /healthz):
   MCP_BEARER_TOKEN=... evo mcp --http :8080
@@ -182,6 +185,9 @@ notifications/cancelled отменяют выполняемые вызовы; з
 (уже отправленные вызовы доработают и получат ответ). Подключение к Claude Code:
   claude mcp add --transport stdio --scope project evo -- evo mcp
 
+Экспериментальный --modules DIR работает по stdio с явным --toolsets <группа>.
+По правилу H18 флаги --modules и --module-token-source запрещены с --http.
+
 С --http ADDR сервер работает по MCP Streamable HTTP на http://ADDR/mcp
 (и отвечает на проверку живости без аутентификации на /healthz):
   MCP_BEARER_TOKEN=... evo mcp --http :8080
@@ -232,6 +238,16 @@ cert_private_key), и не отдаёт секреты (ни токена кла
 сам ставит confirmed=true, и гейт инструмента его не остановит, а --toolsets
 ограничивает только то, что ему показано.`
 
+// Reject module flags before any HTTP authentication, listener or catalog I/O.
+func checkHTTPModules(cmd *cobra.Command) error {
+	flags := cmd.Flags()
+	httpAddr, _ := flags.GetString("http")
+	if httpAddr != "" && (flags.Changed("modules") || flags.Changed("module-token-source")) {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("H18: --http does not allow --modules or --module-token-source", "H18: с --http нельзя использовать --modules и --module-token-source"), "")
+	}
+	return nil
+}
+
 // runMCP validates the transport flags and serves. The process speaks
 // English from its first check: the engine's progress captured into tool
 // results (deploy's "log") and the server's log are read by agents and
@@ -256,7 +272,7 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 			source, _ := cmd.Flags().GetString("module-token-source")
 			snapshot, reads, err = (moduleOptions{dir, source}).load(cmd.Root())
 			if err != nil {
-				return clerrors.New(clerrors.CodeUsage, err.Error(), "")
+				return clerrors.New(clerrors.CodeConfigInvalid, err.Error(), "")
 			}
 		}
 	}
