@@ -122,13 +122,17 @@ var (
 // internal/cli builds by hand (engineCommands). A group "" holds the
 // commands at the root.
 func treeGroupsOf(reg *tools.Registry) []treeGroup {
+	// Signed descriptions and groups belong only to their registry.
+	external := slices.ContainsFunc(reg.Tools(), func(t tools.Tool) bool { return t.Decl.External })
 	lang := i18n.Lang()
-	treeGroupsStaticMu.RLock()
-	if cached, ok := treeGroupsStatic[lang]; ok {
+	if !external {
+		treeGroupsStaticMu.RLock()
+		if cached, ok := treeGroupsStatic[lang]; ok {
+			treeGroupsStaticMu.RUnlock()
+			return cached
+		}
 		treeGroupsStaticMu.RUnlock()
-		return cached
 	}
-	treeGroupsStaticMu.RUnlock()
 	byGroup := map[string][]treeCmd{}
 	headers := map[string]map[string]string{} // treeHeadersRU, once per group
 	for _, t := range reg.Tools() {
@@ -155,7 +159,10 @@ func treeGroupsOf(reg *tools.Registry) []treeGroup {
 	for name, cmds := range byGroup {
 		sort.Slice(cmds, func(i, j int) bool { return cmds[i].Verb < cmds[j].Verb })
 		g := treeGroup{Name: name, Cmds: cmds}
+		first, _ := reg.Lookup(cmds[0].Tool)
 		switch {
+		case first.Decl.External:
+			g.Short = i18n.T(first.Decl.GroupHelpEN, first.Decl.GroupHelpRU)
 		case name == "":
 		case engineToolAt("evo "+name) != "":
 			// The commands of an engine command (evo deploy plan): its
@@ -173,9 +180,11 @@ func treeGroupsOf(reg *tools.Registry) []treeGroup {
 		out = append(out, g)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	treeGroupsStaticMu.Lock()
-	treeGroupsStatic[lang] = out
-	treeGroupsStaticMu.Unlock()
+	if !external {
+		treeGroupsStaticMu.Lock()
+		treeGroupsStatic[lang] = out
+		treeGroupsStaticMu.Unlock()
+	}
 	return out
 }
 
@@ -315,7 +324,7 @@ var (
 // flagArgs are the tool arguments that become flags: everything in the
 // schema that is not positional and not served by the root.
 func (c treeCmd) flagArgs(t tools.Tool) []param {
-	if c.Tool != "" && c.Tool == t.Name {
+	if !t.Decl.External && c.Tool != "" && c.Tool == t.Name {
 		flagArgsCacheMu.RLock()
 		cached, ok := flagArgsCache[c.Tool]
 		flagArgsCacheMu.RUnlock()
@@ -336,7 +345,7 @@ func (c treeCmd) flagArgs(t tools.Tool) []param {
 		}
 		out = append(out, p)
 	}
-	if c.Tool != "" && c.Tool == t.Name {
+	if !t.Decl.External && c.Tool != "" && c.Tool == t.Name {
 		flagArgsCacheMu.Lock()
 		flagArgsCache[c.Tool] = out
 		flagArgsCacheMu.Unlock()
@@ -383,12 +392,14 @@ var (
 func getTreeLeafStatic(c treeCmd, t tools.Tool) treeLeafStatic {
 	lang := i18n.Lang()
 	key := treeLeafKey{tool: t.Name, lang: lang}
-	treeLeafCacheMu.RLock()
-	if cached, ok := treeLeafCache[key]; ok {
+	if !t.Decl.External {
+		treeLeafCacheMu.RLock()
+		if cached, ok := treeLeafCache[key]; ok {
+			treeLeafCacheMu.RUnlock()
+			return cached
+		}
 		treeLeafCacheMu.RUnlock()
-		return cached
 	}
-	treeLeafCacheMu.RUnlock()
 	pos := parsePositionals(c.Args)
 	use := []string{c.Verb}
 	minArgs, maxArgs := 0, 0
@@ -451,9 +462,11 @@ func getTreeLeafStatic(c treeCmd, t tools.Tool) treeLeafStatic {
 		long:     long,
 		flagArgs: c.flagArgs(t),
 	}
-	treeLeafCacheMu.Lock()
-	treeLeafCache[key] = meta
-	treeLeafCacheMu.Unlock()
+	if !t.Decl.External {
+		treeLeafCacheMu.Lock()
+		treeLeafCache[key] = meta
+		treeLeafCacheMu.Unlock()
+	}
 	return meta
 }
 

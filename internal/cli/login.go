@@ -46,14 +46,20 @@ func loginSay(cmd *cobra.Command) func(message, url string) {
 
 // openBrowser opens a URL in the person's browser; the tests replace it.
 var openBrowser = func(u string) error {
+	return browserCommand(u).Start()
+}
+
+func browserCommand(u string) *exec.Cmd {
+	name, args := "xdg-open", []string{u}
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", u).Start()
+		name = "open"
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
-	default:
-		return exec.Command("xdg-open", u).Start()
+		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", u}
 	}
+	cmd := exec.Command(name, args...)
+	cmd.Env = config.ChildEnv()
+	return cmd
 }
 
 func newLoginCmd() *cobra.Command {

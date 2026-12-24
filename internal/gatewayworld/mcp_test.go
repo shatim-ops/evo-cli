@@ -321,7 +321,7 @@ func checkHidden(t *testing.T, data []byte) {
 	}
 	if json.Unmarshal(raw, &out) != nil || !out.IsError || len(out.Meta) != 1 ||
 		out.Meta["cloud.ru/objectStatus"] != "not_found_or_hidden" || out.StructuredContent != nil ||
-		len(out.Content) != 1 || out.Content[0].Type != "text" || out.Content[0].Text != "not_found_or_hidden" {
+		out.Content == nil || len(out.Content) != 0 {
 		t.Fatalf("unexpected object denial: %s", raw)
 	}
 }

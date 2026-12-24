@@ -31,7 +31,7 @@ func checkTokenFile(f *os.File) error {
 		return errToken
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Geteuid() || info.Mode() != 0600 {
+	if !ok || int(st.Uid) != os.Geteuid() || (info.Mode() != 0600 && info.Mode() != 0400) {
 		return errToken
 	}
 	return nil

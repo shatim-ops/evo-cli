@@ -25,7 +25,8 @@ type TokenSource interface {
 }
 
 // FileTokenSource reads <Dir>/<ref> afresh. Dir is a trusted host setting,
-// never a manifest value. Rotation can replace the file atomically.
+// never a manifest value. Unix files must be owned by the caller
+// with mode 0400 or 0600. Rotation can replace the file atomically.
 type FileTokenSource struct{ Dir string }
 
 func (s FileTokenSource) Token(ctx context.Context, ref string) (string, error) {

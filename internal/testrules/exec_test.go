@@ -20,7 +20,8 @@ import (
 // "file<TAB>function" → what they run and why. Anything else that starts
 // one fails the build.
 var execSites = map[string]string{
-	"internal/kubetools/kubetools.go\trun": "kubectl or helm (execTools), with KUBECONFIG and an env without evo's secrets (childEnv)",
+	"internal/cli/login.go\tbrowserCommand": "system browser opener for the login URL, with config.ChildEnv",
+	"internal/kubetools/kubetools.go\trun":  "kubectl or helm (execTools), with KUBECONFIG and an env without evo's secrets (config.ChildEnv)",
 }
 
 // execTools are the programs evo runs, by the name the site above is
@@ -42,7 +43,7 @@ var processStarts = map[string]map[string]bool{
 // the whole environment — the access key went to a file evo does not own.
 // evo runs no file it finds in PATH but the declared tools: a process is
 // started only in execSites (an exec.Cmd literal counts as a start too),
-// and the one site there runs a name of execTools, given as a literal by
+// and the kubetools site runs a name of execTools, given as a literal by
 // every caller. Reading a file (debug/buildinfo) or finding it
 // (exec.LookPath) is not running it.
 func TestExec_NoForeignFileFromPATH(t *testing.T) {
@@ -64,31 +65,7 @@ func TestExec_NoForeignFileFromPATH(t *testing.T) {
 			}
 			rel, _ := filepath.Rel(root, path)
 			rel = filepath.ToSlash(rel)
-			local := importNames(f)
-			for _, decl := range f.Decls {
-				fd, ok := decl.(*ast.FuncDecl)
-				if !ok || fd.Body == nil {
-					continue
-				}
-				key := rel + "\t" + funcName(fd)
-				ast.Inspect(fd.Body, func(n ast.Node) bool {
-					switch x := n.(type) {
-					case *ast.CallExpr:
-						if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
-							if id, ok := sel.X.(*ast.Ident); ok && processStarts[local[id.Name]][sel.Sel.Name] {
-								found[key] = append(found[key], fset.Position(x.Pos()).String()+": "+local[id.Name]+"."+sel.Sel.Name)
-							}
-						}
-					case *ast.CompositeLit:
-						if sel, ok := x.Type.(*ast.SelectorExpr); ok {
-							if id, ok := sel.X.(*ast.Ident); ok && local[id.Name] == "os/exec" && sel.Sel.Name == "Cmd" {
-								found[key] = append(found[key], fset.Position(x.Pos()).String()+": exec.Cmd{}")
-							}
-						}
-					}
-					return true
-				})
-			}
+			collectExecSites(fset, f, rel, found)
 			if rel == "internal/kubetools/kubetools.go" {
 				bad = append(bad, checkToolNames(fset, f)...)
 			}
@@ -111,6 +88,61 @@ func TestExec_NoForeignFileFromPATH(t *testing.T) {
 	sort.Strings(bad)
 	for _, b := range bad {
 		t.Error(b)
+	}
+}
+
+// A package initializer, including a function stored in a variable,
+// has no approved function site. Inspect the whole file, not just bodies.
+func collectExecSites(fset *token.FileSet, f *ast.File, rel string, found map[string][]string) {
+	local := importNames(f)
+	ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
+		var what string
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && processStarts[local[id.Name]][sel.Sel.Name] {
+					what = local[id.Name] + "." + sel.Sel.Name
+				}
+			}
+		case *ast.CompositeLit:
+			if sel, ok := x.Type.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && local[id.Name] == "os/exec" && sel.Sel.Name == "Cmd" {
+					what = "exec.Cmd{}"
+				}
+			}
+		}
+		if what != "" {
+			site := "<package>"
+			for _, parent := range stack {
+				if fd, ok := parent.(*ast.FuncDecl); ok {
+					site = funcName(fd)
+					break
+				}
+			}
+			key := rel + "\t" + site
+			found[key] = append(found[key], fset.Position(n.Pos()).String()+": "+what)
+		}
+		return true
+	})
+}
+
+func TestExec_PackageInitializers(t *testing.T) {
+	const src = `package cli
+import ex "os/exec"
+var raw = ex.Command("raw")
+var openBrowser = func() { ex.CommandContext(ctx, "browser").Start() }
+var literal = &ex.Cmd{}
+func browserCommand() { ex.Command("approved") }`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "login.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string][]string{}
+	const path = "internal/cli/login.go"
+	collectExecSites(fset, f, path, found)
+	if len(found[path+"\t<package>"]) != 3 || len(found[path+"\tbrowserCommand"]) != 1 {
+		t.Fatalf("misclassified exec sites: %v", found)
 	}
 }
 

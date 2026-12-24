@@ -70,6 +70,7 @@ type toolHandler func(ctx context.Context, args map[string]any) (text string, is
 
 // Tool is an MCP tool definition advertised via tools/list.
 type Tool struct {
+	Title       string         `json:"title,omitempty"`
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
@@ -170,10 +171,16 @@ func (s *Server) SetStateDir(dir string) { s.reg.SetStateDir(dir) }
 // reflects the current working directory, config, and SSH keys); version is the
 // CLI version reported during initialize.
 func New(factory EngineFactory, version string) *Server {
+	return NewWithRegistry(tools.New(factory), version)
+}
+
+// NewWithRegistry takes ownership of reg, including its call budget,
+// tool selection and schema maps. Use a separate registry for the CLI.
+func NewWithRegistry(reg *tools.Registry, version string) *Server {
 	s := &Server{
 		version:  version,
 		handlers: map[string]toolHandler{},
-		reg:      tools.New(factory),
+		reg:      reg,
 	}
 	// A call answers within D69's budget with the state of what it started:
 	// MCP clients break long calls off (H14); the CLI waits as before.
@@ -182,7 +189,7 @@ func New(factory EngineFactory, version string) *Server {
 	// only the transport.
 	for _, t := range s.reg.Tools() {
 		omitRepeatedLabels(t.InputSchema)
-		s.tools = append(s.tools, Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema,
+		s.tools = append(s.tools, Tool{Name: t.Name, Title: t.Title, Description: t.Description, InputSchema: t.InputSchema,
 			Annotations: annotations(t)})
 		s.handlers[t.Name] = toolHandler(t.Handler)
 	}

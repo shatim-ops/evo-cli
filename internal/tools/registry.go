@@ -69,6 +69,7 @@ type toolHandler = Handler
 
 // Tool is one registry entry.
 type Tool struct {
+	Title       string         `json:"title,omitempty"`
 	Name        string         `json:"name"`
 	Group       string         `json:"group"`
 	Mutating    bool           `json:"mutating"`
@@ -2104,15 +2105,7 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 			if takesConsent(*t) && t.Decl.PartialConsent == nil {
 				t.Description += " " + consentText(t.Name)
 			}
-			if t.UntrustedOutput = t.Decl.Untrusted.workload; t.UntrustedOutput {
-				t.Description += " " + untrustedOutputNote
-			}
-			ru := t.Decl.RU
-			t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
-			if t.UntrustedOutput {
-				t.DescriptionRU += " " + untrustedOutputNoteRU
-			}
-			t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
+			t.deriveText()
 			spec := listSpecs[t.Name]
 			spec.declare(t)
 			noEmptyValue(t, scopeArgs...)
@@ -2130,11 +2123,28 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 	return toolTemplates, toolTemplateIndex
 }
 
+// deriveText is shared by built-ins and external reads. The declaration
+// owns both the CLI translation and the warning attached to both languages.
+func (t *Tool) deriveText() {
+	if t.UntrustedOutput = t.Decl.Untrusted.workload; t.UntrustedOutput {
+		t.Description += " " + untrustedOutputNote
+	}
+	ru := t.Decl.RU
+	t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
+	if t.UntrustedOutput {
+		if t.DescriptionRU != "" {
+			t.DescriptionRU += " "
+		}
+		t.DescriptionRU += untrustedOutputNoteRU
+	}
+	t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
+}
+
 // New builds the registry. factory is called by handlers that need an
 // engine (credentials, project, region).
 func New(factory EngineFactory) *Registry {
-	templates, idx := staticToolTemplates()
-	return newRegistry(factory, templates, idx)
+	r, _ := NewWithExternal(factory, nil) // No external declarations can fail.
+	return r
 }
 
 func newRegistry(factory EngineFactory, templates []Tool, idx map[string]int) *Registry {

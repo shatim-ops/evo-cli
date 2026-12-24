@@ -53,10 +53,18 @@ func TestTokenSources(t *testing.T) {
 		}
 	}
 	if runtime.GOOS != "windows" {
-		if err := os.Chmod(path, 0644); err != nil {
+		if err := os.Chmod(path, 0400); err != nil {
 			t.Fatal(err)
 		}
-		refused(file, ref)
+		if v, err := file.Token(t.Context(), ref); err != nil || v != "canary-after" {
+			t.Fatal("read-only token refused")
+		}
+		for _, mode := range []os.FileMode{0440, 0604, 0644, 0700} {
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			refused(file, ref)
+		}
 	}
 	for _, s := range []string{"", "  ", "canary\r\nheader", "canary\n\r\n", "canary\x1b", "canary token", strings.Repeat("x", maxTokenBytes+1)} {
 		put(s)

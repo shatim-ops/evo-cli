@@ -49,10 +49,14 @@ func groupCard(group string, terminal bool, served func(string) bool, bound bool
 
 func (r *Registry) groupCard(group string, terminal bool, served func(string) bool, bound bool) (string, bool) {
 	var rows, filters []string
+	var groupHelp string
 	missing := false
 	for _, t := range r.Tools() {
 		if t.Group != group {
 			continue
+		}
+		if t.Decl.External {
+			groupHelp = t.Decl.GroupHelpEN
 		}
 		if terminal {
 			rows = append(rows, fmt.Sprintf("| `%s` | `%s` | %s | %s |", t.Name, t.cliCommand(), cardDoes(t, bound), cardIDs(t)))
@@ -79,6 +83,9 @@ func (r *Registry) groupCard(group string, terminal bool, served func(string) bo
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# evo: the `%s` group\n\n", group)
+	if groupHelp != "" {
+		b.WriteString(groupHelp + "\n\n")
+	}
 	if terminal {
 		fmt.Fprintf(&b, "<!-- Generated from the tool registry of evo: 'evo agent skill --group %s' prints it. -->\n\n", group)
 		fmt.Fprintf(&b, "%d tools. Consent, exit codes and untrusted answers: the rules of the `evo` skill. "+
@@ -221,6 +228,9 @@ func cardNotesFor(group string, terminal bool) []string {
 
 // cardDoes is what a tool does, as the declarations say it.
 func cardDoes(t Tool, bound bool) string {
+	if t.Decl.External && t.Description != "" {
+		return strings.ReplaceAll(t.Description, "|", `\|`)
+	}
 	if c := t.Decl.Created; c.declared() {
 		var parts []string
 		switch {

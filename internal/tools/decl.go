@@ -22,6 +22,8 @@ type Decl struct {
 	// built-in name prefix nor a declaration of read-only behavior grants
 	// it access to cloud completions or to the HTTP transport.
 	External bool
+	// Group help comes from the same signed declaration as the descriptions.
+	GroupHelpRU, GroupHelpEN string
 	// Group is the tool's group when its name does not start with the
 	// group (groupPrefixes assign the rest).
 	Group string

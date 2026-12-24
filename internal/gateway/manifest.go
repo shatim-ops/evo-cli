@@ -13,6 +13,7 @@ import (
 )
 
 const (
+	knownContract = "1.0"
 	maxTools      = 16
 	maxFields     = 32
 	maxEnum       = 64
@@ -26,7 +27,6 @@ const (
 
 var (
 	tokenRef     = regexp.MustCompile(`^EVO_MODULE_[A-Z][A-Z0-9]{1,15}_TOKEN$`)
-	contract     = regexp.MustCompile(`^1\.(0|[1-9][0-9]{0,8})$`)
 	moduleName   = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 	prefix       = regexp.MustCompile(`^[a-z][a-z0-9]{1,15}_$`)
 	verb         = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z][a-z0-9]*)*$`)
@@ -71,11 +71,10 @@ type Operation struct {
 	CLI          struct {
 		Verb string `json:"verb"`
 	} `json:"cli"`
-	Title        string     `json:"title,omitempty"`
-	Description  Text       `json:"description"`
-	ID           Identifier `json:"id"`
-	Fields       []Field    `json:"fields"`
-	SecretFields []string   `json:"secret_fields"`
+	Title       string     `json:"title,omitempty"`
+	Description Text       `json:"description"`
+	ID          Identifier `json:"id"`
+	Fields      []Field    `json:"fields"`
 }
 
 type Identifier struct {
@@ -92,11 +91,12 @@ type Field struct {
 	EN        string   `json:"en"`
 	MaxLength int      `json:"maxLength"`
 	Enum      []string `json:"enum,omitempty"`
+	Optional  bool     `json:"optional,omitempty"`
 	Note      *Text    `json:"note,omitempty"`
 }
 
 func (m Manifest) validate() error {
-	if !contract.MatchString(m.Contract) || !moduleName.MatchString(m.Module) || !validVersion(m.Version) ||
+	if m.Contract != knownContract || !moduleName.MatchString(m.Module) || !validVersion(m.Version) ||
 		!bounded(m.Owner, 128, 256) || !bounded(m.OnCall, 128, 256) || !prefix.MatchString(m.Prefix) || m.Prefix != m.Group+"_" ||
 		!m.GroupHelp.valid(256, 512) || len(m.Tools) == 0 || len(m.Tools) > maxTools {
 		return errManifest
@@ -128,7 +128,8 @@ func (m Manifest) validate() error {
 
 // Field declarations may not shadow identity, consent or response keys.
 var reservedFields = map[string]bool{
-	"id": true, "project_id": true, "module_answer": true,
+	"id": true, "project_id": true, "module_answer": true, "_untrusted": true,
+	"error": true, "pending_operations": true, "config_changed": true,
 	"confirmed": true, "approval": true, "confirmation_required": true,
 	"retry_confirmation": true, "preview": true, "preview_id": true,
 	"next_tool": true, "next_args": true, "hint": true, "reason": true,
@@ -143,7 +144,7 @@ func (op Operation) validateFields() error {
 	id := op.ID
 	if !(Text{id.RU, id.EN}).valid(128, 256) || id.MinLength < 1 || id.MaxLength < id.MinLength || id.MaxLength > maxIDRunes ||
 		id.Format != "" && (id.Format != "uuid" || id.MinLength != 36 || id.MaxLength != 36) ||
-		len(op.Fields) == 0 || len(op.Fields) > maxFields || op.SecretFields == nil {
+		len(op.Fields) == 0 || len(op.Fields) > maxFields {
 		return errField
 	}
 	fields := map[string]bool{}
@@ -161,12 +162,6 @@ func (op Operation) validateFields() error {
 			}
 			seen[v] = true
 		}
-	}
-	for _, k := range op.SecretFields {
-		if !fields[k] {
-			return errField
-		}
-		delete(fields, k)
 	}
 	return nil
 }

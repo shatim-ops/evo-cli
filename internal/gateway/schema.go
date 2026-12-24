@@ -23,13 +23,11 @@ var (
 	errIdentity = i18n.Err("unexpected project or object", "проект или объект не совпадает с запросом")
 )
 
-// ObjectStatus is the adapter's object-level mapping. No other error
-// implies absence, including a provider error with no status marker.
-func ObjectStatus(code int) string {
-	if code == 403 || code == 404 {
-		return NotFoundOrHidden
-	}
-	return ""
+// IsNotFoundOrHidden accepts only the provider's explicit MCP error.
+// A transport status, including HTTP 403 or 404, says nothing about an object.
+func IsNotFoundOrHidden(isError bool, meta map[string]any, hasStructuredContent bool) bool {
+	status, ok := meta["cloud.ru/objectStatus"].(string)
+	return isError && !hasStructuredContent && ok && status == NotFoundOrHidden
 }
 
 // Schema represents the complete closed subset used by object-get/1.
@@ -50,6 +48,7 @@ type Property struct {
 	MaxLength   int      `json:"maxLength"`
 	Enum        []string `json:"enum,omitempty"`
 	maxBytes    int
+	freeText    bool
 }
 
 func (op Operation) ProviderInputSchema() Schema {
@@ -68,15 +67,29 @@ func (op Operation) UserInputSchema() Schema {
 func (op Operation) ProviderOutputSchema() Schema {
 	s := op.ProviderInputSchema()
 	for _, f := range op.Fields {
-		s.Properties[f.Name] = Property{Type: "string", Description: f.EN, MinLength: 1, MaxLength: f.MaxLength, Enum: slices.Clone(f.Enum), maxBytes: maxFieldBytes}
-		s.Required = append(s.Required, f.Name)
+		s.Properties[f.Name] = Property{Type: "string", Description: f.EN, MinLength: 1, MaxLength: f.MaxLength, Enum: slices.Clone(f.Enum), maxBytes: maxFieldBytes, freeText: f.Enum == nil}
+		if !f.Optional {
+			s.Required = append(s.Required, f.Name)
+		}
 	}
 	return s
 }
 
+// UserOutputSchema describes the contents of module_answer only. In v1 evo
+// does not advertise an MCP outputSchema for the surrounding envelope.
 func (op Operation) UserOutputSchema() Schema {
 	s := op.ProviderOutputSchema()
 	delete(s.Properties, "project_id")
+	// A code point can render as ten ASCII characters (\Uxxxxxxxx).
+	// The original, tighter limits apply before escaping.
+	for k, p := range s.Properties {
+		if p.freeText {
+			p.freeText = false
+			p.MaxLength *= 10
+			p.maxBytes = p.MaxLength
+			s.Properties[k] = p
+		}
+	}
 	s.Required = s.Required[1:]
 	return s
 }
@@ -110,7 +123,7 @@ func (s Schema) Validate(obj map[string]any) error {
 	for k, v := range obj {
 		p, known := s.Properties[k]
 		str, ok := v.(string)
-		if !known || !ok || !bounded(str, p.MaxLength, p.maxBytes) || utf8.RuneCountInString(str) < p.MinLength ||
+		if !known || !ok || !p.validText(str) ||
 			(p.Format != "" && (p.Format != "uuid" || !projectscope.IsUUID(str))) ||
 			(p.Enum != nil && !slices.Contains(p.Enum, str)) {
 			return errObject
@@ -119,14 +132,30 @@ func (s Schema) Validate(obj map[string]any) error {
 	return nil
 }
 
-// ProjectResponse accepts only the provider's structured object. The
-// returned values are still untrusted and subject to secret masking.
+func (p Property) validText(s string) bool {
+	if len(s) > p.maxBytes {
+		return false
+	}
+	n := utf8.RuneCountInString(s)
+	if n < p.MinLength || n > p.MaxLength {
+		return false
+	}
+	if p.freeText {
+		return utf8.ValidString(s) && !strings.ContainsRune(s, utf8.RuneError) &&
+			(strings.TrimSpace(s) != "" || strings.ContainsFunc(s, invisible))
+	}
+	return safeText(s)
+}
+
+// ProjectResponse verifies the provider's structured object and isolates
+// it from evo fields in {"module_answer": {...}, "_untrusted":["module_answer"]}.
 func (op Operation) ProjectResponse(args map[string]any, b []byte) (map[string]any, error) {
 	input := op.ProviderInputSchema()
 	if err := input.Validate(args); err != nil {
 		return nil, err
 	}
-	obj, err := op.ProviderOutputSchema().Decode(b)
+	output := op.ProviderOutputSchema()
+	obj, err := output.Decode(b)
 	if err != nil {
 		return nil, err
 	}
@@ -137,5 +166,10 @@ func (op Operation) ProjectResponse(args map[string]any, b []byte) (map[string]a
 		}
 	}
 	delete(obj, "project_id")
-	return obj, nil
+	for k, v := range obj {
+		if output.Properties[k].freeText {
+			obj[k] = visibleText(v.(string))
+		}
+	}
+	return map[string]any{"module_answer": obj, "_untrusted": []string{"module_answer"}}, nil
 }

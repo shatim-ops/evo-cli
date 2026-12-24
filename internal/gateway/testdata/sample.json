@@ -22,7 +22,6 @@
       {"name": "name", "ru": "Название", "en": "Name", "maxLength": 128},
       {"name": "status", "ru": "Состояние", "en": "Status", "maxLength": 16,
        "enum": ["ready", "pending"], "note": {"ru": "Состояние записи", "en": "Record state"}}
-    ],
-    "secret_fields": []
+    ]
   }]
 }
