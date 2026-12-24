@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -808,6 +809,14 @@ func (s *Registry) planPgUserCreate(ctx context.Context, args map[string]any) (*
 			err = noReceipt(err, i18n.Tf("The user may have been made: pg_users cluster_id=%s shows it — read it before any repeat.",
 				"Пользователь мог быть создан: его покажет evo pg users %s — прочитайте до любого повтора.", cid))
 			err = fmt.Errorf(i18n.T("create user: %w", "создание пользователя: %w"), err)
+			// A user confirmed by the list below takes precedence over this hint.
+			var refusal *clierrors.CloudError
+			if errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest {
+				hint := i18n.T(
+					"Do not repeat the same call unchanged. Check the username and make sure the cluster is READY. Verify that the password is encoded in UTF-8 and meets the platform requirements.",
+					"Не повторяйте тот же вызов без изменений. Проверьте имя пользователя и убедитесь, что кластер в статусе READY. Проверьте, что пароль в кодировке UTF-8 и соответствует требованиям платформы.")
+				err = clierrors.Wrap(clierrors.CodeAPIError, err.Error(), hint, err)
+			}
 			return errResult(pgCreateOfExisting(ctx, pgUser, name, users, err)), true
 		}
 		// Never echo the password back.
@@ -948,10 +957,14 @@ func pgNameTaken(ctx context.Context, k pgNamed, name, cluster string, list func
 // platform's 400, API_ERROR, as before.
 const pgPasswordSpecials = `!$%&()*+-,./:;<>=?@[\]^_{|}#`
 
-// pgPasswordRule refuses, before the preview and the question, a password
-// without a character of pgPasswordSpecials: USAGE with the rule and its
-// source, never the password itself (У-4).
+// pgPasswordRule checks the encoding and special character before the
+// preview and the question, without echoing the password.
 func pgPasswordRule(password string) error {
+	if !utf8.ValidString(password) || strings.IndexByte(password, 0) >= 0 {
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("password must be UTF-8 without NUL bytes", "Пароль должен быть в кодировке UTF-8 без нулевых байтов"),
+			i18n.T("Check the password encoding and remove any NUL bytes.", "Проверьте кодировку пароля и удалите нулевые байты."))
+	}
 	if strings.ContainsAny(password, pgPasswordSpecials) {
 		return nil
 	}

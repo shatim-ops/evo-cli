@@ -7,10 +7,12 @@ package cli
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -20,6 +22,8 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/journal"
 )
 
 // secretIntake are the commands that take an evo key secret, with the
@@ -27,11 +31,8 @@ import (
 // secret fails TestSecretChannels_EveryIntakeWalked until it is named here.
 // evo login takes no secret by a flag: its walk is TestSecretChannels_Login.
 var secretIntake = map[string]string{
-	"configure": "TestSecretChannels_Configure",
-	// The password of a PostgreSQL user: stdout, stderr, the preview and
-	// errors; files and the journal are not walked — process backlog,
-	// release-plan 1.8 A0-5 («затем login», the class grows to it).
-	"pg user-create": "TestSecretFiles_SameArgumentAsValueFlag (output only)",
+	"configure":      "TestSecretChannels_Configure",
+	"pg user-create": "TestPgUserCreate_ReflectedPassword",
 }
 
 // notSecretFlags are flags whose name reads as a secret but which take
@@ -216,5 +217,173 @@ func TestSecretChannels_EveryIntakeWalked(t *testing.T) {
 	sort.Strings(bad)
 	for _, b := range bad {
 		t.Error(b)
+	}
+}
+
+func TestPgUserCreate_InvalidPasswordArgs(t *testing.T) {
+	const canary = "Synthetic!PgCanary84"
+	const password = canary + "\xff"
+	const prefix = `{"cluster_id":"` + parityVM + `","name":"app","password":"` + canary
+	path := filepath.Join(t.TempDir(), "args.json")
+	if err := os.WriteFile(path, []byte(prefix+"\xff"+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"flag", []string{"pg", "user-create", parityVM, "app", "--password", password, "--json"}},
+		{"arg", []string{"tools", "call", "pg_user_create", "--arg", "cluster_id=" + parityVM, "--arg", "name=app", "--arg", "password=" + password, "--yes", "--json"}},
+		{"args-file", []string{"tools", "call", "pg_user_create", "--args-file", path, "--json"}},
+		{"args-json high surrogate", []string{"tools", "call", "pg_user_create", "--args-json", prefix + `\ud800"}`, "--json"}},
+		{"args-json low surrogate", []string{"tools", "call", "pg_user_create", "--args-json", prefix + `\uDFFF"}`, "--yes", "--json"}},
+		{"args-json NUL", []string{"tools", "call", "pg_user_create", "--args-json", prefix + `\u0000"}`, "--json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", pvProject)
+			rt := &countingFailRT{}
+			base := httpretry.DefaultBase
+			httpretry.DefaultBase = rt
+			t.Cleanup(func() { httpretry.DefaultBase = base })
+
+			code, out, stderr := runCLI(t, "", tc.args...)
+			e, ok := errorEnvelope(stderr)
+			if code != clerrors.ExitGeneral || out != "" || !ok || e.Reason != clerrors.CodeUsage || !strings.Contains(e.Message, "UTF-8") || rt.calls.Load() != 0 {
+				t.Error("want USAGE before consent and network")
+			}
+			if leaks(out+stderr, canary) != "" || leaks(out+stderr, password) != "" || strings.Contains(out+stderr, "\xff") {
+				t.Fatal("password data in CLI output")
+			}
+		})
+	}
+}
+
+func TestPgUserCreate_MCPInvalidPasswordJSON(t *testing.T) {
+	const canary = "Synthetic!PgCanary84"
+	for _, suffix := range []string{`\ud800`, `\uDFFF`, `\u0000`} {
+		t.Run(suffix, func(t *testing.T) {
+			setupCLI(t)
+			saveProfile(t, "default", pvProject)
+			rt := &countingFailRT{}
+			base := httpretry.DefaultBase
+			httpretry.DefaultBase = rt
+			t.Cleanup(func() { httpretry.DefaultBase = base })
+
+			// Keep the escape on the wire. json.Marshal would escape the backslash.
+			req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pg_user_create","arguments":{"cluster_id":"` + parityVM + `","name":"app","password":"` + canary + suffix + `"}}}`
+			code, out, stderr := runCLI(t, stdioInit+req+"\n", "mcp")
+			if leaks(out+stderr, canary) != "" || strings.Contains(out+stderr, "--password-file") {
+				t.Fatal("MCP exposed the password or a CLI flag")
+			}
+			_, reply, _ := strings.Cut(out, "\n")
+			a, _ := roDecode(t, []byte(reply))
+			m := parseObject(a.text)
+			if code != 0 || !a.isErr || m["reason"] != clerrors.CodeUsage || m["preview"] != nil || rt.calls.Load() != 0 {
+				t.Error("want MCP USAGE before consent and network")
+			}
+		})
+	}
+}
+
+func TestMergeJSONArgs_PreservesUnicode(t *testing.T) {
+	args := map[string]any{}
+	if err := mergeJSONArgs(args, []byte(`{"password":"!\ud83d\uDE00\\ud800\ufffd"}`), "--args-json"); err != nil {
+		t.Fatal(err)
+	}
+	if args["password"] != "!😀\\ud800\ufffd" {
+		t.Fatal("valid Unicode or literal escape changed")
+	}
+}
+
+func TestPgUserCreate_ReflectedPassword(t *testing.T) {
+	const (
+		password = "Synthetic!PgCanary84"
+		marker   = "opaqueRefusal84"
+		ru       = "Не повторяйте тот же вызов без изменений. Проверьте имя пользователя и убедитесь, что кластер в статусе READY. Проверьте, что пароль в кодировке UTF-8 и соответствует требованиям платформы."
+		en       = "Do not repeat the same call unchanged. Check the username and make sure the cluster is READY. Verify that the password is encoded in UTF-8 and meets the platform requirements."
+	)
+	for _, mode := range []string{"ru", "en", "json", "mcp"} {
+		for _, shape := range []string{"message", "plain"} {
+			t.Run(mode+"/"+shape, func(t *testing.T) {
+				setupCLI(t)
+				saveProfile(t, "default", pvProject)
+				if mode != "en" {
+					russian(t) // --json and MCP must still answer in English.
+				}
+				if code, _, _ := runCLI(t, "", "diag", "on"); code != 0 {
+					t.Fatal("could not enable the journal")
+				}
+				base := httpretry.DefaultBase
+				t.Cleanup(func() { httpretry.DefaultBase = base })
+				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host != "postgresql.api.cloud.ru" {
+						return base.RoundTrip(r)
+					}
+					if r.Method == http.MethodPost && r.URL.Path == "/v1/clusters/"+parityVM+"/users" {
+						var input struct{ Password string }
+						if json.NewDecoder(r.Body).Decode(&input) != nil || input.Password != password {
+							t.Error("create did not send the test password")
+						}
+						body := marker + " " + input.Password
+						if shape == "message" {
+							body = `{"message":"` + body + `"}`
+						}
+						return httpFault(http.StatusBadRequest, body)(r)
+					}
+					return pgParity(r)
+				})
+
+				args := []string{"pg", "user-create", parityVM, "app", "--password-file", "-", "--yes"}
+				stdin := password + "\n"
+				if mode == "json" {
+					args = append(args, "--json")
+				}
+				if mode == "mcp" {
+					args = []string{"mcp"}
+					body := roRequest("tools/call", map[string]any{"name": "pg_user_create", "arguments": map[string]any{
+						"cluster_id": parityVM, "name": "app", "password": password, "confirmed": true,
+					}})
+					stdin = stdioInit + string(body) + "\n"
+				}
+				code, out, stderr := runCLI(t, stdin, args...)
+				for _, secret := range []string{password, marker} {
+					if leaks(out, secret) != "" || leaks(stderr, secret) != "" {
+						t.Fatal("password or response body in stdout or stderr")
+					}
+					secretOnlyIn(t, mode, os.Getenv("HOME"), secret)
+				}
+				records := journalSince(t, journal.Path(), 0)
+				if !slices.ContainsFunc(records, func(r journal.Record) bool {
+					return r.Tool == "pg_user_create" && r.Confirmed && r.Reason == clerrors.CodeAPIError
+				}) {
+					t.Error("journal lacks a refused create")
+				}
+				switch mode {
+				case "mcp":
+					_, reply, _ := strings.Cut(out, "\n")
+					if strings.Contains(reply, "--password-file") {
+						t.Error("MCP reply mentions a CLI flag")
+					}
+					a, _ := roDecode(t, []byte(reply))
+					if code != 0 || !a.isErr || parseObject(a.text)["hint"] != en {
+						t.Errorf("MCP exit=%d, want the English hint in an error", code)
+					}
+				case "json":
+					e, ok := errorEnvelope(stderr)
+					if code != clerrors.ExitAPI || !ok || e.Hint != en {
+						t.Errorf("JSON exit=%d, want the English hint", code)
+					}
+				default:
+					want := ru
+					if mode == "en" {
+						want = en
+					}
+					if code != clerrors.ExitAPI || strings.Count(stderr, want) != 1 {
+						t.Errorf("CLI exit=%d, want one localized hint", code)
+					}
+				}
+			})
+		}
 	}
 }

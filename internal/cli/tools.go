@@ -24,6 +24,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/jsoncheck"
 	"github.com/shatim-ops/evo-cli/internal/login"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
@@ -609,6 +610,9 @@ func describeHint(tool string) string {
 }
 
 func mergeJSONArgs(dst map[string]any, data []byte, from string) error {
+	if !jsoncheck.ValidUnicode(data) {
+		return tools.JSONEncodingError()
+	}
 	var m map[string]any
 	if err := json.Unmarshal(data, &m); err != nil {
 		return clerrors.New(clerrors.CodeUsage, from+": "+tools.JSONProblem(err), "")

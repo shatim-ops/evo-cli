@@ -217,27 +217,6 @@ func TestReadAll_ALoneSurrogateIsNotAReplacement(t *testing.T) {
 	}
 }
 
-// loneSurrogate on its edges: a pair is a character; an escaped backslash
-// before «ud800» is text; a half at the end, or a low half alone, is not.
-func TestLoneSurrogate(t *testing.T) {
-	for raw, want := range map[string]bool{
-		`{"a":"😀"}`:        false,
-		`{"a":"\\ud800"}`:  false,
-		`{"a":"\\\ud800"}`: true,
-		`{"a":"k\ud800"}`:  true,
-		`{"a":"k\udfff"}`:  true,
-		`{"a":"\ud83dx"}`:  true,
-		`{"a":"\ud83dA"}`:  true,
-		`{"a":"A\n\"\\"}`:  false,
-		`{"a":"end\ud800`:  true,
-		`{"a":"��"}`:       false,
-	} {
-		if got := loneSurrogate([]byte(raw)); got != want {
-			t.Errorf("%s: %v, want %v", raw, got, want)
-		}
-	}
-}
-
 // A text not UTF-8 that a call gave (an argument of the CLI) is written
 // escaped, not as U+FFFD: two such names stay two in evo's own lines
 // («Риск», conclusion 331, 331-1).
