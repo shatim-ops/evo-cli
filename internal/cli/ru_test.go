@@ -43,7 +43,7 @@ func TestRussian_RootHelp(t *testing.T) {
 		"  help        Справка по любой команде\n",
 		"  completion  Скрипт автодополнения для оболочки\n",
 		"Флаги:",
-		"  -h, --help                Справка по evo\n",
+		"  -h, --help                         Справка по evo\n",
 		"Справка по команде: \"evo [команда] --help\".",
 		"EVO_LANG=en",
 	} {

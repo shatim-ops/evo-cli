@@ -150,6 +150,10 @@ func TestModulesEarlyFlagsAndIsolation(t *testing.T) {
 			t.Fatalf("mounted for %v", args)
 		}
 	}
+	_, diagnostic, warnings := runCLI(t, "", "doctor", "--json", "--modules", "catalog", "--module-token-source", "invalid-source-canary")
+	if f.loads.Load() != 0 || !strings.Contains(diagnostic, "--module-token-source") || strings.Contains(diagnostic+warnings, "invalid-source-canary") {
+		t.Fatal("source selector accepted, echoed or replaced an invalid choice")
+	}
 	code, out, errOut := runCLI(t, "", "--modules", "bad", "version")
 	if code != 0 || out == "" {
 		t.Fatalf("built-in: %d %s", code, errOut)
