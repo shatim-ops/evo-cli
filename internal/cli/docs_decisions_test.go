@@ -57,6 +57,9 @@ func TestDocs_DecisionsCitedAreWritten(t *testing.T) {
 			return err
 		}
 		for i, line := range strings.Split(string(b), "\n") {
+			if !strings.Contains(line, "D") {
+				continue
+			}
 			for _, m := range decisionRef.FindAllStringSubmatch(line, -1) {
 				if !written[m[1]] {
 					t.Errorf("%s:%d: D%s is cited, DECISIONS.md has no row | D%s |", rel, i+1, m[1], m[1])
