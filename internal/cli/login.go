@@ -46,14 +46,46 @@ func loginSay(cmd *cobra.Command) func(message, url string) {
 
 // openBrowser opens a URL in the person's browser; the tests replace it.
 var openBrowser = func(u string) error {
-	switch runtime.GOOS {
+	return browserCommand(runtime.GOOS, u, os.Environ()).Start()
+}
+
+func browserCommand(goos, u string, env []string) *exec.Cmd {
+	var cmd *exec.Cmd
+	switch goos {
 	case "darwin":
-		return exec.Command("open", u).Start()
+		cmd = exec.Command("open", u)
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
 	default:
-		return exec.Command("xdg-open", u).Start()
+		cmd = exec.Command("xdg-open", u)
 	}
+	cmd.Env = browserEnv(env)
+	return cmd
+}
+
+// browserEnv passes only system, desktop session and locale settings to
+// the opener. Even an empty result must be non-nil or exec inherits everything.
+func browserEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		name = strings.ToUpper(name)
+		switch name {
+		case "PATH", "HOME", "USER", "TMPDIR", "TMP", "TEMP",
+			"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+			"SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+			"LANG":
+			out = append(out, entry)
+		default:
+			if strings.HasPrefix(name, "XDG_") || strings.HasPrefix(name, "LC_") {
+				out = append(out, entry)
+			}
+		}
+	}
+	return out
 }
 
 func newLoginCmd() *cobra.Command {

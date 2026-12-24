@@ -89,8 +89,13 @@ func kubeWorld(t *testing.T, body string) *Registry {
 		t.Skip("kubectl and helm of the world are shell scripts")
 	}
 	bin := t.TempDir()
+	argsDir := filepath.Join(bin, "args")
+	if err := os.Mkdir(argsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"kubectl", "helm"} {
-		script := "#!/bin/sh\n[ \"${KUBE_WARMUP:-}\" = 1 ] && exit 0\nprintf '%s\\n' \"$@\" >\"$KUBE_ARGS/" + name + "\"\n" + body + "\n"
+		// The child cannot inherit KUBE_ARGS through kubetools.
+		script := "#!/bin/sh\n[ \"${KUBE_WARMUP:-}\" = 1 ] && exit 0\nKUBE_ARGS=\"${0%/*}/args\"\nprintf '%s\\n' \"$@\" >\"$KUBE_ARGS/" + name + "\"\n" + body + "\n"
 		p := filepath.Join(bin, name)
 		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
@@ -102,7 +107,7 @@ func kubeWorld(t *testing.T, body string) *Registry {
 		_ = warm.Run()
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("KUBE_ARGS", t.TempDir())
+	t.Setenv("KUBE_ARGS", argsDir)
 	return budgetAPIRegistry(t, &faultAPI{slow: true})
 }
 

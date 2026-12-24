@@ -20,12 +20,11 @@ import (
 // "file<TAB>function" → what they run and why. Anything else that starts
 // one fails the build.
 var execSites = map[string]string{
-	"internal/kubetools/kubetools.go\trun": "kubectl or helm (execTools), with KUBECONFIG and an env without evo's secrets (childEnv)",
+	"internal/cli/login.go\tbrowserCommand": "openBrowser opens the login URL with open, rundll32 or xdg-open and only the system settings in browserEnv",
+	"internal/kubetools/kubetools.go\trun":  "kubectl or helm (execTools), with KUBECONFIG and an env without evo's secrets (childEnv)",
 }
 
-// execTools are the programs evo runs, by the name the site above is
-// given: the workload tools of Managed Kubernetes, which evo drives and
-// does not reimplement (internal/kubetools).
+// execTools are the workload tools that kubetools.run may invoke.
 var execTools = map[string]bool{"kubectl": true, "helm": true}
 
 // processStarts are the calls that start a process, by package path.
@@ -42,8 +41,8 @@ var processStarts = map[string]map[string]bool{
 // the whole environment — the access key went to a file evo does not own.
 // evo runs no file it finds in PATH but the declared tools: a process is
 // started only in execSites (an exec.Cmd literal counts as a start too),
-// and the one site there runs a name of execTools, given as a literal by
-// every caller. Reading a file (debug/buildinfo) or finding it
+// and every caller of kubetools.run gives a name of execTools as a
+// literal. Reading a file (debug/buildinfo) or finding it
 // (exec.LookPath) is not running it.
 func TestExec_NoForeignFileFromPATH(t *testing.T) {
 	root := filepath.Join("..", "..")
@@ -64,31 +63,7 @@ func TestExec_NoForeignFileFromPATH(t *testing.T) {
 			}
 			rel, _ := filepath.Rel(root, path)
 			rel = filepath.ToSlash(rel)
-			local := importNames(f)
-			for _, decl := range f.Decls {
-				fd, ok := decl.(*ast.FuncDecl)
-				if !ok || fd.Body == nil {
-					continue
-				}
-				key := rel + "\t" + funcName(fd)
-				ast.Inspect(fd.Body, func(n ast.Node) bool {
-					switch x := n.(type) {
-					case *ast.CallExpr:
-						if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
-							if id, ok := sel.X.(*ast.Ident); ok && processStarts[local[id.Name]][sel.Sel.Name] {
-								found[key] = append(found[key], fset.Position(x.Pos()).String()+": "+local[id.Name]+"."+sel.Sel.Name)
-							}
-						}
-					case *ast.CompositeLit:
-						if sel, ok := x.Type.(*ast.SelectorExpr); ok {
-							if id, ok := sel.X.(*ast.Ident); ok && local[id.Name] == "os/exec" && sel.Sel.Name == "Cmd" {
-								found[key] = append(found[key], fset.Position(x.Pos()).String()+": exec.Cmd{}")
-							}
-						}
-					}
-					return true
-				})
-			}
+			collectProcessStarts(fset, f, rel, found)
 			if rel == "internal/kubetools/kubetools.go" {
 				bad = append(bad, checkToolNames(fset, f)...)
 			}
@@ -111,6 +86,59 @@ func TestExec_NoForeignFileFromPATH(t *testing.T) {
 	sort.Strings(bad)
 	for _, b := range bad {
 		t.Error(b)
+	}
+}
+
+// Inspect whole declarations so that package initializers, including
+// function literals, cannot bypass the check. Only named functions can
+// match a site in execSites.
+func collectProcessStarts(fset *token.FileSet, f *ast.File, rel string, found map[string][]string) {
+	local := importNames(f)
+	for _, decl := range f.Decls {
+		name := "<package>"
+		if fd, ok := decl.(*ast.FuncDecl); ok {
+			name = funcName(fd)
+		}
+		key := rel + "\t" + name
+		ast.Inspect(decl, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.CallExpr:
+				if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+					if id, ok := sel.X.(*ast.Ident); ok && processStarts[local[id.Name]][sel.Sel.Name] {
+						found[key] = append(found[key], fset.Position(x.Pos()).String()+": "+local[id.Name]+"."+sel.Sel.Name)
+					}
+				}
+			case *ast.CompositeLit:
+				if sel, ok := x.Type.(*ast.SelectorExpr); ok {
+					if id, ok := sel.X.(*ast.Ident); ok && local[id.Name] == "os/exec" && sel.Sel.Name == "Cmd" {
+						found[key] = append(found[key], fset.Position(x.Pos()).String()+": exec.Cmd{}")
+					}
+				}
+			}
+			return true
+		})
+	}
+}
+
+func TestExec_PackageDeclarations(t *testing.T) {
+	const src = `package example
+import proc "os/exec"
+var (
+	fn = func() { proc.Command("example").Start() }
+	cmd = proc.Command("example")
+	lit = &proc.Cmd{}
+)
+func allowed() { proc.Command("example") }
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "example.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string][]string{}
+	collectProcessStarts(fset, f, "example.go", found)
+	if len(found["example.go\t<package>"]) != 3 || len(found["example.go\tallowed"]) != 1 {
+		t.Fatalf("want three package starts separate from the named function, got %v", found)
 	}
 }
 

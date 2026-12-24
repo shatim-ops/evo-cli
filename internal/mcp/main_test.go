@@ -22,8 +22,8 @@ import (
 // TestMain runs the tests in English, as 'evo mcp' runs the server: tool
 // results, the engine's log in them and errors are English for agents.
 func TestMain(m *testing.M) {
-	if mode := os.Getenv("EVO_TEST_FAKE_KUBE"); mode != "" && isFakeMCPKubeArg0(os.Args[0]) {
-		runFakeKubeHelper(mode)
+	if isFakeMCPKubeArg0(os.Args[0]) {
+		runFakeKubeHelper()
 		return
 	}
 	i18n.SetLang("en")
@@ -32,12 +32,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func runFakeKubeHelper(mode string) {
-	if os.Getenv("KUBE_WARMUP") == "1" {
-		os.Exit(0)
-	}
-	switch mode {
-	case "repo-sleep":
+func runFakeKubeHelper() {
+	if len(os.Args) > 1 { // The warmup runs without arguments.
 		fmt.Printf("repo progress: %s\n", strings.Join(os.Args[1:], " "))
 		time.Sleep(60 * time.Second)
 	}
@@ -82,7 +78,6 @@ func ensureMCPFakeKubeBinDir(t *testing.T) string {
 			}
 		}
 		warm := exec.Command(filepath.Join(dir, "helm"+ext))
-		warm.Env = append(os.Environ(), "EVO_TEST_FAKE_KUBE=warmup", "KUBE_WARMUP=1")
 		_ = warm.Run()
 		mcpFakeKubeBins.dir = dir
 	})
