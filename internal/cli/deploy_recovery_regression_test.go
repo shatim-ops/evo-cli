@@ -1798,6 +1798,7 @@ func TestDeploy_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 						return nil, err
 					}
 					e.Timings = engine.Timings{
+						SettleDelay:       time.Millisecond,
 						IfacePollInterval: time.Millisecond,
 						FIPRetryInterval:  time.Millisecond,
 						FIPPollInterval:   time.Millisecond,
