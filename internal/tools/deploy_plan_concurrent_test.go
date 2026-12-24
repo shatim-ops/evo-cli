@@ -230,6 +230,10 @@ func (c *concurrentPlanCloud) AttachFloatingIP(_ context.Context, _, fipID, ifac
 }
 
 func newRegistryForDir(dir string, cloud provision.CloudAPI) *Registry {
+	return newRegistryForDirWithTimings(dir, cloud, faultToolsTimings())
+}
+
+func newRegistryForDirWithTimings(dir string, cloud provision.CloudAPI, timings engine.Timings) *Registry {
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
@@ -248,7 +252,7 @@ func newRegistryForDir(dir string, cloud provision.CloudAPI) *Registry {
 			StateDir:  dir,
 			SSHKeyPEM: []byte("fake-key"),
 			SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
-			Timings:   faultToolsTimings(),
+			Timings:   timings,
 		}, nil
 	})
 	r.SetStateDir(dir)
@@ -263,6 +267,11 @@ func TestDeployApply_ConcurrentPreviewAndApplyPreservesConfirmedBinding(t *testi
 		fipA   = "00000000-0000-4000-8000-00000000fa01"
 		fipIP  = "203.0.113.41"
 	)
+
+	// GetVM reports running on the first poll. Allow scheduler delays under
+	// -race so apply reaches FIP attach. Channels control the preview ordering.
+	applyTimings := faultToolsTimings()
+	applyTimings.VMPollTimeout = 5 * time.Second
 
 	prevSSH := deployplan.SSHPortWait
 	deployplan.SSHPortWait = 0
@@ -291,7 +300,7 @@ func TestDeployApply_ConcurrentPreviewAndApplyPreservesConfirmedBinding(t *testi
 			pausedCh:     make(chan struct{}),
 			releaseCh:    make(chan struct{}),
 		}
-		regApply := newRegistryForDir(dir, cloud)
+		regApply := newRegistryForDirWithTimings(dir, cloud, applyTimings)
 		regPreview := newRegistryForDir(dir, cloud)
 
 		// 1. Start preview(vmB) on regPreview; it loads the unconfirmed plan and
@@ -409,7 +418,7 @@ func TestDeployApply_ConcurrentPreviewAndApplyPreservesConfirmedBinding(t *testi
 			vmaPausedCh:  make(chan struct{}),
 			vmaReleaseCh: make(chan struct{}),
 		}
-		regApply := newRegistryForDir(dir, cloud)
+		regApply := newRegistryForDirWithTimings(dir, cloud, applyTimings)
 		regPreview := newRegistryForDir(dir, cloud)
 
 		type callRes struct {
