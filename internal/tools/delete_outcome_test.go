@@ -102,7 +102,9 @@ func TestDeleteOutcome_ContainerAppReadsTheApp(t *testing.T) {
 			case r.Method == http.MethodDelete:
 				deleted.Store(true)
 				_, _ = io.WriteString(w, `{"id":"`+contractID+`","done":false}`)
-			case deleted.Load() && c.goneAfter > 0 && reads.Add(1) >= c.goneAfter:
+			case !deleted.Load():
+				_, _ = io.WriteString(w, `{"name":"web","status":"RUNNING"}`)
+			case c.goneAfter > 0 && reads.Add(1) >= c.goneAfter:
 				http.Error(w, `{"message":"container not found"}`, http.StatusNotFound)
 			default:
 				_, _ = io.WriteString(w, `{"name":"web","status":"DELETING"}`)

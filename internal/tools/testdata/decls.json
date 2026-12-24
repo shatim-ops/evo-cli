@@ -102,7 +102,8 @@
   },
   "ca_delete": {
     "project": true,
-    "delete": "{arg:name parent: what:container app whRU:приложение Container Apps statePrefix: creatingUnseen: failedUnseen:}"
+    "delete": "{arg:name parent: what:container app whRU:приложение Container Apps statePrefix: creatingUnseen:CAP-4 showed a repeat during deletion, no refusal during creation failedUnseen:}",
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}"
   },
   "ca_deploy": {
     "project": true,
@@ -136,10 +137,11 @@
     "untrusted": "{fields:[app_status] whole:false own:[] workload:false deep:false}"
   },
   "cert_delete": {
-    "delete": "{arg:id parent: what:certificate whRU:сертификат statePrefix: creatingUnseen: failedUnseen:}",
+    "delete": "{arg:id parent: what:certificate whRU:сертификат statePrefix:CERTIFICATE_STATE_ creatingUnseen:CRT-2 did not show a refusal during creation failedUnseen:CRT-2 did not show a refusal in a failed state}",
     "id_args": [
       "id why=\"\" target=true ids=false kind={what:\"certificate\" byName:false list:\"cert_list\" check:true project:true card:true}"
-    ]
+    ],
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}"
   },
   "cert_get": {
     "id_args": [
@@ -348,6 +350,7 @@
     "id_args": [
       "record_id why=\"\" target=true ids=false kind={what:\"DNS record\" byName:false list:\"dns_records\" check:true project:true card:true}"
     ],
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}",
     "no_completion": {
       "record_id": "dns_records requires zone_id, which Tab has no value for"
     }
@@ -382,7 +385,8 @@
     "delete": "{arg:id parent: what:DNS zone whRU:DNS-зона statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "id why=\"\" target=true ids=false kind={what:\"DNS zone\" byName:false list:\"dns_zones\" check:true project:true card:true}"
-    ]
+    ],
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}"
   },
   "dns_zone_get": {
     "id_args": [
@@ -442,10 +446,11 @@
     ]
   },
   "image_delete": {
-    "delete": "{arg:image_id parent: what:image whRU:образ statePrefix: creatingUnseen: failedUnseen:}",
+    "delete": "{arg:image_id parent: what:image whRU:образ statePrefix: creatingUnseen:no refusal seen live while the image is being created failedUnseen:}",
     "id_args": [
       "image_id why=\"\" target=true ids=false kind={what:\"image\" byName:false list:\"image_list\" check:true project:true card:false}"
-    ]
+    ],
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}"
   },
   "image_get": {
     "required_one_of": [
@@ -911,7 +916,8 @@
     "delete": "{arg:name parent:cluster_id what:database whRU:база данных statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "cluster_id why=\"\" target=true ids=false kind={what:\"PostgreSQL cluster\" byName:false list:\"pg_list\" check:true project:true card:true}"
-    ]
+    ],
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}"
   },
   "pg_delete": {
     "required_one_of": [
@@ -979,7 +985,8 @@
     "delete": "{arg:name parent:cluster_id what:database user whRU:пользователь базы данных statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [
       "cluster_id why=\"\" target=true ids=false kind={what:\"PostgreSQL cluster\" byName:false list:\"pg_list\" check:true project:true card:true}"
-    ]
+    ],
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}"
   },
   "pg_users": {
     "id_args": [
@@ -1155,7 +1162,8 @@
   },
   "secret_delete": {
     "project": true,
-    "delete": "{arg:path parent: what:secret whRU:секрет statePrefix: creatingUnseen: failedUnseen:}"
+    "delete": "{arg:path parent: what:secret whRU:секрет statePrefix: creatingUnseen:Secret Manager specifies no creating state and no refusal was observed failedUnseen:}",
+    "untrusted": "{fields:[resource_status target message] whole:false own:[] workload:false deep:false}"
   },
   "secret_get": {
     "project": true,

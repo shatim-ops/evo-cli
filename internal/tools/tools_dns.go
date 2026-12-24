@@ -385,6 +385,23 @@ func dnsServerIn(ctx context.Context, cli *dns.Client, vpcID, vpcName string) er
 			"Создайте DNS-сервер в этой VPC в личном кабинете (Evolution DNS → DNS-серверы) или передайте vpc_id VPC, где он есть."))
 }
 
+// NET-13: creating is deletable. A delete already in progress takes
+// precedence over links still present on the private zone card.
+func (s *Registry) dnsDeleteState(tool, read, vis, id string, card map[string]any) *Plan {
+	for _, field := range []string{"state", "status"} {
+		status := stringArg(card, field)
+		if statusGone(status) {
+			return answered(s.alreadyDeletedStatus(tool, "", id, status))
+		}
+		if engine.DeletingState(status) {
+			out := alreadyDeletingFields(id, map[string]any{"id": id, "name": stringArg(card, "name"), "status": status})
+			nextStep(out, read, map[string]any{decls[tool].Delete.arg: id, "type": vis})
+			return answered(toJSON(out), false)
+		}
+	}
+	return nil
+}
+
 func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "id")
 	if id == "" {
@@ -398,12 +415,26 @@ func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (
 	if err != nil {
 		return answered(s.deleteFailed("dns_zone_delete", id, err)), nil
 	}
+	check := func(zone map[string]any) *Plan {
+		if s.projectBound && (!projectscope.SameExactID(stringArg(zone, "id"), id) || !deleteProjectMatches(ctx, zone, cli.ProjectID())) {
+			return answered(errResult(notInProject(kindDNSZone, id)), true)
+		}
+		return s.dnsDeleteState("dns_zone_delete", "dns_zone_get", vis, id, zone)
+	}
+	if zone != nil {
+		if early := check(zone); early != nil {
+			return early, nil
+		}
+	}
 	// With type the zone was not looked up: a zone that is not there
 	// is already deleted (D26). A private zone is read for its links.
 	if stringArg(args, "type") != "" || vis == "private" {
 		zone, err = cli.GetZone(ctx, vis, id)
 		if err != nil {
 			return answered(s.deleteFailed("dns_zone_delete", id, err)), nil
+		}
+		if early := check(zone); early != nil {
+			return early, nil
 		}
 		if err := s.dnsZoneLinked(ctx, zone); err != nil {
 			return nil, err
@@ -1057,12 +1088,17 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 			return answered(s.deleteFailed("dns_record_delete", id, err)), nil
 		}
 	}
-	for _, field := range []string{"status", "state"} {
-		if status := stringArg(rec, field); strings.EqualFold(strings.TrimSpace(status), "deleting") {
-			out := alreadyDeletingFields(id, map[string]any{"id": id, "name": stringArg(rec, "name"), "status": status})
-			nextStep(out, "dns_record_get", map[string]any{"record_id": id, "type": vis})
-			return answered(toJSON(out), false), nil
+	if s.projectBound {
+		// Record cards normally identify the project only through the zone.
+		target, _ := targetOfCall(ctx, "dns_record_delete")
+		zone := firstNonEmptyStr(stringArg(rec, vis+"ZoneId"), stringArg(rec, vis+"_zone_id"))
+		if !projectscope.SameExactID(stringArg(rec, "id"), id) || !projectscope.SameExactID(zone, target.dnsZone) ||
+			(projectField(rec) != "" && !deleteProjectMatches(ctx, rec, cli.ProjectID())) {
+			return nil, notInProject(kindDNSRecord, id)
 		}
+	}
+	if early := s.dnsDeleteState("dns_record_delete", "dns_record_get", vis, id, rec); early != nil {
+		return early, nil
 	}
 	preview := map[string]any{"message": i18n.Tf("dns_record_delete deletes %s record %s (async).",
 		"dns_record_delete удаляет запись (%s) %s (асинхронно).", vis, id)}

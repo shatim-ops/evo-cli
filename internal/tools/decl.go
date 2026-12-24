@@ -365,7 +365,7 @@ var decls = map[string]Decl{
 	"image_create":         {Project: true, Created: created{id: "image.id", lost: "image_id", list: "image_list", field: "images", delete: "image_delete"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "disk_id", kind: kindDisk}}, EchoedArgs: []echoedArg{{name: "description"}, {name: "display_name"}, {name: "user_data_template", summary: templateSummary}}, Untrusted: untrustedAnswer{fields: []string{"image", "will_create"}}},
 	"fip_attach":           {Group: "vpc", IDArgs: []idArg{{name: "fip", why: whyListed, party: partyFloatingIP}, {name: "vm", why: whyListed, party: partyVM}}},
 	"image_get":            {RequiredOneOf: [][]string{{"image", "image_id"}}, IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}}, Untrusted: untrustedAnswer{fields: []string{"image", "create", "fields", "fields_required", "zone_states", "zones_ready"}}},
-	"image_delete":         {Delete: deleteTarget{arg: "image_id", what: "image", whRU: "образ"}, IDArgs: []idArg{{name: "image_id", kind: kindImage, target: true}}},
+	"image_delete":         {Delete: deleteTarget{arg: "image_id", what: "image", whRU: "образ", creatingUnseen: "no refusal seen live while the image is being created"}, IDArgs: []idArg{{name: "image_id", kind: kindImage, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"deploy_plan":          {Source: []string{"cidr"}, Choice: []string{"flavor"}, Group: "deploy", Project: true, IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "base_plan_id", why: whyLocal}}, NoCompletion: map[string]string{"base_plan_id": noCompletePlan}, Untrusted: untrustedAnswer{fields: []string{"vm"}}},
 	"deploy_apply":         {IntentListTool: vmListTool, Group: "deploy", Created: created{id: "vm_id", delete: "destroy"}, Nameless: "the VM is named by the saved plan, checked by deploy_plan", IDArgs: []idArg{{name: "plan_id", why: whyLocal}, {name: "vm_id", why: whyContinued}}, NoCompletion: map[string]string{"plan_id": noCompletePlan}, Untrusted: untrustedAnswer{fields: []string{"vm_status", "public_ip", "floating_ip_id", "ssh", "note", "existing_id"}}},
 	"list_flavors":         {Group: "vm", Untrusted: untrustedAnswer{fields: []string{"flavors"}}},
@@ -485,7 +485,7 @@ var decls = map[string]Decl{
 	// Container Apps: an app is addressed by name with projectId in the
 	// query (containers/openapi.yaml); its image is a container image.
 	"ca_deploy": {Project: true, Created: created{arg: "name", lost: "id", list: "ca_list", field: "containers", delete: "ca_delete"}, CreateName: createName{args: []string{"name"}, rule: "caNameRe: an RFC 1123 label"}, IDArgs: []idArg{{name: "image", why: whyContainerImage}}, NoCompletion: map[string]string{"image": "a container image of Artifact Registry, not a VM image of image_list (FB150-1)"}},
-	"ca_delete": {PendingOutcome: caDeletePendingOutcome, Project: true, Delete: deleteTarget{arg: "name", what: "container app", whRU: "приложение Container Apps"}},
+	"ca_delete": {PendingOutcome: caDeletePendingOutcome, Project: true, Delete: deleteTarget{arg: "name", what: "container app", whRU: "приложение Container Apps", creatingUnseen: "CAP-4 showed a repeat during deletion, no refusal during creation"}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"ca_logs":   {Project: true, Untrusted: untrustedAnswer{fields: []string{"logs"}, workload: true}},
 	// The status of the app the question of ca_start and ca_stop names, as
 	// the API gives it («Риск», conclusion 142).
@@ -524,14 +524,14 @@ var decls = map[string]Decl{
 	"redis_operation":  {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: untrustedAnswer{fields: slices.Concat(opReadUntrusted.fields, []string{"done", "http_status"})}},
 	"pg_databases":     {IDArgs: []idArg{{name: "cluster_id", kind: kindPG}}, Untrusted: untrustedAnswer{fields: []string{"databases"}}},
 	"pg_db_create":     {Created: created{arg: "name", list: "pg_databases", field: "databases", listArgs: []string{"cluster_id"}, delete: "pg_db_delete"}, CreateName: createName{args: []string{"name"}, what: "database", whRU: "база данных"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}, EchoedArgs: []echoedArg{{name: "lc_collate"}, {name: "lc_ctype"}}},
-	"pg_db_delete":     {Delete: deleteTarget{arg: "name", parent: "cluster_id", what: "database", whRU: "база данных"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}},
+	"pg_db_delete":     {Delete: deleteTarget{arg: "name", parent: "cluster_id", what: "database", whRU: "база данных"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"pg_users":         {IDArgs: []idArg{{name: "cluster_id", kind: kindPG}}, Untrusted: untrustedAnswer{fields: []string{"users"}}},
 	"pg_specs":         {Untrusted: untrustedAnswer{fields: []string{"specifications"}}},
 	"pg_versions":      {Untrusted: untrustedAnswer{fields: []string{"versions"}}},
 	"kafka_versions":   {Untrusted: untrustedAnswer{fields: []string{"versions"}}},
 	"redis_versions":   {Untrusted: untrustedAnswer{fields: []string{"versions"}}},
 	"pg_user_create":   {Created: created{arg: "name", list: "pg_users", field: "users", listArgs: []string{"cluster_id"}, delete: "pg_user_delete"}, CreateName: createName{args: []string{"name"}, what: "database user", whRU: "пользователь базы данных"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}},
-	"pg_user_delete":   {Delete: deleteTarget{arg: "name", parent: "cluster_id", what: "database user", whRU: "пользователь базы данных"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}},
+	"pg_user_delete":   {Delete: deleteTarget{arg: "name", parent: "cluster_id", what: "database user", whRU: "пользователь базы данных"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"pg_backups":       {IDArgs: []idArg{{name: "cluster_id", kind: kindPG}}},
 	"pg_backup_create": {Created: created{id: "backup_id", list: "pg_backups", field: "backups", listArgs: []string{"cluster_id"}, op: "pg_operation"}, CreateName: createName{args: []string{"name"}, what: "backup", whRU: "резервная копия"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}},
 	"lb_list":          {Project: true, IDArgs: []idArg{{name: "vpc_id", why: whyFilter}}},
@@ -560,13 +560,13 @@ var decls = map[string]Decl{
 	"dns_zone_get":     {IDArgs: []idArg{{name: "id", kind: kindDNSZone}}, Untrusted: untrustedAnswer{whole: true}},
 	// DNS.
 	"dns_zone_create":   {Place: []string{"vpc_id"}, Project: true, Created: created{id: "zone_id", list: "dns_zones", field: "zones", op: "dns_operation", delete: "dns_zone_delete"}, CreateName: createName{args: []string{"name", "domain"}, what: "DNS zone", whRU: "DNS-зона"}, IntentScope: dnsZoneIntentScope, MatchListedRow: dnsZoneMatchListedRow, MatchDeletedScope: dnsZoneMatchDeletedScope, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC}}, EchoedArgs: []echoedArg{{name: "description"}}},
-	"dns_zone_delete":   {Delete: deleteTarget{arg: "id", what: "DNS zone", whRU: "DNS-зона"}, IDArgs: []idArg{{name: "id", kind: kindDNSZone, target: true}}},
+	"dns_zone_delete":   {Delete: deleteTarget{arg: "id", what: "DNS zone", whRU: "DNS-зона"}, IDArgs: []idArg{{name: "id", kind: kindDNSZone, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"dns_zone_unlink":   {Destructive: true, IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone, target: true}, {name: "vpc_id", why: whyInParent}}},
 	"dns_operation":     {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: opReadUntrusted},
 	"dns_records":       {IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone}}, Untrusted: untrustedAnswer{fields: []string{"records"}}},
 	"dns_record_get":    {IDArgs: []idArg{{name: "record_id", kind: kindDNSRecord}}, NoCompletion: map[string]string{"record_id": noCompleteDNSRecord}, Untrusted: untrustedAnswer{whole: true}},
 	"dns_record_create": {RequiredOneOf: [][]string{{"value", "values"}}, Created: created{id: "record_id", list: "dns_records", field: "records", listArgs: []string{"zone_id"}, op: "dns_operation", delete: "dns_record_delete"}, CreateName: createName{args: []string{"name"}, what: "DNS record", whRU: "DNS-запись"}, IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone, target: true}}},
-	"dns_record_delete": {Delete: deleteTarget{arg: "record_id", what: "DNS record", whRU: "DNS-запись"}, IDArgs: []idArg{{name: "record_id", kind: kindDNSRecord, target: true}}, NoCompletion: map[string]string{"record_id": noCompleteDNSRecord}},
+	"dns_record_delete": {Delete: deleteTarget{arg: "record_id", what: "DNS record", whRU: "DNS-запись"}, IDArgs: []idArg{{name: "record_id", kind: kindDNSRecord, target: true}}, NoCompletion: map[string]string{"record_id": noCompleteDNSRecord}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"secret_list":       {Project: true, Untrusted: untrustedAnswer{fields: []string{"secrets"}}},
 	"secret_get":        {Project: true, Untrusted: untrustedAnswer{whole: true}},
 	"secret_value":      {Project: true, Sensitive: true},
@@ -574,7 +574,7 @@ var decls = map[string]Decl{
 	// An existing path is refused: D49.
 	"secret_create":      {Untrusted: untrustedAnswer{fields: []string{"secret"}}, Choice: []string{"kms_key_id"}, Project: true, Created: created{arg: "path", lost: "secret_id", list: "secret_list", field: "secrets", delete: "secret_delete"}, CreateName: createName{args: []string{"path"}, what: "secret", whRU: "секрет"}, IDArgs: []idArg{{name: "kms_key_id", why: whyReference}}, NoCompletion: map[string]string{"path": "the path of a new secret: an existing one is refused", "kms_key_id": noCompleteNoList}},
 	"secret_add_version": {Project: true, Created: created{none: "a version of a secret that is already there; it goes with the secret"}, Nameless: "a version of a secret that is there", Untrusted: untrustedAnswer{fields: []string{"version"}}},
-	"secret_delete":      {Project: true, Delete: deleteTarget{arg: "path", what: "secret", whRU: "секрет"}},
+	"secret_delete":      {Project: true, Delete: deleteTarget{arg: "path", what: "secret", whRU: "секрет", creatingUnseen: "Secret Manager specifies no creating state and no refusal was observed"}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"ar_list":            {Project: true, Untrusted: untrustedAnswer{fields: []string{"registries"}}},
 	// Artifact Registry: GET and DELETE /v1/registries/{id} take projectId
 	// (required by ar/openapi.yaml); the operations do not.
@@ -598,7 +598,7 @@ var decls = map[string]Decl{
 	"cert_issue_le": {Project: true, Created: created{id: "certificate_id", list: "cert_list", field: "certificates", op: "cert_operation", delete: "cert_delete"}, CreateName: createName{args: []string{"name"}, what: "certificate", whRU: "сертификат"}, EchoedArgs: []echoedArg{{name: "description"}}},
 	"cert_import":   {Project: true, Created: created{id: "certificate.id", lost: "certificate_id", list: "cert_list", field: "certificates", delete: "cert_delete"}, CreateName: createName{args: []string{"name"}, what: "certificate", whRU: "сертификат"}, EchoedArgs: []echoedArg{{name: "description"}, {name: "intermediate_certificate", summary: certChainSummary}}},
 	"cert_renew":    {ValidateArgs: validateCertRenewArgs, IDArgs: []idArg{{name: "certificate_id", kind: kindCert, target: true}}},
-	"cert_delete":   {Delete: deleteTarget{arg: "id", what: "certificate", whRU: "сертификат"}, IDArgs: []idArg{{name: "id", kind: kindCert, target: true}}},
+	"cert_delete":   {Delete: deleteTarget{arg: "id", what: "certificate", whRU: "сертификат", statePrefix: "CERTIFICATE_STATE_", creatingUnseen: "CRT-2 did not show a refusal during creation", failedUnseen: "CRT-2 did not show a refusal in a failed state"}, IDArgs: []idArg{{name: "id", kind: kindCert, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"cert_usage":    {IDArgs: []idArg{{name: "id", kind: kindCert}}, Untrusted: untrustedAnswer{whole: true}},
 	"cert_versions": {IDArgs: []idArg{{name: "certificate_id", kind: kindCert}}},
 	// The body of the service as it has it; key_format is evo's (#2378).

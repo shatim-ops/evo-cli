@@ -17,6 +17,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -485,6 +486,20 @@ func zoneStates(img *provision.ImageDetail) map[string]string {
 	return states
 }
 
+// A single zone being removed does not mean the whole image is going away.
+func unanimousImageState(zones []provision.ImageAvailZone) string {
+	if len(zones) == 0 {
+		return ""
+	}
+	state := strings.TrimSpace(zones[0].State)
+	for _, zone := range zones[1:] {
+		if !strings.EqualFold(state, strings.TrimSpace(zone.State)) {
+			return ""
+		}
+	}
+	return state
+}
+
 // planImageDelete plans the removal of an image (gate.go).
 func (s *Registry) planImageDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	imageID := stringArg(args, "image_id")
@@ -500,24 +515,29 @@ func (s *Registry) planImageDelete(ctx context.Context, args map[string]any) (*P
 	if err != nil {
 		return answered(s.deleteFailed("image_delete", imageID, err)), nil
 	}
+	if img == nil {
+		return nil, pager.Incomplete(i18n.T("the image card is missing", "нет карточки образа"))
+	}
+	// A shared catalogue entry can carry its publisher's project_id.
+	// Recheck the fresh card even on a confirmed call (H9).
+	if s.projectBound && (!images.IsProjectPrivate(images.FromDetail(img)) ||
+		!projectscope.SameExactID(img.ID, imageID) || !projectscope.SameExactID(img.ProjectID, eng.Config.ProjectID) ||
+		!projectscope.SameExactID(img.ProjectID, callProject(ctx))) {
+		return nil, notInProject(kindImage, imageID)
+	}
 	preview := map[string]any{"message": i18n.T("image_delete permanently removes the image. VMs already running keep working, but no new VM can be created from it.",
 		"image_delete безвозвратно удаляет образ. Уже работающие ВМ продолжат работать, но новую ВМ из него не создать."),
 		"will_delete": map[string]any{"image_id": imageID},
 	}
-	var provenProject string
-	var provenNames []string
-	if img != nil {
-		provenProject = img.ProjectID
-		provenNames = nonEmptyStrings(img.Name)
-	}
-	return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	p := &Plan{provenProject: img.ProjectID, provenNames: nonEmptyStrings(img.Name), Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := eng.Cloud.DeleteImage(ctx, imageID, eng.Config.ProjectID); err != nil {
 			return s.deleteFailed("image_delete", imageID, fmt.Errorf(i18n.T("delete image: %w", "удаление образа: %w"), err))
 		}
 		out := map[string]any{"status": "deleted", "image_id": imageID}
 		cloudText(out, "image_id")
 		return toJSON(out), false
-	}}, nil
+	}}
+	return s.deleteWithState("image_delete", imageID, p, img.State, img.Status, unanimousImageState(img.AvailZones)), nil
 }
 
 // withCloudInit is args with has_user_data_template: whether the image
