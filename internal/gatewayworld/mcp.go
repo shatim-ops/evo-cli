@@ -53,11 +53,14 @@ const (
 
 func (w *World) mcp(rw http.ResponseWriter, r *http.Request) {
 	connection, ok := strings.CutPrefix(r.URL.EscapedPath(), "/connections/")
-	if !ok || (connection != C && connection != A) || r.URL.RawQuery != "" {
+	if !ok || (connection != C && connection != A) || r.URL.RawQuery != "" || r.URL.ForceQuery {
 		rw.WriteHeader(http.StatusNotFound)
 		return
 	}
 	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		if r.Method == http.MethodPut || r.Method == http.MethodPatch {
+			w.mutationAttempt()
+		}
 		rw.Header().Set("Allow", "POST, DELETE")
 		rw.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -77,23 +80,31 @@ func (w *World) mcp(rw http.ResponseWriter, r *http.Request) {
 	}
 	var req rpcRequest
 	if r.Method == http.MethodPost {
+		if v.StrictMCPHeaders {
+			if status := checkMCPHeaders(r.Header); status != 0 {
+				w.mu.Lock()
+				w.counts.HeaderViolations++
+				w.mu.Unlock()
+				rw.WriteHeader(status)
+				return
+			}
+		}
 		data, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, 64<<10))
 		if err != nil || json.Unmarshal(data, &req) != nil || !req.valid() {
 			rw.WriteHeader(http.StatusBadRequest)
 			return
 		}
 	}
-	if status := w.checkSession(r, rw.Header(), req, subject, connection, v.DeleteStatus); status != 0 {
+	if status := w.checkSession(r, req, subject, connection, v.DeleteStatus); status != 0 {
 		rw.WriteHeader(status)
 		return
 	}
+	if req.Method == "initialize" {
+		w.initialize(rw, r, req.ID, subject, connection, v)
+		return
+	}
+	v = v.afterInitialize()
 	switch req.Method {
-	case "initialize":
-		reply(rw, req.ID, message{
-			"protocolVersion": ProtocolVersion,
-			"serverInfo":      message{"name": "synthetic", "version": "1"},
-			"capabilities":    message{"tools": message{"listChanged": true}},
-		}, Variant{})
 	case "tools/list":
 		var params struct {
 			Cursor string `json:"cursor"`
@@ -103,7 +114,7 @@ func (w *World) mcp(rw http.ResponseWriter, r *http.Request) {
 			rpcError(rw, req.ID, -32602, "Invalid params")
 			return
 		}
-		if !v.interrupt(rw, r) {
+		if !w.interrupt(rw, r, req.ID, v) {
 			reply(rw, req.ID, v.list(params.Cursor), v)
 		}
 	case "tools/call":
@@ -113,9 +124,32 @@ func (w *World) mcp(rw http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (w *World) initialize(rw http.ResponseWriter, r *http.Request, id json.RawMessage, subject, connection string, v Variant) {
+	version := ProtocolVersion
+	if !v.InitializeFault {
+		v = Variant{}
+	} else if w.interrupt(rw, r, id, v) {
+		return
+	} else if !v.SSE {
+		version = "2024-11-05"
+	}
+	if version == ProtocolVersion {
+		sessionID := rand.Text()
+		w.mu.Lock()
+		w.sessions[sessionID] = session{subject: subject, connection: connection}
+		w.mu.Unlock()
+		rw.Header().Set(sessionHeader, sessionID)
+	}
+	reply(rw, id, message{
+		"protocolVersion": version,
+		"serverInfo":      message{"name": "synthetic", "version": "1"},
+		"capabilities":    message{"tools": message{"listChanged": true}},
+	}, v)
+}
+
 // checkSession serializes session transitions and counts accepted method
 // attempts, including those which later fail. Zero asks mcp to send a result.
-func (w *World) checkSession(r *http.Request, h http.Header, req rpcRequest, subject, connection string, deleteStatus int) int {
+func (w *World) checkSession(r *http.Request, req rpcRequest, subject, connection string, deleteStatus int) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	id := r.Header.Get(sessionHeader)
@@ -131,9 +165,6 @@ func (w *World) checkSession(r *http.Request, h http.Header, req rpcRequest, sub
 		if id != "" || json.Unmarshal(req.Params, &params) != nil || params.ProtocolVersion != ProtocolVersion {
 			return http.StatusBadRequest
 		}
-		id = rand.Text()
-		w.sessions[id] = session{subject: subject, connection: connection}
-		h.Set(sessionHeader, id)
 		return 0
 	}
 	if id == "" || version == "" {
@@ -175,7 +206,8 @@ func (v Variant) list(cursor string) message {
 	if cursor == "" {
 		return message{"tools": []message{{
 			"name": "ping", "description": "Check the connection.",
-			"inputSchema": message{"type": "object", "properties": message{}, "additionalProperties": false},
+			"inputSchema":  message{"type": "object", "properties": message{}, "additionalProperties": false},
+			"outputSchema": outputSchema("reply"),
 		}}, "nextCursor": "next"}
 	}
 	projects := []string{A, B}
@@ -186,12 +218,16 @@ func (v Variant) list(cursor string) message {
 		"type": "object",
 		"properties": message{
 			"project_id": message{"type": "string", "enum": projects},
-			"id":         message{"type": "string"},
+			"id":         message{"type": "string", "minLength": 1},
 		},
 		"required":             []string{"project_id", "id"},
 		"additionalProperties": false,
 	}
-	tool := message{"name": "get_object", "title": "Object", "description": "Read one object.", "inputSchema": schema}
+	tool := message{
+		"name": "get_object", "title": "Object", "description": "Read one object.",
+		"inputSchema":  schema,
+		"outputSchema": outputSchema("project_id", "id", "name", "status"),
+	}
 	switch v.Drift {
 	case Schema:
 		schema["additionalProperties"] = true
@@ -207,46 +243,89 @@ func (v Variant) list(cursor string) message {
 	return result
 }
 
+func outputSchema(fields ...string) message {
+	properties := message{}
+	for _, field := range fields {
+		properties[field] = message{"type": "string"}
+	}
+	return message{"type": "object", "properties": properties, "required": fields, "additionalProperties": false}
+}
+
 func (w *World) call(rw http.ResponseWriter, r *http.Request, req rpcRequest, subject, connection string, v Variant) {
 	var p struct {
-		Name      string            `json:"name"`
-		Arguments map[string]string `json:"arguments"`
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
 	}
-	if json.Unmarshal(req.Params, &p) != nil {
+	if json.Unmarshal(req.Params, &p) != nil || p.Name == "" {
 		rpcError(rw, req.ID, -32602, "Invalid params")
 		return
 	}
-	if p.Name == "ping" && len(p.Arguments) == 0 {
-		if !v.interrupt(rw, r) {
-			reply(rw, req.ID, message{"content": []message{{"type": "text", "text": "pong"}}}, v)
+	// The two advertised tools are the entire read-only allowlist.
+	if p.Name != "get_object" && p.Name != "ping" {
+		w.mutationAttempt()
+		rpcError(rw, req.ID, -32602, "Invalid params")
+		return
+	}
+	var args map[string]string
+	if len(p.Arguments) > 0 && json.Unmarshal(p.Arguments, &args) != nil {
+		rpcError(rw, req.ID, -32602, "Invalid params")
+		return
+	}
+	if p.Name == "ping" {
+		if len(args) != 0 {
+			rpcError(rw, req.ID, -32602, "Invalid params")
+		} else if !w.interrupt(rw, r, req.ID, v) {
+			reply(rw, req.ID, toolResult(json.RawMessage(`{"reply":"pong"}`)), v)
 		}
 		return
 	}
-	project := p.Arguments["project_id"]
-	if p.Name != "get_object" || len(p.Arguments) != 2 || (project != A && project != B) || p.Arguments["id"] != X {
+	project := args["project_id"]
+	if len(args) != 2 || (project != A && project != B) || args["id"] == "" {
 		rpcError(rw, req.ID, -32602, "Invalid params")
 		return
 	}
-	card, ok := w.fetch(rw, r, subject, connection, project, v)
-	if !ok {
+	card, status := w.fetch(rw, r, subject, connection, project, args["id"], req.ID, v)
+	switch status {
+	case 0:
 		return
+	case http.StatusNotFound, http.StatusForbidden:
+		const hidden = "not_found_or_hidden"
+		reply(rw, req.ID, message{
+			"isError": true,
+			"_meta":   message{"cloud.ru/objectStatus": hidden},
+			"content": []message{{"type": "text", "text": hidden}},
+		}, v)
+	case http.StatusOK:
+		out := toolResult(v.cardJSON(card))
+		if v.Mutant == StructuredTextDesync {
+			card.ID = "Y"
+			text, _ := json.Marshal(card)
+			out["content"] = []message{{"type": "text", "text": string(text)}}
+		}
+		if reply(rw, req.ID, out, v) {
+			w.delivered()
+		}
+	default:
+		rw.WriteHeader(status)
 	}
-	body, _ := json.Marshal(card)
-	if reply(rw, req.ID, message{
-		"structuredContent": card,
-		"content":           []message{{"type": "text", "text": string(body)}},
-	}, v) {
-		w.delivered()
+}
+
+func toolResult(data json.RawMessage) message {
+	return message{
+		"structuredContent": data,
+		"content":           []message{{"type": "text", "text": string(data)}},
 	}
 }
 
 func rpcError(rw http.ResponseWriter, id json.RawMessage, code int, reason string) {
-	rw.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(rw).Encode(message{"jsonrpc": "2.0", "id": id, "error": message{"code": code, "message": reason}})
+	writeRPC(rw, message{"jsonrpc": "2.0", "id": id, "error": message{"code": code, "message": reason}}, Variant{})
 }
 
 func reply(rw http.ResponseWriter, id json.RawMessage, result message, v Variant) bool {
-	response := message{"jsonrpc": "2.0", "id": id, "result": result}
+	return writeRPC(rw, message{"jsonrpc": "2.0", "id": id, "result": result}, v)
+}
+
+func writeRPC(rw http.ResponseWriter, response message, v Variant) bool {
 	if !v.SSE {
 		rw.Header().Set("Content-Type", "application/json")
 		return json.NewEncoder(rw).Encode(response) == nil
