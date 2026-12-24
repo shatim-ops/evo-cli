@@ -89,11 +89,23 @@ func ReadFileNoFollow(path string) ([]byte, error) {
 // ReadFileNoFollowLimit reads a regular file without following symlinks and
 // refuses files larger than maxBytes when maxBytes > 0.
 func ReadFileNoFollowLimit(path string, maxBytes int64) ([]byte, error) {
+	return ReadFileNoFollowLimitChecked(path, maxBytes, nil)
+}
+
+// ReadFileNoFollowLimitChecked applies check to the opened regular file
+// before reading any bytes. Checking the path separately would race with
+// atomic replacement of a credential or trust store.
+func ReadFileNoFollowLimitChecked(path string, maxBytes int64, check func(*os.File) error) ([]byte, error) {
 	f, err := OpenNoFollow(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if check != nil {
+		if err := check(f); err != nil {
+			return nil, err
+		}
+	}
 	if maxBytes > 0 {
 		if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
 			return nil, &FileTooLargeError{Path: path, MaxBytes: maxBytes}

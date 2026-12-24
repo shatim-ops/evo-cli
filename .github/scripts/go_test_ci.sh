@@ -30,7 +30,7 @@ tools=$(go list ./internal/tools)
 # выпуск (решение владельца 29.10, аудит #578, п. 10: сбой рантайма Go на
 # Windows — 14 из 828 попыток, а свой код Windows — считаные пакеты). Список
 # держит TestWorkflows_WindowsPRCoversWindowsCode.
-windowsPRPackages=(./internal/cli ./internal/config ./internal/intent ./internal/journal)
+windowsPRPackages=(./internal/cli ./internal/config ./internal/gateway ./internal/intent ./internal/journal)
 
 # windowsPRAlways — пакеты без своего кода Windows, которые PR всё равно
 # гоняет на Windows, и internal/tools — вторым проходом, один, как на main

@@ -665,6 +665,15 @@ jobs:
         run: |
           go install golang.org/x/tools/cmd/deadcode@v0.38.0
           fake="^($(jq -r 'del(._comment) | keys | map(. + "/") | join("|")' scripts/fake-servers.json))"
+          # Временное исключение этапа Г1 (PR #3018): internal/gateway ещё не подключён
+          # в cmd/evo. На main и тегах не действует; обязательное удаление в Г2
+          # контролируется internal/workflows/deadcode_staged_test.go.
+          if [ "${GITHUB_BASE_REF:-}" != main ]; then
+            case "${GITHUB_REF:-}" in
+              refs/heads/main|refs/tags/*) ;;
+              *) fake="${fake}|^internal/gateway/" ;;
+            esac
+          fi
           dead="$("$(go env GOPATH)/bin/deadcode" ./... | grep -Ev "$fake" || true)"
           if [ -n "$dead" ]; then echo "недостижимый код:"; echo "$dead"; exit 1; fi
 

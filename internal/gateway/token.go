@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package gateway
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+)
+
+const maxTokenBytes = 8192
+
+var errToken = i18n.Err("module token unavailable or unsafe", "токен модуля недоступен или небезопасен")
+
+// TokenSource resolves a verified reference for one call. It is not a
+// dependency of admission, schema generation or argument validation.
+type TokenSource interface {
+	Token(context.Context, string) (string, error)
+}
+
+// FileTokenSource reads <Dir>/<ref> afresh. Dir is a trusted host setting,
+// never a manifest value. Rotation can replace the file atomically.
+type FileTokenSource struct{ Dir string }
+
+func (s FileTokenSource) Token(ctx context.Context, ref string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if !tokenRef.MatchString(ref) || !filepath.IsAbs(s.Dir) {
+		return "", errToken
+	}
+	b, err := config.ReadFileNoFollowLimitChecked(filepath.Join(s.Dir, ref), maxTokenBytes, checkTokenFile)
+	if err != nil {
+		return "", errToken
+	}
+	defer clear(b)
+	value, crlf := strings.CutSuffix(string(b), "\r\n")
+	if !crlf {
+		value = strings.TrimSuffix(value, "\n")
+	}
+	return checkToken(value)
+}
+
+// EnvTokenSource is for CI and tests. There is no implicit fallback.
+type EnvTokenSource struct{}
+
+func (EnvTokenSource) Token(ctx context.Context, ref string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if !tokenRef.MatchString(ref) {
+		return "", errToken
+	}
+	return checkToken(os.Getenv(ref))
+}
+
+func checkToken(s string) (string, error) {
+	if len(s) == 0 || len(s) > maxTokenBytes {
+		return "", errToken
+	}
+	for i := range len(s) {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return "", errToken
+		}
+	}
+	return s, nil
+}
