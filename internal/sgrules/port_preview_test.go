@@ -67,12 +67,12 @@ func TestD6_PortPreviewHumanAndWireLanguages(t *testing.T) {
 		p      *PortPreview
 		en, ru string
 	}{
-		{UncheckedPorts(""), "not checked", "не проверены"},
+		{UncheckedPorts("", PortAuthOrPermission), "not checked", "не проверены"},
 		{NoPortChanges(""), "no published ports", "нет опубликованных портов"},
 		{NoRecordedGroup(""), "no recorded security group", "не записана группа"},
-		{portPreview("checked", "", []PortRule{{"80/tcp", groupOnly, managed}}), "group_only", "только из других групп"},
-		{portPreview("checked", "", []PortRule{{"80/tcp", reuse, managed}}), "managed", "учитываются при уборке"},
-		{portPreview("checked", "", []PortRule{{"80/tcp", reuse, unchecked}}), "not_checked", "не проверен"},
+		{portPreview("checked", "", []PortRule{{"80/tcp", groupOnly, managed}}, ""), "group_only", "только из других групп"},
+		{portPreview("checked", "", []PortRule{{"80/tcp", reuse, managed}}, ""), "managed", "учитываются при уборке"},
+		{portPreview("checked", "", []PortRule{{"80/tcp", reuse, unchecked}}, ""), "not_checked", "не проверен"},
 	} {
 		for _, loc := range []string{"en", "ru"} {
 			i18n.SetLang(loc)
@@ -192,5 +192,46 @@ func TestPortPreviewOwnership(t *testing.T) {
 	p = PreviewPorts(sf, &sf.Deployments[0], sg, []*provision.SGRule{group, &base}, []int{80}, nil, "")
 	if p.Rules[0] != (PortRule{"80/tcp", reuse, unchecked}) {
 		t.Fatal(p.Rules)
+	}
+}
+
+func TestPortPreviewReasonContract(t *testing.T) {
+	lang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(lang) })
+	i18n.SetLang("ru")
+	for _, reason := range []PortReason{"project_boundary", "invalid_vm_state", "compose_unreadable", "missing_parameters", "auth_or_permission", "cloud_read_failed"} {
+		p := UncheckedPorts("", reason)
+		wire, err := json.Marshal(p)
+		var old struct {
+			Status, Source string
+			Rules          []PortRule
+			Lines          []string
+		}
+		if err != nil || json.Unmarshal(wire, &old) != nil || old.Status != "not_checked" || old.Source != Anywhere ||
+			old.Rules == nil || len(old.Rules) != 0 || !slices.Equal(old.Lines, p.Lines) || p.Reason != reason {
+			t.Fatalf("unexpected preview for %q: %s (%v)", reason, wire, err)
+		}
+		human := strings.Join(p.HumanLines(), " ")
+		why := portReasons[reason]
+		if why.en == "" || why.ru == "" || !strings.Contains(old.Lines[0], why.en) || !strings.Contains(human, why.ru) ||
+			!strings.Contains(old.Lines[0], string(reason)) || !strings.Contains(human, string(reason)) {
+			t.Fatalf("wire %s, human %q", wire, human)
+		}
+	}
+	for _, p := range []*PortPreview{NoPortChanges(""), NoRecordedGroup(""), portPreview("checked", "", []PortRule{{"80/tcp", reuse, unchecked}}, "")} {
+		b, err := json.Marshal(p)
+		if err != nil || strings.Contains(string(b), `"reason"`) {
+			t.Fatalf("reason outside not_checked: %s (%v)", b, err)
+		}
+	}
+	const canary = "FOREIGN_PROJECT_CANARY"
+	p := UncheckedPorts("", canary)
+	b, err := json.Marshal(p)
+	if err != nil || p.Reason != PortCloudReadFailed || strings.Contains(string(b), canary) {
+		t.Fatalf("unrecognized reason: %s (%v)", b, err)
+	}
+	p.Reason = canary
+	if strings.Contains(strings.Join(p.HumanLines(), " "), canary) {
+		t.Fatal("human renderer echoed an unknown reason")
 	}
 }

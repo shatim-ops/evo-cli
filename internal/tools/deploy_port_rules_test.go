@@ -18,6 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/compose"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -52,7 +53,7 @@ func TestD105_DeployPreviewUsesOnlyPublishedHostPorts(t *testing.T) {
 			c := &faultCloud{}
 			r, _ := portRegistry(t, c, tc.published)
 			p := previewPortRules(t, r, nil)
-			if !reflect.DeepEqual(p.Rules, tc.want) || p.Status != tc.status || slices.Contains(c.callLog(), "ListInterfaces") ||
+			if !reflect.DeepEqual(p.Rules, tc.want) || p.Status != tc.status || p.Reason != "" || slices.Contains(c.callLog(), "ListInterfaces") ||
 				(len(tc.want) > 0) != (ruleReads(c) == 1) {
 				t.Fatalf("D105 compose ports: %+v reads %v", p, c.callLog())
 			}
@@ -74,7 +75,7 @@ func TestD31_KeylessDeployShowsUncheckedPorts(t *testing.T) {
 	}
 	e.Config.KeyID, e.Config.Secret, e.Auth = "", "", nil
 	p, err := e.DeployPreview(context.Background(), "192.0.2.0/24")
-	if err != nil || p == nil || p.PortRules == nil || p.PortRules.Status != "not_checked" ||
+	if err != nil || p == nil || p.PortRules == nil || p.PortRules.Status != "not_checked" || p.PortRules.Reason != "auth_or_permission" ||
 		p.PortRules.Source != "192.0.2.0/24" || p.PortRules.Rules == nil || len(p.PortRules.Rules) != 0 || ruleReads(c) != 0 {
 		t.Fatalf("D31 keyless preview: %+v, err %v, calls %v", p, err, c.callLog())
 	}
@@ -85,7 +86,15 @@ func (c previewGroupList) ListSecurityGroups(context.Context, string) ([]*provis
 }
 
 func TestD31_D35_DeployPortPreviewWithoutGroup(t *testing.T) {
-	for _, err := range []error{errors.New("group list unavailable"), nil} {
+	for _, tc := range []struct {
+		err  error
+		want sgrules.PortReason
+	}{
+		{errors.New("group list unavailable"), "cloud_read_failed"},
+		{clerrors.New(clerrors.CodeAuthFailed, "denied", ""), "auth_or_permission"},
+		{nil, ""},
+	} {
+		err := tc.err
 		c := previewGroupList{&faultCloud{}, err}
 		r, path := portRegistry(t, c, `["80:80"]`)
 		if err == nil {
@@ -93,12 +102,12 @@ func TestD31_D35_DeployPortPreviewWithoutGroup(t *testing.T) {
 			if !strings.Contains(text, "CONFIG_INVALID") || strings.Contains(text, "port_rules") {
 				t.Fatalf("D35 missing group: %s", text)
 			}
-		} else if p := previewPortRules(t, r, nil); p.Status != "not_checked" || len(p.Rules) != 0 {
+		} else if p := previewPortRules(t, r, nil); p.Status != "not_checked" || p.Reason != tc.want || len(p.Rules) != 0 {
 			t.Fatalf("D31 unread group: %+v", p)
 		}
 		writeRecords(t, r.stateDirOf, state.DeploymentRecord{ID: "d", VMID: "vm", Status: "running", ProjectID: faultProject, ComposePath: path})
 		p := previewPortRules(t, r, nil)
-		if p.Status != "not_applicable" || len(p.Rules) != 0 || !strings.Contains(p.Lines[0], "no recorded security group") || ruleReads(c.faultCloud) != 0 {
+		if p.Status != "not_applicable" || p.Reason != "" || len(p.Rules) != 0 || !strings.Contains(p.Lines[0], "no recorded security group") || ruleReads(c.faultCloud) != 0 {
 			t.Fatalf("D31/D35 group in legacy state: %+v, reads %v", p, c.callLog())
 		}
 	}
@@ -106,8 +115,10 @@ func TestD31_D35_DeployPortPreviewWithoutGroup(t *testing.T) {
 
 func TestD68_DeployPortPlanInCardAndOutsideApply(t *testing.T) {
 	card, ok := GroupCard("deploy")
-	if !ok || !strings.Contains(card, "port_rules") {
-		t.Fatalf("D68 missing port_rules on deploy card")
+	for _, term := range []string{"port_rules", "reason", "project_boundary", "invalid_vm_state", "compose_unreadable", "missing_parameters", "auth_or_permission", "cloud_read_failed"} {
+		if !ok || !strings.Contains(card, term) {
+			t.Fatalf("D68 missing %s on deploy card", term)
+		}
 	}
 	c := &faultCloud{}
 	r, dir := faultToolsRegistry(t, c)
@@ -237,8 +248,12 @@ func TestD35_DeployUpdatePortReadScope(t *testing.T) {
 				}
 				return
 			}
+			want := sgrules.PortInvalidVMState
+			if tc.project != faultProject {
+				want = sgrules.PortProjectBoundary
+			}
 			p := previewPortRules(t, r, nil)
-			if p.Status != "not_checked" || len(p.Rules) != 0 || ruleReads(c) != 0 {
+			if p.Status != "not_checked" || len(p.Rules) != 0 || ruleReads(c) != 0 || p.Reason != want {
 				t.Fatalf("D35 scope: %+v, reads %v", p, c.callLog())
 			}
 		})
@@ -287,7 +302,7 @@ func TestD82_D98_UpdatePreviewUsesCurrentSourceAndSkipsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, err := eng.UpdatePortPreview(context.Background(), eng.DeployUpdateOf(false), rec.Cidr, false)
-	if err != nil || p == nil || p.Status != "not_checked" || len(p.Rules) != 0 || p.Source != rec.Cidr || ruleReads(c) != before {
+	if err != nil || p == nil || p.Status != "not_checked" || p.Reason != "compose_unreadable" || len(p.Rules) != 0 || p.Source != rec.Cidr || ruleReads(c) != before {
 		t.Fatalf("D82 UpdatePortPreview unread compose: %+v err %v reads %v", p, err, c.callLog())
 	}
 }
@@ -328,8 +343,36 @@ func TestD31_D35_DeployPortPreviewIncompleteAndCancelled(t *testing.T) {
 		var m struct {
 			Ports sgrules.PortPreview `json:"port_rules"`
 		}
-		if err != nil || json.Unmarshal([]byte(text), &m) != nil || m.Ports.Status != "not_checked" || m.Ports.Rules == nil || len(m.Ports.Rules) != 0 {
+		if err != nil || json.Unmarshal([]byte(text), &m) != nil || m.Ports.Status != "not_checked" || m.Ports.Reason != "cloud_read_failed" || m.Ports.Rules == nil || len(m.Ports.Rules) != 0 {
 			t.Fatalf("D31/D35 partial: %s, %v", text, err)
+		}
+	}
+}
+
+func TestDeployPortProjectBoundaryDoesNotExposeRecord(t *testing.T) {
+	const canary = "FOREIGN_PROJECT_CANARY"
+	for _, bound := range []bool{false, true} {
+		c := &faultCloud{}
+		r, _ := portRegistry(t, c, `["80:80"]`)
+		r.projectBound = bound
+		writeRecords(t, r.stateDirOf, state.DeploymentRecord{
+			ID: canary, VMID: canary, VMName: canary, ProjectID: canary,
+			FloatingIPID: canary, SecurityGroupID: canary, Status: "error",
+		})
+		m, text, failed := callNamed(t, r, "deploy", nil)
+		if strings.Contains(text, canary) || len(c.callLog()) != 0 {
+			t.Fatalf("bound=%v: %s, calls %v", bound, text, c.callLog())
+		}
+		if bound {
+			if !failed || m["reason"] != "NOT_FOUND" || m["port_rules"] != nil {
+				t.Fatalf("restricted preview: %s", text)
+			}
+			continue
+		}
+		ports, ok := m["port_rules"].(map[string]any)
+		if !ok || m["status"] != "confirmation_required" || m["preview_token"] == nil ||
+			ports["status"] != "not_checked" || ports["reason"] != "project_boundary" {
+			t.Fatalf("project mismatch: %s", text)
 		}
 	}
 }

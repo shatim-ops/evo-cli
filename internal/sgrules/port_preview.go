@@ -22,6 +22,27 @@ const (
 	managed   = "managed"
 )
 
+// PortReason is a public code, never a cloud error or a resource reference.
+type PortReason string
+
+const (
+	PortProjectBoundary   PortReason = "project_boundary"
+	PortInvalidVMState    PortReason = "invalid_vm_state"
+	PortComposeUnreadable PortReason = "compose_unreadable"
+	PortMissingParameters PortReason = "missing_parameters"
+	PortAuthOrPermission  PortReason = "auth_or_permission"
+	PortCloudReadFailed   PortReason = "cloud_read_failed"
+)
+
+var portReasons = map[PortReason]struct{ en, ru string }{
+	PortProjectBoundary:   {"The deployment is outside the selected project.", "Развёртывание за пределами выбранного проекта."},
+	PortInvalidVMState:    {"The deployment is being destroyed or is in an error state.", "Развёртывание удаляется или находится в состоянии ошибки."},
+	PortComposeUnreadable: {"Could not read the Compose file.", "Не удалось прочитать compose-файл."},
+	PortMissingParameters: {"Required project or network settings are missing.", "Для проверки не хватает параметров сети или проекта."},
+	PortAuthOrPermission:  {"Authentication failed or access was denied.", "Не удалось пройти аутентификацию или получить доступ."},
+	PortCloudReadFailed:   {"Could not read the network configuration from the cloud.", "Не удалось прочитать настройки сети из облака."},
+}
+
 type PortRule struct {
 	Port          string `json:"port"`
 	Action        string `json:"action"`
@@ -32,20 +53,27 @@ type PortRule struct {
 // English on the wire. HumanLines renders the same decisions in the CLI locale.
 type PortPreview struct {
 	Status string     `json:"status"`
+	Reason PortReason `json:"reason,omitempty"`
 	Source string     `json:"source"`
 	Rules  []PortRule `json:"rules"`
 	Lines  []string   `json:"lines"`
 }
 
-func portPreview(status, cidr string, rules []PortRule) *PortPreview {
-	p := &PortPreview{Status: status, Source: Source(cidr), Rules: rules}
+func portPreview(status, cidr string, rules []PortRule, reason PortReason) *PortPreview {
+	p := &PortPreview{Status: status, Source: Source(cidr), Rules: rules, Reason: reason}
 	p.Lines = p.lines(func(en, _ string) string { return en })
 	return p
 }
 
-func UncheckedPorts(cidr string) *PortPreview { return portPreview(unchecked, cidr, []PortRule{}) }
+func UncheckedPorts(cidr string, reason PortReason) *PortPreview {
+	if _, ok := portReasons[reason]; !ok {
+		reason = PortCloudReadFailed
+	}
+	return portPreview(unchecked, cidr, []PortRule{}, reason)
+}
+
 func NoPortChanges(cidr string) *PortPreview {
-	return portPreview("not_applicable", cidr, []PortRule{})
+	return portPreview("not_applicable", cidr, []PortRule{}, "")
 }
 
 const noRecordedGroup = "The deployment has no recorded security group for port rules."
@@ -71,7 +99,7 @@ func PreviewPorts(sf *state.File, rec *state.DeploymentRecord, sgID string, rule
 			ports = append(ports, PortRule{Port: key, Action: match.action, DestroyAction: ownership.fate(key, match.covering)})
 		}
 	}
-	return portPreview("checked", source, ports)
+	return portPreview("checked", source, ports, "")
 }
 
 // Only records involved in this VM's cleanup can claim a rule. A label
@@ -136,7 +164,11 @@ func (p *PortPreview) HumanLines() []string { return p.lines(i18n.T) }
 func (p *PortPreview) lines(tr func(string, string) string) []string {
 	switch p.Status {
 	case unchecked:
-		return []string{tr("Security group rules were not checked. Which rules deploy will add is unknown.", "Правила группы безопасности не проверены. Какие правила добавит deploy, неизвестно.")}
+		line := tr("Security group rules were not checked. Which rules deploy will add is unknown.", "Правила группы безопасности не проверены. Какие правила добавит deploy, неизвестно.")
+		if why, ok := portReasons[p.Reason]; ok {
+			line += " " + tr(why.en, why.ru) + " (" + string(p.Reason) + ")"
+		}
+		return []string{line}
 	case "not_applicable":
 		if len(p.Lines) == 1 && p.Lines[0] == noRecordedGroup {
 			return []string{tr(noRecordedGroup, "У развёртывания не записана группа безопасности для правил портов.")}

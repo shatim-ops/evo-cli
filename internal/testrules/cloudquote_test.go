@@ -94,7 +94,7 @@ var evoOwnValues = map[string]int{
 	"internal/config/config.go|pickImage":                      1,
 	"internal/engine/compose_path.go|composeRefusal":           1,
 	"internal/engine/compose_path.go|composeUnknown":           1,
-	"internal/engine/deploy.go|Engine.Deploy":                  2,
+	"internal/engine/deploy.go|Engine.Deploy":                  1,
 	"internal/engine/deploy.go|sshUserOf":                      1,
 	"internal/engine/preview.go|redeployPreview":               1,
 	"internal/engine/provenance.go|ProvenanceOf":               2,

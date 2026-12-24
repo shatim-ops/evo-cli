@@ -1960,7 +1960,8 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 	if fields["deployment"] == nil && !hideOtherProject {
 		if sf, readErr := eng.ReadDeploymentView(); readErr == nil {
 			rec := sf.ActiveComposeDeployment()
-			if rec != nil && (!s.projectBound || (rec.ProjectID != "" && projectscope.Canonical(rec.ProjectID) == projectscope.Canonical(eng.Config.ProjectID))) {
+			if rec != nil && (!s.projectBound && !eng.OutsideDeployProject(rec) ||
+				s.projectBound && rec.ProjectID != "" && projectscope.Canonical(rec.ProjectID) == projectscope.Canonical(eng.Config.ProjectID)) {
 				shown := *rec
 				if s.projectBound {
 					shown.ComposePath = ""
@@ -2225,8 +2226,53 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 	if err != nil {
 		return "", nil, nil, err
 	}
+	pin := func(target engine.DeployTarget) error {
+		if shouldIssueToken() {
+			token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), target, requireToken)
+			if perr != nil {
+				return clierrors.Wrap(clierrors.CodeConfigInvalid,
+					i18n.T("could not save the deploy preview cache", "не удалось сохранить кэш превью deploy"),
+					i18n.T("Check permissions on the temporary directory and retry.", "Проверьте права на временный каталог и повторите."),
+					perr)
+			}
+			answer["preview_token"] = token
+		}
+		return nil
+	}
 	if u != nil {
 		rec := u.Deployment
+		target := engine.DeployTarget{
+			ProjectID:           projectscope.Canonical(u.ProjectID),
+			Action:              "update",
+			VMID:                rec.VMID,
+			Attempt:             u.AttemptDescription,
+			AttemptFloatingIPID: u.AttemptFloatingIPID,
+			AttemptFloatingIP:   u.AttemptFloatingIP,
+			ComposeHash:         previewComposeHash,
+			Cidr:                sgrules.Source(stringArg(args, "cidr")),
+			Force:               force,
+		}
+		// Keep the target pinned privately. Do not copy a foreign record
+		// into the response or look up its VM, floating IP or group.
+		if !s.projectBound && eng.OutsideDeployProject(&rec) {
+			ports, err := eng.UpdatePortPreview(ctx, u, stringArg(args, "cidr"), s.projectBound)
+			if err != nil {
+				return "", nil, nil, err
+			}
+			answer["update"] = true
+			answer["message"] = i18n.T("Select the deployment's project to preview the update.", "Для просмотра обновления выберите проект развёртывания.")
+			answer["vm_id"], answer["vm_ip"], answer["project_id"] = "", "", ""
+			if rec.VMName != "" {
+				answer["vm_name"] = ""
+			}
+			answer["creates"] = []string{}
+			answer["upload"] = engine.SSHUpload("")
+			answer["port_rules"] = ports
+			if err := pin(target); err != nil {
+				return "", nil, nil, err
+			}
+			return toJSON(answer), nil, &target, nil
+		}
 		if u.AttemptDescription != "" {
 			w, cerr := eng.ComposeCheckFor(&rec, true)
 			if cerr != nil {
@@ -2336,28 +2382,9 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, повторное применение ничего не изменит. force=true — развернуть заново.",
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
-		target := engine.DeployTarget{
-			ProjectID:           projectscope.Canonical(u.ProjectID),
-			Action:              "update",
-			VMID:                rec.VMID,
-			Attempt:             u.AttemptDescription,
-			AttemptFloatingIPID: u.AttemptFloatingIPID,
-			AttemptFloatingIP:   u.AttemptFloatingIP,
-			ComposeHash:         previewComposeHash,
-			Cidr:                sgrules.Source(stringArg(args, "cidr")),
-			Force:               force,
-			FIPSig:              fipSig,
-			LostFIPAsk:          lostFIPAsk,
-		}
-		if shouldIssueToken() {
-			token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), target, requireToken)
-			if perr != nil {
-				return "", nil, nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
-					i18n.T("could not save the deploy preview cache", "не удалось сохранить кэш превью deploy"),
-					i18n.T("Check permissions on the temporary directory and retry.", "Проверьте права на временный каталог и повторите."),
-					perr)
-			}
-			answer["preview_token"] = token
+		target.FIPSig, target.LostFIPAsk = fipSig, lostFIPAsk
+		if err := pin(target); err != nil {
+			return "", nil, nil, err
 		}
 		if updateFIPAsk != nil {
 			return addressQuestionReadOnly(ctx, "deploy", updateFIPAsk, answer), shownChoice, &target, nil
@@ -2403,7 +2430,7 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 			answer[k] = v
 		}
 	} else {
-		answer["port_rules"] = sgrules.UncheckedPorts(stringArg(args, "cidr"))
+		answer["port_rules"] = sgrules.UncheckedPorts(stringArg(args, "cidr"), sgrules.PortMissingParameters)
 	}
 	createProject := firstNonEmptyStr(eng.Config.ProjectID, s.projectID(ctx))
 	plannedVMName := eng.PlannedVMName()
@@ -2446,15 +2473,8 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 		FIPSig:          fipSig,
 		LostFIPAsk:      engine.LostFIPAskSig(createAsk),
 	}
-	if shouldIssueToken() {
-		token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), target, requireToken)
-		if perr != nil {
-			return "", nil, nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
-				i18n.T("could not save the deploy preview cache", "не удалось сохранить кэш превью deploy"),
-				i18n.T("Check permissions on the temporary directory and retry.", "Проверьте права на временный каталог и повторите."),
-				perr)
-		}
-		answer["preview_token"] = token
+	if err := pin(target); err != nil {
+		return "", nil, nil, err
 	}
 	if createAsk != nil {
 		return addressQuestionReadOnly(ctx, "deploy", createAsk, answer), shownChoice, &target, nil
