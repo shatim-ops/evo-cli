@@ -38,6 +38,7 @@ var sendCalls = map[string]bool{"CombinedOutput": true, "Output": true, "Run": t
 // other client goes over httpretry.Transport or httpretry.UserAgent, which
 // count (httpretry.CountWrites).
 var uncountedClients = map[string]string{
+	"internal/gateway/client.go\tmoduleHTTP":              "object-get/1 sends read RPCs and closes its MCP session only. No cloud writes or retries.",
 	"internal/verify/verify.go\tget":                      "a liveness probe of a port: a GET, which is no write",
 	"internal/cli/mcp.go\tnewMCPHealthcheckCmd":           "the healthcheck of evo's own server: a GET of 127.0.0.1",
 	"internal/updatecheck/updatecheck.go\tfetchLatestTag": "a read-only HEAD of github.com/cloud-ru/evo-cmcp/releases/latest (no writes, no retries, no X-Request-Id)",

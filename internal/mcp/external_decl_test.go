@@ -38,7 +38,7 @@ func TestExternalDeclToolsetsAndH18(t *testing.T) {
 		Decl: tools.Decl{External: true, Group: "another", AlwaysListed: "fixture"}}
 	s.tools[i-1] = Tool{Name: other}
 	s.handlers[other] = toolHandler(tl.Handler)
-	if a := annotations(tl); a.ReadOnlyHint || a.IdempotentHint {
+	if a := annotations(tl); a.ReadOnlyHint || a.IdempotentHint || a.DestructiveHint != nil || !a.OpenWorldHint {
 		t.Fatalf("unverified provider got trusted hints: %+v", a)
 	}
 	listed := func(name string) bool {
@@ -60,6 +60,10 @@ func TestExternalDeclToolsetsAndH18(t *testing.T) {
 	}
 	if result, ok := roundTrip(t, s, request)["result"].(map[string]any); !ok || result["isError"] == true || calls.Load() != 1 {
 		t.Fatalf("stdio: %v, calls=%d", result, calls.Load())
+	}
+	bad := strings.Replace(request, `"arguments":{}`, `"arguments":{"id":"first","\u0069d":"second"}`, 1)
+	if roundTrip(t, s, bad)["error"] == nil || calls.Load() != 1 {
+		t.Fatal("ambiguous arguments reached provider")
 	}
 	calls.Store(0)
 	h := NewHTTPHandler(s, HTTPOptions{BearerToken: testToken, AllowSecretExport: true})

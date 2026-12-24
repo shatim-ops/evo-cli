@@ -68,14 +68,14 @@ func TestA02Offline(t *testing.T) {
 
 // Canaries alone cannot detect reading then discarding a secret. The
 // verifier has no capability to look up credentials or open a connection.
-// Keep the two I/O adapters out of its dependency set.
+// Keep the credential, storage and network adapters out of its dependency set.
 func TestA02NoCredentialOrNetworkDependency(t *testing.T) {
 	paths, err := filepath.Glob("*.go")
 	if err != nil || len(paths) == 0 {
 		t.Fatal("gateway sources missing")
 	}
 	for _, p := range paths {
-		if strings.HasSuffix(p, "_test.go") || p == "token.go" || p == "store.go" || strings.HasPrefix(p, "store_") {
+		if strings.HasSuffix(p, "_test.go") || p == "client.go" || p == "mount.go" || p == "token.go" || p == "store.go" || strings.HasPrefix(p, "store_") {
 			continue
 		}
 		file, err := parser.ParseFile(token.NewFileSet(), p, nil, 0)

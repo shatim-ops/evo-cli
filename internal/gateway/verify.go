@@ -2,8 +2,7 @@
 // SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
-// Package gateway verifies signed module catalogs in memory. It neither
-// registers tools nor obtains credentials or contacts providers.
+// Package gateway admits signed catalogs offline and mounts bounded object reads.
 package gateway
 
 import (

@@ -1,0 +1,310 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
+	"github.com/shatim-ops/evo-cli/internal/tools"
+)
+
+func writeFixture(t *testing.T, dir string, f fixture) {
+	t.Helper()
+	for name, b := range map[string][]byte{"index.json": f.index, "index.sig": f.sign(t, "first"), "record.json": f.files[0]} {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type rotatingToken struct {
+	calls atomic.Int32
+	value string
+}
+
+func (r *rotatingToken) Token(_ context.Context, ref string) (string, error) {
+	r.calls.Add(1)
+	if ref != "EVO_MODULE_WIDGET_TOKEN" {
+		return "", errToken
+	}
+	return r.value, nil
+}
+
+type bench struct {
+	*mount
+	*gatewayworld.World
+	f     fixture
+	creds *rotatingToken
+	at    time.Time
+	roots int
+}
+
+func newBench(t *testing.T) *bench {
+	t.Helper()
+	w := gatewayworld.New(t)
+	dest, _ := url.Parse(w.MCPURL(gatewayworld.C))
+	b, err := os.ReadFile("testdata/widget.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = change(t, b, "/mcp", dest.Path)
+	f := newFixture(t, b)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, dir, f)
+	client := moduleHTTP()
+	tr := client.Transport.(*http.Transport)
+	tr.TLSClientConfig = w.TLSConfig()
+	tr.TLSClientConfig.ServerName = dest.Hostname()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != "widget.invalid:443" {
+			return nil, errNetwork
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, dest.Host)
+	}
+	x := &bench{World: w, f: f, creds: &rotatingToken{value: w.Token(gatewayworld.S1)}, at: now}
+	old := clock.Now
+	clock.Now = func() time.Time { return x.at }
+	t.Cleanup(func() { clock.Now = old })
+	x.mount = &mount{catalog: &catalog{dir: dir, core: core, names: f.names, trust: func() (TrustRoot, error) { x.roots++; return x.f.root, nil }}, tokens: x.creds, client: client, limits: &slots{}}
+	return x
+}
+
+func (x *bench) registry(t *testing.T) *tools.Registry {
+	t.Helper()
+	snap, reads, err := x.register()
+	if err != nil || len(reads) != 1 {
+		t.Fatalf("admission %v %v", err, snap.Rejected)
+	}
+	r, err := tools.NewWithExternal(func(o map[string]any) (*engine.Engine, error) {
+		e := &engine.Engine{}
+		e.Config.ProjectID = gatewayworld.A
+		if p, ok := o["ProjectID"].(string); ok {
+			e.Config.ProjectID = p
+		}
+		return e, nil
+	}, reads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetStateDir(t.TempDir())
+	return r
+}
+
+func (x *bench) handler(t *testing.T) tools.Handler {
+	tool, ok := x.registry(t).Lookup("widget_item_get")
+	if !ok {
+		t.Fatal("missing read")
+	}
+	return tool.Handler
+}
+
+func TestMountedReadAndRotation(t *testing.T) {
+	x := newBench(t)
+	read := x.handler(t)
+	for _, args := range []map[string]any{{}, {"id": ""}, {"id": "\u3164"}, {"id": "X", "project_id": nil}, {"id": "X", "confirmed": true}, {"id": "X", "unknown": "canary"}} {
+		text, failed := read(t.Context(), args)
+		if !failed || !strings.Contains(text, "USAGE") || strings.Contains(text, "canary") {
+			t.Errorf("arguments: %s", text)
+		}
+	}
+	if x.creds.calls.Load() != 0 || x.Snapshot().AuthChecks != 0 {
+		t.Fatal("credentials or network during admission/validation")
+	}
+	for i, v := range []gatewayworld.Variant{
+		{StrictMCPHeaders: true}, {InitializeFault: true, SSE: true}, {SSE: true, ListChanged: true, DeleteStatus: 405},
+		{Drift: gatewayworld.Title}, {Drift: gatewayworld.Description}, {Drift: gatewayworld.Enum}, {Drift: gatewayworld.Schema},
+		{Mutant: gatewayworld.StructuredTextDesync},
+	} {
+		x.Configure(v)
+		text, failed := read(t.Context(), map[string]any{"id": "X"})
+		if failed || !strings.Contains(text, "alpha") || strings.Contains(text, "project_id") || strings.Contains(text, "\"Y\"") || !strings.Contains(text, "_untrusted") {
+			t.Fatalf("variant %d: %s", i, text)
+		}
+		s := x.Snapshot()
+		if s.DiscoveryCalls != (i+1)*2 || s.ToolCalls != i+1 || s.SessionDeletes != i+1 || s.HeaderViolations+s.Mutations+s.ForeignReads != 0 {
+			t.Fatalf("cycle: %+v", s)
+		}
+	}
+	x.Configure(gatewayworld.Variant{})
+	x.creds.value = x.Token(gatewayworld.S2)
+	for _, tc := range []struct{ project, want string }{{gatewayworld.A, "NOT_FOUND"}, {gatewayworld.B, "beta"}, {gatewayworld.A, "NOT_FOUND"}} {
+		text, _ := read(t.Context(), map[string]any{"id": "X", "project_id": tc.project})
+		if !strings.Contains(text, tc.want) || strings.Contains(text, x.creds.value) {
+			t.Fatalf("rotated: %s", text)
+		}
+	}
+	if x.Snapshot().ForeignReads != 0 || int(x.creds.calls.Load()) != x.Snapshot().ToolCalls {
+		t.Fatal("stale credential or foreign read")
+	}
+}
+
+func TestMountRefreshAndRollback(t *testing.T) {
+	x := newBench(t)
+	read := x.handler(t)
+	call := func(ok bool) {
+		t.Helper()
+		before, n := x.Snapshot().AuthChecks, x.creds.calls.Load()
+		text, failed := read(t.Context(), map[string]any{"id": "X"})
+		if failed == ok || !ok && (before != x.Snapshot().AuthChecks || n != x.creds.calls.Load()) {
+			t.Fatalf("refresh: %s", text)
+		}
+	}
+	x.at = now.Add(maxLifetime - time.Second)
+	call(true)
+	x.at = now.Add(maxLifetime - time.Nanosecond)
+	if _, err := x.catalog.snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	x.at = now.Add(maxLifetime)
+	call(false)
+	f := x.f
+	f.index = change(t, change(t, change(t, f.index, "2027-01-02", "2027-01-03"), "2027-01-01", "2027-01-02"), "\"sequence\":7", "\"sequence\":6")
+	writeFixture(t, x.catalog.dir, f)
+	call(false)
+	f.index = change(t, f.index, "\"sequence\":6", "\"sequence\":8")
+	writeFixture(t, x.catalog.dir, f)
+	x.f.root = TrustRoot{}
+	call(false)
+	x.f.root = f.root
+	call(true)
+	if x.roots != 5 || x.catalog.current.Sequence != 8 {
+		t.Fatalf("reloads %d", x.roots)
+	}
+	x.at = now.Add(2 * maxLifetime)
+	b := bytes.ReplaceAll(f.files[0], []byte("1.2.0"), []byte("1.3.0"))
+	x.f = newFixture(t, b)
+	x.f.index = change(t, change(t, change(t, x.f.index, "2027-01-02", "2027-01-04"), "2027-01-01", "2027-01-03"), "\"sequence\":7", "\"sequence\":9")
+	writeFixture(t, x.catalog.dir, x.f)
+	call(true)
+	if x.Snapshot().SessionDeletes != 3 {
+		t.Fatal("sessions reused across admissions")
+	}
+}
+
+func TestUnsafeDirectoryAndFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix modes")
+	}
+	x := newBench(t)
+	dir := x.catalog.dir
+	for _, name := range []string{"", "index.json", "index.sig", "record.json"} {
+		p := filepath.Join(dir, name)
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, info.Mode()|0022); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := x.catalog.load(); err == nil {
+			t.Errorf("writable %s", name)
+		}
+		if err := os.Chmod(p, info.Mode()); err != nil {
+			t.Fatal(err)
+		}
+		other := filepath.Join(t.TempDir(), "target")
+		if err := os.Rename(p, other); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(other, p); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := x.catalog.load(); err == nil {
+			t.Errorf("link %s", name)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(other, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := x.catalog.load(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestX12CoreIndependentModule(t *testing.T) {
+	x := newBench(t)
+	r := x.registry(t)
+	srv := mcp.NewWithRegistry(r, core)
+	srv.SetReadOnly()
+	for _, groups := range [][]string{nil, {"all"}, {"vm"}, {"all", "widget"}, {"widget", "all"}, {"widget"}} {
+		if err := srv.SetToolsets(groups); err != nil {
+			t.Fatal(err)
+		}
+		enabled := strings.Contains(strings.Join(groups, ","), "widget")
+		listed, _ := json.Marshal(srv.ListTools())
+		if strings.Contains(string(listed), "widget") != enabled {
+			t.Errorf("group visibility %v", groups)
+		}
+		skill, _ := r.Lookup("agent_skill")
+		for _, args := range []map[string]any{{}, {"group": "widget"}} {
+			text, _ := skill.Handler(t.Context(), args)
+			if strings.Contains(text, "widget") != enabled {
+				t.Errorf("card visibility %v", groups)
+			}
+			if enabled && len(args) > 0 && !strings.Contains(text, "Record state") {
+				t.Error("note missing")
+			}
+		}
+	}
+	if x.Snapshot().AuthChecks != 0 || x.creds.calls.Load() != 0 {
+		t.Fatal("non-local listing")
+	}
+}
+
+func TestStdioToTLS(t *testing.T) {
+	x := newBench(t)
+	r := x.registry(t)
+	srv := mcp.NewWithRegistry(r, core)
+	srv.SetReadOnly()
+	for _, selected := range []bool{false, true} {
+		if selected {
+			if err := srv.SetToolsets([]string{"widget", "all"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		input := "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"widget_item_get\",\"arguments\":{\"id\":\"X\"}}}\n"
+		var out bytes.Buffer
+		if err := srv.RunContext(t.Context(), strings.NewReader(input), &out); err != nil {
+			t.Fatal(err)
+		}
+		_, reply, ok := strings.Cut(out.String(), "\n")
+		if !ok || !json.Valid([]byte(reply)) {
+			t.Fatal("invalid stdio response")
+		}
+		for _, s := range []string{"alpha", "_untrusted", "module_answer"} {
+			if strings.Contains(reply, s) != selected {
+				t.Errorf("unexpected %s visibility", s)
+			}
+		}
+		if strings.Contains(out.String(), "-32602") == selected || strings.Contains(out.String(), x.creds.value) {
+			t.Fatal("protocol refusal or credential")
+		}
+	}
+	if x.Snapshot().ToolCalls != 1 || x.creds.calls.Load() != 1 {
+		t.Fatal("unselected provider called")
+	}
+}

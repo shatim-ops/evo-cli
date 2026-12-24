@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -36,7 +35,12 @@ func (s FileTokenSource) Token(ctx context.Context, ref string) (string, error) 
 	if !tokenRef.MatchString(ref) || !filepath.IsAbs(s.Dir) {
 		return "", errToken
 	}
-	b, err := config.ReadFileNoFollowLimitChecked(filepath.Join(s.Dir, ref), maxTokenBytes, checkTokenFile)
+	dir, err := openDirectory(s.Dir)
+	if err != nil {
+		return "", errToken
+	}
+	defer dir.Close()
+	b, err := readChild(dir, ref, maxTokenBytes, checkTokenFile)
 	if err != nil {
 		return "", errToken
 	}

@@ -21,7 +21,7 @@ var (
 )
 
 // This is a syntax and literal-address check only. No DNS resolution.
-// A future caller must check resolved destinations at connection time.
+// The client checks resolved destinations again at connection time.
 func validEndpoint(raw string) bool {
 	if len(raw) > 2048 || !strings.HasPrefix(raw, "https://") || strings.ContainsAny(raw, "?#%\\") {
 		return false

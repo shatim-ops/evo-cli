@@ -122,7 +122,7 @@ func (s Schema) Validate(obj map[string]any) error {
 	}
 	for _, k := range s.Required {
 		if _, ok := obj[k]; !ok {
-			return fmt.Errorf("%w (%s)", errObject, k)
+			return fmt.Errorf(i18n.T("%w (field %s)", "%w (поле %s)"), errObject, k)
 		}
 	}
 	for k, v := range obj {
@@ -134,7 +134,7 @@ func (s Schema) Validate(obj map[string]any) error {
 		if !ok || !p.validText(str) ||
 			(p.Format != "" && (p.Format != "uuid" || !projectscope.IsUUID(str))) ||
 			(p.Enum != nil && !slices.Contains(p.Enum, str)) {
-			return fmt.Errorf("%w (%s)", errObject, k)
+			return fmt.Errorf(i18n.T("%w (field %s)", "%w (поле %s)"), errObject, k)
 		}
 	}
 	return nil

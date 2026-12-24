@@ -36,3 +36,17 @@ func checkTokenFile(f *os.File) error {
 	}
 	return nil
 }
+
+const secureOpenFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+
+func checkCatalogFile(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return errDirectory
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() && st.Uid != 0 || info.Mode().Perm()&0022 != 0 {
+		return errDirectory
+	}
+	return nil
+}
