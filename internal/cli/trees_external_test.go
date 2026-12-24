@@ -54,6 +54,9 @@ func TestExternalReadHelp(t *testing.T) {
 				for _, e := range []tools.ExternalRead{read, other} {
 					leaf, _, err := cmd.Find([]string{e.Verb})
 					want := i18n.T(e.FieldNotesEN[0], e.FieldNotesRU[0])
+					if !strings.Contains(leaf.Long, i18n.T("Arguments go to an external module.", "Аргументы передаются внешнему модулю.")) {
+						t.Error("missing external argument notice")
+					}
 					if err != nil || cmd.Short != i18n.T(e.GroupHelpEN, e.GroupHelpRU) || leaf.Name() != e.Verb || !strings.Contains(leaf.Long, want) {
 						t.Fatalf("missing localized help %q", want)
 					}

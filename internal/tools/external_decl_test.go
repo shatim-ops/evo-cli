@@ -234,7 +234,8 @@ func TestNewWithExternalRegistration(t *testing.T) {
 	for _, e := range []ExternalRead{read, other} {
 		tl, ok := r.Lookup(e.Name)
 		if !ok || !tl.Decl.ProjectScopedIDs() || !strings.HasSuffix(tl.Description, untrustedOutputNote) ||
-			tl.DescriptionRU != untrustedOutputNoteRU || tl.CLI.Group != e.Group || tl.CLI.Verb != e.Verb {
+			!strings.Contains(tl.Description, "Arguments go to an external module. Its provider declares this operation read-only.") ||
+			tl.DescriptionRU != "Аргументы передаются внешнему модулю. Поставщик заявляет операцию как чтение. "+untrustedOutputNoteRU || tl.CLI.Group != e.Group || tl.CLI.Verb != e.Verb {
 			t.Fatalf("missing declaration for %s", e.Name)
 		}
 		if !strings.Contains(card, "evo "+e.Group+" "+e.Verb) || !strings.Contains(card, e.Name) ||

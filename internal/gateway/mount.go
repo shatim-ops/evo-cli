@@ -195,22 +195,26 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 // response fragments. Contact details come only from the signed manifest.
 func failure(mod Module, token string, err error) (string, bool) {
 	code := clerrors.CodeAPIError
-	why := i18n.T("module request failed", "ошибка запроса к модулю")
-	contact := mod.Module + ", owner " + mod.Owner + ", on_call " + mod.OnCall
+	why := i18n.T("request failed", "ошибка запроса")
 	switch {
 	case err == errAbsent:
 		code, why = clerrors.CodeNotFound, i18n.T("object not found or hidden", "объект не найден или скрыт")
 	case err == errNetwork || errors.Is(err, context.DeadlineExceeded):
-		code, why = clerrors.CodeAPIUnreachable, i18n.T("module unreachable", "модуль недоступен")
+		code, why = clerrors.CodeAPIUnreachable, i18n.T("unreachable", "недоступен")
 	case errors.Is(err, context.Canceled):
 		code, why = clerrors.ReasonInterrupted, i18n.T("interrupted", "вызов прерван")
 	case err == errRate:
-		code, why = clerrors.CodeAPIRateLimited, i18n.T("module request limit reached", "достигнут лимит вызовов модуля")
+		code, why = clerrors.CodeAPIRateLimited, i18n.T("request limit reached", "достигнут лимит вызовов")
 	case err == errToken || err == errRoot || err == errTime || err == errRollback || err == errDirectory ||
 		err == errCatalog || err == errSignature || err == errIndex || err == errCore:
-		code, why, contact = clerrors.CodeConfigInvalid, err.Error(), mod.Module
+		code, why = clerrors.CodeConfigInvalid, err.Error()
 	}
-	message := why + " (" + contact + ")"
+	message := why + " (" + mod.Module + ")"
+	if code != clerrors.CodeConfigInvalid {
+		// The contact labels are the literal keys in the signed manifest.
+		message = i18n.Tf("External module — %s (%s, owner %s, on_call %s)",
+			"Внешний модуль — %s (%s, owner %s, on_call %s)", why, mod.Module, mod.Owner, mod.OnCall)
+	}
 	if token != "" && strings.Contains(message, token) {
 		message = why
 	}

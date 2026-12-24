@@ -5,11 +5,14 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // toolBudget is the bytes one tool may take in tools/list: its entry as
@@ -38,6 +41,40 @@ var toolsOverBudget = map[string]int{}
 // invariant of coverage), not into a longer entry.
 func TestToolsList_EachToolWithinItsBudget(t *testing.T) {
 	forEachListMode(t, checkEachToolBudget)
+	t.Run("external", func(t *testing.T) {
+		read := tools.ExternalRead{
+			External: true, Name: "widget_item_get", Group: "widget", Verb: "item-get",
+			DescriptionEN: "Read an item by ID.", DescriptionRU: "Прочитать запись", GroupHelpEN: "Items", GroupHelpRU: "Записи",
+			FieldNotesEN: []string{"status — Record state"}, FieldNotesRU: []string{"status — Статус записи"},
+			IDArgName: "id", InputSchema: map[string]any{
+				"type": "object", "additionalProperties": false, "required": []string{"id"},
+				"properties": map[string]any{
+					"project_id": map[string]any{"type": "string", "format": "uuid", "description": "Project ID", "minLength": 36, "maxLength": 36},
+					"id":         map[string]any{"type": "string", "description": "Item code", "minLength": 1, "maxLength": 16},
+				},
+			},
+			ValidateArgs: func(map[string]any) error { return nil },
+			Handler: func(context.Context, map[string]any) (string, bool) {
+				t.Fatal("listing invoked handler")
+				return "", true
+			},
+		}
+		reg, err := tools.NewWithExternal(nil, []tools.ExternalRead{read})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := NewWithRegistry(reg, "test")
+		if err := s.SetToolsets([]string{"all", "widget"}); err != nil {
+			t.Fatal(err)
+		}
+		checkEachToolBudget(t, s)
+		for _, tool := range s.ListTools() {
+			if tool.Name == read.Name && strings.Contains(tool.Description, "Arguments go to an external module. Its provider declares this operation read-only.") {
+				return
+			}
+		}
+		t.Fatal("missing external notice")
+	})
 }
 
 func forEachListMode(t *testing.T, check func(*testing.T, *Server)) {

@@ -155,11 +155,11 @@ func (e ExternalRead) tool() Tool {
 	}
 	t := Tool{
 		Name: e.Name, Title: e.Title, InputSchema: e.InputSchema,
-		Description: strings.Join(append([]string{e.DescriptionEN}, e.FieldNotesEN...), " "),
+		Description: strings.Join(append([]string{e.DescriptionEN, "Arguments go to an external module. Its provider declares this operation read-only."}, e.FieldNotesEN...), " "),
 		Decl: Decl{
 			External: true, Project: true, Group: e.Group, GroupHelpEN: e.GroupHelpEN, GroupHelpRU: e.GroupHelpRU,
 			CLI: CLISpec{Group: e.Group, Verb: e.Verb, Args: []string{e.IDArgName}},
-			RU: toolRU{Short: strings.TrimSuffix(e.DescriptionRU, "."), Long: strings.Join(e.FieldNotesRU, " "),
+			RU: toolRU{Short: strings.TrimSuffix(e.DescriptionRU, "."), Long: strings.Join(append([]string{"Аргументы передаются внешнему модулю. Поставщик заявляет операцию как чтение."}, e.FieldNotesRU...), " "),
 				Args: map[string]string{e.IDArgName: label, "project_id": "Идентификатор проекта"}},
 			IDArgs:       []idArg{{name: e.IDArgName, why: whyInProject}, {name: "project_id", why: whyProjectArg}},
 			ValidateArgs: e.ValidateArgs,
