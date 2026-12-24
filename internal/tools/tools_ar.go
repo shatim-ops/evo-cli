@@ -140,6 +140,13 @@ func (s *Registry) planArDelete(ctx context.Context, args map[string]any) (*Plan
 		return nil, err
 	}
 	registry, readErr := cli.GetRegistry(ctx, id)
+	// GetRegistry scopes the lookup by projectId in the query. The registry
+	// normally omits it. Preserve any explicit fields for the checks below.
+	_, snake := registry["project_id"]
+	_, camel := registry["projectId"]
+	if readErr == nil && stringArg(registry, "id") == id && !snake && !camel && cli.ProjectID() != "" {
+		registry["projectId"] = cli.ProjectID()
+	}
 	if readErr == nil && s.projectBound && (stringArg(registry, "id") != id || !deleteProjectMatches(ctx, registry, cli.ProjectID())) {
 		return nil, boundDeleteNotFound("ar_delete", id)
 	}

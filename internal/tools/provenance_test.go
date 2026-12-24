@@ -366,8 +366,8 @@ func TestJournalProvenanceAfterCLICreate(t *testing.T) {
 			del := decls[c.tool].Created.delete
 			args := map[string]any{decls[del].Delete.arg: id}
 			// Supply the project and cluster omitted by the generic fixture.
-			// For list-scoped APIs use the world's actual membership list.
-			if targets := targetArgs(del); len(targets) == 0 || !targets[0].kind.projectFromList {
+			// Keep the original responses for project-scoped and list-scoped APIs.
+			if targets := targetArgs(del); len(targets) != 0 && !targets[0].kind.projectFromList {
 				httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
 					if req.Method != http.MethodGet {
 						t.Fatalf("preview sent %s", req.Method)
@@ -579,6 +579,66 @@ func TestProvenance_PreviewCard(t *testing.T) {
 				t.Fatal(text)
 			}
 		})
+	}
+}
+
+func TestProvenance_ARDeleteProjectQuery(t *testing.T) {
+	for _, mode := range []string{"bound", "unbound"} {
+		for _, tc := range []struct {
+			name, journalProject string
+			conflict             map[string]any
+		}{
+			{"complete receipt", ownProject, nil},
+			{"no receipt", "", nil},
+			{"foreign receipt", ownForeign, nil},
+			{"foreign projectId", ownProject, map[string]any{"projectId": ownForeign}},
+			{"foreign project_id", ownProject, map[string]any{"project_id": ownForeign}},
+			{"conflicting projects", ownProject, map[string]any{"project_id": ownProject, "projectId": ownForeign}},
+			{"different registry", ownProject, map[string]any{"id": resOther}},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				bound := mode == "bound"
+				r := ownerRegistry(t, &ownerFake{}, bound, ownProject)
+				if tc.journalProject != "" {
+					err := journalLine(r.StateDir(), history.Line{
+						Time: "2026-11-17T10:00:00Z", Tool: "ar_create", Kind: resourceKind("ar_create"),
+						IntentID: "a000000000000001", StateDir: r.StateDir(), ProjectID: tc.journalProject,
+						ResourceID: resMine, Outcome: history.Created, OperationID: "op",
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					if req.Method != http.MethodGet || req.URL.Path != "/v1/registries/"+resMine || req.URL.Query().Get("projectId") != ownProject {
+						t.Fatalf("unexpected preview request: %s %s", req.Method, req.URL)
+					}
+					card := map[string]any{"id": resMine, "name": "registry-test", "status": "ACTIVE"}
+					for key, value := range tc.conflict {
+						card[key] = value
+					}
+					return json.NewEncoder(w).Encode(card) == nil
+				}}
+				httpretry.DefaultBase = api
+				m, text, failed := callNamed(t, r, "ar_delete", map[string]any{"id": resMine, "confirmed": false})
+				if api.count() != 1 || strings.Contains(text, ownForeign) || strings.Contains(text, resOther) {
+					t.Fatalf("unexpected requests or disclosed identity: %d, %s", api.count(), text)
+				}
+				if bound && tc.conflict != nil {
+					if !failed || m["reason"] != clerrors.CodeNotFound || m["provenance"] != nil || strings.Contains(text, "registry-test") {
+						t.Fatalf("expected a masked refusal: %s", text)
+					}
+					return
+				}
+				want := engine.ProvenanceUnknown
+				if tc.conflict == nil && tc.journalProject == ownProject {
+					want = engine.ProvenanceYes
+				}
+				if p := provenanceOf(t, "ar_delete", text); p.CreatedByEvo != want {
+					t.Fatalf("want %s: %s", want, text)
+				}
+			})
+		}
 	}
 }
 
