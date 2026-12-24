@@ -725,6 +725,27 @@ func (s *Registry) planPgDbCreate(ctx context.Context, args map[string]any) (*Pl
 	}}, nil
 }
 
+// A missing parent is NOT_FOUND, but a readable ERASED cluster proves the
+// child is gone (D26). Decide on the parent before listing any children.
+func (s *Registry) pgChildDeleteCheck(ctx context.Context, cli *postgresql.Client, tool, cid, name string) (string, *Plan, error) {
+	cluster, err := cli.GetCluster(ctx, cid)
+	if err != nil {
+		return "", nil, err
+	}
+	if s.projectBound && (!projectscope.SameExactID(stringArg(cluster, "id"), cid) || !deleteProjectMatches(ctx, cluster, cli.ProjectID())) {
+		return "", nil, notInProject(kindPG, cid)
+	}
+	status := stringArg(cluster, "status")
+	if statusGone(status) {
+		return "", answered(s.alreadyDeletedStatus(tool, "", name, status)), nil
+	}
+	target := map[string]any{"id": cid, "name": stringArg(cluster, "name"), "status": status}
+	if refused := passingRefusal(cid, cid, status, target); refused != nil {
+		return "", refused, nil
+	}
+	return projectField(cluster), alreadyDeleting(cid, status, target), nil
+}
+
 func (s *Registry) planPgDbDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	cid := stringArg(args, "cluster_id")
 	name := stringArg(args, "name")
@@ -735,10 +756,9 @@ func (s *Registry) planPgDbDelete(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
-	// The cluster first: one that is not there is the call's error
-	// (NOT_FOUND), not a repeat; the database that is not there is (D26).
-	if _, err := cli.GetCluster(ctx, cid); err != nil {
-		return nil, err
+	project, early, err := s.pgChildDeleteCheck(ctx, cli, "pg_db_delete", cid, name)
+	if err != nil || early != nil {
+		return early, err
 	}
 	items, err := cli.ListDatabases(ctx, cid)
 	if err != nil {
@@ -750,7 +770,7 @@ func (s *Registry) planPgDbDelete(ctx context.Context, args map[string]any) (*Pl
 	}
 	preview := map[string]any{"message": i18n.Tf("pg_db_delete PERMANENTLY drops database %q in cluster %s.",
 		"pg_db_delete БЕЗВОЗВРАТНО удаляет базу данных %q в кластере %s.", name, cid)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := cli.DeleteDatabase(ctx, cid, name); err != nil {
 			return s.deleteFailed("pg_db_delete", name, fmt.Errorf(i18n.T("delete database: %w", "удаление базы: %w"), err))
 		}
@@ -985,10 +1005,9 @@ func (s *Registry) planPgUserDelete(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	// The cluster first: one that is not there is the call's error
-	// (NOT_FOUND), not a repeat; the user that is not there is (D26).
-	if _, err := cli.GetCluster(ctx, cid); err != nil {
-		return nil, err
+	project, early, err := s.pgChildDeleteCheck(ctx, cli, "pg_user_delete", cid, name)
+	if err != nil || early != nil {
+		return early, err
 	}
 	items, err := cli.ListUsers(ctx, cid)
 	if err != nil {
@@ -1000,7 +1019,7 @@ func (s *Registry) planPgUserDelete(ctx context.Context, args map[string]any) (*
 	}
 	preview := map[string]any{"message": i18n.Tf("pg_user_delete PERMANENTLY deletes user %q in cluster %s.",
 		"pg_user_delete БЕЗВОЗВРАТНО удаляет пользователя %q в кластере %s.", name, cid)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := cli.DeleteUser(ctx, cid, name); err != nil {
 			return s.deleteFailed("pg_user_delete", name, fmt.Errorf(i18n.T("delete user: %w", "удаление пользователя: %w"), err))
 		}

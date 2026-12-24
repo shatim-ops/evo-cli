@@ -276,13 +276,17 @@ func (s *Registry) planCaDelete(ctx context.Context, args map[string]any) (*Plan
 		return nil, err
 	}
 	// An app that is not there is already deleted (D26), not a question.
-	if _, err := cli.Get(ctx, name); err != nil {
+	app, err := cli.Get(ctx, name)
+	if err != nil {
 		return answered(s.deleteFailed("ca_delete", name, err)), nil
+	}
+	if s.projectBound && (!deleteProjectMatches(ctx, app, cli.ProjectID()) || app["name"] != nil && app["name"] != name) {
+		return nil, boundDeleteNotFound("ca_delete", name)
 	}
 	preview := map[string]any{"message": i18n.Tf("ca_delete permanently deletes container app %q.",
 		"ca_delete безвозвратно удаляет приложение %q.", name),
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	p := &Plan{provenProject: projectField(app), provenNames: nonEmptyStrings(stringArg(app, "name")), Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		op, err := cli.Delete(ctx, name)
 		if err != nil {
 			return s.deleteFailed("ca_delete", name, err)
@@ -291,7 +295,9 @@ func (s *Registry) planCaDelete(ctx context.Context, args map[string]any) (*Plan
 		// is gone.
 		return deleteOutcome(ctx, args, goneWatch("ca_delete", name, map[string]any{"name": name}, op.ID, "ca_get",
 			func(ctx context.Context) (map[string]any, error) { return cli.Get(ctx, name) }))
-	}}, nil
+	}}
+	// CAP-4: a second DELETE starts another operation.
+	return s.deleteWithState("ca_delete", name, p, stringArg(app, "status"), stringArg(app, "state")), nil
 }
 
 func (s *Registry) handleCaLogs(ctx context.Context, args map[string]any) (string, bool) {

@@ -158,7 +158,7 @@ type callProjectKey struct{}
 type admittedTargetKey struct{ tool string }
 
 // admittedTarget identifies the primary argument independently of auxiliary IDs.
-type admittedTarget struct{ argument, id string }
+type admittedTarget struct{ argument, id, dnsZone string }
 
 func (t admittedTarget) matches(record string) bool {
 	arg, id, ok := strings.Cut(record, "=")
@@ -330,10 +330,15 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 				}
 				if a.target && c.primary == "" {
 					c.primary = projectscope.Canonical(c.verified)
+					// Shared images pass the read check without an owner.
+					// They cannot be the target of a write.
+					if c.primary == "" && a.kind == kindImage {
+						return errResult(notInProject(a.kind, id)), true
+					}
 					if c.primary == "" {
 						return errResult(c.admit(a.kind, id, "")), true
 					}
-					ctx = context.WithValue(ctx, admittedTargetKey{t.Name}, admittedTarget{argument: a.name, id: id})
+					ctx = context.WithValue(ctx, admittedTargetKey{t.Name}, admittedTarget{argument: a.name, id: id, dnsZone: c.dnsZone})
 					if t.Name == "vpc_route_create" {
 						ctx = withCallProject(ctx, c.primary)
 						c.eng = nil // resolve the next hop in the VPC's project
@@ -425,6 +430,7 @@ type ownerCall struct {
 	pin        *callAuthPin
 	verified   string
 	primary    string
+	dnsZone    string // parent proved by the project's zone list for a DNS record
 	admittedOp *admittedK8sOperation
 }
 
@@ -910,6 +916,7 @@ var (
 			if !slices.Contains(zones, zone) {
 				return notInProject(k, id)
 			}
+			c.dnsZone = zone
 			c.verified, err = c.project(ctx)
 			return err
 		},

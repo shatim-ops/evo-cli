@@ -138,6 +138,14 @@ func h14Call(t *testing.T, s *Server, handler *HTTPHandler, name string, args ma
 	return answer
 }
 
+// The preflight GET sees a running app. Only polls after DELETE see it deleting.
+func caWaitAppCard(deletes int) string {
+	if deletes == 0 {
+		return `{"name":"web","status":"RUNNING"}`
+	}
+	return `{"name":"web","status":"DELETING"}`
+}
+
 // A fresh client follows the interrupted call's advice. The recorder sees the
 // server's result even when the original client has disconnected.
 func TestCAWait_InterruptedCallReturnsReadOnlyContinuation(t *testing.T) {
@@ -156,7 +164,7 @@ func TestCAWait_InterruptedCallReturnsReadOnlyContinuation(t *testing.T) {
 					switch r.Method {
 					case http.MethodGet:
 						reads++
-						body = `{"name":"web","status":"DELETING"}`
+						body = caWaitAppCard(deletes)
 					case http.MethodDelete:
 						deletes++
 						body = `{"done":false}`
