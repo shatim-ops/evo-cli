@@ -171,11 +171,9 @@ func linkFakeKubeExe(src, dst string) error {
 	if runtime.GOOS != "windows" {
 		return os.Symlink(src, dst)
 	}
-	// Windows may not allow symlinks. Copy only if a hard link is unavailable.
+	// Windows cannot remove a hard link to the running test executable
+	// during TempDir cleanup. Give each helper its own copy.
 	dst += ".exe"
-	if err := os.Link(src, dst); err == nil {
-		return nil
-	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
