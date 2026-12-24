@@ -43,10 +43,19 @@ func TestPGDeleteFailedExactRefusal(t *testing.T) {
 	// A match before sanitization must not survive masking.
 	t.Run("redacted raw body", func(t *testing.T) {
 		client := &Client{token: "FAILED"}
-		if err := client.apiError(500, []byte(msg)); err == nil || errors.Is(err, ErrDeleteRequiresForce) {
+		err := client.apiError(500, []byte(msg))
+		if err == nil || errors.Is(err, ErrDeleteRequiresForce) {
 			t.Fatal("expected an ordinary error after redaction")
 		}
+		var cloud *clierrors.CloudError
+		if !errors.As(err, &cloud) || cloud.Status != 500 || cloud.Service != "postgresql" {
+			t.Fatal("expected a PostgreSQL HTTP 500 error after redaction")
+		}
+		if strings.Contains(err.Error(), "FAILED") {
+			t.Error("reflected token leaked into the error")
+		}
 	})
+	ambiguousJSON := fmt.Sprintf(`{"message":"unknown","message":%q}`, msg)
 	for _, tc := range []struct {
 		name    string
 		status  int
@@ -63,7 +72,7 @@ func TestPGDeleteFailedExactRefusal(t *testing.T) {
 		{"raw suffix", 500, msg + " (retry)", false},
 		{"different case", 500, message(strings.ToLower(msg)), false},
 		{"different field", 500, fmt.Sprintf(`{"error":%q}`, msg), false},
-		{"ambiguous JSON", 500, fmt.Sprintf(`{"message":"unknown","message":%q}`, msg), false},
+		{"ambiguous JSON", 500, ambiguousJSON, false},
 		{"HTML", 500, "<html>" + msg + "</html>", false},
 		{"empty", 500, "", false},
 		{"unavailable", 503, message(msg), false},
@@ -76,7 +85,10 @@ func TestPGDeleteFailedExactRefusal(t *testing.T) {
 			}
 			var cloud *clierrors.CloudError
 			if !errors.As(err, &cloud) || cloud.Status != tc.status || cloud.Service != "postgresql" {
-				t.Errorf("want PostgreSQL HTTP %d, got %v", tc.status, err)
+				t.Fatalf("want PostgreSQL HTTP %d, got %v", tc.status, err)
+			}
+			if tc.body == ambiguousJSON && (!clierrors.IsOmittedBody(cloud.Body) || strings.Contains(err.Error(), "force flag")) {
+				t.Error("expected ambiguous JSON to be omitted from the cloud error and its text")
 			}
 		})
 	}

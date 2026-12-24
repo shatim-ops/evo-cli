@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -42,14 +43,14 @@ func TestPGDeleteFailedIntent(t *testing.T) {
 		for _, surface := range []string{"cli", "mcp"} {
 			for _, prior := range []string{"fresh", "held"} {
 				t.Run(tc.name+"/"+surface+"/"+prior, func(t *testing.T) {
-					checkPGDeleteIntent(t, tc, surface, prior == "held")
+					checkPGDeleteIntent(t, tc, msg, surface, prior == "held")
 				})
 			}
 		}
 	}
 }
 
-func checkPGDeleteIntent(t *testing.T, tc pgDeleteResponse, surface string, held bool) {
+func checkPGDeleteIntent(t *testing.T, tc pgDeleteResponse, msg, surface string, held bool) {
 	var deletes atomic.Int32
 	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != "/v1/clusters/"+liveID || req.URL.RawQuery != "" {
@@ -135,8 +136,15 @@ func checkPGDeleteIntent(t *testing.T, tc pgDeleteResponse, surface string, held
 		if got := strings.Contains(stringArg(m, "error"), "refused to delete the FAILED PostgreSQL cluster"); got != tc.refused {
 			t.Fatalf("want explicit refusal=%v: %s", tc.refused, text)
 		}
-		if hint := stringArg(m, "hint"); tc.refused && (!strings.Contains(hint, "console") || !strings.Contains(hint, "support")) {
-			t.Fatalf("refusal must point to the console and support: %q", hint)
+		if tc.refused {
+			if strings.Contains(text, msg) || strings.Contains(text, "force flag") {
+				t.Fatal("platform refusal leaked into the tool response")
+			}
+			if hint := stringArg(m, "hint"); !strings.Contains(hint, "console") || !strings.Contains(hint, "support") {
+				t.Fatalf("refusal must point to the console and support: %q", hint)
+			}
+		} else if tc.body != "" && !slices.Contains(marked(m), "error") {
+			t.Fatal("expected _untrusted to include error for a cloud response with a body")
 		}
 		checkIntent()
 	}
