@@ -63,7 +63,7 @@ func TestP77H14Families(t *testing.T) {
 									status = 404
 									body = `{"message":"not found"}`
 								} else {
-									body = `{"name":"web","status":"DELETING"}`
+									body = caWaitAppCard(writes)
 								}
 							default:
 								return nil, fmt.Errorf("unexpected app verb %s", r.Method)
