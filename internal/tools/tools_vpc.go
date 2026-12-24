@@ -139,12 +139,23 @@ func (s *Registry) planVpcDelete(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	return s.deletePlan("vpc_delete", "vpc_delete deletes VPC %s (async). Its subnets/resources must be removed first.",
+	var verified bool
+	plan := s.deletePlan("vpc_delete", "vpc_delete deletes VPC %s (async). Its subnets/resources must be removed first.",
 		"vpc_delete удаляет VPC %s (асинхронно). Сначала нужно удалить его подсети и ресурсы.",
 		id, func() (map[string]any, error) {
 			row, err := cli.GetVPC(ctx, id)
 			if err != nil {
 				return nil, err
+			}
+			// H9 admitted the target before planning. Check the fresh card
+			// against that admission even when consent skips namedProject.
+			project := projectField(row)
+			alias := stringArg(row, "projectId")
+			verified = projectscope.SameExactID(stringArg(row, "id"), id) &&
+				(alias == "" || projectscope.SameExactID(alias, project))
+			if target, bound := targetOfCall(ctx, "vpc_delete"); bound &&
+				(!verified || target.id != id || !projectscope.SameExactID(project, callProject(ctx))) {
+				return nil, notInProject(kindVPC, id)
 			}
 			if err := stackDeleteCheckOf(ctx).verifyCandidateCard(row, id, "vpc_delete"); err != nil {
 				return nil, err
@@ -157,7 +168,17 @@ func (s *Registry) planVpcDelete(ctx context.Context, args map[string]any) (*Pla
 				return s.deleteFailed("vpc_delete", id, fmt.Errorf(i18n.T("delete vpc: %w", "удаление vpc: %w"), err))
 			}
 			return deleteOutcome(ctx, args, opWatch("vpc_delete", id, map[string]any{"id": id}, op.ID, "vpc_operation", cli.GetOperation))
-		}), nil
+		})
+	// Only this plan's card can supply its preview. Leave incomplete
+	// cards to namedProject's usual lookup and warning.
+	if plan.Preview != nil && verified && projectscope.IsNonZeroUUID(plan.provenProject) && !confirmAttempted(ctx) {
+		plan.Preview["project_id"] = plan.provenProject
+		plan.Preview["project_from"] = engine.OriginResource
+		if note := s.otherProjectNote(ctx, kindVPC, id, plan.provenProject, args); note != "" {
+			plan.Preview["project_note"] = note
+		}
+	}
+	return plan, nil
 }
 
 func (s *Registry) handleVpcOperation(ctx context.Context, args map[string]any) (string, bool) {
