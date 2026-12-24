@@ -666,9 +666,14 @@ func (r CloseResult) NeedsManualCheck() bool {
 
 // CleanupHint keeps the retry instructions for other resources separate
 // from rules that will still need a manual check after any retry.
-func (r CloseResult) CleanupHint(retry string) string {
+func (r CloseResult) CleanupHint(retry string, otherPending bool) string {
 	if !r.NeedsManualCheck() {
 		return retry
+	}
+	if !otherPending && !slices.ContainsFunc(r.FailedDetails, func(f FailedRule) bool {
+		return hasRuleIDs(f.RuleID, f.SecurityGroupID)
+	}) {
+		return manualRuleCheck()
 	}
 	return manualRuleCheck() + i18n.T(" A retry can only help with other cleanup. ", " Повтор поможет только с остальной уборкой. ") + retry
 }
@@ -745,6 +750,25 @@ func Close(ctx context.Context, cloud provision.CloudAPI, sf *state.File, recID,
 	rec.OpenedRules = left
 	rec.UpdatedAt = time.Now()
 	return res
+}
+
+// HasCompleteRule reports whether any receipt still permits an exact rule lookup.
+func HasCompleteRule(rules []state.SGRule) bool {
+	return slices.ContainsFunc(rules, func(r state.SGRule) bool {
+		return hasRuleIDs(r.ID, r.SecurityGroupID)
+	})
+}
+
+// FinishRuleScan keeps the scan scope through exact rule readback. A missing
+// ID cannot be recovered by scanning, but its receipt still needs the project.
+func FinishRuleScan(rec *state.DeploymentRecord) {
+	if rec == nil || rec.PendingRuleScan == nil || HasCompleteRule(rec.OpenedRules) {
+		return
+	}
+	if rec.ProjectID == "" {
+		rec.CleanupProjectID = rec.PendingRuleScan.ProjectID
+	}
+	rec.PendingRuleScan = nil
 }
 
 // Pending returns the IDs of deployments already destroyed whose rules are

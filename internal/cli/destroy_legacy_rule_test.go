@@ -39,6 +39,23 @@ func legacyRuleWorld(t *testing.T) (parityWorld, string) {
 	return w, path
 }
 
+func TestDestroy_LegacyRulesManualCheckOnly(t *testing.T) {
+	for _, surface := range []string{"CLI JSON", "stdio", "HTTP"} {
+		t.Run(surface, func(t *testing.T) {
+			legacyRuleWorld(t)
+			answer := destroyRuleReceipt(t, surface)
+			var out struct {
+				Status, Hint string
+				Pending      bool `json:"cleanup_pending"`
+			}
+			if err := json.Unmarshal([]byte(answer), &out); err != nil || out.Status != "partial" || !out.Pending ||
+				!strings.Contains(out.Hint, "Cloud.ru console") || strings.Contains(out.Hint, "destroy") {
+				t.Fatalf("manual check after VM deletion: %s", answer)
+			}
+		})
+	}
+}
+
 func TestDestroy_LegacyRuleScanAfterRestart(t *testing.T) {
 	for _, surface := range []string{"CLI JSON", "stdio", "HTTP"} {
 		t.Run(surface, func(t *testing.T) {
@@ -65,6 +82,7 @@ func TestDestroy_LegacyRuleScanAfterRestart(t *testing.T) {
 				{http.StatusOK, `{"items":[],"total":1}`},
 				{http.StatusForbidden, `{"message":"private diagnostic"}`},
 				{http.StatusOK, matches},
+				{http.StatusForbidden, `{}`}, // discovery has finished, no more reads
 			} {
 				page, reads = response, 0
 				newProcess()
@@ -82,11 +100,13 @@ func TestDestroy_LegacyRuleScanAfterRestart(t *testing.T) {
 				}
 				var out struct {
 					Status  string
+					Hint    string              `json:"hint"`
 					Pending bool                `json:"cleanup_pending"`
 					Rules   sgrules.CloseResult `json:"security_group_rules"`
 				}
-				if err := json.Unmarshal([]byte(answer), &out); err != nil || reads == 0 || !out.Pending || out.Status != want ||
+				if err := json.Unmarshal([]byte(answer), &out); err != nil || (reads > 0) != (i < 3) || !out.Pending || out.Status != want ||
 					len(out.Rules.Failed) != 3 || len(out.Rules.FailedDetails) != 3 || len(out.Rules.Closed) != 0 ||
+					!strings.Contains(out.Hint, "Cloud.ru console") || strings.Contains(out.Hint, "destroy") != (i < 2) ||
 					strings.Contains(answer, "private diagnostic") {
 					t.Fatalf("attempt %d, reads %d: %s", i, reads, answer)
 				}
@@ -95,7 +115,7 @@ func TestDestroy_LegacyRuleScanAfterRestart(t *testing.T) {
 					t.Fatal(err)
 				}
 				d := sf.FindDeployment("d")
-				if !slices.Equal(sgrules.Pending(sf), []string{"d"}) || d == nil || len(d.OpenedRules) != 3 || (i < 2 && d.PendingRuleScan == nil) {
+				if !slices.Equal(sgrules.Pending(sf), []string{"d"}) || d == nil || len(d.OpenedRules) != 3 || (d.PendingRuleScan != nil) != (i < 2) || d.ProjectID != pvProject {
 					t.Fatalf("attempt %d lost pending receipts: %+v", i, d)
 				}
 				for j, rule := range []state.SGRule{{Port: "80/tcp", SecurityGroupID: legacyGroup}, {Port: "53/udp", ID: "dns"}, {Port: "443/tcp"}} {
@@ -178,5 +198,57 @@ func TestDestroy_LegacyRulePreview(t *testing.T) {
 	}
 	if writes := w.rt.takeWrites(); len(writes) != 0 {
 		t.Fatalf("unexpected preview writes: %v", writes)
+	}
+}
+
+// A legacy deployment can have no project proof other than the pending
+// discovery receipt. Completing discovery must not discard that proof.
+func TestDestroy_LegacyRuleScanKeepsProject(t *testing.T) {
+	for _, surface := range []string{"CLI JSON", "stdio", "HTTP"} {
+		t.Run(surface, func(t *testing.T) {
+			w, fake := withJSONWorld(t)
+			fake.vmGone = true
+			path := state.DefaultPath(w.dir)
+			rec := state.DeploymentRecord{ID: "d", VMID: parityVM, Status: "destroyed",
+				OpenedRules: []state.SGRule{{ID: "dns", Port: "53/udp"}}}
+			rec.NoteRuleScan(pvProject, nil)
+			if err := state.Write(path, &state.File{Deployments: []state.DeploymentRecord{rec}}); err != nil {
+				t.Fatal(err)
+			}
+			previous := w.rt.extra
+			reads := 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, receiptGroupPath+"/") && strings.HasSuffix(r.URL.Path, "/rules") {
+					reads++
+					return contractRT{http.StatusOK, `{"items":[],"total":0}`}.RoundTrip(r)
+				}
+				return previous(r)
+			}
+			for attempt := range 2 {
+				reads = 0
+				newProcess()
+				answer := destroyRuleReceipt(t, surface)
+				var out struct {
+					Status, Hint string
+					Pending      bool `json:"cleanup_pending"`
+				}
+				want := "partial"
+				if surface == "CLI JSON" {
+					want = "rules_pending"
+				}
+				if err := json.Unmarshal([]byte(answer), &out); err != nil || !out.Pending || out.Status != want ||
+					!strings.Contains(out.Hint, "Cloud.ru console") || strings.Contains(out.Hint, "destroy") || (reads > 0) != (attempt == 0) {
+					t.Fatalf("attempt %d, reads %d: %s", attempt, reads, answer)
+				}
+				sf, err := state.Read(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := sf.FindDeployment(rec.ID)
+				if d == nil || d.ProjectID != "" || d.CleanupProjectID != pvProject || d.PendingRuleScan != nil || len(d.OpenedRules) != 1 {
+					t.Fatalf("attempt %d: %+v", attempt, d)
+				}
+			}
+		})
 	}
 }

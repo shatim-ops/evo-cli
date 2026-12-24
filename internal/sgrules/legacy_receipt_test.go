@@ -115,3 +115,20 @@ func TestClose_MixedLegacyReceipts(t *testing.T) {
 		})
 	}
 }
+
+func TestCleanupHint_LegacyReceipts(t *testing.T) {
+	var result CloseResult
+	result.addFailure("80", state.SGRule{ID: "web", Port: "80/tcp"})
+	retry := RuleRetryHint()
+	if got := result.CleanupHint(retry, false); got != manualRuleCheck() {
+		t.Errorf("incomplete receipt alone: %q", got)
+	}
+	want := manualRuleCheck() + " A retry can only help with other cleanup. " + retry
+	if got := result.CleanupHint(retry, true); got != want {
+		t.Errorf("other cleanup pending: %q, want %q", got, want)
+	}
+	result.addFailure("443", state.SGRule{ID: "tls", SecurityGroupID: "sg", Port: "443/tcp"})
+	if got := result.CleanupHint(retry, false); got != want {
+		t.Errorf("complete and incomplete receipts: %q, want %q", got, want)
+	}
+}

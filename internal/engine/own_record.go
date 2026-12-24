@@ -260,9 +260,11 @@ func (e *Engine) boundDirectoryRecords(ctx context.Context, sf *state.File) erro
 		}
 		if project == "" {
 			if d.Status == "destroyed" {
-				for _, r := range d.OpenedRules {
-					legacyGroups = append(legacyGroups, r.SecurityGroupID)
+				groups := legacyRuleGroups(d.OpenedRules)
+				if len(groups) == 0 {
+					return unknownBoundDeployment()
 				}
+				legacyGroups = append(legacyGroups, groups...)
 			} else {
 				legacyVMs = append(legacyVMs, d.VMID)
 			}
@@ -300,6 +302,18 @@ func boundInventoryError(err error) error {
 		return unknownBoundDeployment()
 	}
 	return err
+}
+
+// Each legacy record needs its own project evidence. Check every known
+// group without inferring the missing group of a neighbouring receipt.
+func legacyRuleGroups(rules []state.SGRule) []string {
+	var groups []string
+	for _, r := range rules {
+		if r.SecurityGroupID != "" {
+			groups = append(groups, r.SecurityGroupID)
+		}
+	}
+	return groups
 }
 
 func (e *Engine) cleanupGroupsInProject(ctx context.Context, project string, ids []string) (bool, error) {
@@ -478,9 +492,11 @@ func (e *Engine) checkDestroyScope(ctx context.Context, sf *state.File, active *
 			return err
 		}
 		if RecordedCleanupProject(sf, rec) == "" {
-			for _, r := range rec.OpenedRules {
-				legacyGroups = append(legacyGroups, r.SecurityGroupID)
+			groups := legacyRuleGroups(rec.OpenedRules)
+			if len(groups) == 0 {
+				return unverifiedCleanupProject()
 			}
+			legacyGroups = append(legacyGroups, groups...)
 		}
 		if project != e.Config.ProjectID {
 			same, _ := rec.CreatedBy.MatchRuleOwner(e.Maker())
