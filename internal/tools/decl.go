@@ -9,6 +9,7 @@ import (
 	"iter"
 	"slices"
 
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 )
 
@@ -114,6 +115,21 @@ type Decl struct {
 	// review and execution, returning a derived context and an idempotent
 	// release function deferred by the gate.
 	ReserveTarget func(ctx context.Context, r *Registry, t Tool, args map[string]any) (context.Context, func(), error)
+	// ResolveIntentName resolves a non-empty name before retry review and
+	// intent recording. A confirmed call may require the ID from the preview.
+	ResolveIntentName func(r *Registry, ctx context.Context, args map[string]any, confirmed bool) (map[string]any, error)
+	// IsolateNestedRecords keeps a nested step from updating the outer
+	// job's receipt when the step runs without its own intent.
+	IsolateNestedRecords bool
+	// IntentZoneFromRegion uses the answer's non-empty region as the
+	// receipt's zone only when the answer identifies the resource.
+	IntentZoneFromRegion bool
+	// PendingOutcome supplies localized text for an unresolved call.
+	// A held operation or a different key takes precedence over followUp.
+	PendingOutcome func() (outcome, followUp string)
+	// IntentListTool names the list or status tool for pending records
+	// when Created.list does not already name it.
+	IntentListTool string
 	// IntentScope optionally extracts extra scope identity attributes (such as
 	// visibility and linked VPC ID) from call arguments when opening an intent.
 	IntentScope func(args map[string]any) (visibility, linkedVPCID string)
@@ -288,13 +304,25 @@ func createNameOf(tool string) (createName, bool) {
 	return c, len(c.args) > 0
 }
 
+// The DELETE may have answered before cancellation interrupted the poll.
+func caDeletePendingOutcome() (outcome, followUp string) {
+	return i18n.T("deletion has not been confirmed", "удаление не подтверждено"),
+		i18n.T(" — check the app by name with ca_get (evo ca get in the CLI)",
+			" — проверьте приложение по имени через ca_get (в CLI — evo ca get)")
+}
+
+const (
+	vmListTool      = "vm_list"
+	stackStatusTool = "stack_status"
+)
+
 // decls are the declarations of the tools of evo, in the order of
 // registerTools. A tool with nothing to declare has no entry.
 var decls = map[string]Decl{
 	// deploy: the output of docker compose up — its log over MCP, the last
 	// lines of a failure (#558).
-	"deploy": {Source: []string{"cidr"}, Choice: []string{"flavor"}, Group: "deploy", ExclusiveArgs: [][]string{{"image", "image_id"}}, Created: created{id: "vm_id", delete: "destroy"}, Nameless: "the VM is named by the project (.evo.yaml, the directory), checked by provision.ValidName", IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}, {name: "project_id", why: whyProjectArg}}, Untrusted: untrustedAnswer{fields: []string{"log", "output", "ports_open_only_to_groups", "phase_state", "vm_ip", "vm_name", "floating_ip_name", "upload", "vm", "security_group", "subnet_id", "existing_id", "vm_state"}, workload: true}},
-	"provision": {Source: []string{"cidr"}, Place: []string{"subnet_id"}, Choice: []string{"flavor"}, Group: "vm", Project: true, ExclusiveArgs: [][]string{{"image", "image_id"}}, ReserveTarget: provisionReserve, RetryReview: provisionRetryReview, Created: created{id: "vm_id", list: "vm_list", field: "vms", delete: "destroy"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "vm_id", why: whyContinued}, {name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}, {name: "subnet_id", why: whyListed},
+	"deploy": {IntentZoneFromRegion: true, IntentListTool: vmListTool, Source: []string{"cidr"}, Choice: []string{"flavor"}, Group: "deploy", ExclusiveArgs: [][]string{{"image", "image_id"}}, Created: created{id: "vm_id", delete: "destroy"}, Nameless: "the VM is named by the project (.evo.yaml, the directory), checked by provision.ValidName", IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}, {name: "project_id", why: whyProjectArg}}, Untrusted: untrustedAnswer{fields: []string{"log", "output", "ports_open_only_to_groups", "phase_state", "vm_ip", "vm_name", "floating_ip_name", "upload", "vm", "security_group", "subnet_id", "existing_id", "vm_state"}, workload: true}},
+	"provision": {Source: []string{"cidr"}, Place: []string{"subnet_id"}, Choice: []string{"flavor"}, Group: "vm", Project: true, ExclusiveArgs: [][]string{{"image", "image_id"}}, ReserveTarget: provisionReserve, RetryReview: provisionRetryReview, Created: created{id: "vm_id", list: vmListTool, field: "vms", delete: "destroy"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "vm_id", why: whyContinued}, {name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}, {name: "subnet_id", why: whyListed},
 		{name: "project_id", why: whyProjectArg}}, RefArgs: []nameRef{{"subnet_id", refSubnet}},
 		// The VM the cloud made: its address, the ssh command with it,
 		// the names of its flavor and zone (#2477), plus floating_ip_id,
@@ -329,7 +357,7 @@ var decls = map[string]Decl{
 	"vm_resize":            {Choice: []string{"flavor"}, Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, Destructive: true, IDArgs: []idArg{{name: "vm_id", kind: kindVM, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "state", "details"}}},
 	"vm_list":              {Project: true, Untrusted: untrustedAnswer{fields: []string{"vms"}}},
 	"logs":                 {Group: "deploy", Untrusted: untrustedAnswer{fields: []string{"log"}, workload: true}},
-	"destroy":              {Group: "deploy", ExclusiveArgs: [][]string{{"vm_id", "name"}}, Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "deleted_vm", "floating_ip", "floating_ip_id", "released_floating_ip", "released_floating_ip_id", "port_rules", "resources", "open_to_internet_left", "candidates", "lost_floating_ips_released", "lost_floating_ips_not_found", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "provenance"}}},
+	"destroy":              {IntentListTool: vmListTool, IsolateNestedRecords: true, Group: "deploy", ExclusiveArgs: [][]string{{"vm_id", "name"}}, Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "deleted_vm", "floating_ip", "floating_ip_id", "released_floating_ip", "released_floating_ip_id", "port_rules", "resources", "open_to_internet_left", "candidates", "lost_floating_ips_released", "lost_floating_ips_not_found", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "provenance"}}},
 	"list_zones":           {Group: "vm", Untrusted: untrustedAnswer{fields: []string{"zones"}}},
 	"marketplace_list":     {Group: "image", Untrusted: untrustedAnswer{fields: []string{"items"}}},
 	"list_images":          {Group: "image", Untrusted: untrustedAnswer{fields: []string{"images"}}},
@@ -339,12 +367,12 @@ var decls = map[string]Decl{
 	"image_get":            {RequiredOneOf: [][]string{{"image", "image_id"}}, IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}}, Untrusted: untrustedAnswer{fields: []string{"image", "create", "fields", "fields_required", "zone_states", "zones_ready"}}},
 	"image_delete":         {Delete: deleteTarget{arg: "image_id", what: "image", whRU: "образ"}, IDArgs: []idArg{{name: "image_id", kind: kindImage, target: true}}},
 	"deploy_plan":          {Source: []string{"cidr"}, Choice: []string{"flavor"}, Group: "deploy", Project: true, IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "base_plan_id", why: whyLocal}}, NoCompletion: map[string]string{"base_plan_id": noCompletePlan}, Untrusted: untrustedAnswer{fields: []string{"vm"}}},
-	"deploy_apply":         {Group: "deploy", Created: created{id: "vm_id", delete: "destroy"}, Nameless: "the VM is named by the saved plan, checked by deploy_plan", IDArgs: []idArg{{name: "plan_id", why: whyLocal}, {name: "vm_id", why: whyContinued}}, NoCompletion: map[string]string{"plan_id": noCompletePlan}, Untrusted: untrustedAnswer{fields: []string{"vm_status", "public_ip", "floating_ip_id", "ssh", "note", "existing_id"}}},
+	"deploy_apply":         {IntentListTool: vmListTool, Group: "deploy", Created: created{id: "vm_id", delete: "destroy"}, Nameless: "the VM is named by the saved plan, checked by deploy_plan", IDArgs: []idArg{{name: "plan_id", why: whyLocal}, {name: "vm_id", why: whyContinued}}, NoCompletion: map[string]string{"plan_id": noCompletePlan}, Untrusted: untrustedAnswer{fields: []string{"vm_status", "public_ip", "floating_ip_id", "ssh", "note", "existing_id"}}},
 	"list_flavors":         {Group: "vm", Untrusted: untrustedAnswer{fields: []string{"flavors"}}},
 	"list_disk_types":      {Group: "disk", Untrusted: untrustedAnswer{fields: []string{"disk_types"}}},
 	"list_subnets":         {Group: "vpc", Project: true, IDArgs: []idArg{{name: "vpc_id", why: whyFilter}}, Untrusted: untrustedAnswer{fields: []string{"subnets"}}},
 	"subnet_create":        {ExclusiveArgs: [][]string{{"zone", "availability_zone_id"}}, Place: []string{"vpc_id"}, Group: "vpc", Project: true, Created: created{id: "subnet_id", list: "list_subnets", field: "subnets", delete: "subnet_delete"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC}, {name: "availability_zone_id", why: whyCatalogue}}},
-	"subnet_delete":        {Group: "vpc", RequiredOneOf: [][]string{{"subnet_id", "name"}}, Delete: deleteTarget{arg: "subnet_id", what: "subnet", whRU: "подсеть"}, IDArgs: []idArg{{name: "subnet_id", kind: kindSubnet, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
+	"subnet_delete":        {ResolveIntentName: (*Registry).subnetDeleteArgs, Group: "vpc", RequiredOneOf: [][]string{{"subnet_id", "name"}}, Delete: deleteTarget{arg: "subnet_id", what: "subnet", whRU: "подсеть"}, IDArgs: []idArg{{name: "subnet_id", kind: kindSubnet, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"list_security_groups": {Group: "vpc", Project: true, Untrusted: untrustedAnswer{fields: []string{"security_groups"}}},
 	"list_floating_ips":    {Group: "vpc", Project: true, Untrusted: untrustedAnswer{fields: []string{"floating_ips"}}},
 	"list_interfaces":      {Group: "vpc", Project: true, IDArgs: []idArg{{name: "vm", why: whyFilter}, {name: "subnet", why: whyFilter}, {name: "security_group", why: whyFilter}}, Completes: map[string]completion{"vm": {list: "vm_list", field: "id", byName: true}, "subnet": {list: "list_subnets", field: "id", byName: true}, "security_group": {list: "list_security_groups", field: "id", byName: true}}, Untrusted: untrustedAnswer{fields: []string{"interfaces"}, workload: true}},
@@ -457,7 +485,7 @@ var decls = map[string]Decl{
 	// Container Apps: an app is addressed by name with projectId in the
 	// query (containers/openapi.yaml); its image is a container image.
 	"ca_deploy": {Project: true, Created: created{arg: "name", lost: "id", list: "ca_list", field: "containers", delete: "ca_delete"}, CreateName: createName{args: []string{"name"}, rule: "caNameRe: an RFC 1123 label"}, IDArgs: []idArg{{name: "image", why: whyContainerImage}}, NoCompletion: map[string]string{"image": "a container image of Artifact Registry, not a VM image of image_list (FB150-1)"}},
-	"ca_delete": {Project: true, Delete: deleteTarget{arg: "name", what: "container app", whRU: "приложение Container Apps"}},
+	"ca_delete": {PendingOutcome: caDeletePendingOutcome, Project: true, Delete: deleteTarget{arg: "name", what: "container app", whRU: "приложение Container Apps"}},
 	"ca_logs":   {Project: true, Untrusted: untrustedAnswer{fields: []string{"logs"}, workload: true}},
 	// The status of the app the question of ca_start and ca_stop names, as
 	// the API gives it («Риск», conclusion 142).
@@ -596,10 +624,10 @@ var decls = map[string]Decl{
 	// bring, as stack_plan's. The job's error and the details of its steps
 	// carry what a step's tool and operation answered: the service's text
 	// (Astra, #1762).
-	"stack_apply": {IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"preview", "error", "details", "outputs"}}},
+	"stack_apply": {IntentListTool: stackStatusTool, IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"preview", "error", "details", "outputs"}}},
 	// The job's error and the details of its steps, as in stack_apply.
 	"stack_status":  {Untrusted: untrustedAnswer{fields: []string{"error", "details", "outputs"}}, SideEffects: "advances the running stack: its next steps create the resources approved in stack_apply; on a --read-only server only shows it", IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}},
-	"stack_destroy": {Destructive: true, SettleRequiresProvenOwner: true, DurableTeardown: true, IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"resources"}}},
+	"stack_destroy": {IntentListTool: stackStatusTool, Destructive: true, SettleRequiresProvenOwner: true, DurableTeardown: true, IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"resources"}}},
 }
 
 // Shared reasons for Decl.NoCompletion on reference arguments that have no

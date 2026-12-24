@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -15,11 +16,16 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // Release plan 1.8, (и) («Риск», conclusion 46; cloud-e2e 181, R3-F1 2 of
@@ -166,11 +172,135 @@ func TestIntent_OutcomeAndTarget(t *testing.T) {
 	if n, _ := intentResource("s3_bucket_create", map[string]any{"bucket": "b-1"}); n != "b-1" {
 		t.Errorf("the name of a bucket: %q", n)
 	}
-	if l := r.listToolOf("stack_apply"); l != "stack_status" {
-		t.Errorf("the read of a stack: %q", l)
+}
+
+func TestIntent_ListToolOf(t *testing.T) {
+	r := New(nil)
+	for tool, want := range map[string]string{
+		"provision": "vm_list", "deploy": "vm_list", "deploy_apply": "vm_list", "destroy": "vm_list",
+		"stack_apply": "stack_status", "stack_destroy": "stack_status",
+		"pg_create": "pg_list", "pg_delete": "pg_list", "subnet_delete": "list_subnets", "stack_status": "stack_status",
+	} {
+		if got := r.listToolOf(tool); got != want {
+			t.Errorf("listToolOf(%q) = %q, want %q", tool, got, want)
+		}
 	}
-	if l := r.listToolOf("pg_create"); l != "pg_list" {
-		t.Errorf("the read of pg_create: %q", l)
+}
+
+func TestIntent_DeployRegionAfterCut(t *testing.T) {
+	for _, tt := range []struct{ name, tool, answer, id, zone string }{
+		{"accepted", "deploy", `{"reason":"INTERRUPTED","vm_id":"vm-1","region":"actual"}`, "vm-1", "actual"},
+		{"no ID", "deploy", `{"reason":"INTERRUPTED","region":"actual"}`, "", "configured"},
+		{"empty region", "deploy", `{"reason":"INTERRUPTED","vm_id":"vm-1","region":""}`, "vm-1", "configured"},
+		{"invalid region", "deploy", `{"reason":"INTERRUPTED","vm_id":"vm-1","region":42}`, "vm-1", "configured"},
+		{"other VM create", "deploy_apply", `{"reason":"INTERRUPTED","vm_id":"vm-1","region":"actual"}`, "vm-1", "configured"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: "p", Region: "configured"})
+			tool, _ := r.Lookup(tt.tool)
+			call := r.intended(tool, func(ctx context.Context, _ map[string]any) (string, bool) {
+				if err := httpretry.NoteWrite(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return tt.answer, true
+			})
+			if got, failed := call(t.Context(), map[string]any{"confirmed": true}); !failed || got != tt.answer {
+				t.Fatalf("interrupted answer changed: %s", got)
+			}
+			left := intent.Pending(intent.Dir(root))
+			if len(left) != 1 || !left[0].Sent || !left[0].Ended || left[0].AcceptedID != tt.id || left[0].Zone != tt.zone {
+				t.Fatalf("want sent receipt for %q in %q, got %+v", tt.id, tt.zone, left)
+			}
+		})
+	}
+}
+
+func TestIntent_PendingAppDeletion(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	r, _ := targetRegistry(t, &goneCloud{})
+	eng, _ := r.newEngine(nil)
+	in := intent.Intent{Tool: "ca_delete", Name: "app", Surface: "mcp", PID: 42, Ended: true,
+		StartedAt: time.Date(2026, 1, 2, 3, 4, 0, 0, time.Local)}
+	check := func(cli bool, want string) {
+		t.Helper()
+		if got, access := r.pendingNote(in, eng, &pendingAccessSnap{cli: cli}); access || got != want {
+			t.Errorf("pending note = %q, access=%v, want %q", got, access, want)
+		}
+	}
+	i18n.SetLang(i18n.RU)
+	check(true, `"evo ca delete" "app", начат 02.01.2026 03:04 ("mcp", pid 42): удаление не подтверждено — проверьте приложение по имени через ca_get (в CLI — evo ca get)`)
+	i18n.SetLang(i18n.EN)
+	const head = `"ca_delete" "app", started 02.01.2026 03:04 ("mcp", pid 42): deletion has not been confirmed`
+	check(false, head+` — check the app by name with ca_get (evo ca get in the CLI)`)
+	in.Key = &state.Maker{KeyID: "other"}
+	check(false, head+` — sent with another key ("other"): a call with this key does not close the record; run evo doctor with that key`)
+}
+
+// An older receipt without a VM ID or key fingerprint still blocks a blind
+// retry when the list is unavailable. Reading the note must not rewrite it.
+func TestIntent_LegacyProvisionReceiptOn503(t *testing.T) {
+	cloud := newFlipListProvisionCloud()
+	cloud.listVMsErr = clierrors.Cloud("compute", http.StatusServiceUnavailable, "")
+	root := t.TempDir()
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	r := provisionAuditRegistryOnDir(t, cloud, root, ownProject, engine.Timings{})
+	dir := intent.Dir(root)
+	in, err := intent.Open(dir, intent.Intent{Tool: "provision", Name: "web", ProjectID: ownProject,
+		Surface: "mcp", PID: 42, Sent: true, Ended: true, StartedAt: time.Date(2026, 1, 2, 3, 4, 0, 0, time.Local)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, in.ID+".json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, text, failed := callNamed(t, r, "provision", provisionAuditBaseArgs(ownProject, "web"))
+	cut, _ := got["interrupted"].(map[string]any)
+	if !failed || got["status"] != "confirmation_required" || cut["read_tool"] != "vm_list" || cloud.listCalls == 0 || cloud.posts() != 0 {
+		t.Fatalf("retry with unavailable list: lists=%d POSTs=%d, %s", cloud.listCalls, cloud.posts(), text)
+	}
+	want := `"provision" "web" in project "` + ownProject + `", started 02.01.2026 03:04 ("mcp", pid 42): the cloud did not answer, the outcome is unknown — check "vm_list" for "web"; run evo doctor to close the record if it was created (if it is not there, repeating "provision" requires a fresh confirmation while the outcome is unknown)`
+	if notes := r.PendingNotes(root); !slices.Equal(notes, []string{want}) {
+		t.Errorf("pending notes: %q, want %q", notes, want)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) || len(intent.Pending(dir)) != 1 {
+		t.Fatalf("legacy receipt changed or replaced: %v", err)
+	}
+}
+
+func TestIntent_SubnetDeleteByName(t *testing.T) {
+	api := newSubnetAPI()
+	r := subnetRegistry(t, api)
+	preview, text, failed := callNamed(t, r, "subnet_delete", map[string]any{"name": "old"})
+	if !failed || preview["status"] != "confirmation_required" || !strings.Contains(text, subnetOld) {
+		t.Fatalf("preview by name: %s", text)
+	}
+	got, text, failed := callNamed(t, r, "subnet_delete", map[string]any{"name": "old", "confirmed": true})
+	root, _ := r.stateDir()
+	if !failed || got["reason"] != "USAGE" || got["error"] != "confirm the subnet shown in the preview: pass target.id as subnet_id instead of name" ||
+		len(api.writes) != 0 || len(intent.Pending(intent.Dir(root))) != 0 {
+		t.Fatalf("confirmation by name: writes=%v, %s", api.writes, text)
+	}
+}
+
+func TestIntent_NestedRecords(t *testing.T) {
+	r := New(nil)
+	outer := &callRecords{hasOpen: true, open: intent.Intent{Tool: "stack_destroy"}}
+	ctx := context.WithValue(t.Context(), journalDepthKey{}, 2)
+	ctx = context.WithValue(ctx, callRecordsKey{}, outer)
+	for name, isolate := range map[string]bool{"destroy": true, "disk_delete": false} {
+		tool, _ := r.Lookup(name)
+		call := r.intended(tool, func(ctx context.Context, _ map[string]any) (string, bool) {
+			records, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+			if records == nil || (records != outer) != isolate || isolate && records.hasOpen {
+				t.Errorf("%s: expected isolation=%v from stack_destroy", name, isolate)
+			}
+			return "{}", false
+		})
+		if text, failed := call(ctx, map[string]any{"confirmed": true}); failed || text != "{}" {
+			t.Errorf("nested %s: %s", name, text)
+		}
 	}
 }
 

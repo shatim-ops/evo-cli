@@ -23,6 +23,7 @@ import (
 // belongs in declarations (internal/tools/decl.go), not in branches comparing
 // strings against registered tool names.
 var toolNameBranchFiles = []string{
+	gateFile,
 	"internal/tools/intent.go",
 	"internal/tools/intent_targets.go",
 	"internal/tools/completion.go",
@@ -33,20 +34,8 @@ type toolNameBranchEntry struct {
 	why   string
 }
 
-// toolNameBranchesKnown lists the remaining comparisons and switch cases
-// against registered tool names in intent.go, intent_targets.go, and
-// completion.go ("file: function: kind: tool" → count and reason).
-// The list only shrinks. Closes by 1.11.
-var toolNameBranchesKnown = map[string]toolNameBranchEntry{
-	"internal/tools/intent.go: Registry.beginIntent: compare: deploy":    {1, "copies deploy answer region onto intent record zone"},
-	"internal/tools/intent.go: Registry.pendingNote: compare: ca_delete": {2, "ca_delete pending outcome wording and ca_get follow-up hint"},
-	"internal/tools/intent.go: Registry.listToolOf: case: provision":     {1, "maps VM lifecycle tool to vm_list"},
-	"internal/tools/intent.go: Registry.listToolOf: case: deploy":        {1, "maps VM lifecycle tool to vm_list"},
-	"internal/tools/intent.go: Registry.listToolOf: case: deploy_apply":  {1, "maps VM lifecycle tool to vm_list"},
-	"internal/tools/intent.go: Registry.listToolOf: case: destroy":       {1, "maps VM lifecycle tool to vm_list"},
-	"internal/tools/intent.go: Registry.listToolOf: case: stack_apply":   {1, "maps stack tool to stack_status"},
-	"internal/tools/intent.go: Registry.listToolOf: case: stack_destroy": {1, "maps stack tool to stack_status"},
-}
+// toolNameBranchesKnown is empty since 1.11. Keep tool-specific rules in Decl.
+var toolNameBranchesKnown = map[string]toolNameBranchEntry{}
 
 type toolNameBranchHit struct {
 	key  string
@@ -251,10 +240,8 @@ func diffToolNameBranches(hits []toolNameBranchHit, known map[string]toolNameBra
 	return bad
 }
 
-// TestToolNameBranches_OnlyShrink enforces a one-way ratchet on tool-name
-// comparisons and switch cases in intent.go, intent_targets.go, and
-// completion.go: new branches fail, and removed branches must be deleted from
-// toolNameBranchesKnown.
+// TestToolNameBranches_OnlyShrink rejects new tool-name comparisons and
+// switch cases in the shared layers listed in toolNameBranchFiles.
 func TestToolNameBranches_OnlyShrink(t *testing.T) {
 	root := filepath.Join("..", "..")
 	toolNames := registeredToolNames(t)

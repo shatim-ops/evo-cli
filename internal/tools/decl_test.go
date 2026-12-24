@@ -24,6 +24,35 @@ func TestDecl_NamesATool(t *testing.T) {
 	}
 }
 
+// Keep the exceptions local to the tools that had them before the move to
+// Decl. A create with its own list needs no second source for the same read.
+func TestDecls_IntentPolicies(t *testing.T) {
+	r := New(nil)
+	for _, tool := range r.Tools() {
+		name, d := tool.Name, tool.Decl
+		if d.IntentZoneFromRegion != (name == "deploy") {
+			t.Errorf("%s: unexpected IntentZoneFromRegion=%v", name, d.IntentZoneFromRegion)
+		}
+		if (d.PendingOutcome != nil) != (name == "ca_delete") {
+			t.Errorf("%s: unexpected PendingOutcome declaration", name)
+		}
+		if (d.ResolveIntentName != nil) != (name == "subnet_delete") {
+			t.Errorf("%s: unexpected ResolveIntentName declaration", name)
+		}
+		if d.IsolateNestedRecords != (name == "destroy") {
+			t.Errorf("%s: unexpected IsolateNestedRecords=%v", name, d.IsolateNestedRecords)
+		}
+		if list := d.IntentListTool; list != "" {
+			if _, ok := r.Lookup(list); !ok {
+				t.Errorf("%s: IntentListTool %q is not registered", name, list)
+			}
+			if d.Created.list != "" {
+				t.Errorf("%s: both IntentListTool and Created.list declared", name)
+			}
+		}
+	}
+}
+
 // The command and the Russian description of a tool are read from its
 // declaration (Decl.CLI, Decl.RU): the maps that hold their texts are
 // read only by declareTexts, so a reader cannot see a text the
