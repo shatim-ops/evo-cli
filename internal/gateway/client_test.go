@@ -8,15 +8,19 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,6 +34,16 @@ type transportFunc func(*http.Request) (*http.Response, error)
 func (fn transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
 
 func TestClientPolicy(t *testing.T) {
+	var hits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer proxy.Close()
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+	t.Setenv("ALL_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
 	c := moduleHTTP()
 	tr := c.Transport.(*http.Transport)
 	if tr.Proxy != nil || tr.DialTLSContext != nil || tr.TLSClientConfig != nil || c.CheckRedirect(nil, nil) != http.ErrUseLastResponse || c.Timeout <= 0 {
@@ -50,9 +64,60 @@ func TestClientPolicy(t *testing.T) {
 		t.Fatalf("unguarded dial: %v", err)
 	}
 	x := newBench(t)
+	read := x.handler(t)
+	if _, failed := read(t.Context(), map[string]any{"id": "X"}); failed || hits.Load() != 0 || x.Snapshot().ToolCalls != 1 {
+		t.Fatal("provider did not receive a direct call")
+	}
+	before := x.Snapshot().AuthChecks
 	x.client.Transport.(*http.Transport).TLSClientConfig.ServerName = "wrong.invalid"
-	if text, failed := x.handler(t)(t.Context(), map[string]any{"id": "X"}); !failed || !strings.Contains(text, "API_UNREACHABLE") || x.Snapshot().AuthChecks != 0 {
+	if text, failed := read(t.Context(), map[string]any{"id": "X"}); !failed || !strings.Contains(text, "API_UNREACHABLE") || x.Snapshot().AuthChecks != before || hits.Load() != 0 {
 		t.Fatal("unchecked TLS name")
+	}
+}
+
+func TestClientPolicyAfterDNS(t *testing.T) {
+	// Serve only this fixed question on an in-memory DNS stream. The
+	// transport, resolver lookup and socket control are the production path.
+	const name = "\x06widget\x07invalid\x00"
+	var replies atomic.Int32
+	var wg sync.WaitGroup
+	old := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		client, server := net.Pipe()
+		wg.Go(func() {
+			defer server.Close()
+			var size [2]byte
+			if _, err := io.ReadFull(server, size[:]); err != nil {
+				return
+			}
+			q := make([]byte, binary.BigEndian.Uint16(size[:]))
+			const end = 12 + len(name) + 4
+			if _, err := io.ReadFull(server, q); err != nil || len(q) < end || string(q[12:end-4]) != name {
+				return
+			}
+			// Echo the ID and question, omit EDNS and return no AAAA.
+			answer := make([]byte, 2+end)
+			copy(answer[2:], q[:2])
+			copy(answer[4:], []byte{0x81, 0x80, 0, 1})
+			copy(answer[14:], q[12:end])
+			if binary.BigEndian.Uint16(q[end-4:]) == 1 {
+				answer[9] = 1
+				answer = append(answer, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 127, 0, 0, 1)
+				replies.Add(1)
+			}
+			binary.BigEndian.PutUint16(answer, uint16(len(answer)-2))
+			_, _ = server.Write(answer)
+		})
+		return client, nil
+	}}
+	defer func() { wg.Wait(); net.DefaultResolver = old }()
+	tr := moduleHTTP().Transport.(*http.Transport)
+	conn, err := tr.DialContext(t.Context(), "tcp", "widget.invalid.:443")
+	if conn != nil {
+		conn.Close()
+	}
+	if replies.Load() == 0 || !errors.Is(err, errNetwork) {
+		t.Fatalf("DNS replies=%d, socket guard: %v", replies.Load(), err)
 	}
 }
 
