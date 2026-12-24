@@ -61,7 +61,7 @@ func TestProjectBound_IDArgsDeclared(t *testing.T) {
 	for _, tl := range r.Tools() {
 		props, _ := tl.InputSchema["properties"].(map[string]any)
 		declared := map[string]bool{}
-		for _, a := range decls[tl.Name].IDArgs {
+		for _, a := range tl.Decl.IDArgs {
 			if declared[a.name] {
 				t.Errorf("%s: %s declared twice", tl.Name, a.name)
 			}
@@ -90,7 +90,7 @@ func TestProjectBound_IDArgsDeclared(t *testing.T) {
 		}
 		if strings.HasSuffix(tl.Name, "_operation") {
 			ok := false
-			for _, a := range decls[tl.Name].IDArgs {
+			for _, a := range tl.Decl.IDArgs {
 				ok = ok || a.name == "operation_id" && a.kind == kindOperation
 			}
 			if !ok {
@@ -379,9 +379,9 @@ func (c ownerCase) args(id string) map[string]any {
 func ownerCases(t *testing.T) []ownerCase {
 	t.Helper()
 	var out []ownerCase
-	for tool := range allIDArgs() {
-		for _, a := range checkedIDArgs(tool) {
-			out = append(out, ownerCase{tool, a})
+	for _, tool := range New(nil).Tools() {
+		for _, a := range tool.Decl.checkedIDArgs() {
+			out = append(out, ownerCase{tool.Name, a})
 		}
 	}
 	slices.SortFunc(out, func(a, b ownerCase) int { return strings.Compare(a.tool+"."+a.arg.name, b.tool+"."+b.arg.name) })

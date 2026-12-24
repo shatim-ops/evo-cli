@@ -152,6 +152,7 @@ func newAgentSetupCmd() *cobra.Command {
 		"Чьи настройки: project (текущий каталог; по умолчанию) или user (домашний каталог; по умолчанию у codex)"))
 	f.StringSliceVar(&o.toolsets, "toolsets", defaultToolsets, i18n.T("Tool groups the agent sees (comma-separated; all: every group; see 'evo tools list')",
 		"Группы инструментов, которые видит агент (через запятую; all — все; группы — в 'evo tools list')"))
+	noEmptyValue(f, "toolsets")
 	f.BoolVar(&o.readOnly, "read-only", false, i18n.T("Run the server with --read-only: no change in the cloud, no secret (default for gigaagent)",
 		"Запускать сервер с --read-only: без изменений в облаке и без секретов (у gigaagent — по умолчанию)"))
 	f.StringVar(&o.httpURL, "http", "", i18n.T("Reach a running 'evo mcp --http' server at this URL instead of starting evo (e.g. http://127.0.0.1:8080/mcp)",

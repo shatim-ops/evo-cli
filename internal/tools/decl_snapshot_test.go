@@ -35,6 +35,7 @@ const declsSnapshotPath = "testdata/decls.json"
 // snapshot an audit reads and a PR that changes a declaration shows in its
 // diff.
 type declSnap struct {
+	External       bool       `json:"external,omitempty"`
 	Group          string     `json:"group,omitempty"`
 	Project        bool       `json:"project,omitempty"`
 	RequiredOneOf  [][]string `json:"required_one_of,omitempty"`
@@ -96,6 +97,7 @@ func declsSnapshot() map[string]declSnap {
 	out := map[string]declSnap{}
 	for _, tl := range New(nil).Tools() {
 		s := declSnap{
+			External:       tl.Decl.External,
 			Group:          tl.Decl.Group,
 			Project:        tl.Decl.Project,
 			RequiredOneOf:  tl.Decl.RequiredOneOf,

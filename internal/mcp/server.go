@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,6 +104,11 @@ type Annotations struct {
 // (tools.HasSideEffects: stack_status, k8s_kubeconfig) is neither
 // read-only nor idempotent, and destroys nothing.
 func annotations(t tools.Tool) Annotations {
+	// A provider's claim of read-only behavior is no basis for automatic
+	// approval or retries. Leave all hints at their conservative defaults.
+	if t.Decl.External {
+		return Annotations{}
+	}
 	no, yes := false, true
 	switch tools.EffectOf(t) {
 	case tools.EffectSecret:
@@ -180,6 +186,7 @@ func New(factory EngineFactory, version string) *Server {
 			Annotations: annotations(t)})
 		s.handlers[t.Name] = toolHandler(t.Handler)
 	}
+	s.selectToolsets(nil)
 	return s
 }
 
@@ -247,32 +254,34 @@ func (s *Server) relist() {
 }
 
 // SetToolsets limits tools/list and tools/call to the tools of the named
-// groups (tools.Groups(): deploy, vm, vpc, k8s, …); "all" or no group keeps
-// every tool. The point is the agent's context: 155 tools are ~110 KB of
-// tools/list in every session, deploy+vm+vpc are 26 (review r5 M3, as
-// GitHub's MCP server --toolsets). It is not a permission boundary:
+// groups. "all" or no group keeps every built-in. A module group must
+// be named explicitly, even alongside "all". This limits the size of
+// tools/list in the agent's context. It is not a permission boundary:
 // stack_apply still drives the tools of other groups in-process, and the
 // HTTP policy, --allow-project and --read-only hold either way.
 func (s *Server) SetToolsets(groups []string) error {
-	want, err := tools.ParseToolsets(groups)
+	want, err := s.reg.ParseToolsets(groups)
 	if err != nil {
 		return err
 	}
+	s.selectToolsets(want)
+	return nil
+}
+
+func (s *Server) selectToolsets(want []string) {
 	s.enabled = nil
-	if len(want) > 0 {
-		in := map[string]bool{}
-		for _, g := range want {
-			in[g] = true
-		}
+	registry := s.reg.Tools()
+	if len(want) > 0 || slices.ContainsFunc(registry, func(t tools.Tool) bool { return t.Decl.External }) {
+		all := len(want) == 0 || slices.Contains(want, "all")
 		s.enabled = map[string]bool{}
-		for _, t := range s.reg.Tools() {
-			if in[t.Group] || tools.AlwaysListed(t) {
+		for _, t := range registry {
+			explicit := t.Group != "all" && slices.Contains(want, t.Group)
+			if explicit || (!t.Decl.External && (all || tools.AlwaysListed(t))) {
 				s.enabled[t.Name] = true
 			}
 		}
 	}
 	s.relist()
-	return nil
 }
 
 // --- JSON-RPC 2.0 wire types ---

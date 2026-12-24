@@ -37,7 +37,7 @@ import (
 // so and names none — never the call's project for a resource that may be
 // another's.
 func (r *Registry) namedProject(t Tool, next Handler) Handler {
-	targets := targetArgs(t.Name)
+	targets := t.Decl.targetArgs()
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		text, isErr := next(ctx, args)
 		var m map[string]any

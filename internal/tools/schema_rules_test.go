@@ -195,16 +195,16 @@ var idWithoutFormat = map[string]string{}
 // shipped VM reference that keeps taking a name in its id argument
 // (shippedVMRefCalls). Such arguments must not declare format:uuid, which
 // would refuse names before resolution.
-func idAcceptsName(tool, arg string) bool {
-	if takesName(tool, arg) {
+func idAcceptsName(t Tool, arg string) bool {
+	if t.Decl.takesName(arg) {
 		return true
 	}
-	for _, f := range listSpecs[tool].filters {
+	for _, f := range listSpecs[t.Name].filters {
 		if f.arg == arg && f.kind == filterRef {
 			return true
 		}
 	}
-	if call, ok := shippedVMRefCalls[tool]; ok {
+	if call, ok := shippedVMRefCalls[t.Name]; ok {
 		if v, _ := call("name-probe")[arg].(string); v == "name-probe" {
 			return true
 		}
@@ -233,7 +233,7 @@ func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 					continue
 				}
 				key := tl.Name + "." + arg
-				if idAcceptsName(tl.Name, arg) {
+				if idAcceptsName(tl, arg) {
 					if p["format"] == "uuid" {
 						t.Errorf("%s (%s): declared to accept a name, must not set format:uuid", key, mode)
 					}

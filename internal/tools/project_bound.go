@@ -122,9 +122,9 @@ func targetIDs(args map[string]any) []string {
 
 // targetArgs are the arguments of the tool that name the resource its
 // write lands in (idArg.target).
-func targetArgs(tool string) []idArg {
+func (d Decl) targetArgs() []idArg {
 	var out []idArg
-	for _, a := range decls[tool].IDArgs {
+	for _, a := range d.IDArgs {
 		if a.target {
 			out = append(out, a)
 		}
@@ -144,9 +144,9 @@ func (a idArg) values(args map[string]any) []string {
 }
 
 // checkedIDArgs are the arguments of the tool a bound registry checks.
-func checkedIDArgs(tool string) []idArg {
+func (d Decl) checkedIDArgs() []idArg {
 	var out []idArg
-	for _, a := range decls[tool].IDArgs {
+	for _, a := range d.IDArgs {
 		if a.kind != nil {
 			out = append(out, a)
 		}
@@ -255,14 +255,16 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 				// credentials for its ownership lookup even without a default.
 				overrides = map[string]any{"ProjectID": r.projects.First()}
 			}
-			eng, err := r.engineFor(ctx, overrides)
+			eng, err := r.resolveProject(ctx, overrides, t.Decl.External && t.Decl.Project)
 			if err != nil {
 				return errResult(err), true
 			}
-			if eng == nil || !r.admitRecordProject(eng.Config.ProjectID) || (id != "" && projectscope.Canonical(eng.Config.ProjectID) != id) {
+			if eng == nil || !r.admitRecordProject(eng.Config.ProjectID) || (id != "" && projectscope.Canonical(eng.Config.ProjectID) != projectscope.Canonical(id)) {
 				return errResult(clierrors.ProjectRequired()), true
 			}
-			callAuthPinOf(ctx).setEngineIfEmpty(eng)
+			if !t.Decl.External {
+				callAuthPinOf(ctx).setEngineIfEmpty(eng)
+			}
 			ctx = withCallProject(ctx, eng.Config.ProjectID)
 			if t.Name == "deploy" {
 				// Check the local target before resolving image IDs or opening an intent.
@@ -289,7 +291,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 // bound, the handler runs as it is. A tool with nothing to check or
 // remember keeps its handler.
 func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
-	checks := checkedIDArgs(t.Name)
+	checks := t.Decl.checkedIDArgs()
 	if len(checks) == 0 && !t.Mutating {
 		return next
 	}

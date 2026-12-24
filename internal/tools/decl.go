@@ -18,6 +18,10 @@ import (
 // name (modules of other domains, step 0: docs/internal/briefs/modules.md,
 // §5). The tools of evo declare it in decls; New sets Tool.Decl.
 type Decl struct {
+	// External marks a module whose provider is outside evo. Neither a
+	// built-in name prefix nor a declaration of read-only behavior grants
+	// it access to cloud completions or to the HTTP transport.
+	External bool
 	// Group is the tool's group when its name does not start with the
 	// group (groupPrefixes assign the rest).
 	Group string
@@ -250,6 +254,14 @@ func declareTexts() {
 		decls[name] = d
 	}
 }
+
+// Built-in writes and their stored records can refer to another tool by
+// name alone. Calls and cards use the declaration of their own instance.
+func groupOf(name string) string { return decls[name].group(name) }
+
+func targetArgs(name string) []idArg { return decls[name].targetArgs() }
+
+func cliCommand(name string) string { return (Tool{Name: name, Decl: decls[name]}).cliCommand() }
 
 // commandOf is the command of tool, and whether it has one.
 func commandOf(tool string) (CLISpec, bool) {

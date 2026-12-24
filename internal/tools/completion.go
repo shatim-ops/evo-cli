@@ -71,12 +71,19 @@ var valueRefs = map[string]completion{
 // resource names as values: only the formatted value is offered, with the
 // resource name kept in Candidate.Note.
 func (r *Registry) completionOf(tool, arg string) (completion, bool) {
-	c, ok := r.completionDeclared(tool, arg)
+	t, ok := r.Lookup(tool)
+	// The empty name is for root flags. An external tool must never
+	// inherit a cloud list, even via an explicit completion or ID kind.
+	if (!ok && tool != "") || t.Decl.External {
+		return completion{}, false
+	}
+	c, ok := r.completionDeclared(t.Decl, arg)
 	if !ok {
 		return completion{}, false
 	}
-	if takesName(tool, arg) {
+	if t.Decl.takesName(arg) {
 		c.byName = true
+		c.foldName = true
 	}
 	if r.argHasFormat(tool, arg) {
 		c.byName = false
@@ -97,14 +104,14 @@ func (r *Registry) argHasFormat(tool, arg string) bool {
 	return f != ""
 }
 
-func (r *Registry) completionDeclared(tool, arg string) (completion, bool) {
-	d := decls[tool]
+func (r *Registry) completionDeclared(d Decl, arg string) (completion, bool) {
 	if _, no := d.NoCompletion[arg]; no {
 		return completion{}, false
 	}
 	// The tool's own declaration decides: its list or none, never the
 	// list valueRefs has for the same name in another product.
 	if c, ok := d.Completes[arg]; ok {
+		c.foldName = c.foldName || c.byName
 		return c, r.listable(c.list)
 	}
 	if c, ok := valueRefs[arg]; ok && r.listable(c.list) {
@@ -121,7 +128,7 @@ func (r *Registry) completionDeclared(tool, arg string) (completion, bool) {
 // listable: the tool is a read the registry has, with no required argument.
 func (r *Registry) listable(name string) bool {
 	t, ok := r.Lookup(name)
-	if !ok || t.Mutating || IsSensitive(t) {
+	if !ok || t.Decl.External || t.Mutating || IsSensitive(t) {
 		return false
 	}
 	req, _ := t.InputSchema["required"].([]string)
@@ -308,10 +315,7 @@ func (r *Registry) primaryCandidateRefused(tool, arg, v string) bool {
 // and image_get) use strings.EqualFold, whereas VM name lookups from
 // valueRefs / kindVM (resolveVM / listedVM) use exact case-sensitive equality.
 func completionNameFold(tool, arg string, c completion) bool {
-	if c.foldName || takesName(tool, arg) {
-		return true
-	}
-	if decl, ok := decls[tool].Completes[arg]; ok && decl.byName {
+	if c.foldName {
 		return true
 	}
 	if spec, ok := listSpecs[tool]; ok {

@@ -22,9 +22,9 @@ import (
 )
 
 // checkedArgs refuses, before the handler, the arguments CheckArgs refuses.
-func checkedArgs(name string, schema map[string]any, next Handler) Handler {
+func checkedArgs(t Tool, next Handler) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		if err := checkArgs(name, schema, args); err != nil {
+		if err := CheckArgs(t, args); err != nil {
 			return errResult(err), true
 		}
 		return next(ctx, args)
@@ -47,7 +47,7 @@ func checkedArgs(name string, schema map[string]any, next Handler) Handler {
 // handler takes them in more than one form ("80,443" for ports). The error
 // is USAGE, naming the argument.
 func CheckArgs(t Tool, args map[string]any) error {
-	return checkArgs(t.Name, t.InputSchema, args)
+	return checkArgs(t, args)
 }
 
 // CheckUUIDArg validates an explicitly given UUID argument (such as the CLI's
@@ -108,8 +108,7 @@ func declareLegacyAliases(t *Tool) {
 // exclusiveGroups returns the mutually exclusive argument groups of tool
 // derived from its declaration: RequiredOneOf (excluding ArgAliases, where
 // blank values are reported before disagreement) plus optional ExclusiveArgs.
-func exclusiveGroups(tool string) [][]string {
-	d := decls[tool]
+func (d Decl) exclusiveGroups() [][]string {
 	var groups [][]string
 	for _, g := range d.RequiredOneOf {
 		if isAliasGroup(d.ArgAliases, g) {
@@ -135,12 +134,12 @@ func isAliasGroup(aliases [][]string, group []string) bool {
 // argument in the same group is also given as a non-empty string, so
 // checkedExclusiveArgs's "not both" refusal wins over ruleArg's empty-value
 // refusal.
-func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) bool {
+func (d Decl) deferredBlankToOneOf(args map[string]any, k string, v any) bool {
 	s, ok := v.(string)
 	if !ok || s == "" || strings.TrimSpace(s) != "" {
 		return false
 	}
-	for _, group := range exclusiveGroups(tool) {
+	for _, group := range d.exclusiveGroups() {
 		if !slices.Contains(group, k) {
 			continue
 		}
@@ -160,16 +159,17 @@ func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) boo
 // alias pairs before reference resolution, project-ownership probes, and
 // handler execution (D132, R4-11), while running after checkedCreateName and
 // keeping evo tools call's tool-error JSON body on stdout.
-func checkedExclusiveArgs(name string, next Handler) Handler {
-	if len(exclusiveGroups(name)) == 0 && len(decls[name].ArgAliases) == 0 &&
+func checkedExclusiveArgs(t Tool, next Handler) Handler {
+	name := t.Name
+	if len(t.Decl.exclusiveGroups()) == 0 && len(t.Decl.ArgAliases) == 0 &&
 		name != "tg_create" && name != "dns_record_create" {
 		return next
 	}
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		if err := checkExclusiveStringArgs(name, args); err != nil {
+		if err := checkExclusiveStringArgs(t, args); err != nil {
 			return errResult(err), true
 		}
-		if err := checkPostRuleConflicts(name, args); err != nil {
+		if err := checkPostRuleConflicts(t, args); err != nil {
 			return errResult(err), true
 		}
 		return next(ctx, args)
@@ -179,8 +179,8 @@ func checkedExclusiveArgs(name string, next Handler) Handler {
 // checkExclusiveStringArgs refuses calls that pass two or more non-empty
 // strings in a mutually exclusive argument group of tool before ref
 // resolution and project-ownership probes (D132, R4-11).
-func checkExclusiveStringArgs(tool string, args map[string]any) error {
-	for _, group := range exclusiveGroups(tool) {
+func checkExclusiveStringArgs(t Tool, args map[string]any) error {
+	for _, group := range t.Decl.exclusiveGroups() {
 		given := 0
 		for _, k := range group {
 			if s, ok := args[k].(string); ok && s != "" {
@@ -188,7 +188,7 @@ func checkExclusiveStringArgs(tool string, args map[string]any) error {
 			}
 		}
 		if given >= 2 {
-			return exclusiveConflictErr(tool, group)
+			return exclusiveConflictErr(t.Name, group)
 		}
 	}
 	return nil
@@ -220,15 +220,15 @@ func exclusiveConflictErr(tool string, group []string) error {
 // exclusive arguments after ruleArg so blank IDs still report "empty value of
 // <arg>" first (REL-10, REL-11), while conflicts still fail before ref
 // resolution and project-ownership probes (0 HTTP).
-func checkPostRuleConflicts(tool string, args map[string]any) error {
-	for _, pair := range decls[tool].ArgAliases {
+func checkPostRuleConflicts(t Tool, args map[string]any) error {
+	for _, pair := range t.Decl.ArgAliases {
 		if len(pair) == 2 {
 			if _, err := aliasArg(args, pair[0], pair[1]); err != nil {
 				return err
 			}
 		}
 	}
-	switch tool {
+	switch t.Name {
 	case "tg_create":
 		if raw, _ := args["targets"].([]any); len(raw) > 0 && stringArg(args, "vm_id") != "" {
 			return tgTargetNotBoth()
@@ -247,7 +247,8 @@ func LegacyArgTarget(tool, arg string) string {
 	return legacyArgAliases[tool][arg]
 }
 
-func checkArgs(name string, schema map[string]any, args map[string]any) error {
+func checkArgs(t Tool, args map[string]any) error {
+	name, schema := t.Name, t.InputSchema
 	props, _ := schema["properties"].(map[string]any)
 	propOf := func(k string) (map[string]any, bool) {
 		if p, ok := props[k].(map[string]any); ok {
@@ -309,7 +310,7 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 	}
 	for k, v := range args {
 		p, _ := propOf(k)
-		if deferredBlankToOneOf(name, args, k, v) {
+		if t.Decl.deferredBlankToOneOf(args, k, v) {
 			continue
 		}
 		if err := ruleArg(k, p, v); err != nil {
@@ -339,7 +340,7 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 		}
 	}
 	var enabled string
-	for _, flag := range decls[name].ExclusiveFlags {
+	for _, flag := range t.Decl.ExclusiveFlags {
 		if !boolArg(args, flag, false) {
 			continue
 		}
