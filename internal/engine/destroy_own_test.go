@@ -363,3 +363,32 @@ func TestDestroy_RecordedProjectIsUsedThroughout(t *testing.T) {
 		t.Fatalf("VM DELETE projects=%v, addresses=%v rules=%v", c.vmProjects, base.deletedFIPs, base.deletedRules)
 	}
 }
+
+func TestDestroy_LegacyRuleGroupEvidencePerRecord(t *testing.T) {
+	for _, mode := range []string{"directory", "bound"} {
+		t.Run(mode, func(t *testing.T) {
+			e, _ := newTestEngine(t, &mockCloudAPI{}, newMockDeployer())
+			ctx := t.Context()
+			wantErr := clerrors.CodeConfigInvalid
+			if mode == "bound" {
+				ctx = WithBoundDestroy(ctx)
+				wantErr = clerrors.CodeNotFound
+			}
+			mixed := state.DeploymentRecord{ID: "mixed", Status: "destroyed", OpenedRules: []state.SGRule{
+				{ID: "web", Port: "80/tcp"}, {SecurityGroupID: "sg-1", Port: "443/tcp"},
+			}}
+			unknown := state.DeploymentRecord{ID: "unknown", Status: "destroyed", OpenedRules: []state.SGRule{{ID: "dns", Port: "53/udp"}}}
+			for _, records := range [][]state.DeploymentRecord{{unknown}, {mixed, unknown}} {
+				sf := &state.File{Deployments: records}
+				err := e.checkDestroyScope(ctx, sf, nil, sgrules.Pending(sf))
+				if clerrors.Reason(err) != wantErr || sf.FindDeployment("unknown").CleanupProjectID != "" {
+					t.Fatalf("unverified record accepted: %v, records %+v", err, sf.Deployments)
+				}
+			}
+			sf := &state.File{Deployments: []state.DeploymentRecord{mixed}}
+			if err := e.checkDestroyScope(ctx, sf, nil, sgrules.Pending(sf)); err != nil || sf.Deployments[0].CleanupProjectID != e.Config.ProjectID {
+				t.Fatalf("mixed record: %v, records %+v", err, sf.Deployments)
+			}
+		})
+	}
+}

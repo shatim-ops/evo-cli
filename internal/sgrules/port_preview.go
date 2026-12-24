@@ -128,7 +128,7 @@ func cleanupOwnership(sf *state.File, rec *state.DeploymentRecord, sgID string) 
 			o.pendingVMs[d.VMID] = true
 		}
 		for _, r := range d.OpenedRules {
-			if target && (r.ID == "" || r.SecurityGroupID == "") {
+			if target && !hasRuleIDs(r.ID, r.SecurityGroupID) {
 				o.incomplete[KeyOf(r.Port)] = true
 			}
 			if r.SecurityGroupID == sgID && r.ID != "" {

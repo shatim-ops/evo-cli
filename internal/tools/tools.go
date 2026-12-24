@@ -4622,7 +4622,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 				}
 			}
 			if result.RuleCleanupPending {
-				appendCleanupHint(out, destroyRetry(ctx, result.VMID, nil, s.projectBound))
+				appendCleanupHint(out, result.SecurityGroupRules.CleanupHint(destroyRetry(ctx, result.VMID, nil, s.projectBound), result.OtherCleanupPending))
 			}
 			return toJSON(out), false
 		})
@@ -4701,7 +4701,7 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 		noteDeletedTarget(ctx, result.ProjectID, []string{result.VMName}, "")
 	}
 	if result.RuleCleanupPending {
-		appendCleanupHint(out, sgrules.RuleRetryHint())
+		appendCleanupHint(out, result.SecurityGroupRules.CleanupHint(sgrules.RuleRetryHint(), result.OtherCleanupPending))
 	}
 	return toJSON(out), false
 }
@@ -5373,17 +5373,25 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		return nil, err
 	}
+	// A destroyed VM with only rule receipts carries no authority to
+	// start a new floating-IP lookup by a generated name on a later retry.
+	onlyRuleReceipts := alreadyGone && matchedRecords == 1 && fipRec.Status == "destroyed" && (len(fipRec.OpenedRules) > 0 || fipRec.PendingRuleScan != nil) &&
+		!fipRec.LegacyFloatingIPPending && len(trackedRequests) == 0
 	// The rules labelled for the VM that no record here holds (P6): this
 	// delete closes them too, once the VM is gone. A VM still there has
 	// only its zone's groups read; a gone one, every group.
 	var labeled []sgrules.Planned
 	var uncheckedErr error
-	zoneID, zoneName := "", ""
-	if !alreadyGone && target.AvailabilityZone != nil {
-		zoneID, zoneName = target.AvailabilityZone.ID, target.AvailabilityZone.Name
+	// A completed search cannot repair a missing ID on a manual-only retry.
+	manualOnly := onlyRuleReceipts && fipRec.PendingRuleScan == nil && !sgrules.HasCompleteRule(fipRec.OpenedRules)
+	if !manualOnly {
+		zoneID, zoneName := "", ""
+		if !alreadyGone && target.AvailabilityZone != nil {
+			zoneID, zoneName = target.AvailabilityZone.ID, target.AvailabilityZone.Name
+		}
+		labeled, uncheckedErr = eng.LabeledRules(ctx, sf, projectID, target.ID, zoneID, zoneName)
+		rulesPlanned = append(rulesPlanned, labeled...)
 	}
-	labeled, uncheckedErr = eng.LabeledRules(ctx, sf, projectID, target.ID, zoneID, zoneName)
-	rulesPlanned = append(rulesPlanned, labeled...)
 	explicitRelease := releaseAsked && releaseIP
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
 	keptFIPUnconfirmed := false
@@ -5525,10 +5533,6 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		fipRec.VMIP = addr
 	}
 	var identifyErr error
-	// A destroyed VM with only rule receipts carries no authority to
-	// start a new floating-IP lookup by a generated name on a later retry.
-	onlyRuleReceipts := alreadyGone && matchedRecords == 1 && fipRec.Status == "destroyed" && (len(fipRec.OpenedRules) > 0 || fipRec.PendingRuleScan != nil) &&
-		!fipRec.LegacyFloatingIPPending && len(trackedRequests) == 0
 	// Keeping an IP can still contradict a recorded release. Read the
 	// binding before the VM detaches it, without authorizing an IP DELETE.
 	if (releaseIP || hasPriorIPDecision) && keptFIP == "" && !onlyRuleReceipts && !deployApplyWithoutFIP {
@@ -6556,9 +6560,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				return nil
 			}
 			for _, id := range ids {
-				d := sf.FindDeployment(id)
-				if uncheckedErr == nil && len(d.OpenedRules) == 0 {
-					d.PendingRuleScan = nil
+				if !manualOnly && uncheckedErr == nil {
+					sgrules.FinishRuleScan(sf.FindDeployment(id))
 				}
 				sgrules.Retire(sf, id)
 			}
@@ -6679,17 +6682,18 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			!priorLeft.Unknown &&
 			!finalRetained.Unknown
 		residualFIPPending := finalRetained.Retained && !deliberateKeepOnly
-		retryableCleanup := fipLeft || extraPending || receiptPending || fipListPending || (alreadyGone && finalRetained.Unknown) || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0
-		if retryableCleanup || keptFIPUnconfirmed || residualFIPPending {
+		otherPending := fipLeft || extraPending || receiptPending || fipListPending || (alreadyGone && finalRetained.Unknown) || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0
+		cleanupPending := otherPending || len(rules.Failed) > 0
+		if cleanupPending || keptFIPUnconfirmed || residualFIPPending {
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
-			if !retryableCleanup && finalRetained.Retained {
+			if !cleanupPending && finalRetained.Retained {
 				out[retainedFIPOnlyCleanupField] = true
 			}
 		} else {
 			out["cleanup_pending"] = false
 		}
-		if (fipLeft && (fipRec.FloatingIPConflict || fipDeleting)) || (extraPending && (extraDeleting || extraBlocked || extraUnapproved)) {
+		if rules.NeedsManualCheck() || (fipLeft && (fipRec.FloatingIPConflict || fipDeleting)) || (extraPending && (extraDeleting || extraBlocked || extraUnapproved)) {
 			out["status"] = "partial"
 		} else if alreadyGone {
 			out["status"] = "already_deleted"
@@ -6712,7 +6716,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if len(rules.Failed) > 0 || uncheckedErr != nil || fipLeft || extraPending || fipListPending {
 			retry := destroyRetry(ctx, target.ID, args, s.projectBound)
-			appendCleanupHint(out, retry)
+			appendCleanupHint(out, rules.CleanupHint(retry, otherPending))
 			appendSentence(i18n.T("See hint for the next step.", "Следующий шаг — в поле hint."))
 		}
 		if !rules.Empty() {
@@ -7264,6 +7268,10 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	}
 	var ports []string
 	for _, p := range rules {
+		if p.ManualCheck != "" {
+			ports = append(ports, sgrules.Label(p.Rule.Port)+": "+p.ManualCheck)
+			continue
+		}
 		if p.KeptFor != "" {
 			ports = append(ports, i18n.Tf("keep port %s in security group %s (still needed by deployment %s)",
 				"сохранить порт %s в группе безопасности %s (он ещё нужен развёртыванию %s)", sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID), quoteCloud(p.KeptFor)))

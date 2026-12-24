@@ -148,6 +148,7 @@ type DestroyResult struct {
 	CleanupPending                   bool
 	RetainedFIPOnlyCleanup           bool
 	RuleCleanupPending               bool
+	OtherCleanupPending              bool // a retry can help with discovery or floating IPs
 	SecurityGroupRules               sgrules.CloseResult
 }
 
@@ -671,7 +672,8 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 
 	unconfirmedIDs := floatingip.ReceiptIDs(remaining)
-	cleanupPending := ipPending || extraErr != nil || unresolvedAddressReceipts || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0 || fipListPending || retainedFIP
+	otherPending := keepDeployment || uncheckedErr != nil || len(lostMissing) > 0
+	cleanupPending := otherPending || len(rules.Failed) > 0 || retainedFIP
 	status := "destroyed"
 	if cleanupPending {
 		status = "partial"
@@ -679,7 +681,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	if opts.Result != nil {
 		opts.Result.Status = status
 		opts.Result.CleanupPending = cleanupPending
-		opts.Result.RetainedFIPOnlyCleanup = cleanupPending && retainedFIP && !(vmGone && finalRetained.Unknown) && !fipListPending && !ipPending && extraErr == nil && !unresolvedAddressReceipts && len(rules.Failed) == 0 && uncheckedErr == nil && len(lostMissing) == 0
+		opts.Result.RetainedFIPOnlyCleanup = retainedFIP && !otherPending && len(rules.Failed) == 0
 		opts.Result.FloatingIPRetained = retainedFIP
 		opts.Result.RetainedFloatingIPIDs = slices.Clone(finalRetained.IDs)
 		opts.Result.RetainedFloatingIPUnknown = finalRetained.Unknown
@@ -687,6 +689,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		opts.Result.ReleasedFloatingIPIDs = slices.Clone(releasedIDs)
 		opts.Result.UnconfirmedFloatingIPIDs = unconfirmedIDs
 		opts.Result.RuleCleanupPending = len(rules.Failed) > 0 || uncheckedErr != nil
+		opts.Result.OtherCleanupPending = otherPending
 	}
 
 	bounds, cands := retainedCheck.Deduplicated()
@@ -741,7 +744,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 			out["floating_ip"] = retainedNotice
 		}
 		if len(rules.Failed) > 0 {
-			out["hint"] = sgrules.RuleRetryHint()
+			out["hint"] = rules.CleanupHint(sgrules.RuleRetryHint(), otherPending)
 		}
 		if !rules.Empty() {
 			out["security_group_rules"] = rules
@@ -994,7 +997,9 @@ func (e *Engine) closeRules(ctx context.Context, sf *state.File, ids []string) s
 	for _, k := range res.Kept {
 		e.Printer.StepDone(i18n.T("Kept port ", "Оставлен порт ") + k)
 	}
-	if len(res.Failed) > 0 {
+	if res.NeedsManualCheck() {
+		e.Printer.Warning(i18n.Tf("Port rules kept in state for review: %s", "Правила портов сохранены для проверки: %s", strings.Join(res.Failed, "; ")))
+	} else if len(res.Failed) > 0 {
 		e.Printer.Warning(i18n.Tf("Could not delete the security group rules for ports %s"+
 			". They stay in state: re-run 'evo destroy' to retry, or delete them in the Cloud.ru console.",
 			"Не удалось удалить правила группы безопасности для портов %s"+
@@ -1059,6 +1064,7 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 		opts.Result.Status = status
 		opts.Result.CleanupPending = cleanupPending
 		opts.Result.RuleCleanupPending = cleanupPending
+		opts.Result.OtherCleanupPending = uncheckedErr != nil
 	}
 	if e.Printer.IsJSON() {
 		out := map[string]any{"status": status, "cleanup_pending": cleanupPending, "security_group_rules": rules}
@@ -1069,7 +1075,7 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 			out["labelled_rules_unchecked"] = clerrors.Reason(uncheckedErr)
 		}
 		if cleanupPending {
-			out["hint"] = sgrules.RuleRetryHint()
+			out["hint"] = rules.CleanupHint(sgrules.RuleRetryHint(), uncheckedErr != nil)
 		}
 		return e.printDestroyJSON(out)
 	}
@@ -3722,9 +3728,6 @@ func (e *Engine) retryRuleScans(ctx context.Context, sf *state.File, ids []strin
 // of an older deployment whose project was first recorded by the scan.
 func finishRuleScans(sf *state.File, completed []string) {
 	for _, id := range completed {
-		rec := sf.FindDeployment(id)
-		if rec != nil && len(rec.OpenedRules) == 0 {
-			rec.PendingRuleScan = nil
-		}
+		sgrules.FinishRuleScan(sf.FindDeployment(id))
 	}
 }

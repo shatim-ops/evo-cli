@@ -143,7 +143,10 @@ func TestDestroyPreview_SaysWhatStaysOpenToTheInternet(t *testing.T) {
 	rec := verifyRecord
 	rec.ProjectID = eng.Config.ProjectID
 	rec.SecurityGroupID, rec.SecurityGroupName = "sg-1", "SSH-access_ru.AZ-1"
-	rec.OpenedRules = []state.SGRule{{ID: "r-own", SecurityGroupID: "sg-1", Port: "80"}}
+	rec.OpenedRules = []state.SGRule{
+		{ID: "r-own", SecurityGroupID: "sg-1", Port: "80"},
+		{ID: "r-ssh", Port: "22"}, // ID alone cannot authorize closing this public rule.
+	}
 	sf := &state.File{Version: 1}
 	sf.UpsertDeployment(rec)
 	if err := state.Write(state.DefaultPath(dir), sf); err != nil {

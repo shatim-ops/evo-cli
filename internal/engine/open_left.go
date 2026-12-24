@@ -218,7 +218,7 @@ func (o *OpenLeft) Lines() []string {
 func ClosingRules(planned []sgrules.Planned) map[string]bool {
 	closing := map[string]bool{}
 	for _, p := range planned {
-		if p.KeptFor == "" && p.Rule.ID != "" {
+		if p.KeptFor == "" && p.ManualCheck == "" && p.Rule.ID != "" {
 			closing[p.Rule.ID] = true
 		}
 	}

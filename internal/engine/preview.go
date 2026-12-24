@@ -439,6 +439,11 @@ func rulePreview(sf *state.File, ids []string, labeled []sgrules.Planned) ([]des
 	deleting := false
 	for _, p := range append(sgrules.Plan(sf, ids...), labeled...) {
 		label := sgrules.Label(p.Rule.Port)
+		if p.ManualCheck != "" {
+			res = append(res, destroyResource{Type: "security_group_rule", ID: p.Rule.ID, Address: p.Rule.Port, Action: "keep", Note: p.ManualCheck})
+			lines = append(lines, label+": "+p.ManualCheck)
+			continue
+		}
 		if p.KeptFor != "" {
 			note := i18n.T("still needed by deployment ", "нужно развёртыванию ") + strconv.Quote(p.KeptFor)
 			res = append(res, destroyResource{Type: "security_group_rule", ID: p.Rule.ID, Address: p.Rule.Port, Action: "keep", Note: note})
