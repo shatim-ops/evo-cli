@@ -237,10 +237,24 @@ func withModuleChecks(ctx context.Context, checks []tools.DoctorCheck, loadErr e
 	return context.WithValue(ctx, moduleChecksKey{}, checks)
 }
 
-func moduleError(cmd *cobra.Command) error {
-	if ctx := cmd.Context(); ctx != nil {
-		err, _ := ctx.Value(moduleErrorKey{}).(error)
-		return err
+func moduleRejectionHint(checks []tools.DoctorCheck) string {
+	for _, check := range checks {
+		if check.Status == tools.CheckWarn {
+			return i18n.T("some modules were rejected; see 'evo doctor --modules'", "часть модулей отклонена; проверьте 'evo doctor --modules'")
+		}
 	}
-	return nil
+	return ""
+}
+
+func moduleLookupError(cmd *cobra.Command, message, hint string) error {
+	if ctx := cmd.Context(); ctx != nil {
+		if err, _ := ctx.Value(moduleErrorKey{}).(error); err != nil {
+			return err
+		}
+		checks, _ := ctx.Value(moduleChecksKey{}).([]tools.DoctorCheck)
+		if rejected := moduleRejectionHint(checks); rejected != "" {
+			hint += " " + rejected
+		}
+	}
+	return clerrors.New(clerrors.CodeUsage, message, hint)
 }

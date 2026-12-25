@@ -20,6 +20,17 @@ var (
 	numericHost = regexp.MustCompile(`(?i)^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+))*$`)
 )
 
+// isPlatformHost further restricts an already validated module endpoint.
+func isPlatformHost(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	const suffix = ".cloud.ru"
+	host := strings.ToLower(u.Hostname())
+	return len(host) > len(suffix) && strings.HasSuffix(host, suffix)
+}
+
 // This is a syntax and literal-address check only. No DNS resolution.
 // The client checks resolved destinations again at connection time.
 func validEndpoint(raw string) bool {

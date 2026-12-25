@@ -156,10 +156,7 @@ func newToolsListCmd(reg *tools.Registry) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p := cmdPrinter(cmd)
 			if group != "" && !slices.Contains(reg.Groups(), group) {
-				if err := moduleError(cmd); err != nil {
-					return err
-				}
-				return clerrors.New(clerrors.CodeUsage, i18n.T("unknown group", "неизвестная группа"),
+				return moduleLookupError(cmd, i18n.T("unknown group", "неизвестная группа"),
 					i18n.T("Groups: ", "Группы: ")+strings.Join(reg.Groups(), ", "))
 			}
 			var list []toolInfo
@@ -360,12 +357,9 @@ func schemaParams(t tools.Tool) []param {
 func lookupTool(cmd *cobra.Command, name string) (tools.Tool, error) {
 	t, ok := registryOf(cmd).Lookup(name)
 	if !ok {
-		if err := moduleError(cmd); err != nil {
-			return tools.Tool{}, err
-		}
 		// The name is not repeated: it may be anything typed, a secret in
 		// the wrong place included (#2353).
-		return tools.Tool{}, clerrors.New(clerrors.CodeUsage, i18n.T("unknown tool", "неизвестный инструмент"),
+		return tools.Tool{}, moduleLookupError(cmd, i18n.T("unknown tool", "неизвестный инструмент"),
 			i18n.T("Run 'evo tools list' to see the tools.", "Список инструментов: 'evo tools list'."))
 	}
 	return t, nil
@@ -463,6 +457,9 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 	}
 	callArgs, err := buildToolArgs(t, argsFile, argsJSON, argPairs)
 	if err != nil {
+		if unknown, ok := err.(*unknownGroupError); ok {
+			return moduleLookupError(cmd, unknown.Message, unknown.Hint)
+		}
 		return err
 	}
 	if cmd.Flags().Changed("confirm-preview") && (callArgs["preview_token"] != nil || flagConfirmPreview == "") {
@@ -482,6 +479,12 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 	}
 	return err
 }
+
+// agent_skill checks its group enum before the tool is invoked. Preserve
+// that specific lookup failure without matching localized error text.
+type unknownGroupError struct{ *clerrors.CLIError }
+
+func (e *unknownGroupError) Unwrap() error { return e.CLIError }
 
 // buildToolArgs merges the argument sources and checks them against the
 // tool's schema.
@@ -578,6 +581,12 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 	// handler, which silently takes its default; a string for an array is
 	// the form MCP takes ("80,443").
 	if err := tools.CheckArgs(t, args); err != nil {
+		if t.Name == "agent_skill" {
+			_, group := args["group"].(string)
+			if ce, ok := err.(*clerrors.CLIError); ok && group && ce.Code == clerrors.CodeUsage {
+				return nil, &unknownGroupError{ce}
+			}
+		}
 		return nil, err
 	}
 	for name, v := range args {

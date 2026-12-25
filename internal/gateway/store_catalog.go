@@ -145,6 +145,11 @@ func (c *catalog) snapshot() (Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	next, err := c.load()
+	// An in-place update can briefly expose files from two releases.
+	// Reopen and verify the whole catalog once, never reuse a stale result.
+	if err == errSignature || err == errCatalog {
+		next, err = c.load()
+	}
 	if err != nil {
 		return Result{}, err
 	}

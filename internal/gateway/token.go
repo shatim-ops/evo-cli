@@ -6,11 +6,13 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -24,7 +26,7 @@ type TokenSource interface {
 	Token(context.Context, string) (string, error)
 }
 
-var errProfileToken = i18n.Err("cannot get IAM token for the active profile — check evo login", "не удалось получить токен IAM активного профиля — проверьте вход через evo login")
+var errProfileHost = i18n.Err("profile token is restricted to *.cloud.ru module hosts", "токен профиля передаётся только на хосты модулей *.cloud.ru")
 
 // ProfileTokenSource gets only the access token. A manifest cannot choose
 // a profile, credential or environment variable for this source.
@@ -33,9 +35,36 @@ type ProfileTokenSource func(context.Context) (auth.Token, error)
 func (s ProfileTokenSource) Token(ctx context.Context, _ string) (string, error) {
 	tok, err := s(ctx)
 	if err != nil {
-		return "", errProfileToken
+		return "", profileTokenError(err)
 	}
 	return checkToken(tok.Value)
+}
+
+// Keep only known reason codes. The original error, hint and details may
+// contain local paths or IAM diagnostics and must not reach a module answer.
+func profileTokenError(err error) *clerrors.CLIError {
+	code := clerrors.CodeConfigInvalid
+	var ce *clerrors.CLIError
+	if errors.As(err, &ce) {
+		code = ce.Code
+	}
+	var message string
+	switch code {
+	case clerrors.CodeAPIError:
+		message = i18n.T("IAM temporarily unavailable", "IAM временно недоступен")
+	case clerrors.CodeAPIRateLimited:
+		message = i18n.T("IAM rate limited", "превышен лимит запросов к IAM")
+	case clerrors.CodeAPIUnreachable:
+		message = i18n.T("IAM unreachable", "не удалось подключиться к IAM")
+	case clerrors.CodeAuthFailed:
+		message = i18n.T("IAM rejected profile credentials", "IAM отклонил учётные данные профиля")
+	default:
+		if code != clerrors.CodeAuthRequired {
+			code = clerrors.CodeConfigInvalid
+		}
+		message = i18n.T("cannot get IAM token for active profile — check evo login", "не удалось получить токен IAM активного профиля — проверьте вход через evo login")
+	}
+	return clerrors.New(code, message, "")
 }
 
 // FileTokenSource reads <Dir>/<ref> afresh. Dir is a trusted host setting,

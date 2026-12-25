@@ -57,6 +57,7 @@ func (l *slots) release(host string) {
 }
 
 var processSlots slots
+var errManifestChanged = i18n.Err("module declaration changed — restart evo mcp", "описание модуля изменилось — перезапустите evo mcp")
 
 type mount struct {
 	catalog *catalog
@@ -127,7 +128,7 @@ func (m *mount) admitted(mod Module) (Module, Result, error) {
 			if reflect.DeepEqual(mod.Manifest, next.Manifest) {
 				return next, snap, nil
 			}
-			break
+			return Module{}, Result{}, errManifestChanged
 		}
 	}
 	return Module{}, Result{}, errCatalog
@@ -155,6 +156,14 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 	if ctx.Err() != nil {
 		return failure(mod, "", ctx.Err())
 	}
+	profile := false
+	switch m.tokens.(type) {
+	case ProfileTokenSource, *ProfileTokenSource:
+		if !isPlatformHost(current.Endpoint) {
+			return failure(mod, "", errProfileHost)
+		}
+		profile = true
+	}
 	token, err := m.tokens.Token(ctx, current.Auth)
 	if parent.Err() != nil {
 		return failure(mod, token, parent.Err())
@@ -165,8 +174,9 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return failure(mod, token, err)
 	}
-	if err == errProfileToken {
-		return failure(mod, token, errProfileToken)
+	if ce, ok := err.(*clerrors.CLIError); profile && ok {
+		// ProfileTokenSource returns only sanitized errors, local to evo.
+		return failureReply(ce.Code, ce.Message)
 	}
 	if _, invalid := checkToken(token); err != nil || invalid != nil {
 		return failure(mod, token, errToken)
@@ -225,7 +235,7 @@ func failure(mod Module, token string, err error) (string, bool) {
 		code, why = clerrors.ReasonInterrupted, i18n.T("interrupted", "вызов прерван")
 	case err == errRate:
 		code, why = clerrors.CodeAPIRateLimited, i18n.T("request limit reached", "достигнут лимит вызовов")
-	case err == errProfileToken || err == errToken || err == errRoot || err == errTime || err == errRollback || err == errDirectory ||
+	case err == errProfileHost || err == errManifestChanged || err == errToken || err == errRoot || err == errTime || err == errRollback || err == errDirectory ||
 		err == errCatalog || err == errSignature || err == errIndex || err == errCore:
 		code, why = clerrors.CodeConfigInvalid, err.Error()
 	}
@@ -238,6 +248,10 @@ func failure(mod Module, token string, err error) (string, bool) {
 	if token != "" && strings.Contains(message, token) {
 		message = why
 	}
+	return failureReply(code, message)
+}
+
+func failureReply(code, message string) (string, bool) {
 	data, _ := json.Marshal(map[string]string{"error": message, "reason": code})
 	return string(data), true
 }

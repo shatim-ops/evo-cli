@@ -14,6 +14,7 @@ import (
 	"net/http"
 	neturl "net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -248,6 +249,20 @@ func checkHTTPModules(cmd *cobra.Command) error {
 	return nil
 }
 
+// Keep only explicitly requested built-ins. An empty selection would
+// enable all built-ins, so callers must reject it.
+func builtinToolsets(groups []string) []string {
+	known := tools.Groups()
+	var selected []string
+	for _, group := range groups {
+		g := strings.ToLower(strings.TrimSpace(group))
+		if g == "all" || slices.Contains(known, g) {
+			selected = append(selected, g)
+		}
+	}
+	return selected
+}
+
 // runMCP validates the transport flags and serves. The process speaks
 // English from its first check: the engine's progress captured into tool
 // results (deploy's "log") and the server's log are read by agents and
@@ -268,11 +283,31 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 	// selection (including all) needs no catalog.
 	if httpAddr == "" && cmd.Flags().Changed("modules") {
 		if _, err := tools.ParseToolsets(toolsets); err != nil {
+			// An empty item is a syntax error, never an external group.
+			if slices.ContainsFunc(toolsets, func(g string) bool { return strings.TrimSpace(g) == "" }) {
+				return clerrors.New(clerrors.CodeUsage, i18n.T("--toolsets contains an empty group", "в --toolsets указана пустая группа"), "")
+			}
 			dir, _ := cmd.Flags().GetString("modules")
 			source, _ := cmd.Flags().GetString("module-token-source")
 			snapshot, reads, err = (moduleOptions{dir, source}).load(cmd.Root())
 			if err != nil {
-				return moduleLoadError(err)
+				failure := moduleLoadError(err)
+				if failure.Code == clerrors.CodeUsage {
+					return failure
+				}
+				toolsets = builtinToolsets(toolsets)
+				if len(toolsets) == 0 {
+					return failure
+				}
+				fmt.Fprintln(cmd.ErrOrStderr(), "modules disabled:", failure.Message)
+				snapshot, reads = gateway.Result{}, nil
+			}
+			for _, r := range snapshot.Rejected {
+				name := r.Module
+				if name == "" {
+					name = "<unknown>"
+				}
+				fmt.Fprintf(cmd.ErrOrStderr(), "module rejected: %s (%s); run evo doctor --modules\n", name, r.Cause)
 			}
 		}
 	}
@@ -544,7 +579,7 @@ func mcpEngineFactory(policy projectscope.Policy, targets *sessionTargets) func(
 		// The SSH key stays lazy here too: only the tools that
 		// reach a VM call EnsureSSHKey.
 		eng, err := buildEngine(overrides)
-		if err != nil && policy.Bound() {
+		if err != nil && policy.Bound() && !errors.Is(err, config.ErrProfileSettings) {
 			return nil, clerrors.Wrap(clerrors.Reason(err),
 				i18n.T("The server could not load its configuration.", "Серверу не удалось прочитать настройки."),
 				i18n.T("Ask the operator to check the profile, project settings and file permissions.", "Попросите оператора проверить профиль, настройки проекта и права файлов."), err)

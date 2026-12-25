@@ -25,7 +25,9 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
@@ -65,12 +67,18 @@ type bench struct {
 
 func newBench(t *testing.T) *bench {
 	t.Helper()
+	return newBenchForHost(t, "widget.invalid")
+}
+
+func newBenchForHost(t *testing.T, host string) *bench {
+	t.Helper()
 	w := gatewayworld.New(t)
 	dest, _ := url.Parse(w.MCPURL(gatewayworld.C))
 	b, err := os.ReadFile("testdata/widget.json")
 	if err != nil {
 		t.Fatal(err)
 	}
+	b = change(t, b, "widget.invalid", host)
 	b = change(t, b, "/mcp", dest.Path)
 	f := newFixture(t, b)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -83,7 +91,7 @@ func newBench(t *testing.T) *bench {
 	tr.TLSClientConfig = w.TLSConfig()
 	tr.TLSClientConfig.ServerName = dest.Hostname()
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if addr != "widget.invalid:443" {
+		if addr != host+":443" {
 			return nil, errNetwork
 		}
 		return (&net.Dialer{}).DialContext(ctx, network, dest.Host)
@@ -199,7 +207,8 @@ func TestMountRefreshAndRollback(t *testing.T) {
 	call(false)
 	x.f.root = f.root
 	call(true)
-	if x.roots != 8 || x.catalog.current.Sequence != 8 {
+	// The invalid signature under the empty trust root gets one retry.
+	if x.roots != 9 || x.catalog.current.Sequence != 8 {
 		t.Fatalf("reloads %d", x.roots)
 	}
 	x.at = now.Add(2 * maxLifetime)
@@ -440,7 +449,7 @@ func TestModuleAnswerReflectedTokenBeforeEscaping(t *testing.T) {
 }
 
 func TestModuleProfileIAMAndTLS(t *testing.T) {
-	x := newBench(t)
+	x := newBenchForHost(t, "widget.cloud.ru")
 	creds := auth.Credentials{KeyID: "fixture-key-id", Secret: "fixture-secret"}
 	bearer := x.Token(gatewayworld.S1)
 	var exchanges atomic.Int32
@@ -512,18 +521,140 @@ func TestModuleProfileIAMAndTLS(t *testing.T) {
 	}
 }
 
+func TestModuleProfileHost(t *testing.T) {
+	if !isPlatformHost("https://a.Widget.CLOUD.RU:8443/mcp") {
+		t.Fatal("nested platform host refused")
+	}
+	for _, host := range []string{"widget.invalid", "evil-cloud.ru", "cloud.ru.evil.com", "cloud.ru"} {
+		t.Run(host, func(t *testing.T) {
+			x := newBenchForHost(t, host)
+			x.tokens = ProfileTokenSource(func(context.Context) (auth.Token, error) {
+				t.Fatal("IAM reached")
+				return auth.Token{}, nil
+			})
+			read := x.handler(t)
+			base := x.client.Transport
+			guard := &blockedTransport{}
+			x.client.Transport = guard
+			args := map[string]any{"id": "X"}
+			out, failed := read(t.Context(), args)
+			if !failed || !strings.Contains(out, "CONFIG_INVALID") || !strings.Contains(out, errProfileHost.Error()) ||
+				strings.Contains(out, "owner") || strings.Contains(out, "on_call") || guard.calls.Load() != 0 {
+				t.Fatalf("profile host check: %s", out)
+			}
+
+			x.client.Transport = base
+			const ref = "EVO_MODULE_WIDGET_TOKEN"
+			t.Setenv(ref, x.creds.value)
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := config.WriteFileAtomic(filepath.Join(dir, ref), []byte(x.creds.value), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, src := range []TokenSource{FileTokenSource{Dir: dir}, EnvTokenSource{}} {
+				x.tokens = src
+				if out, failed := read(t.Context(), args); failed || !strings.Contains(out, "alpha") {
+					t.Fatalf("%T: %s", src, out)
+				}
+			}
+		})
+	}
+}
+
 func TestModuleProfileRefusedBeforeNetwork(t *testing.T) {
+	x := newBenchForHost(t, "widget.cloud.ru")
+	read := x.handler(t)
+	old, lang := auth.IAMEndpoint, i18n.Lang()
+	t.Cleanup(func() { auth.IAMEndpoint = old; i18n.SetLang(lang) })
+	i18n.SetLang(i18n.EN)
+	guard := &blockedTransport{}
+	x.client.Transport = guard
+	const login = "cannot get IAM token for active profile — check evo login"
+	for _, tc := range []struct {
+		status        int
+		source        ProfileTokenSource
+		code, message string
+		exit          int
+	}{
+		{503, nil, clerrors.CodeAPIError, "IAM temporarily unavailable", 5},
+		{429, nil, clerrors.CodeAPIRateLimited, "IAM rate limited", 5},
+		{403, nil, clerrors.CodeAuthFailed, "IAM rejected profile credentials", 2},
+		{0, auth.NewIAMProvider(auth.Credentials{}, nil, nil).Token, clerrors.CodeAuthRequired, login, 2},
+		{0, func(context.Context) (auth.Token, error) {
+			return auth.Token{}, fmt.Errorf("canary: %w", clerrors.New(clerrors.CodeAPIUnreachable, "canary", "canary"))
+		}, clerrors.CodeAPIUnreachable, "IAM unreachable", 1},
+		{0, func(context.Context) (auth.Token, error) { return auth.Token{}, fmt.Errorf("private-path-canary") }, clerrors.CodeConfigInvalid, login, 2},
+		{0, func(context.Context) (auth.Token, error) { return auth.Token{Value: "canary\nheader"}, nil }, clerrors.CodeConfigInvalid, errToken.Error(), 2},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			x.tokens = tc.source
+			if tc.status != 0 {
+				iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Error(w, "raw-iam-canary", tc.status)
+				}))
+				defer iam.Close()
+				auth.IAMEndpoint = iam.URL
+				creds := auth.Credentials{KeyID: "key-canary", Secret: "secret-canary"}
+				x.tokens = ProfileTokenSource(auth.NewIAMProvider(creds, iam.Client(), nil).Token)
+			}
+			out, failed := read(t.Context(), map[string]any{"id": "X"})
+			var reply struct{ Reason, Error string }
+			if !failed || json.Unmarshal([]byte(out), &reply) != nil || reply.Reason != tc.code ||
+				clerrors.ExitCode(clerrors.New(reply.Reason, "", "")) != tc.exit || !strings.Contains(reply.Error, tc.message) ||
+				strings.Contains(out, "canary") || strings.Contains(out, "owner") || strings.Contains(out, "on_call") || guard.calls.Load() != 0 {
+				t.Errorf("unsafe or incorrect IAM refusal: %s", out)
+			}
+		})
+	}
+}
+
+func TestModuleCatalogRetry(t *testing.T) {
+	x := newBench(t)
+	// The first read sees a new index alongside the previous signature.
+	if err := os.WriteFile(filepath.Join(x.catalog.dir, "index.json"), append(bytes.Clone(x.f.index), '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	trust := x.catalog.trust
+	x.catalog.trust = func() (TrustRoot, error) {
+		if x.roots == 1 {
+			writeFixture(t, x.catalog.dir, x.f)
+		}
+		return trust()
+	}
+	if snap, err := x.catalog.snapshot(); err != nil || len(snap.Modules) != 1 || x.roots != 2 {
+		t.Fatalf("transient mismatch: %v, reads %d", err, x.roots)
+	}
+	x.catalog.trust = trust
+	for _, tc := range []struct {
+		path string
+		want error
+	}{
+		{"index.sig", errSignature},
+		{"unexpected.txt", errCatalog},
+	} {
+		writeFixture(t, x.catalog.dir, x.f)
+		if err := os.WriteFile(filepath.Join(x.catalog.dir, tc.path), []byte("bad"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		before := x.roots
+		if _, err := x.catalog.snapshot(); err != tc.want || x.roots-before != 2 {
+			t.Fatalf("%s: %v, reads %d", tc.path, err, x.roots-before)
+		}
+	}
+}
+
+func TestModuleManifestChanged(t *testing.T) {
 	x := newBench(t)
 	read := x.handler(t)
-	for _, source := range []ProfileTokenSource{
-		auth.NewIAMProvider(auth.Credentials{}, nil, nil).Token,
-		func(context.Context) (auth.Token, error) { return auth.Token{}, fmt.Errorf("private-path-canary") },
-		func(context.Context) (auth.Token, error) { return auth.Token{Value: "canary\nheader"}, nil },
-	} {
-		x.tokens = source
-		out, failed := read(t.Context(), map[string]any{"id": "X"})
-		if !failed || !strings.Contains(out, "CONFIG_INVALID") || strings.Contains(out, "canary") || strings.Contains(out, "on_call") || x.Snapshot().AuthChecks != 0 {
-			t.Fatal("unsafe profile refusal")
-		}
+	next := newFixture(t, change(t, x.f.files[0], "Record state", "Item state"))
+	next.signing = x.f.signing
+	next.index = change(t, next.index, `"sequence":7`, `"sequence":8`)
+	writeFixture(t, x.catalog.dir, next)
+	out, failed := read(t.Context(), map[string]any{"id": "X"})
+	if !failed || !strings.Contains(out, "CONFIG_INVALID") || !strings.Contains(out, errManifestChanged.Error()) ||
+		strings.Contains(out, "on_call") || x.creds.calls.Load() != 0 || x.Snapshot().AuthChecks != 0 {
+		t.Fatalf("declaration change: %s", out)
 	}
 }

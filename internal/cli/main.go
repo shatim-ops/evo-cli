@@ -631,12 +631,15 @@ func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 	asGroup(cmd)
 	// External groups live only at the root. Cobra checks Args before
 	// PersistentPreRunE can put the catalog failure in the context.
-	if loadErr != nil {
-		cmd.Args = func(_ *cobra.Command, args []string) error {
-			if len(args) > 0 {
+	if hint := moduleRejectionHint(checks); loadErr != nil || hint != "" {
+		cmd.Args = func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return nil
+			}
+			if loadErr != nil {
 				return loadErr
 			}
-			return nil
+			return clerrors.New(clerrors.CodeUsage, unknownSubcommand(cmd, args).Error(), hint)
 		}
 	}
 
@@ -658,7 +661,7 @@ func buildEngine(flagOverrides map[string]any) (*engine.Engine, error) {
 	delete(flagOverrides, tools.ExternalTarget)
 	cfg, err := resolveProfile(flagOverrides, targetOnly)
 	if err != nil {
-		if targetOnly {
+		if targetOnly && !stderrors.Is(err, config.ErrProfileSettings) {
 			return nil, clerrors.New(clerrors.CodeConfigInvalid, i18n.T("cannot load module project settings", "не удалось прочитать настройки проекта для модуля"), "")
 		}
 		return nil, err

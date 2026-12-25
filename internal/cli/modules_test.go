@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -68,10 +69,16 @@ func mountFixture(t *testing.T) *mountedFixture {
 	mountModules = func(dir, core string, names gateway.Namespace, tokens gateway.TokenSource) (gateway.Result, []tools.ExternalRead, error) {
 		f.dir, f.tokens = dir, tokens
 		f.loads.Add(1)
-		if filepath.Base(dir) == "bad" {
+		switch filepath.Base(dir) {
+		case "expired":
+			return gateway.Result{}, nil, errors.New("expired catalog")
+		case "bad":
 			return gateway.Result{}, nil, errors.New("unsafe catalog")
 		}
-		snapshot := gateway.Result{Modules: []gateway.Module{{Manifest: gateway.Manifest{Module: "widget", Group: "widget", Owner: "team", OnCall: "duty", Endpoint: "https://widget.invalid/private"}}}}
+		snapshot := gateway.Result{Modules: []gateway.Module{{Manifest: gateway.Manifest{Module: "widget", Group: "widget", Owner: "team", OnCall: "duty", Endpoint: "https://widget.cloud.ru/mcp"}}}}
+		if filepath.Base(dir) == "partial" {
+			snapshot.Rejected = []gateway.Rejection{{Module: "sample", Cause: errors.New("invalid declaration")}}
+		}
 		return snapshot, []tools.ExternalRead{f.read}, nil
 	}
 	return f
@@ -172,7 +179,7 @@ func TestModulesEarlyFlagsAndIsolation(t *testing.T) {
 	}
 	for _, dir := range []string{"bad", "catalog"} {
 		_, out, errOut = runCLI(t, "", "doctor", "--json", "--modules", dir)
-		if dir == "bad" && !strings.Contains(out, "unsafe catalog") || dir == "catalog" && !strings.Contains(out, "host=widget.invalid owner=team on_call=duty") || strings.Contains(out, "/private") {
+		if dir == "bad" && !strings.Contains(out, "unsafe catalog") || dir == "catalog" && !strings.Contains(out, "host=widget.cloud.ru owner=team on_call=duty") || strings.Contains(out, "/mcp") {
 			t.Fatalf("doctor %.600s %.140s", out, errOut)
 		}
 	}
@@ -256,7 +263,7 @@ func TestModulesStdioSelectionAndProjectPin(t *testing.T) {
 	for _, groups := range []string{"widget", "all,widget", "widget,all", "all", "vm"} {
 		code, out, errOut := runCLI(t, request, "mcp", "--modules", "catalog", "--read-only", "--toolsets", groups)
 		enabled := strings.Contains(groups, "widget")
-		if code != 0 || !json.Valid([]byte(strings.Split(strings.TrimSpace(out), "\n")[0])) || strings.Contains(out, "widget.invalid") || strings.Contains(errOut, "/private") || strings.Contains(errOut, "host=widget.invalid") != enabled || strings.Contains(out, "alpha") != enabled || strings.Contains(out, "-32602") == enabled {
+		if code != 0 || !json.Valid([]byte(strings.Split(strings.TrimSpace(out), "\n")[0])) || strings.Contains(out, "widget.cloud.ru") || strings.Contains(errOut, "/mcp") || strings.Contains(errOut, "host=widget.cloud.ru") != enabled || strings.Contains(out, "alpha") != enabled || strings.Contains(out, "-32602") == enabled {
 			t.Fatalf("stdio %s %d %s %s", groups, code, out, errOut)
 		}
 	}
@@ -396,6 +403,7 @@ func TestModulesDirectoryUsage(t *testing.T) {
 		{"widget", "item-get", "X"},
 		{"tools", "call", "widget_item_get"},
 		{"mcp", "--toolsets", "widget"},
+		{"mcp", "--toolsets", "all,widget"},
 	} {
 		code, out, stderr := runCLI(t, "", append([]string{"--json", "--modules", dir, "--module-token-source", "file"}, args...)...)
 		n, reason, msg := cliJSONError(t, stderr)
@@ -412,7 +420,7 @@ func (f *mountedFixture) requireToken(want string) {
 	f.read.Handler = func(ctx context.Context, args map[string]any) (string, bool) {
 		token, err := f.tokens.Token(ctx, "EVO_MODULE_WIDGET_TOKEN")
 		if err != nil {
-			return tools.ErrResult(clerrors.New(clerrors.CodeConfigInvalid, err.Error(), "")), true
+			return tools.ErrResult(err), true
 		}
 		if token != want {
 			return tools.ErrResult(clerrors.New(clerrors.CodeAPIError, "unexpected token", "")), true
@@ -454,7 +462,7 @@ func TestModulesOfflineAndIAMRefusal(t *testing.T) {
 	}{
 		{[]string{"widget", "item-get", "--help"}, "Record state", 0},
 		{[]string{"tools", "list", "--group", "widget"}, "widget_item_get", 0},
-		{[]string{"doctor"}, "host=widget.invalid", clerrors.ExitAuth},
+		{[]string{"doctor"}, "host=widget.cloud.ru", clerrors.ExitAuth},
 	} {
 		code, out, _ := runCLI(t, "", append([]string{"--modules", "catalog", "--json"}, tc.args...)...)
 		if code != tc.exit || !strings.Contains(out, tc.want) {
@@ -467,7 +475,11 @@ func TestModulesOfflineAndIAMRefusal(t *testing.T) {
 			cloud.iamStatus = 401
 		}
 		code, out, diagnostic := runCLI(t, "", "--json", "--modules", "catalog", "widget", "item-get", "X")
-		if code != 2 || out != "" || !strings.Contains(diagnostic, "CONFIG_INVALID") || !strings.Contains(diagnostic, "evo login") ||
+		reason, why := clerrors.CodeAuthRequired, "evo login"
+		if login {
+			reason, why = clerrors.CodeAuthFailed, "IAM rejected profile credentials"
+		}
+		if code != 2 || out != "" || !strings.Contains(diagnostic, reason) || !strings.Contains(diagnostic, why) ||
 			strings.Contains(diagnostic, "on_call") || strings.Contains(diagnostic, fakeSecret) || strings.Contains(diagnostic, config.Dir()) ||
 			f.calls.Load() != 0 || cloud.iamCalls.Load() != map[bool]int32{false: 0, true: 1}[login] {
 			t.Fatal("unsafe or repeated IAM failure")
@@ -540,5 +552,95 @@ func TestModulesProfileStdioConfigChange(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "config_changed") || !strings.Contains(out.String(), "alpha") || cloud.iamCalls.Load() != 1 || f.calls.Load() != 1 {
 		t.Fatal("MCP failed to keep the original project with the rotated key")
+	}
+}
+
+func TestModulesStdioCatalogFailure(t *testing.T) {
+	setupCLI(t)
+	f := mountFixture(t)
+	init, _, _ := strings.Cut(moduleRequest, `{"jsonrpc":"2.0","id":1`)
+	request := init + string(roRequest("tools/list", map[string]any{})) + "\n"
+	if code, out, stderr := runCLI(t, request, "--json", "mcp", "--modules", "bad", "--toolsets", "vm,,widget"); code != 1 || out != "" || !strings.Contains(stderr, "USAGE") || f.loads.Load() != 0 {
+		t.Fatalf("empty toolset: exit %d, %.200s", code, stderr)
+	}
+	for dir, cause := range map[string]string{"bad": "unsafe catalog", "expired": "expired catalog"} {
+		for _, group := range []string{"all", "vm"} {
+			code, out, stderr := runCLI(t, request, "mcp", "--modules", dir, "--toolsets", group+",widget")
+			_, reply, ok := strings.Cut(out, "\n")
+			if code != 0 || !ok || !strings.Contains(stderr, cause) || strings.Contains(out, cause) {
+				t.Fatalf("%s %s: exit %d, %s", dir, group, code, stderr)
+			}
+			_, got := roDecode(t, []byte(reply))
+			srv := newMCPServer(nil)
+			if err := srv.SetToolsets([]string{group}); err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			for _, tool := range srv.ListTools() {
+				want = append(want, tool.Name)
+			}
+			if !slices.Equal(got, want) || !slices.Contains(got, "vm_get") || slices.Contains(got, f.read.Name) || group == "all" && len(got) != 182 {
+				t.Fatalf("%s %s: got %d tools, want %d built-ins", dir, group, len(got), len(want))
+			}
+		}
+		code, out, stderr := runCLI(t, request, "--json", "mcp", "--modules", dir, "--toolsets", "widget")
+		_, reason, msg := cliJSONError(t, stderr)
+		if code != 2 || out != "" || reason != clerrors.CodeConfigInvalid || msg != cause {
+			t.Fatalf("%s: exit %d, %s", dir, code, stderr)
+		}
+	}
+}
+
+func TestModulesRejectedHint(t *testing.T) {
+	setupCLI(t)
+	mountFixture(t)
+	t.Setenv("CLOUDRU_PROJECT_ID", gatewayworld.A)
+	code, out, stderr := runCLI(t, moduleRequest, "mcp", "--modules", "partial", "--toolsets", "widget")
+	if code != 0 || !strings.Contains(out, "alpha") || strings.Contains(out, "invalid declaration") ||
+		!strings.Contains(stderr, "module rejected: sample (invalid declaration); run evo doctor --modules") {
+		t.Fatalf("partial admission: %d %.200s %s", code, out, stderr)
+	}
+	for _, args := range [][]string{
+		{"sample", "get", "X"}, {"tools", "call", "sample_get"}, {"tools", "describe", "sample_get"}, {"tools", "list", "--group", "sample"},
+		{"agent", "skill", "--group", "sample"}, {"tools", "call", "agent_skill", "--arg", "group=sample"},
+	} {
+		code, out, stderr := runCLI(t, "", append([]string{"--json", "--modules", "partial"}, args...)...)
+		if code != 1 || out != "" || !strings.Contains(stderr, "USAGE") || !strings.Contains(stderr, "some modules were rejected; see 'evo doctor --modules'") {
+			t.Errorf("%v: exit %d, %s", args, code, stderr)
+		}
+	}
+}
+
+func TestModulesAgentSetup(t *testing.T) {
+	setupCLI(t)
+	f := mountFixture(t)
+	for _, flag := range []string{"--modules=catalog", "--module-token-source=profile"} {
+		code, out, stderr := runCLI(t, "", "--json", "agent", "setup", "--print", "json", flag)
+		if code != 1 || out != "" || !strings.Contains(stderr, "USAGE") || !strings.Contains(stderr, ".mcp.json") ||
+			!strings.Contains(stderr, "docs/mcp.md") || f.loads.Load() != 0 {
+			t.Errorf("%s: exit %d, %s", flag, code, stderr)
+		}
+	}
+}
+
+func TestModulesCredentialsOnlyProfile(t *testing.T) {
+	cloud := setupCLI(t)
+	f := mountFixture(t)
+	creds := "profiles:\n  chosen:\n    key_id: " + fakeKeyID + "\n    secret: " + fakeSecret + "\n"
+	if err := config.WriteFilePrivate(config.CredentialsPath(), []byte(creds)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLOUDRU_PROJECT_ID", gatewayworld.A)
+	for _, args := range [][]string{
+		{"widget", "item-get", "X"},
+		{"mcp", "--toolsets", "widget", "--allow-project", gatewayworld.A},
+	} {
+		code, out, stderr := runCLI(t, moduleRequest, append([]string{"--json", "--modules", "catalog", "--profile", "chosen"}, args...)...)
+		text := out + stderr
+		if (args[0] == "mcp" && code != 0 || args[0] != "mcp" && code != 2) || !strings.Contains(text, "CONFIG_INVALID") ||
+			!strings.Contains(text, "config.yaml") || !strings.Contains(text, "evo configure") || !strings.Contains(text, "evo login") ||
+			strings.Contains(text, config.Dir()) || strings.Contains(text, fakeSecret) || f.calls.Load() != 0 || cloud.iamCalls.Load() != 0 {
+			t.Errorf("%v: unexpected profile refusal, exit %d, %.400s", args, code, text)
+		}
 	}
 }

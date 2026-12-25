@@ -88,6 +88,10 @@ CLI: их пишет 'evo agent setup --read-only --skill'.
 				// MCP server gives it — with the commands, for a terminal.
 				answer, err := callEngineTool(cmd, "agent_skill", map[string]any{"group": group}, &tools.Caller{})
 				if err != nil {
+					var ce *clerrors.CLIError
+					if stderrors.As(err, &ce) && ce.Code == clerrors.CodeUsage {
+						return moduleLookupError(cmd, ce.Message, ce.Hint)
+					}
 					return err
 				}
 				if cmdPrinter(cmd).IsJSON() {
@@ -142,7 +146,15 @@ func newAgentSetupCmd() *cobra.Command {
   evo agent setup --client gigaagent
   evo agent setup --client vscode --http http://127.0.0.1:8080/mcp
   evo agent setup --print json`,
-		Args: noArgs,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("modules") || cmd.Flags().Changed("module-token-source") {
+				return clerrors.New(clerrors.CodeUsage,
+					i18n.T("In 1.11 'evo agent setup' does not add --modules or --module-token-source automatically",
+						"В версии 1.11 'evo agent setup' не добавляет --modules и --module-token-source автоматически"),
+					i18n.T("See the .mcp.json example in docs/mcp.md.", "Пример .mcp.json приведён в docs/mcp.md."))
+			}
+			return noArgs(cmd, args)
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			o.readOnlySet = cmd.Flags().Changed("read-only")
 			return runAgentSetup(cmd, o)

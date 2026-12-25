@@ -439,6 +439,12 @@ func splitLegacyKey(v string) (keyID, secret string, ok bool) {
 	return keyID, secret, found && keyID != "" && secret != ""
 }
 
+// ErrProfileSettings is safe to show even when local configuration paths
+// and profile names must remain private.
+var ErrProfileSettings = i18n.Err(
+	"The selected profile needs a section in config.yaml. Create it with evo configure or evo login.",
+	"Для выбранного профиля нужен раздел в config.yaml. Создайте его через evo configure или evo login.")
+
 // applyProfile merges config.yaml and credentials.yaml entries of profile.
 func applyProfile(cfg *Config, name string, explicit, skipCredentials bool, origins map[string]string) error {
 	settings, err := readSettingsFile()
@@ -461,6 +467,9 @@ func applyProfile(cfg *Config, name string, explicit, skipCredentials bool, orig
 		if explicit {
 			if Dir() == "" {
 				return NoConfigDir()
+			}
+			if skipCredentials {
+				return clerrors.Wrap(clerrors.CodeConfigInvalid, ErrProfileSettings.Error(), "", ErrProfileSettings)
 			}
 			return clerrors.New(clerrors.CodeConfigInvalid,
 				i18n.Tf("profile %q not found in %s", "профиль %q не найден в %s", name, Dir()),
