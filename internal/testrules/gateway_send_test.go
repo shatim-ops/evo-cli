@@ -69,7 +69,7 @@ func gatewaySends(files map[string][]byte) error {
 				c := calls[sel]
 				switch sel.Sel.Name {
 				case "post", "request", "Do", "RoundTrip", "sendMutation", "read", "NoteWriteStrict",
-					"Post", "Head", "PostForm", "Dial", "DialTimeout":
+					"Post", "Head", "PostForm", "Dial", "DialTimeout", "DialTCP", "DialIP", "DialUDP", "DialWithDialer":
 				case "DialContext":
 					if owner == "moduleHTTP" && render(sel) == "dialer.DialContext" {
 						return true
@@ -110,8 +110,9 @@ func gatewaySends(files map[string][]byte) error {
 			if err != nil {
 				return err
 			}
-			if owner == "mount.exchange" || owner == "mount.send" {
+			if ok && fd.Body != nil {
 				var inLoop error
+				iife := map[*ast.FuncLit]bool{}
 				var checkLoops func(n ast.Node, loop bool)
 				checkLoops = func(n ast.Node, loop bool) {
 					if n == nil || inLoop != nil {
@@ -120,10 +121,25 @@ func gatewaySends(files map[string][]byte) error {
 					switch x := n.(type) {
 					case *ast.ForStmt, *ast.RangeStmt:
 						loop = true
+					case *ast.FuncLit:
+						if !iife[x] {
+							loop = false
+						}
 					case *ast.CallExpr:
-						if sel, ok := x.Fun.(*ast.SelectorExpr); ok && loop && (sel.Sel.Name == "sendMutation" || sel.Sel.Name == "exchange") {
-							inLoop = fmt.Errorf("looped gateway send %s.%s at %v", owner, sel.Sel.Name, fs.Position(sel.Pos()))
-							return
+						if fl, ok := x.Fun.(*ast.FuncLit); ok {
+							iife[fl] = true
+						}
+						if sel, ok := x.Fun.(*ast.SelectorExpr); ok && loop {
+							switch sel.Sel.Name {
+							case "sendMutation", "exchange", "send", "mutation":
+								inLoop = fmt.Errorf("looped gateway send %s.%s at %v", owner, sel.Sel.Name, fs.Position(sel.Pos()))
+								return
+							case "post", "request", "Do", "RoundTrip":
+								if owner != "session.discover" {
+									inLoop = fmt.Errorf("looped gateway send %s.%s at %v", owner, sel.Sel.Name, fs.Position(sel.Pos()))
+									return
+								}
+							}
 						}
 					}
 					ast.Inspect(n, func(child ast.Node) bool {
@@ -202,5 +218,15 @@ func TestGatewaySend(t *testing.T) {
 	loopMutant["mount.go"] = bytes.Replace(files["mount.go"], []byte("result.out, err = s.sendMutation(op, args)"), []byte("for range 1 { result.out, err = s.sendMutation(op, args) }"), 1)
 	if gatewaySends(loopMutant) == nil {
 		t.Fatal("looped sendMutation passed")
+	}
+	sendLoopMutant := maps.Clone(files)
+	sendLoopMutant["mutation.go"] = bytes.Replace(files["mutation.go"], []byte("result, err := m.exchange(ctx, mod, op, args, secrets, mutationBudget)"), []byte("var result exchangeResult; var err error; for range 1 { result, err = m.exchange(ctx, mod, op, args, secrets, mutationBudget) }"), 1)
+	if gatewaySends(sendLoopMutant) == nil {
+		t.Fatal("looped exchange in send passed")
+	}
+	dialMutant := maps.Clone(files)
+	dialMutant["client.go"] = bytes.Replace(files["client.go"], []byte("dialer.DialContext"), []byte("net.DialTCP"), 1)
+	if gatewaySends(dialMutant) == nil {
+		t.Fatal("net.DialTCP passed")
 	}
 }
