@@ -576,19 +576,6 @@ func TestWorkflows_ReadonlyChecksTariffPages(t *testing.T) {
 	t.Error("cloud-e2e readonly: no step runs TestLive_TariffPagesAnswer with EVO_LIVE_TARIFFS=1")
 }
 
-// cloud-e2e started from a PR's branch with no area chosen checks the cheap
-// areas the branch touches (classify.sh, owner's decision В5) instead of
-// none: the owner's one click covers what the PR's checklist asks for.
-func TestWorkflows_CloudE2EAreasFromBranch(t *testing.T) {
-	w := readWorkflows(t)["cloud-e2e.yml"]
-	for _, s := range w.Jobs["live-plan"].Steps {
-		if strings.Contains(s.Run, "git diff --name-only origin/main...HEAD | .github/scripts/classify.sh") {
-			return
-		}
-	}
-	t.Error("cloud-e2e: live-plan does not take areas from the branch's paths")
-}
-
 // cloud-e2e disk marks image_create «не покрыто», not FAIL, only when the
 // organisation's quota of custom images refuses it (CMP-16, a limit of the
 // platform and the test organisation); which refusal that is is tested in

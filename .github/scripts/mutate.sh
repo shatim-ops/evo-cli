@@ -13,11 +13,26 @@ survived=0 killed=0
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Манифест называет один тест верхнего уровня. Сверяем пару пакет/тест
+# до и после порчи. Сбой пакета, чужого подтеста или текст в Output
+# не подтверждают, что мутацию поймал именно этот тест.
+test_result() {
+  jq -ers --arg action "$1" --arg run "$2" '
+    [.[] | select(.Action == $action and .Test != null)
+         | select($action == "fail" or (.Test | contains("/") | not))] as $tests
+    | select(($tests | length) == 1)
+    | $tests[0] as $t
+    | select($t.Test | (contains("/") | not) and test($run))
+    | select(any(.[]; .Package == $t.Package and .Test == null and .Action == $action and .FailedBuild == null))
+    | [$t.Package, $t.Test] | @tsv
+  ' "$3"
+}
+
 while IFS=$'\t' read -r id file find replace pkg run; do
   [[ -z "$id" || "$id" == \#* ]] && continue
   # Сначала зелёный базовый контроль, иначе красная база выглядела бы как убитая мутация.
-  if ! go test -v -count=1 -run "$run" "$pkg" </dev/null >"$work/base.log" 2>&1 ||
-    grep -q 'testing: warning: no tests to run' "$work/base.log"; then
+  if ! go test -json -count=1 -run "$run" "$pkg" </dev/null >"$work/base.json" ||
+    ! baseline="$(test_result pass "$run" "$work/base.json")"; then
     echo "| $id | база не прошла или тесты не найдены | $pkg -run $run |" >>"$summary"
     survived=$((survived + 1))
     continue
@@ -40,11 +55,11 @@ PY
     # Не собирается (включая тестовый пакет) — тест упал бы на сборке, а не на инварианте.
     echo "| $id | не собирается: мутация негодна | — |" >>"$summary"
     survived=$((survived + 1))
-  elif go test -v -count=1 -run "$run" "$pkg" </dev/null >"$work/mut.log" 2>&1; then
+  elif go test -json -count=1 -run "$run" "$pkg" </dev/null >"$work/mut.json"; then
     echo "| $id | **выжила**: $pkg -run $run зелёный | бэклог «Процесса» |" >>"$summary"
     survived=$((survived + 1))
-  elif ! grep -q -- '--- FAIL:' "$work/mut.log" || grep -q '\[build failed\]\|\[setup failed\]\|testing: warning: no tests to run' "$work/mut.log"; then
-    echo "| $id | сбой без --- FAIL (мутация не засчитана) | $pkg -run $run |" >>"$summary"
+  elif ! failed="$(test_result fail "$run" "$work/mut.json")" || [[ "$failed" != "$baseline" ]]; then
+    echo "| $id | нет подтверждённого падения выбранного теста | $pkg -run $run |" >>"$summary"
     survived=$((survived + 1))
   else
     echo "| $id | убита | $pkg -run $run |" >>"$summary"

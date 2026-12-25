@@ -630,9 +630,16 @@ jobs:
             esac
           done
           if [ ${#a[@]} = 0 ]; then
-            # e2e — основной прогон, он идёт всегда; в live его нет.
-            read -ra a <<<"$(git diff --name-only origin/main...HEAD | .github/scripts/classify.sh |
-              sed -n 's/^before=//p' | tr ' ' '\n' | grep -vx e2e | tr '\n' ' ')"
+            # read не передаёт код возврата подстановки. Ошибка на любом
+            # этапе выбора областей должна остановить план даже при E2E_CORE.
+            files="$(git diff --name-only origin/main...HEAD)" || exit $?
+            classified="$(.github/scripts/classify.sh <<<"$files")" || exit $?
+            before="$(grep '^before=' <<<"$classified")" || exit $?
+            read -ra candidates <<<"${before#before=}"
+            for area in "${candidates[@]}"; do
+              # Основной прогон e2e выполняется отдельно от live.
+              [ "$area" = e2e ] || a+=("$area")
+            done
             echo "::notice title=live-plan::области не выбраны; по изменениям ветки: ${a[*]:-нет}"
           fi
           if [ ${#a[@]} = 0 ] && [ "$E2E_CORE" != true ] && [ "$OS_SMOKE" != true ] &&
@@ -640,7 +647,8 @@ jobs:
             echo "::error::live-plan: пустой прогон cloud-e2e (e2e_core=false и не выбрана ни одна область/сервис)"
             exit 1
           fi
-          echo "areas=$(printf '%s\n' "${a[@]}" | jq -Rnc '[inputs | select(. != "")]')" >> "$GITHUB_OUTPUT"
+          areas="$(printf '%s\n' "${a[@]}" | jq -Rnc '[inputs | select(. != "")]')" || exit $?
+          echo "areas=$areas" >> "$GITHUB_OUTPUT"
 
   # Изменяющие инструменты вживую, по области на job (.github/scripts/
   # cloud-live.sh): ресурсы evo-e2e-<область>-<run>, удаление в том же job и

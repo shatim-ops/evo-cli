@@ -3,10 +3,10 @@
 # (не dev: шлюз модулей 1.11 отвергает dev при допуске каталога) и commit SHA,
 # в PATH — обёртка evo, у которой stderr идёт через redact.sed (evo_wrapper.sh).
 set -euo pipefail
+commit="$(.github/scripts/build_commit.sh)" || exit 1
 bin="$RUNNER_TEMP/evo-bin"
 mkdir -p "$bin"
 
-commit="${GITHUB_SHA:-$(git rev-parse HEAD)}"
 date_iso="$(git show -s --format=%cI HEAD 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
 ver="${EVO_BUILD_VERSION:-}"
 ver="${ver#v}"
