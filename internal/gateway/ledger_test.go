@@ -217,12 +217,31 @@ func TestLedgerRoundTrip(t *testing.T) {
 
 func TestReadOnly_ExternalMutation(t *testing.T) {
 	x, r := newLedger(t)
-	s := mcp.NewWithRegistry(r, core)
-	s.SetReadOnly()
-	if err := s.SetToolsets([]string{"ledger"}); err != nil {
-		t.Fatal(err)
+	// Seed an existing entry so update/run/delete have a valid target in the positive control.
+	createH, createArgs := ledgerPreview(t, r, "create", map[string]any{"name": "seed"})
+	if text, bad := createH(t.Context(), createArgs); bad || !strings.Contains(text, `"created"`) {
+		t.Fatalf("seed create failed: %s", text)
 	}
-	listed := string(encode(t, s.ListTools()))
+	baseAuth := x.Snapshot().AuthChecks
+	baseWrites := x.Snapshot().Writes
+	baseMutations := x.Snapshot().Mutations
+
+	sRW := mcp.NewWithRegistry(r, core)
+	sRO := mcp.NewWithRegistry(r, core)
+	sRO.SetReadOnly()
+	for _, s := range []*mcp.Server{sRW, sRO} {
+		if err := s.SetToolsets([]string{"ledger"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed := string(encode(t, sRO.ListTools()))
+	validArgs := map[string]map[string]any{
+		"ledger_entry_create": {"project_id": gatewayworld.A, "name": "two"},
+		"ledger_entry_update": {"project_id": gatewayworld.A, "id": "e-1", "active": false},
+		"ledger_entry_run":    {"project_id": gatewayworld.A, "id": "e-1"},
+		"ledger_entry_delete": {"project_id": gatewayworld.A, "id": "e-1"},
+	}
+	checked := 0
 	for _, tl := range r.Tools() {
 		if !tl.Decl.External {
 			continue
@@ -233,16 +252,50 @@ func TestReadOnly_ExternalMutation(t *testing.T) {
 		if !tl.Mutating {
 			continue
 		}
+		args, ok := validArgs[tl.Name]
+		if !ok {
+			t.Fatalf("missing valid args fixture for %s", tl.Name)
+		}
+		checked++
+		// Positive control on read-write server: identical valid args reach confirmation_required.
+		reqBytes, _ := json.Marshal(map[string]any{"name": tl.Name, "arguments": args})
 		in := `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tl.Name + `","arguments":{"confirmed":true}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":` + string(reqBytes) + `}
 `
-		var buf bytes.Buffer
-		if err := s.RunContext(t.Context(), strings.NewReader(in), &buf); err != nil || !strings.Contains(buf.String(), "USAGE") {
-			t.Fatal(err, buf.String())
+		var rwBuf bytes.Buffer
+		if err := sRW.RunContext(t.Context(), strings.NewReader(in), &rwBuf); err != nil || !strings.Contains(rwBuf.String(), "confirmation_required") {
+			t.Fatalf("positive control %s failed: %v %s", tl.Name, err, rwBuf.String())
+		}
+		// Negative control on --read-only server with the exact same valid args (and with confirmed=true):
+		// must fail without any upstream call or write.
+		roAuthBefore := x.Snapshot().AuthChecks
+		for _, withConfirm := range []bool{false, true} {
+			a := maps.Clone(args)
+			if withConfirm {
+				a["confirmed"] = true
+			}
+			roReq, _ := json.Marshal(map[string]any{"name": tl.Name, "arguments": a})
+			roIn := `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":` + string(roReq) + `}
+`
+			var roBuf bytes.Buffer
+			if err := sRO.RunContext(t.Context(), strings.NewReader(roIn), &roBuf); err != nil {
+				t.Fatalf("read-only %s: %v", tl.Name, err)
+			}
+			_, reply, _ := strings.Cut(roBuf.String(), "\n")
+			if !strings.Contains(reply, `"isError":true`) && !strings.Contains(reply, `"error":{`) {
+				t.Fatalf("read-only %s (confirmed=%v) did not return error: %s", tl.Name, withConfirm, reply)
+			}
+		}
+		if x.Snapshot().AuthChecks != roAuthBefore {
+			t.Fatalf("read-only %s contacted provider: %d -> %d", tl.Name, roAuthBefore, x.Snapshot().AuthChecks)
 		}
 	}
-	if x.Snapshot().AuthChecks != 0 {
-		t.Fatal(x.Snapshot())
+	if checked != len(validArgs) {
+		t.Fatalf("checked %d mutating tools, want %d", checked, len(validArgs))
+	}
+	if got := x.Snapshot(); got.Writes != baseWrites || got.Mutations != baseMutations || got.AuthChecks < baseAuth {
+		t.Fatalf("unexpected provider mutations under read-only: %+v", got)
 	}
 }
 
@@ -434,5 +487,99 @@ func TestLedgerStdioToTLS(t *testing.T) {
 	}
 	if out := call("list", map[string]any{"limit": 1}); out["module_answer"] == nil || x.Snapshot().Mutations != 4 {
 		t.Fatal(out)
+	}
+}
+
+func TestScalarSecretReflection(t *testing.T) {
+	// End-to-end TLS check: entry.create returns {"amount":0,"active":true}.
+	for _, tc := range []struct {
+		name     string
+		secret   string
+		wantFail bool
+	}{
+		{"short numeric reflected in integer amount=0", "0", true},
+		{"boolean reflected in bool active=true", "true", true},
+		{"close benign numeric value allowed", "1", false},
+		{"close benign boolean word allowed", "false", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, r := newLedger(t)
+			h, args := ledgerPreview(t, r, "create", map[string]any{
+				"name":        "scalar-check",
+				"access_code": tc.secret,
+			})
+			text, bad := h(t.Context(), args)
+			if tc.wantFail {
+				if !bad || !strings.Contains(text, "API_ERROR") || (!strings.Contains(text, "Outcome unknown") && !strings.Contains(text, "Исход неизвестен")) {
+					t.Fatalf("expected scalar secret reflection rejection, got bad=%v text=%s", bad, text)
+				}
+				if got := x.Snapshot(); got.Mutations != 1 || got.Writes != 1 {
+					t.Fatalf("expected single attempt without retry: %+v", got)
+				}
+				if pending := intent.Pending(intent.Dir(r.StateDir())); len(pending) != 1 {
+					t.Fatalf("expected 1 open intent after scalar reflection, got %d", len(pending))
+				}
+			} else {
+				if bad || !strings.Contains(text, `"created"`) {
+					t.Fatalf("benign close value wrongly rejected: bad=%v text=%s", bad, text)
+				}
+			}
+		})
+	}
+	// Unit-level check on responseGuard & reflected for long numeric secrets (exact & substring)
+	// and short numeric negative controls.
+	g := responseGuard{secrets: []string{"987654321"}}
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"amount":987654321}}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"amount":98765432199}}}`,
+	} {
+		if _, err := g.rpcResult([]byte(body), 1); err == nil {
+			t.Fatalf("long numeric secret passed rpcResult: %s", body)
+		}
+	}
+	if !reflected(map[string]any{"amount": json.Number("987654321")}, "", []string{"987654321"}) {
+		t.Fatal("reflected missed json.Number secret")
+	}
+	if !reflected(map[string]any{"amount": int64(987654321)}, "", []string{"987654321"}) {
+		t.Fatal("reflected missed int64 secret")
+	}
+	if !reflected(map[string]any{"active": true}, "", []string{"true"}) {
+		t.Fatal("reflected missed bool secret")
+	}
+	if reflected(map[string]any{"amount": json.Number("420")}, "", []string{"42"}) {
+		t.Fatal("short secret wrongly matched longer integer")
+	}
+}
+
+func TestCreateWithoutParentRefusesForeignProfileHostBeforeConsent(t *testing.T) {
+	x, _ := newLedgerModule(t, "example.invalid", ledger(t))
+	// Switch to ProfileTokenSource: example.invalid is NOT *.cloud.ru.
+	x.tokens = ProfileTokenSource(func(context.Context) (auth.Token, error) {
+		t.Error("IAM must not be called for non-platform host")
+		return auth.Token{Value: "should-not-happen"}, nil
+	})
+	snap, ops, err := x.register()
+	if err != nil || len(ops) != 6 {
+		t.Fatalf("admission %v %v", snap.Rejected, err)
+	}
+	r2, err := tools.NewWithExternal(nil, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	r2.SetStateDir(stateDir)
+	tl, ok := r2.Lookup("ledger_entry_create")
+	if !ok {
+		t.Fatal("missing ledger_entry_create")
+	}
+	text, bad := tl.Handler(t.Context(), map[string]any{"project_id": gatewayworld.A, "name": "one"})
+	if !bad || !strings.Contains(text, "CONFIG_INVALID") || strings.Contains(text, "confirmation_required") {
+		t.Fatalf("expected CONFIG_INVALID before consent, got bad=%v text=%s", bad, text)
+	}
+	if len(intent.Pending(intent.Dir(stateDir))) != 0 {
+		t.Fatalf("intent must not be opened before host check")
+	}
+	if got := x.Snapshot(); got.AuthChecks != 0 || got.Mutations != 0 || got.Writes != 0 {
+		t.Fatalf("provider contacted on forbidden host: %+v", got)
 	}
 }

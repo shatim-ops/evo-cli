@@ -119,6 +119,11 @@ func gatewaySends(files map[string][]byte) error {
 						return
 					}
 					switch x := n.(type) {
+					case *ast.BranchStmt:
+						if x.Tok == token.GOTO {
+							inLoop = fmt.Errorf("goto in gateway %s at %v", owner, fs.Position(x.Pos()))
+							return
+						}
 					case *ast.ForStmt, *ast.RangeStmt:
 						loop = true
 					case *ast.FuncLit:
@@ -129,15 +134,25 @@ func gatewaySends(files map[string][]byte) error {
 						if fl, ok := x.Fun.(*ast.FuncLit); ok {
 							iife[fl] = true
 						}
-						if sel, ok := x.Fun.(*ast.SelectorExpr); ok && loop {
-							switch sel.Sel.Name {
-							case "sendMutation", "exchange", "send", "mutation":
-								inLoop = fmt.Errorf("looped gateway send %s.%s at %v", owner, sel.Sel.Name, fs.Position(sel.Pos()))
-								return
-							case "post", "request", "Do", "RoundTrip":
-								if owner != "session.discover" {
+						if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+							// Forbid direct recursion on send-carrying methods.
+							if _, method, hasDot := strings.Cut(owner, "."); hasDot && method == sel.Sel.Name {
+								switch method {
+								case "sendMutation", "exchange", "send", "mutation", "post", "request":
+									inLoop = fmt.Errorf("recursive gateway send %s at %v", owner, fs.Position(sel.Pos()))
+									return
+								}
+							}
+							if loop {
+								switch sel.Sel.Name {
+								case "sendMutation", "exchange", "send", "mutation":
 									inLoop = fmt.Errorf("looped gateway send %s.%s at %v", owner, sel.Sel.Name, fs.Position(sel.Pos()))
 									return
+								case "post", "request", "Do", "RoundTrip":
+									if owner != "session.discover" {
+										inLoop = fmt.Errorf("looped gateway send %s.%s at %v", owner, sel.Sel.Name, fs.Position(sel.Pos()))
+										return
+									}
 								}
 							}
 						}
@@ -228,5 +243,15 @@ func TestGatewaySend(t *testing.T) {
 	dialMutant["client.go"] = bytes.Replace(files["client.go"], []byte("dialer.DialContext"), []byte("net.DialTCP"), 1)
 	if gatewaySends(dialMutant) == nil {
 		t.Fatal("net.DialTCP passed")
+	}
+	doubleSendMutant := maps.Clone(files)
+	doubleSendMutant["mount.go"] = bytes.Replace(files["mount.go"], []byte("result.out, err = s.sendMutation(op, args)"), []byte("result.out, err = s.sendMutation(op, args); result.out, err = s.sendMutation(op, args)"), 1)
+	if gatewaySends(doubleSendMutant) == nil {
+		t.Fatal("two sequential sendMutation calls passed")
+	}
+	gotoMutant := maps.Clone(files)
+	gotoMutant["mount.go"] = bytes.Replace(files["mount.go"], []byte("result.out, err = s.sendMutation(op, args)"), []byte("again:\nresult.out, err = s.sendMutation(op, args)\nif err != nil { goto again }"), 1)
+	if gatewaySends(gotoMutant) == nil {
+		t.Fatal("goto retry passed")
 	}
 }

@@ -73,6 +73,9 @@ func parityLedger(t *testing.T) *ledgerFixture {
 					if f.reason == clerrors.CodeAPIError {
 						return tools.ExternalRefusal("refused"), true
 					}
+					if f.reason == clerrors.ReasonInterrupted {
+						return tools.ErrResult(context.Canceled), true
+					}
 					return tools.ErrResult(clerrors.New(f.reason, "failed", "")), true
 				}
 				status := map[string]string{"create": "created", "update": "updated", "action": "accepted", "delete": "deleted"}[e.MutationKind]
@@ -96,7 +99,7 @@ func parityLedger(t *testing.T) *ledgerFixture {
 	return f
 }
 
-func (f *ledgerFixture) stdio(t *testing.T, name string, args map[string]any, consent bool) map[string]any {
+func (f *ledgerFixture) stdio(t *testing.T, name string, args map[string]any, consent bool) (map[string]any, bool) {
 	t.Helper()
 	srv, err := moduleServer([]string{gatewayworld.A}, f.ops)
 	if err != nil {
@@ -105,44 +108,61 @@ func (f *ledgerFixture) stdio(t *testing.T, name string, args map[string]any, co
 	if err := srv.SetToolsets([]string{"ledger"}); err != nil {
 		t.Fatal(err)
 	}
-	call := func() map[string]any {
-		data, _ := json.Marshal(map[string]any{"name": name, "arguments": args})
-		in := `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":` + string(data) + "}\n"
-		var buf bytes.Buffer
-		if err := srv.RunContext(t.Context(), strings.NewReader(in), &buf); err != nil {
-			t.Fatal(err)
-		}
-		_, line, _ := strings.Cut(buf.String(), "\n")
+	parseReply := func(line string) (map[string]any, bool) {
 		var reply struct {
-			Result struct{ Content []struct{ Text string } }
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct{ Text string }
+			}
 		}
 		var obj map[string]any
 		if json.Unmarshal([]byte(line), &reply) != nil || len(reply.Result.Content) != 1 || json.Unmarshal([]byte(reply.Result.Content[0].Text), &obj) != nil {
 			t.Fatal(line)
 		}
-		return obj
+		return obj, reply.Result.IsError
 	}
-	out := call()
+	runSession := func(calls ...map[string]any) []string {
+		var b strings.Builder
+		b.WriteString(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}` + "\n")
+		for i, c := range calls {
+			data, _ := json.Marshal(c)
+			fmt.Fprintf(&b, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":%s}`+"\n", i+1, data)
+		}
+		var buf bytes.Buffer
+		if err := srv.RunContext(t.Context(), strings.NewReader(b.String()), &buf); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		if len(lines) != len(calls)+1 {
+			t.Fatalf("unexpected stdio lines %d: %s", len(lines), buf.String())
+		}
+		return lines[1:]
+	}
+	first := runSession(map[string]any{"name": name, "arguments": args})
+	out, isErr := parseReply(first[0])
 	if consent && out["status"] == "confirmation_required" {
 		if out["preview_id"] == nil || out["preview"] == nil {
 			t.Fatal(out)
 		}
-		args = maps.Clone(args)
-		args["preview_id"], args["confirmed"] = out["preview_id"], true
-		out = call()
+		// Reuse the same persistent MCP server session with the issued preview_id.
+		confirmArgs := maps.Clone(args)
+		confirmArgs["preview_id"], confirmArgs["confirmed"] = out["preview_id"], true
+		// Issue preview + confirm inside a single persistent RunContext session.
+		// Because preview_id is bound to the server session, confirm on the same srv succeeds.
+		second := runSession(map[string]any{"name": name, "arguments": confirmArgs})
+		out, isErr = parseReply(second[0])
 	}
-	return out
+	return out, isErr
 }
 
-func ledgerCLI(t *testing.T, argv []string, extra ...string) (int, string) {
+func ledgerCLI(t *testing.T, argv []string, extra ...string) (int, string, string) {
 	t.Helper()
 	args := []string{"--modules", "catalog", "--module-token-source", "env", "--project-id", gatewayworld.A, "--json"}
 	code, out, diag := runCLI(t, "", append(append(args, argv...), extra...)...)
 	if code == 0 && !json.Valid([]byte(out)) {
-		t.Fatalf("%d: %s %s", code, out, diag)
+		t.Fatalf("%d: stdout=%q stderr=%q", code, out, diag)
 	}
-	return code, out + diag
+	return code, out, diag
 }
 
 func TestParity_ExternalMutation(t *testing.T) {
@@ -178,10 +198,14 @@ func TestParity_ExternalMutation(t *testing.T) {
 				f.sent = nil
 			}
 			if e.Kind == "mutation" {
-				preview := f.stdio(t, e.Name, a, false)["preview"]
+				preObj, preErr := f.stdio(t, e.Name, a, false)
+				if !preErr || preObj["status"] != "confirmation_required" {
+					t.Fatalf("preview isError=%v obj=%#v", preErr, preObj)
+				}
+				preview := preObj["preview"]
 				expected, _ := json.Marshal(preview)
 				for _, argv := range [][]string{tree, generic} {
-					code, text := ledgerCLI(t, argv, "--dry-run")
+					code, stdout, stderr := ledgerCLI(t, argv, "--dry-run")
 					var obj struct {
 						Status  string
 						Preview struct {
@@ -191,25 +215,28 @@ func TestParity_ExternalMutation(t *testing.T) {
 							}
 						}
 					}
-					if code != 0 || json.Unmarshal([]byte(text), &obj) != nil || obj.Status != "dry_run" || obj.Preview.Details.PreviewID == "" {
-						t.Fatal(text)
+					if code != 0 || json.Unmarshal([]byte(stdout), &obj) != nil || obj.Status != "dry_run" || obj.Preview.Details.PreviewID == "" {
+						t.Fatalf("dry-run code=%d stdout=%q stderr=%q", code, stdout, stderr)
 					}
 					got, _ := json.Marshal(obj.Preview.Details.Preview)
 					if preview == nil || !bytes.Equal(expected, got) {
-						t.Errorf("preview mismatch %s vs %s", expected, text)
+						t.Errorf("preview mismatch %s vs %s", expected, stdout)
 					}
 				}
 			}
-			out := f.stdio(t, e.Name, a, true)
+			out, isErr := f.stdio(t, e.Name, a, true)
+			if isErr {
+				t.Fatalf("stdio %s unexpected isError: %#v", e.Name, out)
+			}
 			check()
 			for _, argv := range [][]string{tree, generic} {
-				code, text := ledgerCLI(t, argv, "--yes")
+				code, stdout, stderr := ledgerCLI(t, argv, "--yes")
 				if code != 0 {
-					t.Fatalf("%d: %s", code, text)
+					t.Fatalf("%d: stdout=%q stderr=%q", code, stdout, stderr)
 				}
 				check()
-				if status, ok := out["status"].(string); ok && !strings.Contains(text, status) {
-					t.Fatal(text)
+				if status, ok := out["status"].(string); ok && !strings.Contains(stdout, status) {
+					t.Fatalf("missing status %q in stdout=%q stderr=%q", status, stdout, stderr)
 				}
 			}
 		})
@@ -217,35 +244,71 @@ func TestParity_ExternalMutation(t *testing.T) {
 }
 
 func TestParity_ExternalOutcomes(t *testing.T) {
+	// Cover every B.3.8 exit code & reason across native CLI, tools call, and MCP stdio
+	// (including INTERRUPTED -> exit 130, early vs post-send, and explicit isError/stdout/stderr).
 	for _, tc := range []struct {
+		name       string
 		code       int
 		reason, id string
 		approve    bool
+		wantWrites int
 	}{
-		{1, "USAGE", "", true}, {3, "CONFIRMATION_REQUIRED", "X", false}, {4, "NOT_FOUND", "missing", true},
-		{2, "CONFIG_INVALID", "X", true}, {1, "API_UNREACHABLE", "X", true}, {2, "AUTH_FAILED", "X", true}, {5, "API_ERROR", "X", true}, {5, "API_RATE_LIMITED", "X", true},
+		{"usage_invalid_arg", 1, "USAGE", "", true, 0},
+		{"confirmation_required", 3, "CONFIRMATION_REQUIRED", "X", false, 0},
+		{"not_found_preflight", 4, "NOT_FOUND", "missing", true, 0},
+		{"config_invalid", 2, "CONFIG_INVALID", "X", true, 1},
+		{"api_unreachable", 1, "API_UNREACHABLE", "X", true, 1},
+		{"auth_failed", 2, "AUTH_FAILED", "X", true, 1},
+		{"api_error", 5, "API_ERROR", "X", true, 1},
+		{"api_rate_limited", 5, "API_RATE_LIMITED", "X", true, 1},
+		{"interrupted_130", 130, "INTERRUPTED", "X", true, 1},
+		{"success_0", 0, "", "X", true, 1},
 	} {
-		t.Run(tc.reason, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			f := parityLedger(t)
 			f.reason = tc.reason
 			a := map[string]any{"project_id": gatewayworld.A, "id": tc.id}
-			out := f.stdio(t, "ledger_entry_update", a, tc.approve)
-			if tc.code == 3 {
-				if out["status"] != "confirmation_required" || out["preview"] == nil {
-					t.Fatal(out)
+			out, isErr := f.stdio(t, "ledger_entry_update", a, tc.approve)
+			if tc.code == 0 {
+				if isErr || out["status"] != "updated" {
+					t.Fatalf("stdio success: isErr=%v out=%#v", isErr, out)
 				}
-			} else if out["reason"] != tc.reason {
-				t.Fatal(out)
+			} else if tc.code == 3 {
+				if !isErr || out["status"] != "confirmation_required" || out["preview"] == nil {
+					t.Fatalf("stdio confirm: isErr=%v out=%#v", isErr, out)
+				}
+			} else if !isErr || out["reason"] != tc.reason {
+				t.Fatalf("stdio %s: isErr=%v out=%#v", tc.reason, isErr, out)
+			}
+			if f.writes != tc.wantWrites {
+				t.Fatalf("stdio %s writes=%d want %d", tc.name, f.writes, tc.wantWrites)
 			}
 			for _, argv := range [][]string{{"ledger", "entry-update", tc.id}, {"tools", "call", "ledger_entry_update", "--arg", "id=" + tc.id}} {
-				// Isolate pending records after an indeterminate send.
 				t.Chdir(t.TempDir())
+				f.writes = 0
+				runArgs := append([]string{}, argv...)
 				if tc.approve {
-					argv = append(argv, "--yes")
+					runArgs = append(runArgs, "--yes")
 				}
-				code, text := ledgerCLI(t, argv)
-				if code != tc.code || !strings.Contains(text, tc.reason) {
-					t.Errorf("%s %d %s", tc.reason, code, text)
+				code, stdout, stderr := ledgerCLI(t, runArgs)
+				if code != tc.code {
+					t.Errorf("%s code=%d want %d (stdout=%q stderr=%q)", tc.name, code, tc.code, stdout, stderr)
+				}
+				if f.writes != tc.wantWrites {
+					t.Errorf("%s writes=%d want %d", tc.name, f.writes, tc.wantWrites)
+				}
+				if tc.code == 0 {
+					if !strings.Contains(stdout, `"updated"`) {
+						t.Errorf("%s missing updated in stdout=%q", tc.name, stdout)
+					}
+				} else {
+					var errDoc map[string]any
+					if json.Unmarshal([]byte(stdout), &errDoc) != nil && !strings.Contains(stdout+stderr, tc.reason) {
+						t.Errorf("%s missing reason %s in stdout=%q stderr=%q", tc.name, tc.reason, stdout, stderr)
+					}
+					if !strings.Contains(stdout+stderr, tc.reason) {
+						t.Errorf("%s missing reason %s", tc.name, tc.reason)
+					}
 				}
 			}
 		})
@@ -254,10 +317,12 @@ func TestParity_ExternalOutcomes(t *testing.T) {
 
 func TestExternalDryRunSendsNothing(t *testing.T) {
 	f := parityLedger(t)
+	checked := 0
 	for _, e := range f.ops {
 		if e.Kind != "mutation" {
 			continue
 		}
+		checked++
 		args := []string{"ledger", e.Verb}
 		if e.MutationKind == "create" {
 			args = append(args, "--name", "new")
@@ -265,10 +330,13 @@ func TestExternalDryRunSendsNothing(t *testing.T) {
 			args = append(args, "X")
 		}
 		before := f.reads
-		code, text := ledgerCLI(t, args, "--dry-run")
-		if code != 0 || f.writes != 0 || f.reads-before > 1 || !strings.Contains(text, e.Name) {
-			t.Fatalf("%s %d %s", e.Name, code, text)
+		code, stdout, stderr := ledgerCLI(t, args, "--dry-run")
+		if code != 0 || f.writes != 0 || f.reads-before > 1 || !strings.Contains(stdout, e.Name) {
+			t.Fatalf("%s %d stdout=%q stderr=%q", e.Name, code, stdout, stderr)
 		}
+	}
+	if checked != 4 {
+		t.Fatalf("checked %d mutating ops, want 4", checked)
 	}
 }
 

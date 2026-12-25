@@ -79,8 +79,16 @@ func (g responseGuard) checkRPCValue(d *json.Decoder, depth int) bool {
 		end, err := d.Token()
 		return err == nil && end == json.Delim(']')
 	default:
-		str, ok := tok.(string)
-		return !ok || !g.contains(str)
+		switch v := tok.(type) {
+		case string:
+			return !g.contains(v)
+		case json.Number:
+			return !g.contains(v.String())
+		case bool:
+			return !g.contains(strconv.FormatBool(v))
+		default:
+			return true
+		}
 	}
 }
 

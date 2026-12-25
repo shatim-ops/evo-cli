@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -235,12 +236,25 @@ func (m *mount) exchange(parent context.Context, mod Module, op Operation, args 
 
 // Recheck after visibleText escaping, before encoding any response.
 func reflected(value any, token string, secrets []string) bool {
+	checkScalar := func(s string) bool {
+		return token != "" && strings.Contains(s, token) || reflects(s, secrets)
+	}
 	switch v := value.(type) {
 	case string:
-		return token != "" && strings.Contains(v, token) || reflects(v, secrets)
+		return checkScalar(v)
+	case json.Number:
+		return checkScalar(v.String())
+	case int64:
+		return checkScalar(strconv.FormatInt(v, 10))
+	case int:
+		return checkScalar(strconv.Itoa(v))
+	case float64:
+		return checkScalar(strconv.FormatFloat(v, 'f', -1, 64))
+	case bool:
+		return checkScalar(strconv.FormatBool(v))
 	case map[string]any:
 		for k, child := range v {
-			if token != "" && strings.Contains(k, token) || reflects(k, secrets) || reflected(child, token, secrets) {
+			if checkScalar(k) || reflected(child, token, secrets) {
 				return true
 			}
 		}
