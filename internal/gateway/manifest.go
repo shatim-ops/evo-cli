@@ -5,6 +5,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 
@@ -13,16 +14,20 @@ import (
 )
 
 const (
-	knownContract = "1.0"
-	maxTools      = 16
-	maxFields     = 32
-	maxEnum       = 64
-	maxNoteRunes  = 160
-	maxNoteBytes  = 320
-	maxIDRunes    = 256
-	maxIDBytes    = 512
-	maxFieldRunes = 1024
-	maxFieldBytes = 2048
+	knownContract      = "1.0"
+	maxTools           = 16
+	maxFields          = 32
+	maxEnum            = 64
+	maxNoteRunes       = 160
+	maxNoteBytes       = 320
+	fieldNoteSeparator = " — "
+	// MaxOperationTextBytes leaves 600 bytes of each MCP tools/list entry
+	// for the name, schema, annotations, delimiters and fixed warnings.
+	MaxOperationTextBytes = 900
+	maxIDRunes            = 256
+	maxIDBytes            = 512
+	maxFieldRunes         = 1024
+	maxFieldBytes         = 2048
 )
 
 var (
@@ -140,6 +145,13 @@ func reservedField(name string) bool {
 	return reservedFields[name] || secretsent.HasRoot(name)
 }
 
+// Count the bytes as sent in tools/list, including JSON escapes. The
+// enclosing quotes are part of the fixed overhead.
+func textBytes(s string) int {
+	b, _ := json.Marshal(s)
+	return len(b) - 2
+}
+
 func (op Operation) validateFields() error {
 	id := op.ID
 	if !(Text{id.RU, id.EN}).valid(128, 256) || id.MinLength < 1 || id.MaxLength < id.MinLength || id.MaxLength > maxIDRunes ||
@@ -147,6 +159,9 @@ func (op Operation) validateFields() error {
 		len(op.Fields) == 0 || len(op.Fields) > maxFields {
 		return errField
 	}
+	title := textBytes(op.Title)
+	en := title + textBytes(id.EN) + textBytes(op.Description.EN)
+	ru := title + textBytes(id.RU) + textBytes(op.Description.RU)
 	fields := map[string]bool{}
 	for _, f := range op.Fields {
 		if !fieldName.MatchString(f.Name) || len(f.Name) > 64 || reservedField(f.Name) || fields[f.Name] ||
@@ -155,6 +170,12 @@ func (op Operation) validateFields() error {
 			return errField
 		}
 		fields[f.Name] = true
+		if f.Note != nil {
+			// strings.Join in ExternalRead.tool adds a space per note.
+			prefixBytes := 1 + len(f.Name) + len(fieldNoteSeparator)
+			en += prefixBytes + textBytes(f.Note.EN)
+			ru += prefixBytes + textBytes(f.Note.RU)
+		}
 		seen := map[string]bool{}
 		for _, v := range f.Enum {
 			if !bounded(v, f.MaxLength, maxFieldBytes) || seen[v] {
@@ -162,6 +183,9 @@ func (op Operation) validateFields() error {
 			}
 			seen[v] = true
 		}
+	}
+	if en > MaxOperationTextBytes || ru > MaxOperationTextBytes {
+		return errOperation
 	}
 	return nil
 }

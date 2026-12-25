@@ -156,6 +156,9 @@ func newToolsListCmd(reg *tools.Registry) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p := cmdPrinter(cmd)
 			if group != "" && !slices.Contains(reg.Groups(), group) {
+				if err := moduleError(cmd); err != nil {
+					return err
+				}
 				return clerrors.New(clerrors.CodeUsage, i18n.T("unknown group", "неизвестная группа"),
 					i18n.T("Groups: ", "Группы: ")+strings.Join(reg.Groups(), ", "))
 			}
@@ -256,7 +259,7 @@ func newToolsDescribeCmd() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeToolNames,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			t, err := lookupTool(registryOf(cmd), args[0])
+			t, err := lookupTool(cmd, args[0])
 			if err != nil {
 				return err
 			}
@@ -354,9 +357,12 @@ func schemaParams(t tools.Tool) []param {
 	return out
 }
 
-func lookupTool(reg *tools.Registry, name string) (tools.Tool, error) {
-	t, ok := reg.Lookup(name)
+func lookupTool(cmd *cobra.Command, name string) (tools.Tool, error) {
+	t, ok := registryOf(cmd).Lookup(name)
 	if !ok {
+		if err := moduleError(cmd); err != nil {
+			return tools.Tool{}, err
+		}
 		// The name is not repeated: it may be anything typed, a secret in
 		// the wrong place included (#2353).
 		return tools.Tool{}, clerrors.New(clerrors.CodeUsage, i18n.T("unknown tool", "неизвестный инструмент"),
@@ -451,7 +457,7 @@ any other command (see docs/exit-codes.md); without a code, 4 when the tool
 reported that something was not found, 5 otherwise.`
 
 func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs []string, wait bool) error {
-	t, err := lookupTool(registryOf(cmd), name)
+	t, err := lookupTool(cmd, name)
 	if err != nil {
 		return err
 	}

@@ -414,3 +414,23 @@ func TestStdioToTLS(t *testing.T) {
 		t.Fatal("unselected provider called")
 	}
 }
+
+func TestModuleAnswerReflectedTokenBeforeEscaping(t *testing.T) {
+	mod := newFixture(t, sample(t)).valid(t).Modules[0]
+	args := map[string]any{"project_id": project, "id": object}
+	const token = `test\u200bvalue`
+	for _, name := range []string{"prefix test\u200bvalue suffix", "prefix " + token + " suffix"} {
+		reply := map[string]any{"project_id": project, "id": object, "name": name, "status": "ready"}
+		out, err := mod.Tools[0].ProjectResponse(args, encode(t, reply))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(encode(t, out)), token) {
+			t.Fatal("fixture must bypass the serialized check")
+		}
+		text, failed := moduleAnswer(mod, token, out)
+		if !failed || !strings.Contains(text, "API_ERROR") || strings.Contains(text, "module_answer") {
+			t.Fatal("reflected token was not rejected")
+		}
+	}
+}

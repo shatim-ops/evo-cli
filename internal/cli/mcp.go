@@ -272,7 +272,7 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 			source, _ := cmd.Flags().GetString("module-token-source")
 			snapshot, reads, err = (moduleOptions{dir, source}).load(cmd.Root())
 			if err != nil {
-				return clerrors.New(clerrors.CodeConfigInvalid, err.Error(), "")
+				return moduleLoadError(err)
 			}
 		}
 	}

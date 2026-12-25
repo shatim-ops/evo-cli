@@ -238,3 +238,31 @@ func TestA03FieldLimits(t *testing.T) {
 	op.Fields[0].Enum = append(op.Fields[0].Enum, "extra")
 	f.replaceFile(t, encode(t, m)).isolatedFailure(t, errField)
 }
+
+func TestOperationTextBudget(t *testing.T) {
+	b := sample(t)
+	f := newFixture(t, b)
+	for _, lang := range []string{"en", "ru"} {
+		t.Run(lang, func(t *testing.T) {
+			var m Manifest
+			if err := json.Unmarshal(b, &m); err != nil {
+				t.Fatal(err)
+			}
+			op := &m.Tools[0]
+			op.Title = "A&B" // JSON encodes the ampersand as six bytes.
+			op.ID.EN, op.ID.RU = "ID", "ID"
+			note := strings.Repeat("я", maxNoteRunes)
+			op.Fields[0].Note = &Text{EN: note, RU: note}
+			op.Fields[1].Note = &Text{EN: note, RU: note}
+			size := len(`A\u0026BID name —  status — `) + 2*len(note)
+			desc := &op.Description.EN
+			if lang == "ru" {
+				desc = &op.Description.RU
+			}
+			*desc = strings.Repeat("x", MaxOperationTextBytes-size)
+			f.replaceFile(t, encode(t, m)).valid(t)
+			*desc += "x"
+			f.replaceFile(t, encode(t, m)).isolatedFailure(t, errOperation)
+		})
+	}
+}

@@ -276,7 +276,7 @@ func runContext(ctx context.Context, args []string) int {
 			err = ferr
 		}
 	}
-	if !commandStarted {
+	if _, typed := err.(*clerrors.CLIError); !commandStarted && !typed {
 		err = usageError(cmd, flagError(err, args))
 	}
 	// cobra stops at the first bad flag or command, and k8s kubectl passes
@@ -476,6 +476,7 @@ func newRootCmd(argv ...string) *cobra.Command {
 // The executable tree, completions and handlers share one registry.
 func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 	var checks []tools.DoctorCheck
+	var loadErr error
 	cmd := &cobra.Command{
 		Use: "evo",
 		Short: product.Name + i18n.T(": CLI and MCP server for VMs, networks, k8s, PostgreSQL and deploy of compose projects",
@@ -500,7 +501,7 @@ func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			cmd.SetContext(withModuleChecks(withRegistry(ctx, reg), checks))
+			cmd.SetContext(withModuleChecks(withRegistry(ctx, reg), checks, loadErr))
 			cmd.Root().SetContext(withRegistry(ctx, reg))
 			if err := checkModuleFlags(cmd); err != nil {
 				return err
@@ -600,7 +601,7 @@ func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 		newDiagCmd(),
 	)
 	if reg == nil {
-		reg, checks = mountCLI(cmd, opts)
+		reg, checks, loadErr = mountCLI(cmd, opts)
 	}
 	cmd.AddCommand(newToolsCmd(reg), newAgentCmd())
 	cmd.AddCommand(newTreeCmds(cmd, reg)...)
@@ -628,6 +629,16 @@ func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 	// The root is a group too: left to cobra, an argument that is no
 	// command was named in its refusal, and it may be a secret (#2334).
 	asGroup(cmd)
+	// External groups live only at the root. Cobra checks Args before
+	// PersistentPreRunE can put the catalog failure in the context.
+	if loadErr != nil {
+		cmd.Args = func(_ *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return loadErr
+			}
+			return nil
+		}
+	}
 
 	return cmd
 }

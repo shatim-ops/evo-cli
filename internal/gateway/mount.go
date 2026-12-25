@@ -101,8 +101,8 @@ func (m *mount) register() (Result, []tools.ExternalRead, error) {
 			}
 			for _, field := range op.Fields {
 				if field.Note != nil {
-					read.FieldNotesRU = append(read.FieldNotesRU, field.Name+" — "+field.Note.RU)
-					read.FieldNotesEN = append(read.FieldNotesEN, field.Name+" — "+field.Note.EN)
+					read.FieldNotesRU = append(read.FieldNotesRU, field.Name+fieldNoteSeparator+field.Note.RU)
+					read.FieldNotesEN = append(read.FieldNotesEN, field.Name+fieldNoteSeparator+field.Note.EN)
 				}
 			}
 			reads = append(reads, read)
@@ -183,6 +183,21 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 	}
 	if err != nil {
 		return failure(mod, token, err)
+	}
+	return moduleAnswer(mod, token, out)
+}
+
+func moduleAnswer(mod Module, token string, out map[string]any) (string, bool) {
+	// ProjectResponse produces a flat string object. Check visibleText's
+	// result before JSON escaping can split a reflected token.
+	answer, ok := out["module_answer"].(map[string]any)
+	if !ok {
+		return failure(mod, token, errProvider)
+	}
+	for _, v := range answer {
+		if value, ok := v.(string); !ok || strings.Contains(value, token) {
+			return failure(mod, token, errProvider)
+		}
 	}
 	data, err := json.Marshal(out)
 	if err != nil || strings.Contains(string(data), token) {

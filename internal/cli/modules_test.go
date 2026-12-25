@@ -346,3 +346,58 @@ func TestModulesReadOnlyReceiptsAndJournal(t *testing.T) {
 		t.Fatalf("journal metadata: %v", err)
 	}
 }
+
+func TestModulesCatalogFailure(t *testing.T) {
+	setupCLI(t)
+	mountFixture(t)
+	for _, args := range [][]string{
+		{"widget", "item-get", "X"},
+		{"tools", "call", "widget_item_get", "--arg", "id=X"},
+		{"tools", "describe", "widget_item_get"},
+		{"tools", "list", "--group", "widget"},
+	} {
+		code, out, stderr := runCLI(t, "", append([]string{"--json", "--modules", "bad"}, args...)...)
+		n, reason, msg := cliJSONError(t, stderr)
+		if code != 2 || n != 2 || reason != clerrors.CodeConfigInvalid || msg != "unsafe catalog" || out != "" {
+			t.Errorf("%v: exit %d, %s %s", args, code, out, stderr)
+		}
+	}
+	for _, args := range [][]string{{"--help"}, {"tools", "list", "--group", "vm"}, {"tools", "describe", "vm_get"}} {
+		code, out, stderr := runCLI(t, "", append([]string{"--modules", "bad"}, args...)...)
+		if code != 0 || out == "" {
+			t.Errorf("%v: exit %d, %s", args, code, stderr)
+		}
+	}
+	saveProfile(t, "default", gatewayworld.A)
+	code, out, stderr := runCLI(t, "", "--modules", "bad", "--json", "doctor")
+	var report struct {
+		OK     bool
+		Checks []tools.DoctorCheck
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &report) != nil || !report.OK {
+		t.Fatalf("doctor: exit %d, %s %s", code, out, stderr)
+	}
+	for _, check := range report.Checks {
+		if check.Name == "modules" && check.Status == tools.CheckWarn && check.Detail == "unsafe catalog" {
+			return
+		}
+	}
+	t.Fatal("missing module warning")
+}
+
+func TestModulesDirectoryUsage(t *testing.T) {
+	setupCLI(t)
+	f := mountFixture(t)
+	dir := filepath.Join(config.DefaultDir(), "module-tokens")
+	for _, args := range [][]string{
+		{"widget", "item-get", "X"},
+		{"tools", "call", "widget_item_get"},
+		{"mcp", "--toolsets", "widget"},
+	} {
+		code, out, stderr := runCLI(t, "", append([]string{"--json", "--modules", dir}, args...)...)
+		n, reason, msg := cliJSONError(t, stderr)
+		if code != 1 || n != 1 || reason != clerrors.CodeUsage || msg != "separate token and module directories required" || out != "" || f.loads.Load() != 0 {
+			t.Errorf("%v: exit %d, %s %s", args, code, out, stderr)
+		}
+	}
+}

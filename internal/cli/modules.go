@@ -6,6 +6,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -25,6 +26,7 @@ var mountModules = gateway.Mount
 
 type moduleOptions struct{ dir, source string }
 type moduleChecksKey struct{}
+type moduleErrorKey struct{}
 
 func moduleFlags(root *cobra.Command) {
 	fs := root.PersistentFlags()
@@ -169,9 +171,17 @@ func moduleDetail(m gateway.Module) string {
 	return fmt.Sprintf("module=%s group=%s host=%s owner=%s on_call=%s", m.Module, m.Group, u.Host, m.Owner, m.OnCall)
 }
 
-func mountCLI(root *cobra.Command, opts moduleOptions) (*tools.Registry, []tools.DoctorCheck) {
+func moduleLoadError(err error) *clerrors.CLIError {
+	var ce *clerrors.CLIError
+	if errors.As(err, &ce) {
+		return ce
+	}
+	return clerrors.New(clerrors.CodeConfigInvalid, err.Error(), "")
+}
+
+func mountCLI(root *cobra.Command, opts moduleOptions) (*tools.Registry, []tools.DoctorCheck, error) {
 	if opts.dir == "" {
-		return newRegistry(), nil
+		return newRegistry(), nil, nil
 	}
 	snapshot, reads, err := opts.load(root)
 	var reg *tools.Registry
@@ -179,7 +189,7 @@ func mountCLI(root *cobra.Command, opts moduleOptions) (*tools.Registry, []tools
 		reg, err = tools.NewWithExternal(cliEngineFactory, reads)
 	}
 	if err != nil {
-		return newRegistry(), []tools.DoctorCheck{{Name: "modules", Status: tools.CheckWarn, Detail: err.Error()}}
+		return newRegistry(), []tools.DoctorCheck{{Name: "modules", Status: tools.CheckWarn, Detail: err.Error()}}, moduleLoadError(err)
 	}
 	declareStateDir(reg)
 	var checks []tools.DoctorCheck
@@ -189,7 +199,7 @@ func mountCLI(root *cobra.Command, opts moduleOptions) (*tools.Registry, []tools
 	for _, r := range snapshot.Rejected {
 		checks = append(checks, tools.DoctorCheck{Name: "modules", Status: tools.CheckWarn, Detail: strings.TrimSpace(r.Module + " " + r.Cause.Error())})
 	}
-	return reg, checks
+	return reg, checks, nil
 }
 
 func isExternalCommand(reg *tools.Registry, cmd *cobra.Command, args []string) bool {
@@ -209,6 +219,17 @@ func isExternalCommand(reg *tools.Registry, cmd *cobra.Command, args []string) b
 	})
 }
 
-func withModuleChecks(ctx context.Context, checks []tools.DoctorCheck) context.Context {
+func withModuleChecks(ctx context.Context, checks []tools.DoctorCheck, loadErr error) context.Context {
+	if loadErr != nil {
+		ctx = context.WithValue(ctx, moduleErrorKey{}, loadErr)
+	}
 	return context.WithValue(ctx, moduleChecksKey{}, checks)
+}
+
+func moduleError(cmd *cobra.Command) error {
+	if ctx := cmd.Context(); ctx != nil {
+		err, _ := ctx.Value(moduleErrorKey{}).(error)
+		return err
+	}
+	return nil
 }
