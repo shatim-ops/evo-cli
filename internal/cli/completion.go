@@ -29,8 +29,9 @@ import (
 // cobra keeps the functions of flags in a table of the process, and one
 // that held a registry would keep it for good.
 func completeValues(tool string, args ...string) cobra.CompletionFunc {
-	return func(cmd *cobra.Command, _ []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
-		if completionProjectIDInvalid(cmd) {
+	return func(cmd *cobra.Command, positionals []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
+		reg := registryOf(cmd)
+		if completionProjectIDInvalid(cmd) || isExternalCommand(reg, cmd, positionals) {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
 		ctx := cmd.Context()
@@ -38,7 +39,7 @@ func completeValues(tool string, args ...string) cobra.CompletionFunc {
 			ctx = context.Background()
 		}
 		var out []cobra.Completion
-		for _, c := range registryOf(cmd).CompleteAny(ctx, tool, args, toComplete) {
+		for _, c := range reg.CompleteAny(ctx, tool, args, toComplete) {
 			if c.Value == "" || strings.TrimSpace(c.Value) != c.Value || output.SanitizeCell(c.Value) != c.Value {
 				continue
 			}

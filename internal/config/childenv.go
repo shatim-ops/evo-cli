@@ -9,22 +9,41 @@ import (
 	"strings"
 )
 
-// ChildEnv gives subprocesses only the OS, desktop and network settings
-// they need. Unknown variables (including new credential sources) stay
-// private. An empty non-nil slice prevents exec.Cmd inheriting everything.
-func ChildEnv() []string {
+// BrowserChildEnv allows desktop settings only for the browser opener.
+func BrowserChildEnv() []string { return childEnv(true) }
+
+// KubeChildEnv allows kubectl and Helm to find their configuration.
+func KubeChildEnv() []string { return childEnv(false) }
+
+func childEnv(browser bool) []string {
+	// A nil environment would silently inherit all parent credentials.
 	out := []string{}
 	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
+		name, value, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(name) {
 		case "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "HOME", "USER", "USERPROFILE",
 			"HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR",
-			"LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "DISPLAY", "WAYLAND_DISPLAY",
-			"XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_CURRENT_DESKTOP", "XDG_RUNTIME_DIR",
-			"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS",
-			"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR":
-			out = append(out, kv)
+			"LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+			"XDG_DATA_HOME", "XDG_DATA_DIRS", "SSL_CERT_FILE", "SSL_CERT_DIR":
+		case "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+			"XDG_CURRENT_DESKTOP", "XDG_RUNTIME_DIR", "BROWSER", "KDE_SESSION_VERSION":
+			if !browser {
+				continue
+			}
+		case "HELM_REGISTRY_CONFIG", "HELM_REPOSITORY_CONFIG", "HELM_CACHE_HOME", "HELM_PLUGINS", "DOCKER_CONFIG":
+			if browser {
+				continue
+			}
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			// A child may echo its proxy verbatim on failure. Reject the
+			// userinfo delimiter even on malformed or scheme-less URLs.
+			if strings.Contains(value, "@") {
+				continue
+			}
+		default:
+			continue
 		}
+		out = append(out, kv)
 	}
 	return out
 }

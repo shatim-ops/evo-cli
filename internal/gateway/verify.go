@@ -2,8 +2,7 @@
 // SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
-// Package gateway verifies signed module catalogs in memory. It neither
-// registers tools nor obtains credentials or contacts providers.
+// Package gateway admits signed catalogs offline and mounts bounded object reads.
 package gateway
 
 import (
@@ -31,7 +30,8 @@ func NewNamespace(toolNames, commandNames []string) Namespace {
 	if len(toolNames) == 0 || len(commandNames) == 0 {
 		return Namespace{}
 	}
-	reserved := map[string]bool{"all": true, "help": true, "completion": true}
+	reserved := map[string]bool{"all": true, "help": true, "completion": true,
+		"login": true, "mcp": true, "version": true, "config": true, "tools": true, "intent": true}
 	for _, name := range toolNames {
 		p, _, _ := strings.Cut(name, "_")
 		reserved[strings.ToLower(p)] = true
@@ -47,6 +47,7 @@ func NewNamespace(toolNames, commandNames []string) Namespace {
 type Result struct {
 	KeyID     string
 	Sequence  uint64
+	IssuedAt  time.Time
 	ExpiresAt time.Time
 	Modules   []Module
 	Rejected  []Rejection
@@ -90,7 +91,7 @@ func (root TrustRoot) Verify(index, signature io.Reader, files []io.Reader, core
 	if err != nil {
 		return Result{}, err
 	}
-	result := Result{KeyID: id, Sequence: idx.Sequence, ExpiresAt: idx.expiresAt}
+	result := Result{KeyID: id, Sequence: idx.Sequence, IssuedAt: idx.issuedAt, ExpiresAt: idx.expiresAt}
 	result.checkFiles(entries, files, names)
 	return result, nil
 }

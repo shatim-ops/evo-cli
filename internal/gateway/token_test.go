@@ -17,7 +17,10 @@ import (
 
 func TestTokenSources(t *testing.T) {
 	const ref = "EVO_MODULE_SAMPLE_TOKEN"
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, ref)
 	file := FileTokenSource{Dir: dir}
 	env := EnvTokenSource{}
@@ -72,8 +75,21 @@ func TestTokenSources(t *testing.T) {
 		t.Setenv(ref, s)
 		refused(env, ref)
 	}
+	for _, delta := range []int{-1, 0, 1} {
+		s := strings.Repeat("x", maxTokenBytes+delta)
+		put(s)
+		t.Setenv(ref, s)
+		for _, src := range []TokenSource{file, env} {
+			if v, err := src.Token(t.Context(), ref); (err == nil) != (delta <= 0) || delta <= 0 && v != s {
+				t.Errorf("token size delta %d", delta)
+			}
+		}
+	}
 	put("canary")
-	linkDir := t.TempDir()
+	linkDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(path, filepath.Join(linkDir, ref)); err != nil {
 		if runtime.GOOS == "windows" {
 			t.Skip("symlink privilege unavailable")

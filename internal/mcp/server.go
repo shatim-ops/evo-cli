@@ -90,6 +90,7 @@ type Tool struct {
 // conversation), so it is not written. tools/list goes to every session: no
 // bytes for what the defaults already say.
 type Annotations struct {
+	OpenWorldHint   bool  `json:"openWorldHint,omitempty"`
 	ReadOnlyHint    bool  `json:"readOnlyHint,omitempty"`
 	DestructiveHint *bool `json:"destructiveHint,omitempty"`
 	IdempotentHint  bool  `json:"idempotentHint,omitempty"`
@@ -106,9 +107,9 @@ type Annotations struct {
 // read-only nor idempotent, and destroys nothing.
 func annotations(t tools.Tool) Annotations {
 	// A provider's claim of read-only behavior is no basis for automatic
-	// approval or retries. Leave all hints at their conservative defaults.
+	// approval or retries. Make the external interaction explicit.
 	if t.Decl.External {
-		return Annotations{}
+		return Annotations{OpenWorldHint: true}
 	}
 	no, yes := false, true
 	switch tools.EffectOf(t) {
@@ -809,6 +810,12 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 		return s.fail(req, codeInvalidParams, "Unknown tool: "+p.Name)
 	}
 
+	if tool, found := s.reg.Lookup(p.Name); found && tool.Decl.External {
+		var raw struct{ Arguments json.RawMessage }
+		if json.Unmarshal(req.Params, &raw) != nil || raw.Arguments != nil && tools.CheckExternalJSON(raw.Arguments) != nil {
+			return s.fail(req, codeInvalidParams, "Invalid module arguments")
+		}
+	}
 	ctx = tools.WithVMAccessMode(ctx, s.vmAccessMode)
 	ctx = tools.WithRequireDestroyUUID(ctx)
 	if !tools.HasConsentSession(ctx) {

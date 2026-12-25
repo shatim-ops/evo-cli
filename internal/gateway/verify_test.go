@@ -167,3 +167,12 @@ func TestA01SemanticSnapshot(t *testing.T) {
 		t.Fatal("shared mutable state")
 	}
 }
+
+func TestReservedCommands(t *testing.T) {
+	names := NewNamespace([]string{"vm_get"}, []string{"vm"})
+	for _, group := range []string{"login", "mcp", "version", "config", "tools", "intent"} {
+		if !names.reserved[group] {
+			t.Errorf("reserved %s", group)
+		}
+	}
+}

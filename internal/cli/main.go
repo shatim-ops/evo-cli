@@ -194,11 +194,11 @@ func runContext(ctx context.Context, args []string) int {
 		defer i18n.SetLang(i18n.Lang())
 		i18n.SetLang(i18n.EN)
 	}
-	rootCmd := newRootCmd()
+	rootCmd := newRootCmd(args...)
 	rootCmd.SetArgs(args)
 	if i18n.Lang() != i18n.EN && mcpCommand(rootCmd, args) {
 		i18n.SetLang(i18n.EN)
-		rootCmd = newRootCmd()
+		rootCmd = newRootCmd(args...)
 		rootCmd.SetArgs(args)
 	}
 	if legacyAliasRun {
@@ -276,7 +276,7 @@ func runContext(ctx context.Context, args []string) int {
 			err = ferr
 		}
 	}
-	if !commandStarted {
+	if _, typed := err.(*clerrors.CLIError); !commandStarted && !typed {
 		err = usageError(cmd, flagError(err, args))
 	}
 	// cobra stops at the first bad flag or command, and k8s kubectl passes
@@ -463,10 +463,20 @@ func noArgs(cmd *cobra.Command, args []string) error {
 // a deployment and the records of the calls are of the same directory.
 var stateDir = os.Getwd
 
-func newRootCmd() *cobra.Command {
-	// One registry for the run: the trees, the completions and the
-	// command that runs read the same one (registryOf).
-	reg := newRegistry()
+func newRootCmd(argv ...string) *cobra.Command {
+	var opts moduleOptions
+	if hasModuleFlag(argv) {
+		// The offline tree gives early parsing the same command-specific
+		// flags as Cobra. Never execute it or attach an engine to it.
+		opts = earlyModules(buildRootCmd(tools.New(nil), moduleOptions{}), argv)
+	}
+	return buildRootCmd(nil, opts)
+}
+
+// The executable tree, completions and handlers share one registry.
+func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
+	var checks []tools.DoctorCheck
+	var loadErr error
 	cmd := &cobra.Command{
 		Use: "evo",
 		Short: product.Name + i18n.T(": CLI and MCP server for VMs, networks, k8s, PostgreSQL and deploy of compose projects",
@@ -491,7 +501,11 @@ func newRootCmd() *cobra.Command {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			cmd.SetContext(withRegistry(ctx, reg))
+			cmd.SetContext(withModuleChecks(withRegistry(ctx, reg), checks, loadErr))
+			cmd.Root().SetContext(withRegistry(ctx, reg))
+			if err := checkModuleFlags(cmd); err != nil {
+				return err
+			}
 			if err := emptyFlagGiven(cmd); err != nil {
 				return err
 			}
@@ -532,7 +546,7 @@ func newRootCmd() *cobra.Command {
 				}
 				if cwd != "" {
 					var notes []string
-					if flagDryRun {
+					if flagDryRun || isExternalCommand(reg, cmd, args) {
 						notes = reg.PendingNotesReadOnlyCLI(cwd)
 					} else {
 						notes = reg.PendingNotesCLI(cwd)
@@ -561,6 +575,7 @@ func newRootCmd() *cobra.Command {
 	cmd.PersistentFlags().BoolVar(&flagDryRun, "dry-run", false, i18n.T("Show what would be created or deleted (with a cost estimate) and exit",
 		"Показать, что будет создано или удалено (с оценкой цены), и выйти"))
 	addScopeFlags(cmd)
+	moduleFlags(cmd)
 
 	cmd.AddCommand(
 		newDeployCmd(),
@@ -583,10 +598,12 @@ func newRootCmd() *cobra.Command {
 		newDoctorCmd(),
 		newIntentCmd(),
 		newHistoryCmd(),
-		newToolsCmd(),
-		newAgentCmd(),
 		newDiagCmd(),
 	)
+	if reg == nil {
+		reg, checks, loadErr = mountCLI(cmd, opts)
+	}
+	cmd.AddCommand(newToolsCmd(reg), newAgentCmd())
 	cmd.AddCommand(newTreeCmds(cmd, reg)...)
 	registerEngineCompletions(cmd, reg)
 	applyExamples(cmd)
@@ -612,6 +629,19 @@ func newRootCmd() *cobra.Command {
 	// The root is a group too: left to cobra, an argument that is no
 	// command was named in its refusal, and it may be a secret (#2334).
 	asGroup(cmd)
+	// External groups live only at the root. Cobra checks Args before
+	// PersistentPreRunE can put the catalog failure in the context.
+	if hint := moduleRejectionHint(checks); loadErr != nil || hint != "" {
+		cmd.Args = func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return nil
+			}
+			if loadErr != nil {
+				return loadErr
+			}
+			return clerrors.New(clerrors.CodeUsage, unknownSubcommand(cmd, args).Error(), hint)
+		}
+	}
 
 	return cmd
 }
@@ -627,12 +657,20 @@ func buildEngine(flagOverrides map[string]any) (*engine.Engine, error) {
 	applyScopeFlags(flagOverrides)
 
 	printer := output.New(flagJSON, flagNoColor)
-	cfg, err := configOf(flagOverrides)
+	targetOnly, _ := flagOverrides[tools.ExternalTarget].(bool)
+	delete(flagOverrides, tools.ExternalTarget)
+	cfg, err := resolveProfile(flagOverrides, targetOnly)
 	if err != nil {
+		if targetOnly && !stderrors.Is(err, config.ErrProfileSettings) {
+			return nil, clerrors.New(clerrors.CodeConfigInvalid, i18n.T("cannot load module project settings", "не удалось прочитать настройки проекта для модуля"), "")
+		}
 		return nil, err
 	}
 	if !shown {
 		printWarnings(printer, cfg.Warnings)
+	}
+	if targetOnly {
+		return &engine.Engine{Config: cfg}, nil
 	}
 
 	cwd, err := stateDir()

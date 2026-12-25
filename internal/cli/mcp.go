@@ -14,6 +14,7 @@ import (
 	"net/http"
 	neturl "net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/journal"
@@ -121,6 +123,9 @@ SIGINT/SIGTERM and notifications/cancelled cancel running tool calls;
 closing stdin does not (calls already sent finish and are answered). Add it to Claude Code with:
   claude mcp add --transport stdio --scope project evo -- evo mcp
 
+Experimental --modules DIR requires an explicit --toolsets <group> over stdio.
+H18 forbids --modules and --module-token-source with --http.
+
 With --http ADDR it serves the MCP Streamable HTTP transport on
 http://ADDR/mcp (and an unauthenticated liveness probe on /healthz):
   MCP_BEARER_TOKEN=... evo mcp --http :8080
@@ -181,6 +186,9 @@ notifications/cancelled отменяют выполняемые вызовы; з
 (уже отправленные вызовы доработают и получат ответ). Подключение к Claude Code:
   claude mcp add --transport stdio --scope project evo -- evo mcp
 
+Экспериментальный --modules DIR работает по stdio с явным --toolsets <группа>.
+По правилу H18 флаги --modules и --module-token-source запрещены с --http.
+
 С --http ADDR сервер работает по MCP Streamable HTTP на http://ADDR/mcp
 (и отвечает на проверку живости без аутентификации на /healthz):
   MCP_BEARER_TOKEN=... evo mcp --http :8080
@@ -231,6 +239,30 @@ cert_private_key), и не отдаёт секреты (ни токена кла
 сам ставит confirmed=true, и гейт инструмента его не остановит, а --toolsets
 ограничивает только то, что ему показано.`
 
+// Reject module flags before any HTTP authentication, listener or catalog I/O.
+func checkHTTPModules(cmd *cobra.Command) error {
+	flags := cmd.Flags()
+	httpAddr, _ := flags.GetString("http")
+	if httpAddr != "" && (flags.Changed("modules") || flags.Changed("module-token-source")) {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("H18: --http does not allow --modules or --module-token-source", "H18: с --http нельзя использовать --modules и --module-token-source"), "")
+	}
+	return nil
+}
+
+// Keep only explicitly requested built-ins. An empty selection would
+// enable all built-ins, so callers must reject it.
+func builtinToolsets(groups []string) []string {
+	known := tools.Groups()
+	var selected []string
+	for _, group := range groups {
+		g := strings.ToLower(strings.TrimSpace(group))
+		if g == "all" || slices.Contains(known, g) {
+			selected = append(selected, g)
+		}
+	}
+	return selected
+}
+
 // runMCP validates the transport flags and serves. The process speaks
 // English from its first check: the engine's progress captured into tool
 // results (deploy's "log") and the server's log are read by agents and
@@ -245,8 +277,44 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 				"--read-only не отдаёт секреты: с --allow-secret-export он несовместим"),
 			i18n.T("Drop one of the two flags.", "Уберите один из двух флагов."))
 	}
-	srv := newMCPServer(allowProjects)
-	attachMCPUpdateCheck(cmd.Context(), srv)
+	var snapshot gateway.Result
+	var reads []tools.ExternalRead
+	// Defer all module I/O until Cobra has selected stdio. A built-in-only
+	// selection (including all) needs no catalog.
+	if httpAddr == "" && cmd.Flags().Changed("modules") {
+		if _, err := tools.ParseToolsets(toolsets); err != nil {
+			// An empty item is a syntax error, never an external group.
+			if slices.ContainsFunc(toolsets, func(g string) bool { return strings.TrimSpace(g) == "" }) {
+				return clerrors.New(clerrors.CodeUsage, i18n.T("--toolsets contains an empty group", "в --toolsets указана пустая группа"), "")
+			}
+			dir, _ := cmd.Flags().GetString("modules")
+			source, _ := cmd.Flags().GetString("module-token-source")
+			snapshot, reads, err = (moduleOptions{dir, source}).load(cmd.Root())
+			if err != nil {
+				failure := moduleLoadError(err)
+				if failure.Code == clerrors.CodeUsage {
+					return failure
+				}
+				toolsets = builtinToolsets(toolsets)
+				if len(toolsets) == 0 {
+					return failure
+				}
+				fmt.Fprintln(cmd.ErrOrStderr(), "modules disabled:", failure.Message)
+				snapshot, reads = gateway.Result{}, nil
+			}
+			for _, r := range snapshot.Rejected {
+				name := r.Module
+				if name == "" {
+					name = "<unknown>"
+				}
+				fmt.Fprintf(cmd.ErrOrStderr(), "module rejected: %s (%s); run evo doctor --modules\n", name, r.Cause)
+			}
+		}
+	}
+	srv, err := moduleServer(allowProjects, reads)
+	if err != nil {
+		return err
+	}
 	if err := srv.SetToolsets(toolsets); err != nil {
 		return clerrors.Wrap(clerrors.CodeUsage, i18n.Tf("--toolsets: %v", "--toolsets: %v", err),
 			i18n.T("Groups are listed by 'evo tools list'.", "Группы — в выводе 'evo tools list'."), err)
@@ -267,6 +335,15 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 					"--auth и --allow-secret-export действуют только для транспорта HTTP"),
 				i18n.T("Add --http ADDR, e.g. --http 127.0.0.1:8080", "Добавьте --http ADDR, например --http 127.0.0.1:8080"))
 		}
+		for _, mod := range snapshot.Modules {
+			for _, g := range toolsets {
+				if mod.Group == strings.ToLower(strings.TrimSpace(g)) {
+					fmt.Fprintln(cmd.ErrOrStderr(), moduleDetail(mod))
+					break
+				}
+			}
+		}
+		attachMCPUpdateCheck(cmd.Context(), srv)
 		journal.Begin(journal.SurfaceMCPStdio, currentVersion().Version)
 		return runMCPStdio(cmd.Context(), srv)
 	}
@@ -283,6 +360,7 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 		logger.Warn("no --allow-project: a client can pass project_id to deploy/provision and work in any project the key sees; " +
 			"limit it with --allow-project <UUID> or use a project-level key")
 	}
+	attachMCPUpdateCheck(cmd.Context(), srv)
 	journal.Begin(journal.SurfaceMCPHTTP, currentVersion().Version)
 	return srv.ListenAndServe(cmd.Context(), httpAddr, mcp.HTTPOptions{
 		BearerToken:       token,
@@ -311,12 +389,32 @@ func newMCPServer(allowProjects []string) *mcp.Server {
 	policy := projectscope.New(allowProjects)
 	targets := startTargets(policy)
 	srv := mcp.New(mcpEngineFactory(policy, targets), version)
+	configureServer(srv, targets)
+	return srv
+}
+
+func moduleServer(allowProjects []string, reads []tools.ExternalRead) (*mcp.Server, error) {
+	if len(reads) == 0 {
+		return newMCPServer(allowProjects), nil
+	}
+	policy := projectscope.New(allowProjects)
+	targets := &sessionTargets{policy: policy, modules: true}
+	targets.targets()
+	reg, err := tools.NewWithExternal(mcpEngineFactory(policy, targets), reads)
+	if err != nil {
+		return nil, err
+	}
+	srv := mcp.NewWithRegistry(reg, version)
+	configureServer(srv, targets)
+	return srv, nil
+}
+
+func configureServer(srv *mcp.Server, targets *sessionTargets) {
 	declareStateDir(srv)
 	srv.SetConfigNote(targets.note)
-	if policy.Bound() {
-		srv.SetProjectPolicy(policy)
+	if targets.policy.Bound() {
+		srv.SetProjectPolicy(targets.policy)
 	}
-	return srv
 }
 
 // attachMCPUpdateCheck reads the local update cache synchronously before the
@@ -375,6 +473,7 @@ type sessionTargets struct {
 	policy          projectscope.Policy
 	mu              sync.Mutex
 	set             bool
+	modules         bool
 	project, region string
 }
 
@@ -385,7 +484,7 @@ func startTargets(policy projectscope.Policy) *sessionTargets {
 }
 
 // targets are the session's project and zone; ok is false while the
-// configuration has not resolved once with a key, and for no targets (nil).
+// configuration has not resolved (a key is optional for module sessions).
 func (t *sessionTargets) targets() (project, region string, ok bool) {
 	if t == nil {
 		return "", "", false
@@ -393,9 +492,9 @@ func (t *sessionTargets) targets() (project, region string, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.set {
-		// No key yet is no configuration of a session: nothing is taken.
-		cfg, err := configOf(scopeOverrides())
-		if err != nil || cfg.KeyID == "" {
+		// Module calls work without a cloud key. Pin their project at startup.
+		cfg, err := resolveProfile(scopeOverrides(), t.modules)
+		if err != nil || !t.modules && cfg.KeyID == "" {
 			return "", "", false
 		}
 		t.project, t.region, t.set = cfg.ProjectID, cfg.Region, true
@@ -424,7 +523,7 @@ func (t *sessionTargets) note() string {
 	if !ok {
 		return ""
 	}
-	cfg, err := configOf(scopeOverrides())
+	cfg, err := resolveProfile(scopeOverrides(), t.modules)
 	if err != nil {
 		return ""
 	}
@@ -480,7 +579,7 @@ func mcpEngineFactory(policy projectscope.Policy, targets *sessionTargets) func(
 		// The SSH key stays lazy here too: only the tools that
 		// reach a VM call EnsureSSHKey.
 		eng, err := buildEngine(overrides)
-		if err != nil && policy.Bound() {
+		if err != nil && policy.Bound() && !errors.Is(err, config.ErrProfileSettings) {
 			return nil, clerrors.Wrap(clerrors.Reason(err),
 				i18n.T("The server could not load its configuration.", "Серверу не удалось прочитать настройки."),
 				i18n.T("Ask the operator to check the profile, project settings and file permissions.", "Попросите оператора проверить профиль, настройки проекта и права файлов."), err)

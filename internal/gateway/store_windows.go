@@ -21,6 +21,10 @@ func systemPath() (string, error) {
 	return filepath.Join(dir, "evo-gateway-trust.json"), nil
 }
 
+const secureOpenFlags = 0
+
+func checkCatalogFile(f *os.File) error { return checkAccess(f, false, true) }
+
 func checkRootFile(f *os.File) error { return checkACL(f, true) }
 
 func checkTokenFile(f *os.File) error { return checkACL(f, false) }
@@ -30,8 +34,10 @@ func admin(sid *windows.SID) bool {
 }
 
 // Windows does not implement mode 0600. Inspect the handle's owner and
-// every grant. Only the public trust store may grant others read access.
-func checkACL(f *os.File, root bool) error {
+// every grant. Only the trust store and catalog may grant others read access.
+func checkACL(f *os.File, root bool) error { return checkAccess(f, root, root) }
+
+func checkAccess(f *os.File, root, publicRead bool) error {
 	sd, err := windows.GetSecurityInfo(windows.Handle(f.Fd()), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return os.ErrPermission
@@ -58,7 +64,7 @@ func checkACL(f *os.File, root bool) error {
 		if admin(sid) || !root && sid.Equals(user.User.Sid) {
 			continue
 		}
-		if !root || ace.Mask&^(windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE) != 0 {
+		if !publicRead || ace.Mask&^(windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE) != 0 {
 			return os.ErrPermission
 		}
 	}

@@ -23,12 +23,12 @@ import (
 // of the evo skill it goes with; the form of consent is said there, once.
 // false for a group that is not.
 func GroupCard(group string) (string, bool) {
-	return groupCard(group, true, nil, false)
+	return New(nil).GroupCard(group)
 }
 
 // GroupCard includes tools mounted in this registry only.
 func (r *Registry) GroupCard(group string) (string, bool) {
-	return r.groupCard(group, true, nil, false)
+	return r.groupCard(group, true, r.served, false)
 }
 
 // cardLimit is the bytes a card may take: it is read into the context of
@@ -43,10 +43,6 @@ const cardLimit = 6000
 // (--toolsets, --read-only), marks each tool it does not serve.
 // bound, a server bound to its projects (--allow-project), answers a
 // repeat of a delete NOT_FOUND (H9): the card says so.
-func groupCard(group string, terminal bool, served func(string) bool, bound bool) (string, bool) {
-	return New(nil).groupCard(group, terminal, served, bound)
-}
-
 func (r *Registry) groupCard(group string, terminal bool, served func(string) bool, bound bool) (string, bool) {
 	var rows, filters []string
 	var groupHelp string
@@ -56,6 +52,9 @@ func (r *Registry) groupCard(group string, terminal bool, served func(string) bo
 			continue
 		}
 		if t.Decl.External {
+			if served != nil && !served(t.Name) {
+				continue
+			}
 			groupHelp = t.Decl.GroupHelpEN
 		}
 		if terminal {

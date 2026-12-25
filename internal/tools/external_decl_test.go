@@ -166,7 +166,7 @@ func TestExternalDecl(t *testing.T) {
 	}
 }
 
-func TestNewWithExternalRegistration(t *testing.T) {
+func sampleExternalRead() ExternalRead {
 	schema := objSchema(map[string]any{"id": strProp("Object ID"), "project_id": uuidProp("Project ID")}, "id")
 	schema["additionalProperties"] = false
 	read := ExternalRead{
@@ -174,6 +174,18 @@ func TestNewWithExternalRegistration(t *testing.T) {
 		GroupHelpRU: "Объекты", GroupHelpEN: "Objects", DescriptionRU: "Получить объект", DescriptionEN: "Get object.",
 		IDArgName: "id", InputSchema: schema, ValidateArgs: func(map[string]any) error { return nil },
 		Handler: func(context.Context, map[string]any) (string, bool) { return "{}", false },
+	}
+	return read
+}
+
+func TestNewWithExternalRegistration(t *testing.T) {
+	read := sampleExternalRead()
+	for _, group := range []string{"login", "mcp", "version", "config", "tools", "intent"} {
+		e := read
+		e.Group, e.Name = group, group+"_get"
+		if _, err := NewWithExternal(nil, []ExternalRead{e}); err == nil {
+			t.Errorf("reserved %s", group)
+		}
 	}
 	for _, change := range []func(*ExternalRead){
 		func(e *ExternalRead) { *e = ExternalRead{} },
@@ -222,7 +234,8 @@ func TestNewWithExternalRegistration(t *testing.T) {
 	for _, e := range []ExternalRead{read, other} {
 		tl, ok := r.Lookup(e.Name)
 		if !ok || !tl.Decl.ProjectScopedIDs() || !strings.HasSuffix(tl.Description, untrustedOutputNote) ||
-			tl.DescriptionRU != untrustedOutputNoteRU || tl.CLI.Group != e.Group || tl.CLI.Verb != e.Verb {
+			!strings.Contains(tl.Description, "Arguments go to an external module. Its provider declares this operation read-only.") ||
+			tl.DescriptionRU != "Аргументы передаются внешнему модулю. Поставщик заявляет операцию как чтение. "+untrustedOutputNoteRU || tl.CLI.Group != e.Group || tl.CLI.Verb != e.Verb {
 			t.Fatalf("missing declaration for %s", e.Name)
 		}
 		if !strings.Contains(card, "evo "+e.Group+" "+e.Verb) || !strings.Contains(card, e.Name) ||
@@ -234,7 +247,7 @@ func TestNewWithExternalRegistration(t *testing.T) {
 	if _, ok := New(nil).Lookup(read.Name); ok || slices.Contains(Groups(), read.Group) {
 		t.Fatal("changed built-ins")
 	}
-	delete(schema, "properties")
+	delete(read.InputSchema, "properties")
 	if tl.InputSchema["properties"] == nil {
 		t.Fatal("shared external schema")
 	}

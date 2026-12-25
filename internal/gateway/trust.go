@@ -89,12 +89,12 @@ func parseRoot(b []byte) (TrustRoot, error) {
 }
 
 type admissionIndex struct {
-	Version   string            `json:"index_version"`
-	Sequence  uint64            `json:"sequence"`
-	Issued    string            `json:"issued_at"`
-	Expires   string            `json:"expires_at"`
-	Entries   []json.RawMessage `json:"entries"`
-	expiresAt time.Time
+	Version             string            `json:"index_version"`
+	Sequence            uint64            `json:"sequence"`
+	Issued              string            `json:"issued_at"`
+	Expires             string            `json:"expires_at"`
+	Entries             []json.RawMessage `json:"entries"`
+	issuedAt, expiresAt time.Time
 }
 
 type entry struct {
@@ -136,7 +136,7 @@ func (root TrustRoot) authenticate(payload, signature []byte, now time.Time) (ad
 		now.Before(start) || !now.Before(end) || end.Sub(start) > maxLifetime {
 		return admissionIndex{}, "", errTime
 	}
-	idx.expiresAt = end
+	idx.issuedAt, idx.expiresAt = start, end
 	return idx, sig.ID, nil
 }
 
@@ -158,7 +158,7 @@ func (idx admissionIndex) entries(core string) ([]entry, error) {
 			e.rejection = errCore
 		}
 
-		// Even a refused entry participates in the two uniqueness checks.
+		// A digest binds a file globally. A name only competes on this core.
 		// Never expose malformed names or use invalid hashes to bind files.
 		if decode(fields["module"], &e.Module) != nil || !moduleName.MatchString(e.Module) {
 			e.Module = ""
@@ -166,10 +166,13 @@ func (idx admissionIndex) entries(core string) ([]entry, error) {
 		if decode(fields["manifest_sha256"], &e.ManifestSHA256) != nil || !digest.MatchString(e.ManifestSHA256) {
 			e.ManifestSHA256 = ""
 		}
-		if (e.Module != "" && modules[e.Module]) || (e.ManifestSHA256 != "" && hashes[e.ManifestSHA256]) {
+		if (e.rejection == nil && e.Module != "" && modules[e.Module]) || (e.ManifestSHA256 != "" && hashes[e.ManifestSHA256]) {
 			return nil, errIndex
 		}
-		modules[e.Module], hashes[e.ManifestSHA256] = true, true
+		if e.rejection == nil {
+			modules[e.Module] = true
+		}
+		hashes[e.ManifestSHA256] = true
 		if e.rejection == nil && (e.Module == "" || e.ManifestSHA256 == "" || decode(raw, &e) != nil || !e.valid()) {
 			e.rejection = errEntry
 		}

@@ -36,7 +36,8 @@ func readDocument(r io.Reader, limit int64) ([]byte, error) {
 }
 
 func invisible(r rune) bool {
-	return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
+	return r == utf8.RuneError || r == '\u2800' || unicode.IsControl(r) ||
+		unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
 // Only free-form provider values may contain formatting controls. Preserve
@@ -68,7 +69,7 @@ func safeText(s string) bool {
 	}
 	for _, r := range s {
 		// encoding/json replaces lone UTF-16 surrogates with RuneError.
-		if r == utf8.RuneError || invisible(r) {
+		if invisible(r) {
 			return false
 		}
 	}

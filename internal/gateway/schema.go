@@ -5,6 +5,7 @@
 package gateway
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -67,7 +68,11 @@ func (op Operation) UserInputSchema() Schema {
 func (op Operation) ProviderOutputSchema() Schema {
 	s := op.ProviderInputSchema()
 	for _, f := range op.Fields {
-		s.Properties[f.Name] = Property{Type: "string", Description: f.EN, MinLength: 1, MaxLength: f.MaxLength, Enum: slices.Clone(f.Enum), maxBytes: maxFieldBytes, freeText: f.Enum == nil}
+		minLength := 1
+		if f.Enum == nil {
+			minLength = 0
+		}
+		s.Properties[f.Name] = Property{Type: "string", Description: f.EN, MinLength: minLength, MaxLength: f.MaxLength, Enum: slices.Clone(f.Enum), maxBytes: maxFieldBytes, freeText: f.Enum == nil}
 		if !f.Optional {
 			s.Required = append(s.Required, f.Name)
 		}
@@ -112,21 +117,24 @@ func (s Schema) Decode(b []byte) (map[string]any, error) {
 // Validate checks an already constructed argument set. Use Decode at
 // JSON boundaries. Never repair an explicit empty project from context.
 func (s Schema) Validate(obj map[string]any) error {
-	if s.Type != "object" || len(s.Required) == 0 || len(obj) > len(s.Properties) {
+	if s.Type != "object" || len(s.Required) == 0 {
 		return errObject
 	}
 	for _, k := range s.Required {
 		if _, ok := obj[k]; !ok {
-			return errObject
+			return fmt.Errorf(i18n.T("%w (field %s)", "%w (поле %s)"), errObject, k)
 		}
 	}
 	for k, v := range obj {
 		p, known := s.Properties[k]
 		str, ok := v.(string)
-		if !known || !ok || !p.validText(str) ||
+		if !known {
+			return errObject
+		} // Never echo untrusted keys.
+		if !ok || !p.validText(str) ||
 			(p.Format != "" && (p.Format != "uuid" || !projectscope.IsUUID(str))) ||
 			(p.Enum != nil && !slices.Contains(p.Enum, str)) {
-			return errObject
+			return fmt.Errorf(i18n.T("%w (field %s)", "%w (поле %s)"), errObject, k)
 		}
 	}
 	return nil
@@ -141,8 +149,10 @@ func (p Property) validText(s string) bool {
 		return false
 	}
 	if p.freeText {
-		return utf8.ValidString(s) && !strings.ContainsRune(s, utf8.RuneError) &&
-			(strings.TrimSpace(s) != "" || strings.ContainsFunc(s, invisible))
+		return utf8.ValidString(s)
+	}
+	if p.MinLength == 0 {
+		return utf8.ValidString(s) && !strings.ContainsFunc(s, invisible)
 	}
 	return safeText(s)
 }
@@ -170,6 +180,9 @@ func (op Operation) ProjectResponse(args map[string]any, b []byte) (map[string]a
 		if output.Properties[k].freeText {
 			obj[k] = visibleText(v.(string))
 		}
+	}
+	if err := op.UserOutputSchema().Validate(obj); err != nil {
+		return nil, err
 	}
 	return map[string]any{"module_answer": obj, "_untrusted": []string{"module_answer"}}, nil
 }

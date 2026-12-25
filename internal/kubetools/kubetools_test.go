@@ -22,11 +22,16 @@ func TestChildEnvDropsServerSecrets(t *testing.T) {
 		t.Setenv(key, "canary")
 	}
 	t.Setenv("HTTPS_PROXY", "http://proxy:3128")
+	t.Setenv("ALL_PROXY", "http://user:canary@proxy.invalid")
+	t.Setenv("http_proxy", "user:canary@proxy.invalid")
+	t.Setenv("DISPLAY", "canary")
+	t.Setenv("BROWSER", "canary")
 	const probe = `#!/bin/sh
 test -z "$CLOUDRU_KEY_ID$cloudru_key_id$CLOUDRU_SECRET$CLOUDRU_S3_SECRET_KEY" &&
 test -z "$EVO_MODULE_SAMPLE_TOKEN$evo_module_sample_token" &&
 test -z "$EVOLUTION_SERVICE_ACCOUNT_KEY_ID$EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET" &&
 test -z "$MCP_BEARER_TOKEN$mcp_bearer_token" &&
+test -z "$ALL_PROXY$http_proxy$DISPLAY$BROWSER" &&
 test "$HTTPS_PROXY" = http://proxy:3128 &&
 test "$KUBERC" = off && test -f "$KUBECONFIG"
 `

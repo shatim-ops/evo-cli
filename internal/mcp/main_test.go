@@ -88,7 +88,7 @@ func ensureMCPFakeKubeBinDir(t *testing.T) string {
 		// If dispatch regresses, the test runner selects no tests and cannot
 		// accidentally satisfy the budget assertion by running the suite.
 		warm := exec.Command(filepath.Join(dir, "helm"+ext), "-test.run=^$")
-		warm.Env = config.ChildEnv()
+		warm.Env = config.KubeChildEnv()
 		if out, err := warm.Output(); err != nil || strings.TrimSpace(string(out)) != "ready" {
 			_ = os.RemoveAll(dir)
 			mcpFakeKubeBins.err = fmt.Errorf("fake helm warmup failed: %v, output %q", err, out)

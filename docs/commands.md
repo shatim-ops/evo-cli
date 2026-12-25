@@ -284,16 +284,18 @@ evo [flags]
 ### Options
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-  -h, --help                Справка по evo
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-      --version             Версия (как 'evo version')
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+  -h, --help                         Справка по evo
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+      --version                      Версия (как 'evo version')
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -362,14 +364,16 @@ evo agent [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -474,14 +478,16 @@ evo agent setup --client <client> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -529,14 +535,16 @@ evo agent skill [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -560,14 +568,16 @@ evo ar [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -618,14 +628,16 @@ evo ar create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -669,14 +681,16 @@ evo ar delete <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -716,14 +730,16 @@ evo ar get <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -772,14 +788,16 @@ evo ar list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -821,14 +839,16 @@ evo ar operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -852,14 +872,16 @@ evo audit [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -905,14 +927,16 @@ evo audit events [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -936,14 +960,16 @@ evo backup [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -988,14 +1014,16 @@ evo backup create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1032,14 +1060,16 @@ evo backup delete <backup-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1073,14 +1103,16 @@ evo backup get <backup-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1128,14 +1160,16 @@ evo backup list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1175,14 +1209,16 @@ evo backup restore <backup-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1206,14 +1242,16 @@ evo billing [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1257,14 +1295,16 @@ evo billing balance [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1308,13 +1348,15 @@ evo billing consumption [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run          Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json             Вывод в формате JSON
-      --no-color         Без цвета
-      --profile string   Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --region string    UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose          Подробный журнал
-  -y, --yes              Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1361,13 +1403,15 @@ evo billing finops [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run          Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json             Вывод в формате JSON
-      --no-color         Без цвета
-      --profile string   Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --region string    UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose          Подробный журнал
-  -y, --yes              Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1391,14 +1435,16 @@ evo ca [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1449,14 +1495,16 @@ evo ca delete <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1510,14 +1558,16 @@ evo ca deploy <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1558,14 +1608,16 @@ evo ca get <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1611,14 +1663,16 @@ evo ca list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1661,14 +1715,16 @@ evo ca logs <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1710,14 +1766,16 @@ evo ca start <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1759,14 +1817,16 @@ evo ca stop <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1790,14 +1850,16 @@ evo cert [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1851,14 +1913,16 @@ evo cert delete <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1899,14 +1963,16 @@ evo cert get <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -1953,14 +2019,16 @@ evo cert import <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2005,14 +2073,16 @@ evo cert issue-le <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2061,14 +2131,16 @@ evo cert list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2110,14 +2182,16 @@ evo cert operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2161,14 +2235,16 @@ evo cert private-key <certificate-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2211,14 +2287,16 @@ evo cert renew <certificate-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2258,14 +2336,16 @@ evo cert usage <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2306,14 +2386,16 @@ evo cert versions <certificate-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2339,14 +2421,16 @@ evo cleanup [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2381,14 +2465,16 @@ evo cleanup receipts [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2427,14 +2513,16 @@ evo cleanup resolve <receipt-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2467,14 +2555,16 @@ evo completion [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2528,14 +2618,16 @@ evo completion bash
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2578,14 +2670,16 @@ evo completion fish [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2624,14 +2718,16 @@ evo completion powershell [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2683,14 +2779,16 @@ evo completion zsh [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2756,12 +2854,14 @@ evo configure [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run          Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json             Вывод в формате JSON
-      --no-color         Без цвета
-      --profile string   Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --verbose          Подробный журнал
-  -y, --yes              Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2790,14 +2890,16 @@ evo configure delete <profile> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2823,14 +2925,16 @@ evo configure list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2867,14 +2971,16 @@ evo configure s3 [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2937,12 +3043,14 @@ evo deploy [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run          Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json             Вывод в формате JSON
-      --no-color         Без цвета
-      --profile string   Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --verbose          Подробный журнал
-  -y, --yes              Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -2990,14 +3098,16 @@ evo deploy apply <plan-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3038,14 +3148,16 @@ evo deploy list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3105,14 +3217,16 @@ evo deploy plan [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3155,14 +3269,16 @@ evo destroy [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3199,14 +3315,16 @@ evo diag [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3246,14 +3364,16 @@ evo diag export [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3279,14 +3399,16 @@ evo diag off [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3312,14 +3434,16 @@ evo diag on [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3345,14 +3469,16 @@ evo diag status [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3376,14 +3502,16 @@ evo disk [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3428,14 +3556,16 @@ evo disk attach <disk-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3475,14 +3605,16 @@ evo disk create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3518,14 +3650,16 @@ evo disk delete <disk-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3562,14 +3696,16 @@ evo disk detach <disk-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3603,14 +3739,16 @@ evo disk get <disk-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3662,14 +3800,16 @@ evo disk list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3706,14 +3846,16 @@ evo disk resize <disk-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3747,14 +3889,16 @@ evo disk types [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3778,14 +3922,16 @@ evo dns [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3837,14 +3983,16 @@ evo dns operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3894,14 +4042,16 @@ evo dns record-create <zone-id> <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3946,14 +4096,16 @@ evo dns record-delete <record-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -3995,14 +4147,16 @@ evo dns record-get <record-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4049,14 +4203,16 @@ evo dns records <zone-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4104,14 +4260,16 @@ evo dns zone-create <domain> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4156,14 +4314,16 @@ evo dns zone-delete <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4205,14 +4365,16 @@ evo dns zone-get <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4256,14 +4418,16 @@ evo dns zone-unlink <zone-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4310,14 +4474,16 @@ evo dns zones [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4367,14 +4533,16 @@ evo doctor [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4417,13 +4585,15 @@ evo history [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run          Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json             Вывод в формате JSON
-      --no-color         Без цвета
-      --profile string   Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --region string    UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose          Подробный журнал
-  -y, --yes              Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4447,14 +4617,16 @@ evo iam [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4502,13 +4674,15 @@ evo iam service-accounts [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run          Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json             Вывод в формате JSON
-      --no-color         Без цвета
-      --profile string   Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --region string    UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose          Подробный журнал
-  -y, --yes              Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4532,14 +4706,16 @@ evo image [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4595,14 +4771,16 @@ evo image create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4645,14 +4823,16 @@ evo image delete <image-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4694,14 +4874,16 @@ evo image get <image-id|image> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4748,14 +4930,16 @@ evo image list [query] [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4808,14 +4992,16 @@ evo init [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4841,14 +5027,16 @@ evo intent [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4882,14 +5070,16 @@ evo intent close <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4913,14 +5103,16 @@ evo k8s [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -4989,14 +5181,16 @@ evo k8s add-addon <cluster-id> <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5041,14 +5235,16 @@ evo k8s add-nodepool <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5090,14 +5286,16 @@ evo k8s addon-versions <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5143,14 +5341,16 @@ evo k8s addons [query] [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5188,14 +5388,16 @@ evo k8s apply <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5242,14 +5444,16 @@ evo k8s create [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5286,14 +5490,16 @@ evo k8s delete <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5327,14 +5533,16 @@ evo k8s get <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5377,14 +5585,16 @@ evo k8s helm <cluster-id> <action> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5427,14 +5637,16 @@ evo k8s kubeconfig <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5471,14 +5683,16 @@ evo k8s kubectl <cluster-id> <args>... [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5525,14 +5739,16 @@ evo k8s list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5569,14 +5785,16 @@ evo k8s nodepool-delete <nodepool-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5610,14 +5828,16 @@ evo k8s nodepool-get <nodepool-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5654,14 +5874,16 @@ evo k8s nodepool-scale <nodepool-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5698,14 +5920,16 @@ evo k8s nodepool-upgrade <nodepool-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5751,14 +5975,16 @@ evo k8s nodepools <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5793,14 +6019,16 @@ evo k8s operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5834,14 +6062,16 @@ evo k8s options [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5886,14 +6116,16 @@ evo k8s plan [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5930,14 +6162,16 @@ evo k8s upgrade <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -5961,14 +6195,16 @@ evo kafka [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6027,14 +6263,16 @@ evo kafka create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6078,14 +6316,16 @@ evo kafka delete <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6126,14 +6366,16 @@ evo kafka get <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6181,14 +6423,16 @@ evo kafka list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6230,14 +6474,16 @@ evo kafka operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6282,14 +6528,16 @@ evo kafka specs [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6329,14 +6577,16 @@ evo kafka versions [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6360,14 +6610,16 @@ evo lb [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6424,14 +6676,16 @@ evo lb create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6475,14 +6729,16 @@ evo lb delete <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6523,14 +6779,16 @@ evo lb get <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6579,14 +6837,16 @@ evo lb list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6628,14 +6888,16 @@ evo lb operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6686,13 +6948,15 @@ evo login [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
 ```
 
 ### SEE ALSO
@@ -6727,14 +6991,16 @@ evo logout [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6769,14 +7035,16 @@ evo logs [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6800,14 +7068,16 @@ evo marketplace [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6846,14 +7116,16 @@ evo marketplace list [query] [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6880,6 +7152,9 @@ MCP-сервер для ИИ-агентов (stdio или Streamable HTTP с --h
 notifications/cancelled отменяют выполняемые вызовы; закрытие stdin — нет
 (уже отправленные вызовы доработают и получат ответ). Подключение к Claude Code:
   claude mcp add --transport stdio --scope project evo -- evo mcp
+
+Экспериментальный --modules DIR работает по stdio с явным --toolsets <группа>.
+По правилу H18 флаги --modules и --module-token-source запрещены с --http.
 
 С --http ADDR сервер работает по MCP Streamable HTTP на http://ADDR/mcp
 (и отвечает на проверку живости без аутентификации на /healthz):
@@ -6959,14 +7234,16 @@ evo mcp [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -6990,14 +7267,16 @@ evo metrics [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7041,14 +7320,16 @@ evo metrics history <match> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7089,14 +7370,16 @@ evo metrics scrape [match] [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7120,14 +7403,16 @@ evo org [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7175,14 +7460,16 @@ evo org projects [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7224,13 +7511,15 @@ evo org quotas [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run          Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json             Вывод в формате JSON
-      --no-color         Без цвета
-      --profile string   Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --region string    UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose          Подробный журнал
-  -y, --yes              Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7254,14 +7543,16 @@ evo pg [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7312,14 +7603,16 @@ evo pg backup-create <cluster-id> <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7365,14 +7658,16 @@ evo pg backups <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7427,14 +7722,16 @@ evo pg create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7477,14 +7774,16 @@ evo pg databases <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7523,14 +7822,16 @@ evo pg db-create <cluster-id> <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7566,14 +7867,16 @@ evo pg db-delete <cluster-id> <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7610,14 +7913,16 @@ evo pg delete <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7651,14 +7956,16 @@ evo pg get <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7705,14 +8012,16 @@ evo pg list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7747,14 +8056,16 @@ evo pg operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7791,14 +8102,16 @@ evo pg specs [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7842,14 +8155,16 @@ evo pg user-create <cluster-id> <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7885,14 +8200,16 @@ evo pg user-delete <cluster-id> <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7935,14 +8252,16 @@ evo pg users <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -7976,14 +8295,16 @@ evo pg versions [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8009,14 +8330,16 @@ evo project [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8057,14 +8380,16 @@ evo project list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8109,14 +8434,16 @@ evo project use <UUID|name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8141,13 +8468,15 @@ evo redis [flags]
 ### Options inherited from parent commands
 
 ```
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8207,14 +8536,16 @@ evo redis create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать план изменения Redis и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать план изменения Redis и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8258,14 +8589,16 @@ evo redis delete <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать план изменения Redis и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать план изменения Redis и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8306,14 +8639,16 @@ evo redis get <cluster-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать план изменения Redis и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать план изменения Redis и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8361,14 +8696,16 @@ evo redis list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать план изменения Redis и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать план изменения Redis и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8410,14 +8747,16 @@ evo redis operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать план изменения Redis и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать план изменения Redis и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8462,14 +8801,16 @@ evo redis specs [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать план изменения Redis и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать план изменения Redis и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8509,14 +8850,16 @@ evo redis versions [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать план изменения Redis и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать план изменения Redis и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8540,14 +8883,16 @@ evo s3 [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8591,14 +8936,16 @@ evo s3 bucket-create <bucket> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8634,14 +8981,16 @@ evo s3 bucket-delete <bucket> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8685,14 +9034,16 @@ evo s3 buckets [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8726,14 +9077,16 @@ evo s3 get <bucket> <key> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8778,14 +9131,16 @@ evo s3 ls <bucket> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8824,14 +9179,16 @@ evo s3 put <bucket> <key> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8867,14 +9224,16 @@ evo s3 rm <bucket> <key> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8898,14 +9257,16 @@ evo secret [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -8949,14 +9310,16 @@ evo secret add-version <path> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9003,14 +9366,16 @@ evo secret create <path> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9047,14 +9412,16 @@ evo secret delete <path> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9088,14 +9455,16 @@ evo secret get <path> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9139,14 +9508,16 @@ evo secret list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9183,14 +9554,16 @@ evo secret value <path> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9214,14 +9587,16 @@ evo snat [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9273,14 +9648,16 @@ evo snat create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9323,14 +9700,16 @@ evo snat delete <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9379,14 +9758,16 @@ evo snat list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9410,14 +9791,16 @@ evo stack [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9464,14 +9847,16 @@ evo stack apply <job-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9514,14 +9899,16 @@ evo stack destroy <job-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9567,14 +9954,16 @@ evo stack plan [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9616,14 +10005,16 @@ evo stack status <job-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9671,14 +10062,16 @@ evo status [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9702,14 +10095,16 @@ evo tg [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9759,14 +10154,16 @@ evo tg create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9810,14 +10207,16 @@ evo tg delete <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9857,14 +10256,16 @@ evo tg get <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9913,14 +10314,16 @@ evo tg list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -9964,14 +10367,16 @@ evo tools [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10040,14 +10445,16 @@ evo tools call <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10080,14 +10487,16 @@ evo tools describe <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10121,14 +10530,16 @@ evo tools list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10175,14 +10586,16 @@ evo verify [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10208,14 +10621,16 @@ evo version [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10239,14 +10654,16 @@ evo vm [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10292,14 +10709,16 @@ evo vm console <vm-id|name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10365,14 +10784,16 @@ evo vm create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10416,14 +10837,16 @@ evo vm delete <vm-id|name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10472,14 +10895,16 @@ evo vm flavors [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10522,14 +10947,16 @@ evo vm get <vm-id|name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10563,14 +10990,16 @@ evo vm history <vm-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10623,14 +11052,16 @@ evo vm list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10666,14 +11097,16 @@ evo vm reboot <vm-id|name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10710,14 +11143,16 @@ evo vm resize <vm-id|name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10753,14 +11188,16 @@ evo vm start <vm-id|name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10796,14 +11233,16 @@ evo vm stop <vm-id|name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10837,14 +11276,16 @@ evo vm zones [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10868,14 +11309,16 @@ evo vpc [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10936,14 +11379,16 @@ evo vpc close-ports <security-group> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -10980,14 +11425,16 @@ evo vpc create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11024,14 +11471,16 @@ evo vpc delete <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11068,14 +11517,16 @@ evo vpc fip-attach <fip> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11112,14 +11563,16 @@ evo vpc fip-release [id] [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11167,14 +11620,16 @@ evo vpc fips [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11208,14 +11663,16 @@ evo vpc get <id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11249,14 +11706,16 @@ evo vpc interface-get <interface-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11306,14 +11765,16 @@ evo vpc interfaces [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11357,14 +11818,16 @@ evo vpc list [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11412,14 +11875,16 @@ evo vpc open-ports <security-group> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11454,14 +11919,16 @@ evo vpc operation <operation-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11506,14 +11973,16 @@ evo vpc route-create <vpc-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11549,14 +12018,16 @@ evo vpc route-delete <vpc-id> <route-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11595,14 +12066,16 @@ evo vpc routes <vpc-id> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11648,14 +12121,16 @@ evo vpc security-groups [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11698,14 +12173,16 @@ evo vpc sg-rule-create <security-group> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11743,14 +12220,16 @@ evo vpc sg-rule-delete <security-group> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11793,14 +12272,16 @@ evo vpc subnet-create <name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11836,14 +12317,16 @@ evo vpc subnet-delete <subnet-id|name> [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11891,14 +12374,16 @@ evo vpc subnets [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO
@@ -11942,14 +12427,16 @@ evo whoami [flags]
 ### Options inherited from parent commands
 
 ```
-      --dry-run             Показать, что будет создано или удалено (с оценкой цены), и выйти
-      --json                Вывод в формате JSON
-      --no-color            Без цвета
-      --profile string      Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
-      --project-id string   UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
-      --region string       UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
-      --verbose             Подробный журнал
-  -y, --yes                 Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
 ```
 
 ### SEE ALSO

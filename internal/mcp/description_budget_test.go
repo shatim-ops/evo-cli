@@ -5,11 +5,15 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/gateway"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // toolBudget is the bytes one tool may take in tools/list: its entry as
@@ -38,6 +42,59 @@ var toolsOverBudget = map[string]int{}
 // invariant of coverage), not into a longer entry.
 func TestToolsList_EachToolWithinItsBudget(t *testing.T) {
 	forEachListMode(t, checkEachToolBudget)
+	t.Run("external", func(t *testing.T) {
+		// Largest fixed overhead: a 64-byte name, title present and a
+		// formatted UUID with a non-redundant ID label. Fill the entire
+		// variable budget on top of it, including the space before a note.
+		verb := strings.Repeat("v", 64-len("widget_"))
+		title, label := strings.Repeat("я", 128), strings.Repeat("и", 128)
+		note := "status — " + strings.Repeat("я", 160)
+		desc := strings.Repeat("x", gateway.MaxOperationTextBytes-len(title+label+" "+note))
+		op := gateway.Operation{ID: gateway.Identifier{EN: label, RU: label, Format: "uuid", MinLength: 36, MaxLength: 36}}
+		raw, err := json.Marshal(op.UserInputSchema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var schema map[string]any
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			t.Fatal(err)
+		}
+		read := tools.ExternalRead{
+			External: true, Name: "widget_" + verb, Group: "widget", Verb: verb, Title: title,
+			DescriptionEN: desc, DescriptionRU: desc, GroupHelpEN: "Items", GroupHelpRU: "Записи",
+			FieldNotesEN: []string{note}, FieldNotesRU: []string{note},
+			IDArgName: "id", IDDescriptionRU: label, InputSchema: schema,
+			ValidateArgs: func(map[string]any) error { return nil },
+			Handler: func(context.Context, map[string]any) (string, bool) {
+				t.Fatal("listing invoked handler")
+				return "", true
+			},
+		}
+		reg, err := tools.NewWithExternal(nil, []tools.ExternalRead{read})
+		if err != nil {
+			t.Fatal(err)
+		}
+		registered, ok := reg.Lookup(read.Name)
+		if !ok || len(registered.ShortRU+" "+registered.DescriptionRU) >= toolBudget {
+			t.Fatal("missing or oversized Russian description")
+		}
+		s := NewWithRegistry(reg, "test")
+		if err := s.SetToolsets([]string{"all", "widget"}); err != nil {
+			t.Fatal(err)
+		}
+		checkEachToolBudget(t, s)
+		for _, tool := range s.ListTools() {
+			if tool.Name == read.Name && strings.Contains(tool.Description, "Arguments go to an external module. Its provider declares this operation read-only.") {
+				entry, err := json.Marshal(tool)
+				if err != nil || len(entry) >= toolBudget {
+					t.Fatalf("external entry: %d bytes, %v", len(entry), err)
+				}
+				t.Logf("largest external entry: %d bytes", len(entry))
+				return
+			}
+		}
+		t.Fatal("missing external notice")
+	})
 }
 
 func forEachListMode(t *testing.T, check func(*testing.T, *Server)) {

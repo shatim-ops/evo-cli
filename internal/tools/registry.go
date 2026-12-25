@@ -2051,7 +2051,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 			}
 		}
 		note := callerOf(ctx) == nil && (!r.projectBound || ctx.Value(callRecordsKey{}) == nil)
-		own := &callRecords{}
+		own := &callRecords{readOnlyPreview: t.Decl.External}
 		ctx = context.WithValue(r.withCallStart(ctx), callRecordsKey{}, own)
 		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); hardBudget && bounded && !hasDeleteDeadline(ctx) {
 			// Start before project checks and the consent gate. A nested call
@@ -2190,11 +2190,7 @@ func newRegistry(factory EngineFactory, templates []Tool, idx map[string]int) *R
 	}
 	// The group enum belongs to this registry as well. Build it only after
 	// all declarations have been bound, including any external groups.
-	if skill, ok := r.Lookup("agent_skill"); ok {
-		props := skill.InputSchema["properties"].(map[string]any)
-		group := props["group"].(map[string]any)
-		group["enum"] = enumValues(r.Groups())
-	}
+	r.SetServed(nil)
 	return r
 }
 
@@ -2504,11 +2500,16 @@ func Groups() []string {
 	return groupNames(templates)
 }
 
-func (r *Registry) Groups() []string { return groupNames(r.tools) }
+func (r *Registry) Groups() []string { return visibleGroups(r.tools, r.served) }
 
-func groupNames(tools []Tool) []string {
+func groupNames(tools []Tool) []string { return visibleGroups(tools, nil) }
+
+func visibleGroups(tools []Tool, served func(string) bool) []string {
 	seen := map[string]bool{}
 	for i := range tools {
+		if tools[i].Decl.External && served != nil && !served(tools[i].Name) {
+			continue
+		}
 		if g := tools[i].Group; g != "" {
 			seen[g] = true
 		}
@@ -2885,7 +2886,14 @@ func AlwaysListed(t Tool) bool { return t.Decl.AlwaysListed != "" }
 
 // SetServed tells the registry which tools the server serves (nil: all):
 // the cards of agent_skill mark the rest.
-func (r *Registry) SetServed(served func(name string) bool) { r.served = served }
+func (r *Registry) SetServed(served func(name string) bool) {
+	r.served = served
+	if skill, ok := r.Lookup("agent_skill"); ok {
+		props := skill.InputSchema["properties"].(map[string]any)
+		group := props["group"].(map[string]any)
+		group["enum"] = enumValues(r.Groups())
+	}
+}
 
 // SetStateDir declares the directory this registry works in: the one its
 // engines are built with (engine.StateDir). Every registry built with an

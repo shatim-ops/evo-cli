@@ -217,6 +217,10 @@ func (r *Registry) admitStoredProject(id string) bool {
 	return err == nil
 }
 
+// ExternalTarget asks the engine factory for the project only. The gateway
+// resolves the selected token source separately after catalog admission.
+const ExternalTarget = "ExternalTarget"
+
 func (r *Registry) admitCall(t Tool, next Handler) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		id := stringArg(args, "project_id")
@@ -254,6 +258,12 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 				// The parent determines where the write lands. Use permitted
 				// credentials for its ownership lookup even without a default.
 				overrides = map[string]any{"ProjectID": r.projects.First()}
+			}
+			if t.Decl.External {
+				if overrides == nil {
+					overrides = map[string]any{}
+				}
+				overrides[ExternalTarget] = true
 			}
 			eng, err := r.resolveProject(ctx, overrides, t.Decl.External && t.Decl.Project)
 			if err != nil {

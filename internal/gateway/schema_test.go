@@ -100,7 +100,7 @@ func TestA06ArgumentsAndResponse(t *testing.T) {
 			for _, v := range []any{nil, "", "  ", false, 3, []any{"a"}, "\t", "x\u2066", string([]byte{0xff})} {
 				bad := maps.Clone(valid)
 				bad[k] = v
-				visible := s.Properties[k].freeText && (v == "x\u2066" || v == "\t")
+				visible := s.Properties[k].freeText && (v == "x\u2066" || v == "\t") || s.Properties[k].MinLength == 0 && (v == "" || v == "  ")
 				if (s.Validate(bad) == nil) != visible {
 					t.Errorf("wrong validity of %s for %q", k, v)
 				}
@@ -261,6 +261,36 @@ func TestA06RawArguments(t *testing.T) {
 	for _, n := range []int{maxObjectBytes - 1, maxObjectBytes, maxObjectBytes + 1} {
 		if _, err := s.Decode(pad(valid, n)); (err == nil) != (n <= maxObjectBytes) {
 			t.Errorf("object size %d: %v", n, err)
+		}
+	}
+}
+
+func TestFreeTextAndStrictIdentity(t *testing.T) {
+	op := sampleOperation(t)
+	op.ID = Identifier{MinLength: 1, MaxLength: 36}
+	args := map[string]any{"project_id": project, "id": "opaque"}
+	for _, val := range []string{"", "  ", "\ufffd", "\u3164", "\u034f", "\ufe00", "\ufe0f", "\U000e0100", "\U000e01ef", "\u115f", "\uffa0", "\u2800"} {
+		reply := maps.Clone(args)
+		reply["name"], reply["status"] = val, "ready"
+		out, err := op.ProjectResponse(args, encode(t, reply))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := out["module_answer"].(map[string]any)
+		if op.UserOutputSchema().Validate(got) != nil || got["name"] != visibleText(val) || strings.TrimSpace(val) != "" && got["name"] == val {
+			t.Errorf("free text %q: %q", val, got["name"])
+		}
+		if strings.TrimSpace(val) == "" {
+			continue
+		}
+		if op.UserInputSchema().Validate(map[string]any{"id": "a" + val}) == nil || safeText("ready"+val) || decode(encode(t, map[string]string{"name" + val: "x"}), &map[string]string{}) == nil {
+			t.Errorf("unsafe identity/key %q", val)
+		}
+	}
+	for _, key := range []string{"id", "project_id"} {
+		err := op.UserInputSchema().Validate(map[string]any{"id": "ok", key: "\u3164canary"})
+		if err == nil || !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "canary") {
+			t.Errorf("unsafe error %v", err)
 		}
 	}
 }
