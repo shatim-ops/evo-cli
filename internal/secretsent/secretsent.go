@@ -41,6 +41,9 @@ func Mark(ctx context.Context) {
 	}
 }
 
+// Note records a possible secret at an external mutation boundary.
+func Note(ctx context.Context) { Mark(ctx) }
+
 // Sent reports whether the call of ctx sent a value that may be a secret.
 func Sent(ctx context.Context) bool {
 	f, _ := ctx.Value(key{}).(*flag)

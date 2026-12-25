@@ -127,7 +127,7 @@ func securityGroupFor(ctx context.Context, eng *engine.Engine, ref string) (*pro
 func (r *Registry) partiesOf(ctx context.Context, tool string, args map[string]any) []string {
 	var out []string
 	ctx = resolvedOnly(ctx)
-	for _, a := range decls[tool].IDArgs {
+	for _, a := range r.declOf(tool).IDArgs {
 		ref := stringArg(args, a.name)
 		if a.party == nil || ref == "" {
 			continue

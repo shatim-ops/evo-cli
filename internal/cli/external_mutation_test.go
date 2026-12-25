@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/tools"
+)
+
+func sampleLeaf(t *testing.T, send tools.Handler) (*cobra.Command, tools.Tool, *tools.Registry) {
+	t.Helper()
+	op := tools.ExternalOp{
+		External: true, Group: "sample", Module: "sample", Name: "sample_create", Verb: "create",
+		Kind: "mutation", MutationKind: "create", ObjectKind: "widget", Version: "1",
+		ManifestSHA256: strings.Repeat("a", 64), Address: "https://example.invalid",
+		TokenSource: "file", ProjectProof: "object", ReadAfter: "sample_get",
+		Cost: "unknown", EffectsEN: "Creates", EffectsRU: "Создаёт",
+		GroupHelpEN: "Widgets", GroupHelpRU: "Объекты", DescriptionEN: "Create", DescriptionRU: "Создать",
+		SecretArgs: []string{"code"}, ObjectArgs: []string{"settings"},
+		InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+			"project_id": map[string]any{"type": "string", "format": "uuid"},
+			"tags":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"code":       map[string]any{"type": "string"}, "settings": map[string]any{"type": "object"},
+			"enabled": map[string]any{"type": "boolean"},
+			"size":    map[string]any{"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+		}},
+		Plan: func(context.Context, map[string]any) (map[string]any, error) { return nil, nil },
+		Send: send, ValidateArgs: func(map[string]any) error { return nil }}
+	r, err := tools.NewWithExternal(nil, []tools.ExternalOp{op})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetStateDir(t.TempDir())
+	tl, _ := r.Lookup(op.Name)
+	cmd := newTreeLeaf(r, treeCmd{CLISpec: tl.CLI, Tool: tl.Name}, tl)
+	cmd.SetContext(withRegistry(t.Context(), r))
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	return cmd, tl, r
+}
+
+func sampleFlags(t *testing.T, cmd *cobra.Command, tl tools.Tool, flags ...string) (map[string]any, error) {
+	t.Helper()
+	if err := cmd.ParseFlags(flags); err != nil {
+		return nil, err
+	}
+	c := treeCmd{CLISpec: tl.CLI, Tool: tl.Name}
+	return treeArgs(cmd, c, tl, nil, c.flagArgs(tl), nil)
+}
+
+func TestExternalArrayWithComma(t *testing.T) {
+	cmd, tl, _ := sampleLeaf(t, func(context.Context, map[string]any) (string, bool) { panic("send") })
+	a, err := sampleFlags(t, cmd, tl, "--tags", "a,b", "--tags", "c", "--settings", `{"x":9007199254740993}`, "--size", "9007199254740991")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, _ := a["tags"].([]any)
+	if !slices.Equal(tags, []any{"a,b", "c"}) || a["settings"].(map[string]any)["x"] != json.Number("9007199254740993") || a["size"] != json.Number("9007199254740991") {
+		t.Fatalf("lost values: %v", a)
+	}
+	for _, source := range []string{"pair", "json"} {
+		raw := ""
+		var pairs []string
+		if source == "pair" {
+			pairs = []string{"size=9007199254740991"}
+		} else {
+			raw = `{"size":9007199254740991}`
+		}
+		got, err := buildToolArgs(tl, "", raw, pairs)
+		if err != nil || got["size"] != json.Number("9007199254740991") {
+			t.Errorf("%s: %v %v", source, got, err)
+		}
+	}
+}
+
+func TestExternalSecretOnlyFromFile(t *testing.T) {
+	cmd, tl, _ := sampleLeaf(t, func(context.Context, map[string]any) (string, bool) { panic("send") })
+	if cmd.Flags().Lookup("code") != nil || cmd.Flags().Lookup("code-file") == nil {
+		t.Fatal("unsafe secret flag")
+	}
+	for _, pair := range []string{"code=never-print", "size=never-print", `settings={"password":"never-print"}`} {
+		if _, err := buildToolArgs(tl, "", "", []string{pair}); err == nil || strings.Contains(err.Error(), "never-print") {
+			t.Errorf("unsafe error %v", err)
+		}
+	}
+	if _, err := buildToolArgs(tl, "", `{"code":"never-print"}`, nil); err == nil || strings.Contains(err.Error(), "never-print") {
+		t.Errorf("unsafe JSON %v", err)
+	}
+	if _, err := sampleFlags(t, cmd, tl, "--enabled=never-print"); err == nil || strings.Contains(err.Error(), "never-print") || !strings.Contains(err.Error(), "enabled") {
+		t.Errorf("unsafe boolean error %v", err)
+	}
+	cmd, tl, _ = sampleLeaf(t, func(context.Context, map[string]any) (string, bool) { panic("send") })
+	file := filepath.Join(t.TempDir(), "settings")
+	if err := os.WriteFile(file, []byte(`{"code":"never-print"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildToolArgs(tl, file, "", nil); err == nil || strings.Contains(err.Error(), "never-print") {
+		t.Error("secret bypassed the dedicated file flag")
+	}
+	if err := os.WriteFile(file, []byte(`{"x":1.20}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd.SetIn(strings.NewReader("one\ntwo\n"))
+	a, err := sampleFlags(t, cmd, tl, "--code-file", "-", "--settings-file", file)
+	if err != nil || a["code"] != "one\ntwo" || a["settings"].(map[string]any)["x"] != json.Number("1.20") {
+		t.Fatalf("file or stdin: %v", err)
+	}
+}
+
+func TestExternalListTable(t *testing.T) {
+	var b bytes.Buffer
+	err := renderAnswer(output.NewWithWriter(&b, output.ModePlain, false), &b, `{"module_answer":{"items":[{"id":"a","name":"one"}],"next_page_token":"page2"},"_untrusted":["module_answer"]}`, tableView{})
+	if err != nil || !strings.Contains(b.String(), "NAME") || !strings.HasSuffix(strings.TrimSpace(b.String()), "\nnext_page_token: page2") {
+		t.Fatalf("table: %s %v", b.String(), err)
+	}
+}
+
+func TestExternalYesDoesNotAnswerInterrupted(t *testing.T) {
+	prev, js, dry := flagYes, flagJSON, flagDryRun
+	defer func() { flagYes, flagJSON, flagDryRun = prev, js, dry }()
+	flagYes, flagJSON, flagDryRun = true, true, false
+	sent := 0
+	cmd, tl, r := sampleLeaf(t, func(ctx context.Context, a map[string]any) (string, bool) {
+		if err := httpretry.NoteWriteStrict(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sent++
+		return `{"error":"cut","reason":"API_UNREACHABLE"}`, true
+	})
+	root := t.TempDir()
+	r.SetStateDir(root)
+	for _, code := range []int{1, 3} {
+		_, err := invokeTool(cmd.Context(), cmd, tl, map[string]any{"project_id": "00000000-0000-0000-0000-000000000001"}, true, toolHints{})
+		if clerrors.ExitCode(err) != code || sent != 1 || len(intent.Pending(intent.Dir(root))) != 1 {
+			t.Fatalf("want %d, got %v, sent %d", code, err, sent)
+		}
+	}
+}
+
+func TestExternalFileReadOnce(t *testing.T) {
+	prev, js, dry := flagYes, flagJSON, flagDryRun
+	defer func() { flagYes, flagJSON, flagDryRun = prev, js, dry }()
+	flagYes, flagJSON, flagDryRun = true, true, false
+	path := filepath.Join(t.TempDir(), "value")
+	if err := os.WriteFile(path, []byte("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	plans, sends := 0, 0
+	cmd, tl, _ := sampleLeaf(t, func(ctx context.Context, args map[string]any) (string, bool) {
+		if args["code"] != "first" || httpretry.NoteWriteStrict(ctx) != nil {
+			t.Fatal("send changed after preview")
+		}
+		sends++
+		return `{"status":"created","id":"a"}`, false
+	})
+	tl.Decl.Op.Plan = func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		if args["code"] != "first" {
+			t.Fatal("preview changed")
+		}
+		plans++
+		return nil, os.WriteFile(path, []byte("second"), 0600)
+	}
+	args, err := sampleFlags(t, cmd, tl, "--code-file", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args["project_id"] = "00000000-0000-0000-0000-000000000001"
+	if _, err := invokeTool(cmd.Context(), cmd, tl, args, true, toolHints{}); err != nil || plans != 2 || sends != 1 {
+		t.Fatalf("calls %d/%d, err %v", plans, sends, err)
+	}
+}
+
+func TestExternalLegacyJSON(t *testing.T) {
+	tl := tools.Tool{Decl: tools.Decl{External: true, Op: &tools.ExternalRead{}}}
+	if err := mergeJSONArgs(tl, map[string]any{}, []byte(`{"id":1e400}`), "--args-json"); err == nil || !strings.Contains(err.Error(), "--args-json") {
+		t.Fatalf("legacy parse error changed: %v", err)
+	}
+}

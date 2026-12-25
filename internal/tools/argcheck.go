@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -47,6 +48,16 @@ func checkedArgs(t Tool, next Handler) Handler {
 // handler takes them in more than one form ("80,443" for ports). The error
 // is USAGE, naming the argument.
 func CheckArgs(t Tool, args map[string]any) error {
+	if t.Decl.External && args != nil && (t.Decl.Op == nil || t.Decl.Op.Kind != "") {
+		// Enforce the combined size after merging CLI inputs as well.
+		raw, err := json.Marshal(args)
+		if err != nil {
+			return clierrors.New(clierrors.CodeUsage, i18n.T("Invalid module arguments", "Некорректные аргументы модуля"), "")
+		}
+		if err := t.CheckExternalSource(raw); err != nil {
+			return err
+		}
+	}
 	return checkArgs(t, args)
 }
 
@@ -301,6 +312,19 @@ func checkArgs(t Tool, args map[string]any) error {
 	for k, v := range args {
 		p, _ := propOf(k)
 		typ, _ := p["type"].(string)
+		if t.Decl.External && typ == "integer" {
+			n, ok := asInt(v)
+			if !ok || n < -9007199254740991 || n > 9007199254740991 {
+				return ruleErr(k, p, i18n.Tf("%s must be a safe integer", "%s должен быть целым числом в допустимом диапазоне", k))
+			}
+			if min, ok := asInt(p["minimum"]); ok && n < min {
+				return ruleErr(k, p, i18n.Tf("%s is below the minimum %d", "%s меньше минимума %d", k, min))
+			}
+			if max, ok := asInt(p["maximum"]); ok && n > max {
+				return ruleErr(k, p, i18n.Tf("%s is above the maximum %d", "%s больше максимума %d", k, max))
+			}
+			continue
+		}
 		if v != nil && !scalarOfType(typ, v) {
 			return clierrors.New(clierrors.CodeUsage,
 				i18n.Tf("%s must be %s, got %s", "%s должен быть %s, получено: %s", k, typeName(typ), ValueKind(v)),
@@ -310,6 +334,9 @@ func checkArgs(t Tool, args map[string]any) error {
 	}
 	for k, v := range args {
 		p, _ := propOf(k)
+		if t.Decl.External && p["type"] == "integer" {
+			continue
+		}
 		if t.Decl.deferredBlankToOneOf(args, k, v) {
 			continue
 		}
@@ -319,6 +346,15 @@ func checkArgs(t Tool, args map[string]any) error {
 	}
 	for k, v := range args {
 		p, _ := propOf(k)
+		if t.Decl.External {
+			if t.Decl.Op != nil && t.Decl.Op.Kind == "" {
+				continue
+			}
+			if err := checkExternalValue(k, p, v); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, ruled := p["minItems"]; ruled {
 			list, err := ruledList(k, p, v)
 			if err != nil {
@@ -354,6 +390,74 @@ func checkArgs(t Tool, args map[string]any) error {
 	return nil
 }
 
+// External schemas have exact enums and no spelling corrections.
+func checkExternalValue(k string, p map[string]any, v any) error {
+	invalid := func() error {
+		return ruleErr(k, p, i18n.Tf("Invalid argument %s", "Некорректный аргумент %s", k))
+	}
+	switch p["type"] {
+	case "string":
+		s, _ := v.(string)
+		if n, ok := asInt(p["maxLength"]); ok && utf8.RuneCountInString(s) > n {
+			return invalid()
+		}
+		switch enum := p["enum"].(type) {
+		case []any:
+			if !slices.Contains(enum, any(s)) {
+				return invalid()
+			}
+		case []string:
+			if !slices.Contains(enum, s) {
+				return invalid()
+			}
+		}
+	case "object":
+		if _, ok := v.(map[string]any); !ok {
+			return invalid()
+		}
+	case "array":
+		list, ok := v.([]any)
+		if !ok {
+			return invalid()
+		}
+		if n, ok := asInt(p["minItems"]); ok && len(list) < n {
+			return invalid()
+		}
+		if n, ok := asInt(p["maxItems"]); ok && len(list) > n {
+			return invalid()
+		}
+		item, _ := p["items"].(map[string]any)
+		for _, element := range list {
+			if _, ok := element.(string); !ok {
+				return invalid()
+			}
+			if err := ruleArg(k, item, element); err != nil {
+				return err
+			}
+			if err := checkExternalValue(k, item, element); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// asInt reads schema bounds and exact integer input without rounding JSON.
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), int64(int(n)) == n
+	case float64:
+		return int(n), float64(int(n)) == n
+	case json.Number:
+		i, err := strconv.Atoi(string(n))
+		return i, err == nil
+	}
+	return 0, false
+}
+
 // enumValue is s in the spelling of the enum of its schema p (any case,
 // no spaces around); s itself when p has no enum or s is empty.
 func enumValue(k string, p map[string]any, s string) (string, error) {
@@ -385,7 +489,7 @@ func enumValue(k string, p map[string]any, s string) (string, error) {
 // without minItems stay the handler's: it takes them in more than one
 // form (CheckArgs).
 func ruledList(k string, p map[string]any, v any) ([]any, error) {
-	min, _ := p["minItems"].(int)
+	min, _ := asInt(p["minItems"])
 	if v == nil {
 		return nil, nil
 	}
@@ -445,10 +549,10 @@ func ruleArg(k string, p map[string]any, v any) error {
 		// secret given where a size goes would reach the output, a model
 		// and a log before consent (Астра #2576; the owner's rule of
 		// #2459).
-		if min, ok := p["minimum"].(int); ok && n < float64(min) {
+		if min, ok := asInt(p["minimum"]); ok && n < float64(min) {
 			return ruleErr(k, p, i18n.Tf("%s is below the minimum %d", "%s меньше минимума %d", k, min))
 		}
-		if max, ok := p["maximum"].(int); ok && n > float64(max) {
+		if max, ok := asInt(p["maximum"]); ok && n > float64(max) {
 			return ruleErr(k, p, i18n.Tf("%s is above the maximum %d", "%s больше максимума %d", k, max))
 		}
 		// An integer of no narrower rule still has the range of the
@@ -475,7 +579,7 @@ func ruleArg(k string, p map[string]any, v any) error {
 	if !ok {
 		return nil
 	}
-	if min, ok := p["minLength"].(int); ok && len(strings.TrimSpace(s)) < min {
+	if min, ok := asInt(p["minLength"]); ok && len(strings.TrimSpace(s)) < min {
 		return ruleErr(k, p, i18n.Tf("%s is empty", "%s пустой", k),
 			i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
 				"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))

@@ -249,6 +249,11 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 		}
 		if id != "" || t.Decl.Project || t.Mutating || t.Name == "stack_plan" {
 			if r.newEngine == nil {
+				// A file or environment credential has no Cloud.ru engine.
+				// Still require an explicit, admitted project before preflight.
+				if op := t.Decl.Op; op != nil && op.keyless() && projectscope.IsUUID(id) && r.admitRecordProject(id) {
+					return next(withCallProject(ctx, id), args)
+				}
 				return errResult(clierrors.ProjectRequired()), true
 			}
 			var overrides map[string]any

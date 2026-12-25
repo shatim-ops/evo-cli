@@ -109,7 +109,11 @@ func annotations(t tools.Tool) Annotations {
 	// A provider's claim of read-only behavior is no basis for automatic
 	// approval or retries. Make the external interaction explicit.
 	if t.Decl.External {
-		return Annotations{OpenWorldHint: true}
+		a := Annotations{OpenWorldHint: true}
+		if tools.IsDestructive(t) {
+			a.DestructiveHint = new(true)
+		}
+		return a
 	}
 	no, yes := false, true
 	switch tools.EffectOf(t) {
@@ -272,8 +276,39 @@ func (s *Server) SetToolsets(groups []string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.externalBudget(want); err != nil {
+		return err
+	}
 	s.selectToolsets(want)
 	return nil
+}
+
+// Measure final wire entries before publishing the selection. Count the
+// enclosing array and separators once, independently of built-in groups.
+func (s *Server) externalBudget(want []string) error {
+	const limit = 32 << 10
+	total := 1
+	sizes := map[string]int{}
+	for i, t := range s.reg.Tools() {
+		if !t.Decl.External || !slices.Contains(want, t.Group) || (s.readOnly && tools.AlwaysNeedsConsent(t)) {
+			continue
+		}
+		b, err := json.Marshal(s.tools[i])
+		if err != nil {
+			return err
+		}
+		total += len(b) + 1
+		sizes[t.Group] += len(b) + 1
+	}
+	if total <= limit {
+		return nil
+	}
+	var groups []string
+	for g, n := range sizes {
+		groups = append(groups, fmt.Sprintf("%s=%d", g, n))
+	}
+	slices.Sort(groups)
+	return fmt.Errorf(i18n.T("external tools/list exceeds %d bytes (%d): %s", "tools/list внешних групп превышает %d Б (%d): %s"), limit, total, strings.Join(groups, ", "))
 }
 
 func (s *Server) selectToolsets(want []string) {
@@ -787,8 +822,32 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 			ProgressToken json.RawMessage `json:"progressToken"`
 		} `json:"_meta"`
 	}
+	var raw struct {
+		Name      string
+		Arguments json.RawMessage
+		Meta      struct {
+			ProgressToken json.RawMessage `json:"progressToken"`
+		} `json:"_meta"`
+	}
 	if len(req.Params) > 0 {
-		if err := json.Unmarshal(req.Params, &p); err != nil {
+		// Keep the original decoder (including its protocol errors) for
+		// built-ins and object-get/1. Only typed module calls need exact
+		// numbers and recursive validation before map decoding.
+		rawErr := json.Unmarshal(req.Params, &raw)
+		t, _ := s.reg.Lookup(raw.Name)
+		if op := t.Decl.Op; rawErr == nil && op != nil && op.Kind != "" && (s.enabled == nil || s.enabled[raw.Name]) {
+			p.Name, p.Meta = raw.Name, raw.Meta
+			if raw.Arguments != nil {
+				if err := t.CheckExternalSource(raw.Arguments); err != nil {
+					return s.toolResult(req, tools.ErrResult(err), true)
+				}
+				dec := json.NewDecoder(bytes.NewReader(raw.Arguments))
+				dec.UseNumber()
+				if dec.Decode(&p.Arguments) != nil {
+					return s.fail(req, codeInvalidParams, "Invalid module arguments")
+				}
+			}
+		} else if err := json.Unmarshal(req.Params, &p); err != nil {
 			return s.fail(req, codeInvalidParams, "invalid tool call params: "+tools.JSONProblem(err))
 		}
 	}
@@ -810,11 +869,10 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 		return s.fail(req, codeInvalidParams, "Unknown tool: "+p.Name)
 	}
 
-	if tool, found := s.reg.Lookup(p.Name); found && tool.Decl.External {
-		var raw struct{ Arguments json.RawMessage }
-		if json.Unmarshal(req.Params, &raw) != nil || raw.Arguments != nil && tools.CheckExternalJSON(raw.Arguments) != nil {
-			return s.fail(req, codeInvalidParams, "Invalid module arguments")
-		}
+	tool, _ := s.reg.Lookup(p.Name)
+	if tool.Decl.External && (tool.Decl.Op == nil || tool.Decl.Op.Kind == "") &&
+		raw.Arguments != nil && tool.CheckExternalSource(raw.Arguments) != nil {
+		return s.fail(req, codeInvalidParams, "Invalid module arguments")
 	}
 	ctx = tools.WithVMAccessMode(ctx, s.vmAccessMode)
 	ctx = tools.WithRequireDestroyUUID(ctx)
@@ -822,7 +880,8 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 		ctx = tools.WithConsentSession(ctx, "mcp:stdio")
 	}
 	text, isErr := s.callHandler(withProgress(ctx, p.Meta.ProgressToken), handler, p.Name, p.Arguments)
-	text = withApprovalNoteFor(p.Name, p.Arguments, text)
+	props, _ := tool.InputSchema["properties"].(map[string]any)
+	text = withApprovalNoteFor(p.Name, p.Arguments, text, props["preview_id"] != nil)
 	if s.configNote != nil {
 		if note := s.configNote(); note != "" {
 			text = withField(text, "config_changed", note)
@@ -904,7 +963,7 @@ const approvalNoteDestroyByName = "Stop here. Show this preview to the user and 
 // confirmation_required answer and leaves every other answer as it is.
 // Re-encoding sorts the keys and indents: tools already answer that way
 // (toJSON over a map), so nothing a client relies on changes.
-func withApprovalNoteFor(tool string, args map[string]any, text string) string {
+func withApprovalNoteFor(tool string, args map[string]any, text string, requiresPreview ...bool) string {
 	if !bytes.Contains([]byte(text), []byte(`"confirmation_required"`)) {
 		return text
 	}
@@ -923,12 +982,10 @@ func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 		note = "Stop here. Do not retry the write or ask for approval. The previous request may have succeeded. Wait and use the suggested read to check its outcome."
 	case isWaitOrUnverifiedStop(obj):
 		note = waitApprovalNote
-	case tool == "k8s_upgrade" || tool == "k8s_nodepool_upgrade":
-		if id, _ := obj["preview_id"].(string); id != "" {
-			note = approvalNote + " Include the returned one-use preview_id in the same session."
-		} else {
-			note = "Stop here. Establish an MCP session and request a new preview to obtain a one-use preview_id. Ask for explicit approval only after showing that preview."
-		}
+	case obj["preview_id"] != nil:
+		note = approvalNote + " Include the returned one-use preview_id in the same session."
+	case len(requiresPreview) > 0 && requiresPreview[0]:
+		note = "Stop here. Establish an MCP session and request a new preview to obtain a one-use preview_id. Ask for explicit approval only after showing that preview."
 	case tool == "subnet_delete" && hasPreviewTargetID(obj):
 		note = approvalNote + " Use subnet_id=target.id from this preview and omit name."
 	case tool == "deploy" && hasPreviewToken(obj):

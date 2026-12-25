@@ -5,6 +5,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	stderrors "errors"
@@ -491,7 +492,16 @@ func (e *unknownGroupError) Unwrap() error { return e.CLIError }
 func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[string]any, error) {
 	args := map[string]any{}
 	if file != "" {
-		data, err := os.ReadFile(file)
+		var data []byte
+		var err error
+		if op := t.Decl.Op; op != nil && op.Kind != "" {
+			data, err = externalFile(file, os.Stdin)
+			if err != nil {
+				return nil, externalArgError("--args-file")
+			}
+		} else {
+			data, err = os.ReadFile(file)
+		}
 		if err != nil {
 			return nil, clerrors.Wrap(clerrors.CodeUsage, i18n.T("read --args-file: ", "чтение --args-file: ")+err.Error(), "", err)
 		}
@@ -564,6 +574,17 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 			}
 			continue
 		}
+		if t.Decl.External {
+			if t.CLI.SecretFiles[name] {
+				return nil, externalArgError(name)
+			}
+			v, err := externalArg(p, value)
+			if err != nil {
+				return nil, err
+			}
+			args[name] = v
+			continue
+		}
 		v, err := coerceArg(p, value)
 		if err != nil {
 			return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--arg %s: %v", name, err), "")
@@ -618,19 +639,66 @@ func describeHint(tool string) string {
 }
 
 func mergeJSONArgs(t tools.Tool, dst map[string]any, data []byte, from string) error {
+	var m map[string]any
 	if t.Decl.External {
-		if err := tools.CheckExternalJSON(data); err != nil {
+		if err := t.CheckExternalSource(data); err != nil {
 			return err
 		}
 	}
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	if op := t.Decl.Op; op != nil && op.Kind != "" {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		if dec.Decode(&m) != nil {
+			return externalArgError(from)
+		}
+		for name := range t.CLI.SecretFiles {
+			if _, ok := m[name]; ok {
+				return externalArgError(name)
+			}
+		}
+	} else if err := json.Unmarshal(data, &m); err != nil {
 		return clerrors.New(clerrors.CodeUsage, from+": "+tools.JSONProblem(err), "")
 	}
 	for k, v := range m {
 		dst[k] = v
 	}
 	return nil
+}
+
+func externalArgError(name string) error {
+	return clerrors.New(clerrors.CodeUsage, i18n.Tf("Invalid argument %s", "Некорректный аргумент %s", name), "")
+}
+
+// Parse an external value without echoing it or converting numbers through
+// float64. Validate object bytes before decoding loses duplicate keys.
+func externalArg(p param, raw string) (any, error) {
+	switch p.Type {
+	case "integer":
+		if _, err := strconv.ParseInt(raw, 10, 64); err != nil || !json.Valid([]byte(raw)) {
+			return nil, externalArgError(p.Name)
+		}
+		return json.Number(raw), nil
+	case "object", "array":
+		if !json.Valid([]byte(raw)) {
+			return nil, externalArgError(p.Name)
+		}
+		if err := tools.CheckExternalJSON([]byte(`{"arg":` + raw + `}`)); err != nil {
+			return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("%s: %v", p.Name, err), "")
+		}
+		d := json.NewDecoder(strings.NewReader(raw))
+		d.UseNumber()
+		var v any
+		if d.Decode(&v) != nil {
+			return nil, externalArgError(p.Name)
+		}
+		return v, nil
+	default:
+		v, err := coerceArg(p, raw)
+		if err != nil {
+			return nil, externalArgError(p.Name)
+		}
+		return v, nil
+	}
 }
 
 // unknownArgError refuses an argument the tool does not take: msg names it
@@ -865,7 +933,15 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			text, isErr = t.Handler(ctx, args)
 		}
 	}
-	if resp := parseObject(text); resp["status"] == "confirmation_required" {
+	var resp map[string]any
+	if t.Decl.External {
+		dec := json.NewDecoder(strings.NewReader(text))
+		dec.UseNumber()
+		_ = dec.Decode(&resp)
+	} else {
+		resp = parseObject(text)
+	}
+	if resp["status"] == "confirmation_required" {
 		interrupted := resp["interrupted"]
 		recovery, _ := interrupted.(map[string]any)
 		retryToken, _ := recovery["retry_confirmation"].(string)
@@ -928,7 +1004,10 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			confirmed["vm_id"] = id
 		}
 		var preview confirm.Preview
-		if !human {
+		if t.Decl.External {
+			preview = toolPreview(t.Name, resp)
+			preview.Summary = toolSummary(t)
+		} else if !human {
 			preview = toolPreview(t.Name, resp)
 		} else if p, ok := createPreview(t.Name, resp); ok {
 			preview = p
@@ -955,7 +1034,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			ask.Hint = cutCallHint(cmd, interrupted, args)
 			if retryToken != "" {
 				confirmed["retry_confirmation"] = retryToken
-			} else if m, _ := interrupted.(map[string]any); t.Name != "deploy" || m["floating_ip"] == nil {
+			} else if m, _ := interrupted.(map[string]any); !t.Decl.External && (t.Name != "deploy" || m["floating_ip"] == nil) {
 				ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
 			}
 		}
