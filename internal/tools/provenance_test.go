@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -19,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -209,8 +211,7 @@ func TestProvenance_ReleaseFloatingIP(t *testing.T) {
 	}
 }
 
-// A delete of deletePlan — a kind the state does not record — says
-// unknown, and why.
+// A card with no verified owner cannot establish creation.
 func TestProvenance_DeletePlanIsUnknown(t *testing.T) {
 	r := newTestServer(t)
 	id := "00000000-0000-4000-8000-0000000000e1"
@@ -227,7 +228,7 @@ func TestProvenance_DeletePlanIsUnknown(t *testing.T) {
 		Provenance *engine.Provenance `json:"provenance"`
 	}
 	_ = json.Unmarshal(b, &m)
-	if m.Provenance == nil || m.Provenance.CreatedByEvo != engine.ProvenanceUnknown || !strings.Contains(m.Provenance.Note, "does not record this kind") {
+	if m.Provenance == nil || m.Provenance.CreatedByEvo != engine.ProvenanceUnknown || !strings.Contains(m.Provenance.Note, "this folder's journal") {
 		t.Errorf("pg_delete: %s", b)
 	}
 }
@@ -269,7 +270,7 @@ func TestProvenanceOf_TheRule(t *testing.T) {
 
 func TestJournalProvenanceDeletePreview(t *testing.T) {
 	for _, c := range []struct{ name, create, project, answer, want string }{
-		{"PostgreSQL create receipt", "pg_create", ownProject, `{"status":"creating","operation_id":"op","cluster_id":"ID"}`, "unknown"},
+		{"PostgreSQL create receipt", "pg_create", ownProject, `{"status":"creating","operation_id":"op","cluster_id":"ID"}`, "yes"},
 		{"Redis create receipt", "redis_create", ownProject, `{"status":"creating","operation_id":"op","cluster_id":"ID"}`, "yes"},
 		{"subnet create receipt", "subnet_create", ownProject, `{"status":"created","subnet_id":"ID","subnet":{"id":"ID"}}`, "yes"},
 		{"subnet found after lost response", "subnet_create", ownProject, `{"status":"creating","subnet_id":"ID","warning":"lost"}`, "unknown"},
@@ -332,12 +333,29 @@ func TestJournalProvenanceAfterCLICreate(t *testing.T) {
 		tool string
 		args map[string]any
 	}{
+		{"pg_create", map[string]any{"name": "pg-test", "cpu": 2, "ram": 4, "confirmed": true}},
+		{"kafka_create", map[string]any{"name": "kafka-test", "cpu": 2, "ram": 4, "confirmed": true}},
+		{"k8s_create", map[string]any{"name": "k8s-test", "zone": "ru.AZ-1", "cluster_sa_id": faultClusterSA, "confirmed": true}},
+		{"k8s_add_nodepool", map[string]any{"cluster_id": faultK8sCluster, "name": "test-pool", "confirmed": true}},
+		{"ar_create", map[string]any{"name": "test-registry", "confirmed": true}},
+		{"vpc_create", map[string]any{"name": "test-vpc", "confirmed": true}},
+		{"lb_create", map[string]any{"name": "test-lb", "target_group_id": faultTG, "port": 80, "zone": "ru.AZ-1", "confirmed": true}},
+		{"tg_create", map[string]any{"name": "test-tg", "targets": []any{map[string]any{"id": faultTargetVM, "interface_id": faultNIC}}, "confirmed": true}},
 		{"redis_create", map[string]any{"name": "cache", "cpu": 2, "ram": 4, "confirmed": true}},
 		{"subnet_create", map[string]any{"name": "web", "cidr": "10.10.0.0/24", "zone": "ru.AZ-1", "vpc_id": faultVPC, "confirmed": true}},
 	} {
 		t.Run(c.tool, func(t *testing.T) {
 			world := &faultAPI{made: []faultResource{{host: "vpc.api.cloud.ru", path: "/v1/vpcs", ID: faultVPC, Name: "net", before: true}}}
 			r := faultAPIRegistry(t, world)
+			if c.tool == "k8s_add_nodepool" {
+				// A pool inherits its project from the cluster at creation.
+				httpretry.DefaultBase = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.Method == http.MethodGet && req.URL.Path == "/v3/clusters/"+faultK8sCluster {
+						return (&contractRT{kind: "200", body: `{"id":"` + faultK8sCluster + `","projectId":"` + dbaasProject + `","controlPlane":{"zones":["mk-az1"]}}`}).RoundTrip(req)
+					}
+					return world.RoundTrip(req)
+				})
+			}
 			create, _ := r.Lookup(c.tool)
 			answer, failed := create.Handler(WithCaller(context.Background(), &Caller{Yes: true}), c.args)
 			var result map[string]any
@@ -347,6 +365,25 @@ func TestJournalProvenanceAfterCLICreate(t *testing.T) {
 			id := createdID(c.tool, result)
 			del := decls[c.tool].Created.delete
 			args := map[string]any{decls[del].Delete.arg: id}
+			// Supply the project and cluster omitted by the generic fixture.
+			// Keep the original responses for project-scoped and list-scoped APIs.
+			if targets := targetArgs(del); len(targets) != 0 && !targets[0].kind.projectFromList {
+				httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					if req.Method != http.MethodGet {
+						t.Fatalf("preview sent %s", req.Method)
+					}
+					card := map[string]any{"id": id, "project_id": dbaasProject, "status": "READY"}
+					switch req.URL.Path {
+					case "/v3/nodePools/" + id:
+						card = map[string]any{"id": id, "clusterId": faultK8sCluster, "status": poolRunning}
+					case "/v3/clusters/" + faultK8sCluster:
+						card["id"] = faultK8sCluster
+					case "/v3/nodePools":
+						card = map[string]any{"nodePools": []any{}}
+					}
+					return json.NewEncoder(w).Encode(card) == nil
+				}}
+			}
 			before := len(world.callLog())
 			m, text, _ := callNamed(t, r, del, args)
 			prov, _ := m["provenance"].(map[string]any)
@@ -381,8 +418,243 @@ func TestJournalProvenanceRejectsUnrelatedReceipts(t *testing.T) {
 			if err := history.Append(history.DirOf(intent.Dir(root)), line); err != nil {
 				t.Fatal(err)
 			}
-			if p := r.journalProvenance("subnet_delete", ownProject, resMine); p.CreatedByEvo != "unknown" {
+			if p := r.journalProvenance("subnet_delete", journalTarget{project: ownProject, id: resMine}); p.CreatedByEvo != "unknown" {
 				t.Fatalf("unexpected provenance: %+v", p)
+			}
+		})
+	}
+}
+
+// Exercise every deletePlan preview through the public handler. A synthetic
+// complete receipt also tests the rule for services whose synchronous create
+// currently returns no operation ID.
+func TestProvenance_DeleteJournal(t *testing.T) {
+	for _, create := range []string{
+		"pg_create", "kafka_create", "vpc_create", "k8s_create", "k8s_add_nodepool",
+		"tg_create", "lb_create", "ar_create", "backup_create", "snat_create", "sg_rule_create", "redis_create",
+	} {
+		del := decls[create].Created.delete
+		t.Run(del, func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				alter func(*history.Line)
+			}{
+				{"complete", nil},
+				{"lostCreate", func(l *history.Line) { l.OperationID = "" }},
+				{"blank operation", func(l *history.Line) { l.OperationID = "  " }},
+				{"found", func(l *history.Line) { l.Outcome = history.Found }},
+				{"another project", func(l *history.Line) { l.ProjectID = ownForeign }},
+				{"another resource", func(l *history.Line) { l.ResourceID = resOther }},
+				{"another folder", func(l *history.Line) { l.StateDir += "-other" }},
+				{"another kind", func(l *history.Line) { l.Kind = "disk" }},
+				{"another create", func(l *history.Line) { l.Tool = "disk_create" }},
+				{"another parent", func(l *history.Line) {
+					if l.Target != "" {
+						l.Target = "cluster_id=" + resOther
+					} else {
+						l.Parent = "security_group=" + sgOtherGroup
+					}
+				}},
+				{"deleted", nil},
+				{"corrupt line", nil},
+				{"read error", nil},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					f := &ownerFake{forbidDelete: true}
+					var r *Registry
+					var sg *sgWorld
+					id, project := resMine, ownProject
+					args := map[string]any{"confirmed": false}
+					if del == "sg_rule_delete" {
+						sg = newSGWorld()
+						r, _ = sgRuleRegistry(t, sg)
+						id, project = sgRuleWeb, faultProject
+						args["security_group"] = sgZoneGroup
+					} else {
+						r = ownerRegistry(t, f, false, project)
+					}
+					args[decls[del].Delete.arg] = id
+					root := r.StateDir()
+					dir := history.DirOf(intent.Dir(root))
+					line := history.Line{
+						Time: "2026-11-17T10:00:00Z", Tool: create, Kind: resourceKind(create),
+						IntentID: "a000000000000001", StateDir: root, ProjectID: project,
+						ResourceID: id, Outcome: history.Created, OperationID: "private-operation",
+					}
+					switch create {
+					case "sg_rule_create":
+						line.Parent = "security_group=" + sgZoneGroup
+					case "k8s_add_nodepool":
+						line.Target = "cluster_id=" + resMine
+					}
+					if tc.alter != nil {
+						tc.alter(&line)
+					}
+					if tc.name == "read error" {
+						if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(dir, []byte("unreadable"), 0600); err != nil {
+							t.Fatal(err)
+						}
+					} else if err := history.Append(dir, line); err != nil {
+						t.Fatal(err)
+					}
+					switch tc.name {
+					case "deleted":
+						line.Tool, line.IntentID, line.Outcome = del, "a000000000000002", history.Deleted
+						if err := history.Append(dir, line); err != nil {
+							t.Fatal(err)
+						}
+					case "corrupt line":
+						if err := os.WriteFile(filepath.Join(dir, "2026-11-18.jsonl"), []byte("{broken\n"), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					before, err := history.ReadAll(dir, r.historyCheck)
+					if (err != nil) != (tc.name == "read error") || (before.Skipped != 0) != (tc.name == "corrupt line") {
+						t.Fatalf("unexpected journal: %+v %v", before, err)
+					}
+					_, text, _ := callNamed(t, r, del, args)
+					want := engine.ProvenanceUnknown
+					if tc.name == "complete" {
+						want = engine.ProvenanceYes
+					}
+					if p := provenanceOf(t, del, text); p.CreatedByEvo != want || !strings.Contains(p.Note, "this folder's journal") {
+						t.Fatalf("want %s: %s", want, text)
+					}
+					for _, private := range []string{root, ownForeign, "private-operation", "{broken"} {
+						if strings.Contains(text, private) {
+							t.Fatalf("journal data disclosed: %s", text)
+						}
+					}
+					for _, req := range f.log() {
+						if !strings.HasPrefix(req, "GET ") {
+							t.Fatalf("preview sent %s", req)
+						}
+					}
+					if sg != nil && sg.deleted() != 0 {
+						t.Fatal("preview deleted a rule")
+					}
+					after, readErr := history.ReadAll(dir, r.historyCheck)
+					if (err != nil) != (readErr != nil) || !reflect.DeepEqual(before, after) {
+						t.Fatal("preview changed the journal")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestProvenance_PreviewCard(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(map[string]any)
+	}{
+		{"missing ID", func(m map[string]any) { delete(m, "id") }},
+		{"different ID", func(m map[string]any) { m["id"] = resOther }},
+		{"conflicting project", func(m map[string]any) { m["projectId"] = ownForeign }},
+		{"missing project", func(m map[string]any) { delete(m, "project_id"); delete(m, "projectId") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+			line := history.Line{Time: "2026-11-17T10:00:00Z", Tool: "pg_create", Kind: resourceKind("pg_create"), IntentID: "a000000000000001", StateDir: r.StateDir(), ProjectID: ownProject, ResourceID: resMine, Outcome: history.Created, OperationID: "op"}
+			if err := history.Append(history.DirOf(intent.Dir(r.StateDir())), line); err != nil {
+				t.Fatal(err)
+			}
+			first := true
+			httpretry.DefaultBase = &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				if req.Method != http.MethodGet {
+					t.Fatalf("preview sent %s", req.Method)
+				}
+				card := ownerObject(resMine)
+				if first {
+					tc.change(card)
+					first = false
+				}
+				return json.NewEncoder(w).Encode(card) == nil
+			}}
+			_, text, _ := callNamed(t, r, "pg_delete", map[string]any{"cluster_id": resMine, "confirmed": false})
+			if p := provenanceOf(t, "pg_delete", text); p.CreatedByEvo != engine.ProvenanceUnknown {
+				t.Fatal(text)
+			}
+		})
+	}
+}
+
+func TestProvenance_ARDeleteProjectQuery(t *testing.T) {
+	for _, mode := range []string{"bound", "unbound"} {
+		for _, tc := range []struct {
+			name, journalProject string
+			conflict             map[string]any
+		}{
+			{"complete receipt", ownProject, nil},
+			{"no receipt", "", nil},
+			{"foreign receipt", ownForeign, nil},
+			{"foreign projectId", ownProject, map[string]any{"projectId": ownForeign}},
+			{"foreign project_id", ownProject, map[string]any{"project_id": ownForeign}},
+			{"conflicting projects", ownProject, map[string]any{"project_id": ownProject, "projectId": ownForeign}},
+			{"different registry", ownProject, map[string]any{"id": resOther}},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				bound := mode == "bound"
+				r := ownerRegistry(t, &ownerFake{}, bound, ownProject)
+				if tc.journalProject != "" {
+					err := journalLine(r.StateDir(), history.Line{
+						Time: "2026-11-17T10:00:00Z", Tool: "ar_create", Kind: resourceKind("ar_create"),
+						IntentID: "a000000000000001", StateDir: r.StateDir(), ProjectID: tc.journalProject,
+						ResourceID: resMine, Outcome: history.Created, OperationID: "op",
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					if req.Method != http.MethodGet || req.URL.Path != "/v1/registries/"+resMine || req.URL.Query().Get("projectId") != ownProject {
+						t.Fatalf("unexpected preview request: %s %s", req.Method, req.URL)
+					}
+					card := map[string]any{"id": resMine, "name": "registry-test", "status": "ACTIVE"}
+					for key, value := range tc.conflict {
+						card[key] = value
+					}
+					return json.NewEncoder(w).Encode(card) == nil
+				}}
+				httpretry.DefaultBase = api
+				m, text, failed := callNamed(t, r, "ar_delete", map[string]any{"id": resMine, "confirmed": false})
+				if api.count() != 1 || strings.Contains(text, ownForeign) || strings.Contains(text, resOther) {
+					t.Fatalf("unexpected requests or disclosed identity: %d, %s", api.count(), text)
+				}
+				if bound && tc.conflict != nil {
+					if !failed || m["reason"] != clerrors.CodeNotFound || m["provenance"] != nil || strings.Contains(text, "registry-test") {
+						t.Fatalf("expected a masked refusal: %s", text)
+					}
+					return
+				}
+				want := engine.ProvenanceUnknown
+				if tc.conflict == nil && tc.journalProject == ownProject {
+					want = engine.ProvenanceYes
+				}
+				if p := provenanceOf(t, "ar_delete", text); p.CreatedByEvo != want {
+					t.Fatalf("want %s: %s", want, text)
+				}
+			})
+		}
+	}
+}
+
+func TestProvenance_ProjectBound(t *testing.T) {
+	for _, del := range []string{"pg_delete", "kafka_delete", "vpc_delete", "k8s_delete", "k8s_nodepool_delete", "tg_delete", "lb_delete", "ar_delete", "backup_delete", "snat_delete"} {
+		t.Run(del, func(t *testing.T) {
+			f := &ownerFake{}
+			r := ownerRegistry(t, f, true, ownProject)
+			m, text, failed := callNamed(t, r, del, map[string]any{decls[del].Delete.arg: resForeign, "confirmed": false})
+			if !failed || m["reason"] != clerrors.CodeNotFound || m["provenance"] != nil || strings.Contains(text, ownForeign) || strings.Contains(text, "res-b1") {
+				t.Fatalf("foreign target: %s", text)
+			}
+			for _, req := range f.log() {
+				if !strings.HasPrefix(req, "GET ") {
+					t.Fatalf("preview sent %s", req)
+				}
 			}
 		})
 	}

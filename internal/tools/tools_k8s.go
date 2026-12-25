@@ -700,18 +700,18 @@ var scaleWait = opWaitMaxSeconds
 // poolClusterName writes into out the cluster of the pool card by its
 // name, cluster_name, next to its id — as a person knows it. A cluster
 // that is not read leaves out as it is: the id is there.
-func poolClusterName(ctx context.Context, cli *mk8s.Client, card, out map[string]any) string {
+func poolClusterName(ctx context.Context, cli *mk8s.Client, card, out map[string]any) map[string]any {
 	cid, _ := card["cluster_id"].(string)
 	if cid == "" {
-		return ""
+		return nil
 	}
 	if c, err := cli.GetCluster(ctx, cid); err == nil {
 		if name, _ := c["name"].(string); name != "" {
 			out["cluster_name"] = name
 		}
-		return firstNonEmptyStr(stringArg(c, "projectId"), stringArg(c, "project_id"))
+		return c
 	}
-	return ""
+	return nil
 }
 
 // poolScale is the scale of a pool as its card reads: the count of a fixed
@@ -1038,7 +1038,8 @@ func (s *Registry) planK8sNodePoolDelete(ctx context.Context, args map[string]an
 	if n, fixed := poolScale(card); fixed {
 		will["nodes"] = n
 	}
-	if proj := poolClusterName(ctx, cli, card, will); proj != "" {
+	cluster := poolClusterName(ctx, cli, card, will)
+	if proj := firstNonEmptyStr(stringArg(cluster, "projectId"), stringArg(cluster, "project_id")); proj != "" {
 		p.provenProject = proj
 	}
 	// The other pools of the cluster: a pool that is going is not one the
@@ -1046,6 +1047,8 @@ func (s *Registry) planK8sNodePoolDelete(ctx context.Context, args map[string]an
 	// preview would not know what the cluster is left with.
 	cid, _ := card["cluster_id"].(string)
 	p.provenParent = parentRef("cluster_id", cid)
+	p.journal.parent = p.provenParent
+	p.journal.project = previewIdentity(cluster, cid).project
 	pools, err := cli.ListNodePools(ctx, cid)
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeAPIError,

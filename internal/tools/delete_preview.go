@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -126,21 +125,35 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 		msg = fmt.Sprintf(msg, label)
 	}
 	out := map[string]any{
-		"message": msg,
-		"target":  target,
-		// A kind the folder's state does not record: unknown, said by the
-		// one rule of every delete preview (P3).
-		"provenance": engine.ProvenanceOf(decls[tool].Delete.what, id, time.Time{}, nil, nil, nil),
+		"message":    msg,
+		"target":     target,
+		"provenance": unknownCreation(),
 	}
 	if warning, _ := engine.DeleteWayOut(state, id); warning != "" {
 		out["warning"] = warning
 	}
 	p := &Plan{provenProject: projectField(m), provenNames: nonEmptyStrings(name), Preview: out, Execute: execute}
+	p.journal = previewIdentity(m, id)
 	if unseen {
 		return warnUnseenDelete(p, tool, status, id)
 	}
 	p.Execute = withWayOut(execute, state, status, id)
 	return p
+}
+
+// A caller's selector cannot substitute for a missing or conflicting card ID.
+// Some services establish project membership separately via a list.
+func previewIdentity(card map[string]any, id string) journalTarget {
+	if id == "" || stringArg(card, "id") != id {
+		return journalTarget{}
+	}
+	project := projectField(card)
+	for _, key := range []string{"project_id", "projectId"} {
+		if v, present := card[key]; present && (project == "" || v != project) {
+			return journalTarget{}
+		}
+	}
+	return journalTarget{id: id, project: project}
 }
 
 func trimStatePrefix(status, prefix string) string {

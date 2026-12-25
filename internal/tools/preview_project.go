@@ -13,6 +13,10 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
+// The gate passes the planner's card to namedProject without serializing
+// its private fields or performing another lookup for provenance.
+type journalTargetKey struct{ tool string }
+
 // namedProject is the handler of a tool whose preview names the project
 // the write lands in: a write in the wrong project is the costliest
 // mistake of a change, and the project comes from the profile, the
@@ -39,6 +43,10 @@ import (
 func (r *Registry) namedProject(t Tool, next Handler) Handler {
 	targets := targetArgs(t.Name)
 	return func(ctx context.Context, args map[string]any) (string, bool) {
+		var card journalTarget
+		if _, ok := deleteOf(t.Name); ok {
+			ctx = context.WithValue(ctx, journalTargetKey{t.Name}, &card)
+		}
 		text, isErr := next(ctx, args)
 		var m map[string]any
 		if !isErr || json.Unmarshal([]byte(text), &m) != nil || m["status"] != "confirmation_required" {
@@ -70,13 +78,15 @@ func (r *Registry) namedProject(t Tool, next Handler) Handler {
 			if hasTarget && proven.argument == a.name && proven.id == ids[0] {
 				// A changed or unverified resource is no longer the one
 				// admitted to this call.
-				if projectscope.Canonical(project) != callProject(ctx) {
+				if projectscope.Canonical(project) != callProject(ctx) ||
+					card.project != "" && !projectscope.SameExactID(card.project, callProject(ctx)) {
 					return errResult(notInProject(a.kind, ids[0])), true
 				}
 				project = callProject(ctx)
 			}
-			if provenance := r.journalProvenance(t.Name, project, ids[0]); provenance != nil {
-				at["provenance"] = provenance
+			if card.id == ids[0] && (card.project == project || card.project == "" && a.kind.projectFromList) {
+				card.project = project
+				m["provenance"] = r.journalProvenance(t.Name, card)
 			}
 			delete(at, "project_id")
 			delete(at, "project_from")

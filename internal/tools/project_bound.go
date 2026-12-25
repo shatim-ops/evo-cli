@@ -51,6 +51,8 @@ type ownerKind struct {
 	byName bool
 	// listTool lists the resources of the project (the hint of a refusal).
 	listTool string
+	// projectFromList permits a card without a project only after membership is verified.
+	projectFromList bool
 	// check refuses id unless it names a resource of an allowed project.
 	check func(ctx context.Context, c *ownerCall, k *ownerKind, id string) error
 	// project is the project that owns id, read without a write; "" when
@@ -574,7 +576,7 @@ func byProjectField(what, listTool string, get func(ctx context.Context, c *owne
 // the call's project (admitted by the factory when its engine was built)
 // must hold the id.
 func inProjectList(what, listTool string, list func(ctx context.Context, c *ownerCall) ([]string, error)) *ownerKind {
-	k := &ownerKind{what: what, listTool: listTool}
+	k := &ownerKind{what: what, listTool: listTool, projectFromList: true}
 	// held: the call's project holds id (a name is the handler's to find
 	// there, byName).
 	held := func(ctx context.Context, c *ownerCall, id string) (bool, error) {

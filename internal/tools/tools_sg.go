@@ -339,6 +339,8 @@ func (s *Registry) planSGRuleDelete(ctx context.Context, args map[string]any) (*
 		p.Preview["warning"] = i18n.Tf("it is in %s: whether Cloud.ru deletes a rule in this state is not verified; list_security_groups with rules=true shows whether it is gone",
 			"оно в состоянии %s: удалит ли Cloud.ru правило в этом состоянии — не проверено; есть ли оно ещё, показывает list_security_groups с rules=true", quoteCloud(rule.State))
 	}
+	// The rule was read inside the resolved group in this project.
+	p.journal = journalTarget{id: rule.ID, project: eng.Config.ProjectID, parent: parentRef("security_group", group.ID)}
 	p.Preview["rule"] = sgRuleFields(rule)
 	p.Preview["security_group"] = map[string]any{"id": group.ID, "name": group.Name, "default": group.Default}
 	use, err := sgGroupUse(ctx, eng, group)

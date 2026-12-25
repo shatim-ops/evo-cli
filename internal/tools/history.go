@@ -373,55 +373,70 @@ func (r *Registry) journalCheck(dir string) (DoctorCheck, bool) {
 	return c, true
 }
 
-// Each supported delete names the journal evidence required for its preview.
-// Redis creation recorded both IDs in 1.9.0; recovery by name has no
-// operation ID. For subnets only the receipt distinguishes a POST response.
-var journalCreationProof = map[string]func(history.Line) bool{
-	"redis_delete": func(l history.Line) bool {
-		return l.Tool == "redis_create" && l.OperationID != ""
-	},
-	"subnet_delete": func(l history.Line) bool {
-		return l.Tool == "subnet_create" && l.CreateReceipt
-	},
+// journalTarget holds only the identity read by the delete planner. It is
+// private to the preview and never participates in consent or execution.
+type journalTarget struct {
+	id, project, parent string
 }
 
-// journalProvenance uses the project independently resolved for this preview.
-// An unsupported delete has no journal provenance field.
-// The configuration journal and other state directories are outside its scope.
-func (r *Registry) journalProvenance(del, project, id string) *engine.Provenance {
-	provesCreation := journalCreationProof[del]
-	if provesCreation == nil {
-		return nil
+func unknownCreation() engine.Provenance {
+	return engine.Provenance{CreatedByEvo: engine.ProvenanceUnknown, Note: i18n.T("this folder's journal does not confirm creation of this resource in its project", "журнал этой папки не подтверждает создание ресурса в его проекте")}
+}
+
+// Synchronous subnet creation already has a dedicated POST receipt.
+var journalCreationProof = map[string]func(history.Line) bool{
+	"subnet_delete": func(l history.Line) bool { return l.CreateReceipt },
+}
+
+// The declared create/delete pair distinguishes receipts even when services
+// share an ID. Recovery by name can return that ID without an operation.
+func (target journalTarget) matches(del string, l history.Line) bool {
+	c, ok := createdOf(l.Tool)
+	if !ok || c.delete != del || c.id == "" || l.Outcome != history.Created ||
+		l.Kind != resourceKind(del) || l.ResourceID != target.id || l.ProjectID != target.project {
+		return false
 	}
-	unknown := &engine.Provenance{CreatedByEvo: engine.ProvenanceUnknown, Note: i18n.T("this folder's journal does not confirm creation of this resource in its project", "журнал этой папки не подтверждает создание ресурса в его проекте")}
+	if resourceParent(del) != "" {
+		if target.parent == "" || l.Parent != target.parent {
+			return false
+		}
+	} else if l.Parent != "" {
+		return false
+	} else if len(c.listArgs) != 0 {
+		// A node pool is deleted by ID, but its create records the cluster
+		// as the intent target, not in the journal's resource key.
+		if len(c.listArgs) != 1 || target.parent == "" || l.Target != target.parent || !strings.HasPrefix(l.Target, c.listArgs[0]+"=") {
+			return false
+		}
+	} else if target.parent != "" {
+		return false
+	}
+	if proof := journalCreationProof[del]; proof != nil {
+		return proof(l)
+	}
+	return strings.TrimSpace(l.OperationID) != ""
+}
+
+// journalProvenance reads only the state folder of this call. A partial
+// journal might be missing the deletion that closed a creation receipt.
+func (r *Registry) journalProvenance(del string, target journalTarget) engine.Provenance {
 	root, ok := r.stateDir()
-	if !ok || project == "" || id == "" {
-		return unknown
+	if !ok || target.id == "" || target.project == "" || !r.admitRecordProject(target.project) {
+		return unknownCreation()
 	}
 	var selectProject func(string) bool
 	if r.projectBound {
-		project = projectscope.Canonical(project)
-		if !r.admitRecordProject(project) {
-			return unknown
-		}
+		project := projectscope.Canonical(target.project)
 		selectProject = func(p string) bool { return projectscope.Canonical(p) == project }
 	}
 	j, err := history.ReadSelected(history.DirOf(intent.Dir(root)), r.historyCheck, selectProject)
-	if err != nil || j.Skipped > 0 {
-		return unknown
-	}
-	if r.projectBound {
-		for i := range j.Lines {
-			j.Lines[i].ProjectID = project
-		}
+	if err != nil || j.Skipped != 0 {
+		return unknownCreation()
 	}
 	for _, l := range history.Live(j.Lines) {
-		if l.Outcome != history.Created || l.Kind != resourceKind(del) || l.ProjectID != project || l.ResourceID != id || l.Parent != "" || l.StateDir == "" || filepath.Clean(l.StateDir) != filepath.Clean(root) {
-			continue
-		}
-		if provesCreation(l) {
-			return &engine.Provenance{CreatedByEvo: engine.ProvenanceYes, Note: i18n.T("this folder's journal records the cloud ID returned by creation in this project", "журнал этой папки содержит облачный ID из ответа на создание ресурса в этом проекте")}
+		if l.StateDir != "" && filepath.Clean(l.StateDir) == filepath.Clean(root) && target.matches(del, l) {
+			return engine.Provenance{CreatedByEvo: engine.ProvenanceYes, Note: i18n.T("this folder's journal records the cloud ID returned by creation in this project", "журнал этой папки содержит облачный ID из ответа на создание ресурса в этом проекте")}
 		}
 	}
-	return unknown
+	return unknownCreation()
 }
