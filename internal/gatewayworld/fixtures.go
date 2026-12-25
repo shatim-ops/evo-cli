@@ -75,6 +75,9 @@ const (
 // normal JSON responses and accepts DELETE with 204.
 type Variant struct {
 	Ledger                                                      bool
+	ObserveLedger                                               func(string, json.RawMessage) // synchronous, before applying any fault or effect
+	MutationDelay                                               time.Duration
+	ProviderText                                                string
 	BeforeMutation                                              func() // after receiving tools/call, before applying the change
 	Reject                                                      string
 	MutationHTTP                                                int

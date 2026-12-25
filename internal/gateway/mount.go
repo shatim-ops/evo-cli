@@ -61,6 +61,10 @@ func (l *slots) release(host string) {
 var processSlots slots
 var errManifestChanged = i18n.Err("module declaration changed — restart evo mcp", "описание модуля изменилось — перезапустите evo mcp")
 
+var newMount = func(dir, core string, names Namespace, tokens TokenSource) *mount {
+	return &mount{catalog: &catalog{dir: dir, core: core, names: names, trust: SystemTrustRoot}, tokens: tokens, client: moduleHTTP(), limits: &processSlots}
+}
+
 type mount struct {
 	catalog *catalog
 	tokens  TokenSource
@@ -71,8 +75,7 @@ type mount struct {
 // Mount is offline. Only a handler entered after validation and project
 // admission can resolve a credential or contact a provider.
 func Mount(dir, core string, names Namespace, tokens TokenSource) (Result, []tools.ExternalRead, error) {
-	m := mount{catalog: &catalog{dir: dir, core: core, names: names, trust: SystemTrustRoot}, tokens: tokens, client: moduleHTTP(), limits: &processSlots}
-	return m.register()
+	return newMount(dir, core, names, tokens).register()
 }
 
 func (m *mount) register() (Result, []tools.ExternalRead, error) {
@@ -98,7 +101,9 @@ func (m *mount) register() (Result, []tools.ExternalRead, error) {
 				e.Plan = func(ctx context.Context, args map[string]any) (map[string]any, error) {
 					return m.plan(ctx, mod, op, args)
 				}
-				e.Send = func(ctx context.Context, args map[string]any) (string, bool) { return m.send(ctx, mod, op, args) }
+				e.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
+					return m.send(ctx, mod, op, args, begin)
+				}
 			} else {
 				e.Handler = func(ctx context.Context, args map[string]any) (string, bool) { return m.call(ctx, mod, op, args) }
 			}
@@ -137,7 +142,7 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 	if op.Profile == mutationProfile {
 		return failure(mod, "", errOperation)
 	}
-	result, err := m.exchange(parent, mod, op, args, nil, callTimeout)
+	result, err := m.exchange(parent, mod, op, args, nil, callTimeout, nil)
 	if err != nil {
 		return failure(mod, result.token, err)
 	}
@@ -150,7 +155,7 @@ type exchangeResult struct {
 	out   map[string]any
 }
 
-func (m *mount) exchange(parent context.Context, mod Module, op Operation, args map[string]any, secrets []string, timeout time.Duration) (exchangeResult, error) {
+func (m *mount) exchange(parent context.Context, mod Module, op Operation, args map[string]any, secrets []string, timeout time.Duration, begin func() error) (exchangeResult, error) {
 	var result exchangeResult
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
@@ -202,6 +207,14 @@ func (m *mount) exchange(parent context.Context, mod Module, op Operation, args 
 	started := clock.Now()
 	if !admission.validAt(started) {
 		return result, errTime
+	}
+	if op.Profile == mutationProfile {
+		if begin == nil {
+			return result, errOperation
+		}
+		if err := begin(); err != nil {
+			return result, err
+		}
 	}
 	budget := min(sessionLifetime, admission.ExpiresAt.Sub(started))
 	sessionCtx, stop := context.WithTimeout(ctx, budget)

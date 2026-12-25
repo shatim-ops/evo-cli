@@ -72,8 +72,6 @@ type toolHandler func(ctx context.Context, args map[string]any) (text string, is
 type Tool = tools.MCPTool
 type Annotations = tools.MCPAnnotations
 
-func annotations(t tools.Tool) Annotations { return t.MCPAnnotations() }
-
 // Server is an MCP server exposing evo operations over stdio.
 type Server struct {
 	version  string

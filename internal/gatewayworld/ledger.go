@@ -58,6 +58,9 @@ func (w *World) ledgerCall(rw http.ResponseWriter, r *http.Request, id json.RawM
 		rpcError(rw, id, -32602, "Invalid params")
 		return
 	}
+	if v.ObserveLedger != nil {
+		v.ObserveLedger(name, raw)
+	}
 	write := false
 	switch name {
 	case "entry.get", "entry.list":
@@ -77,11 +80,12 @@ func (w *World) ledgerCall(rw http.ResponseWriter, r *http.Request, id json.RawM
 		if v.BeforeMutation != nil {
 			v.BeforeMutation()
 		}
-		if w.interrupt(rw, r, id, Variant{Fault: v.MutationFault}) {
+		if w.interrupt(rw, r, id, Variant{Fault: v.MutationFault, Delay: v.MutationDelay}) {
 			return
 		}
 		if v.MutationHTTP != 0 {
 			rw.WriteHeader(v.MutationHTTP)
+			_, _ = rw.Write([]byte(v.ProviderText))
 			return
 		}
 	default:
@@ -94,7 +98,7 @@ func (w *World) ledgerCall(rw http.ResponseWriter, r *http.Request, id json.RawM
 		return
 	}
 	if write && v.Reject != "" {
-		reply(rw, id, message{"isError": true, "content": []message{}, "_meta": message{"cloud.ru/outcome": "rejected_before_effect", "cloud.ru/reason": v.Reject}}, v)
+		ledgerReply(rw, id, message{"isError": true, "content": []message{}, "_meta": message{"cloud.ru/outcome": "rejected_before_effect", "cloud.ru/reason": v.Reject}}, v)
 		return
 	}
 	out := w.applyLedger(subject, project, name, args)
@@ -108,10 +112,11 @@ func (w *World) ledgerCall(rw http.ResponseWriter, r *http.Request, id json.RawM
 		}
 		if v.AfterStatus != 0 {
 			rw.WriteHeader(v.AfterStatus)
+			_, _ = rw.Write([]byte(v.ProviderText))
 			return
 		}
 		if v.MissingResult {
-			reply(rw, id, message{"content": []message{}}, v)
+			ledgerReply(rw, id, message{"content": []message{}}, v)
 			return
 		}
 		if v.ReflectSecret {
@@ -129,11 +134,25 @@ func (w *World) ledgerCall(rw http.ResponseWriter, r *http.Request, id json.RawM
 		}
 	}
 	data, _ := json.Marshal(out)
-	reply(rw, id, toolResult(data), v)
+	ledgerReply(rw, id, toolResult(data), v)
+}
+
+func ledgerReply(rw http.ResponseWriter, id json.RawMessage, result message, v Variant) {
+	if v.ProviderText != "" {
+		result["content"] = []message{{"type": "text", "text": v.ProviderText}}
+	}
+	reply(rw, id, result, v)
+}
+
+// Entry returns a snapshot of the stored object, independent of any response fault.
+func (w *World) Entry(project, id string) map[string]any {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return maps.Clone(w.entries[project][id])
 }
 
 func ledgerAbsent(rw http.ResponseWriter, id json.RawMessage, v Variant) {
-	reply(rw, id, message{"isError": true, "content": []message{}, "_meta": message{"cloud.ru/objectStatus": "not_found_or_hidden"}}, v)
+	ledgerReply(rw, id, message{"isError": true, "content": []message{}, "_meta": message{"cloud.ru/objectStatus": "not_found_or_hidden"}}, v)
 }
 
 // Check the subject and apply a change in one critical section. No

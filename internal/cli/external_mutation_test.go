@@ -43,7 +43,12 @@ func sampleCommandOp(send tools.Handler) tools.ExternalOp {
 			"size":    map[string]any{"type": "integer", "minimum": 1, "maximum": 9007199254740991},
 		}},
 		Plan: func(context.Context, map[string]any) (map[string]any, error) { return nil, nil },
-		Send: send, ValidateArgs: func(map[string]any) error { return nil }}
+		Send: func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
+			if err := begin(); err != nil {
+				panic(err)
+			}
+			return send(ctx, args)
+		}, ValidateArgs: func(map[string]any) error { return nil }}
 }
 
 func sampleLeaf(t *testing.T, send tools.Handler) (*cobra.Command, tools.Tool, *tools.Registry) {

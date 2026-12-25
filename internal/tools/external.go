@@ -29,7 +29,8 @@ type ExternalRead = ExternalOp
 
 // ExternalOp is verified by the module loader. Plan only reads the current
 // object (nil for a create without a parent). Send owns discovery and must
-// call httpretry.NoteWriteStrict immediately before the mutation RPC.
+// open the receipt after local admission, before discovery, and call
+// httpretry.NoteWriteStrict immediately before the mutation RPC.
 type ExternalOp struct {
 	Kind, Module, Version, ManifestSHA256, Address, TokenSource  string
 	ObjectKind, MutationKind, TargetArg, ProjectProof, ReadAfter string
@@ -39,7 +40,7 @@ type ExternalOp struct {
 	SecretArgs, ObjectArgs                                       []string
 	ArgDescriptionsRU                                            map[string]string
 	Plan                                                         func(context.Context, map[string]any) (map[string]any, error)
-	Send                                                         Handler
+	Send                                                         func(ctx context.Context, args map[string]any, begin func() error) (string, bool)
 	External                                                     bool
 	Name, Group, Verb, Title                                     string
 	GroupHelpRU, GroupHelpEN                                     string

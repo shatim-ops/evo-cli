@@ -64,7 +64,7 @@ func sampleMutation(kind string) ExternalOp {
 		op.TargetArg = "id"
 	}
 	op.Plan = func(context.Context, map[string]any) (map[string]any, error) { return nil, nil }
-	op.Send = func(context.Context, map[string]any) (string, bool) { panic("unexpected send") }
+	op.Send = func(context.Context, map[string]any, func() error) (string, bool) { panic("unexpected send") }
 	return op
 }
 
@@ -91,7 +91,10 @@ func sampleFixture(t *testing.T, kind, source string) *sampleCall {
 		}
 		return f.current, nil
 	}
-	op.Send = func(ctx context.Context, args map[string]any) (string, bool) {
+	op.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
+		if err := begin(); err != nil {
+			return errResult(err), true
+		}
 		if args["confirmed"] != nil || args["preview_id"] != nil || !secretsent.Sent(ctx) {
 			t.Fatal("unsafe send")
 		}
@@ -386,7 +389,10 @@ func TestExternalHistoryOutcome(t *testing.T) {
 func TestExternalTargetInFlight(t *testing.T) {
 	f := sampleFixture(t, "update", "env")
 	send := f.tl.Decl.Op.Send
-	f.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any) (string, bool) {
+	f.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
+		if err := begin(); err != nil {
+			return errResult(err), true
+		}
 		if len(f.reg.callsGoingOn(ctx, f.tl.Name, args)) != 1 || len(f.reg.cutCalls(ctx, f.tl.Name, args)) != 0 {
 			t.Error("live operation missing or counted as interrupted")
 		}
@@ -397,7 +403,7 @@ func TestExternalTargetInFlight(t *testing.T) {
 		if f.call("")["status"] != "confirmation_required" {
 			t.Error("unrelated target blocked")
 		}
-		return send(ctx, args)
+		return send(ctx, args, func() error { return nil })
 	}
 	if f.call(f.preview())["status"] != "updated" || f.sent != 1 {
 		t.Fatal("wrong send count")
@@ -428,7 +434,10 @@ func TestExternalCutSurvivesUnsentRetry(t *testing.T) {
 				return syncFile(file)
 			}
 			discovered := false
-			f.tl.Decl.Op.Send = func(context.Context, map[string]any) (string, bool) {
+			f.tl.Decl.Op.Send = func(_ context.Context, _ map[string]any, begin func() error) (string, bool) {
+				if err := begin(); err != nil {
+					return errResult(err), true
+				}
 				discovered = true
 				if len(f.pending()) != 2 {
 					t.Error("previous receipt must remain open during discovery")
@@ -472,7 +481,10 @@ func TestExternalSecretRefusal(t *testing.T) {
 				f.tl.Decl.Op.ObjectArgs = nil
 				delete(f.args, "settings")
 			}
-			f.tl.Decl.Op.Send = func(ctx context.Context, _ map[string]any) (string, bool) {
+			f.tl.Decl.Op.Send = func(ctx context.Context, _ map[string]any, begin func() error) (string, bool) {
+				if err := begin(); err != nil {
+					return errResult(err), true
+				}
 				if err := httpretry.NoteWriteStrict(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -605,7 +617,10 @@ func TestExternalUUIDCaseCutAndLock(t *testing.T) {
 	f2 := sampleFixture(t, "update", "env")
 	f2.args["id"] = lowerUUID
 	send := f2.tl.Decl.Op.Send
-	f2.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any) (string, bool) {
+	f2.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
+		if err := begin(); err != nil {
+			return errResult(err), true
+		}
 		f2.args["id"] = upperUUID
 		if len(f2.reg.callsGoingOn(ctx, f2.tl.Name, f2.args)) != 1 {
 			t.Error("in-flight operation not matched for uppercase UUID")
@@ -613,7 +628,7 @@ func TestExternalUUIDCaseCutAndLock(t *testing.T) {
 		if got := f2.call(""); got["reason"] != "API_RATE_LIMITED" {
 			t.Errorf("concurrent uppercase UUID call admitted: %#v", got)
 		}
-		return send(ctx, args)
+		return send(ctx, args, func() error { return nil })
 	}
 	if f2.call(f2.preview())["status"] != "updated" || f2.sent != 1 {
 		t.Fatal("wrong send count")
@@ -678,10 +693,10 @@ func TestExternalJSONNumericBoundaries(t *testing.T) {
 	f.args["settings"] = parsed
 	var sentBig string
 	origSend := f.tl.Decl.Op.Send
-	f.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any) (string, bool) {
+	f.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
 		m := args["settings"].(map[string]any)
 		sentBig = fmt.Sprint(m["big"])
-		return origSend(ctx, args)
+		return origSend(ctx, args, begin)
 	}
 	if got := f.call(f.preview()); got["status"] != "updated" || f.sent != 1 {
 		t.Fatalf("bigInt preview->confirmed failed: %#v", got)
@@ -755,7 +770,10 @@ func TestHelperExternalLockProcess(t *testing.T) {
 			t.Fatalf("missing acknowledgement for %s: %v", event, err)
 		}
 	}
-	f.tl.Decl.Op.Send = func(ctx context.Context, _ map[string]any) (string, bool) {
+	f.tl.Decl.Op.Send = func(ctx context.Context, _ map[string]any, begin func() error) (string, bool) {
+		if err := begin(); err != nil {
+			return errResult(err), true
+		}
 		if err := httpretry.NoteWriteStrict(ctx); err != nil {
 			t.Fatal(err)
 		}

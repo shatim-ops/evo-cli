@@ -22,6 +22,7 @@ import (
 // Dynamic RPC names and taking a method value would escape this proof.
 func gatewaySends(files map[string][]byte) error {
 	want := map[string]int{
+		"moduleHTTP DialContext":                          1,
 		"session.request Do":                              1,
 		"session.close request http.MethodDelete":         1,
 		"session.post request http.MethodPost":            1,
@@ -71,7 +72,8 @@ func gatewaySends(files map[string][]byte) error {
 				case "post", "request", "Do", "RoundTrip", "sendMutation", "read", "NoteWriteStrict",
 					"Post", "Head", "PostForm", "Dial", "DialTimeout", "DialTCP", "DialIP", "DialUDP", "DialWithDialer":
 				case "DialContext":
-					if owner == "moduleHTTP" && render(sel) == "dialer.DialContext" {
+					if owner == "moduleHTTP" && render(sel) == "dialer.DialContext" && want[k] == 1 {
+						delete(want, k)
 						return true
 					}
 				case "Get":
@@ -235,14 +237,14 @@ func TestGatewaySend(t *testing.T) {
 		t.Fatal("looped sendMutation passed")
 	}
 	sendLoopMutant := maps.Clone(files)
-	sendLoopMutant["mutation.go"] = bytes.Replace(files["mutation.go"], []byte("result, err := m.exchange(ctx, mod, op, args, secrets, mutationBudget)"), []byte("var result exchangeResult; var err error; for range 1 { result, err = m.exchange(ctx, mod, op, args, secrets, mutationBudget) }"), 1)
+	sendLoopMutant["mutation.go"] = bytes.Replace(files["mutation.go"], []byte("result, err := m.exchange(ctx, mod, op, args, secrets, mutationBudget, begin)"), []byte("var result exchangeResult; var err error; for range 1 { result, err = m.exchange(ctx, mod, op, args, secrets, mutationBudget, begin) }"), 1)
 	if gatewaySends(sendLoopMutant) == nil {
 		t.Fatal("looped exchange in send passed")
 	}
 	dialMutant := maps.Clone(files)
-	dialMutant["client.go"] = bytes.Replace(files["client.go"], []byte("dialer.DialContext"), []byte("net.DialTCP"), 1)
+	dialMutant["client.go"] = bytes.Replace(files["client.go"], []byte("dialer.DialContext"), []byte("(&net.Dialer{Timeout: dialer.Timeout}).DialContext"), 1)
 	if gatewaySends(dialMutant) == nil {
-		t.Fatal("net.DialTCP passed")
+		t.Fatal("dialer without destination guard passed")
 	}
 	doubleSendMutant := maps.Clone(files)
 	doubleSendMutant["mount.go"] = bytes.Replace(files["mount.go"], []byte("result.out, err = s.sendMutation(op, args)"), []byte("result.out, err = s.sendMutation(op, args); result.out, err = s.sendMutation(op, args)"), 1)

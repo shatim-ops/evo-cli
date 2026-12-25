@@ -63,7 +63,10 @@ func parityLedger(t *testing.T) *ledgerFixture {
 				}
 				return map[string]any{"id": args["id"], "name": "old"}, nil
 			}
-			e.Send = func(ctx context.Context, args map[string]any) (string, bool) {
+			e.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
+				if err := begin(); err != nil {
+					t.Fatal(err)
+				}
 				if err := httpretry.NoteWriteStrict(ctx); err != nil {
 					return tools.ErrResult(err), true
 				}

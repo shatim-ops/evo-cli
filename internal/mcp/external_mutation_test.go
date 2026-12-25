@@ -19,7 +19,7 @@ func TestExternalAnnotations(t *testing.T) {
 		destructive, want bool
 	}{{"", false, false}, {"update", false, false}, {"delete", false, true}, {"action", true, true}} {
 		tl := tools.Tool{Decl: tools.Decl{External: true, Destructive: tc.destructive, Op: &tools.ExternalOp{MutationKind: tc.kind}}, Mutating: tc.kind != ""}
-		a := annotations(tl)
+		a := tl.MCPAnnotations()
 		if !a.OpenWorldHint || a.ReadOnlyHint || a.IdempotentHint || (a.DestructiveHint != nil) != tc.want || (tc.want && !*a.DestructiveHint) {
 			t.Errorf("annotations %+v", a)
 		}

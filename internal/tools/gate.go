@@ -519,22 +519,46 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 		lock.Close()
 		return errResult(context.DeadlineExceeded), true
 	}
-	end, err := r.beginIntent(ctx, t.Name, input)
-	lock.Close()
-	if err != nil {
-		return errResult(err), true
-	}
+	// The module checks its slot, catalog and credential before opening
+	// a receipt. Keep the reservation until the owner lock takes over.
+	var end func(string, ...bool) string
+	var openErr error
 	returned := false
 	defer func() {
-		if !returned {
+		if lock != nil {
+			lock.Close()
+		}
+		if !returned && end != nil {
 			end(toJSON(map[string]any{"reason": clierrors.ReasonInterrupted}), true)
 		}
 	}()
+	begin := func() error {
+		if lock == nil {
+			return externalBusy()
+		}
+		end, openErr = r.beginIntent(ctx, t.Name, input)
+		lock.Close()
+		lock = nil
+		if openErr == nil {
+			progress, _ := progressOf(ctx)
+			progress.Step(0, 0, i18n.Tf("Calling %s", "Вызов %s", t.Name))
+		}
+		return openErr
+	}
 	// The gateway bounds discovery and the write to 22s. Keep 8s for read-back.
 	send, cancel := context.WithTimeout(httpretry.Once(ctx), 30*time.Second)
 	defer cancel()
 	op.noteSecrets(send)
-	text, failed := op.Send(send, input)
+	text, failed := op.Send(send, input, begin)
+	if openErr != nil {
+		return errResult(openErr), true
+	}
+	if end == nil {
+		if failed {
+			return text, true
+		}
+		return errResult(clierrors.New(clierrors.CodeAPIError, i18n.T("Missing module write receipt", "Нет отметки об отправке модулю"), "")), true
+	}
 	// Discovery may fail before the write. Only an actual send retires
 	// earlier interruptions. A local cleanup error must not undo its result.
 	sent := callSent(ctx)
