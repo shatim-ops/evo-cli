@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -78,38 +79,32 @@ func (m *mount) register() (Result, []tools.ExternalRead, error) {
 	if err != nil {
 		return Result{}, nil, err
 	}
-	var reads []tools.ExternalRead
+	var ops []tools.ExternalOp
 	for _, mod := range snapshot.Modules {
 		for _, op := range mod.Tools {
-			input := op.UserInputSchema()
-			raw, err := json.Marshal(input)
-			var schema map[string]any
-			if err != nil || json.Unmarshal(raw, &schema) != nil {
-				return Result{}, nil, errObject
-			}
-			read := tools.ExternalRead{
-				External: true, Name: op.Name, Group: mod.Group, Verb: op.CLI.Verb, Title: op.Title,
-				GroupHelpRU: mod.GroupHelp.RU, GroupHelpEN: mod.GroupHelp.EN,
-				DescriptionRU: op.Description.RU, DescriptionEN: op.Description.EN,
-				IDArgName: "id", IDDescriptionRU: op.ID.RU, InputSchema: schema,
-				ValidateArgs: func(args map[string]any) error {
-					if err := input.Validate(args); err != nil {
-						return clerrors.New(clerrors.CodeUsage, err.Error(), "")
-					}
-					return nil
-				},
-				Handler: func(ctx context.Context, args map[string]any) (string, bool) { return m.call(ctx, mod, op, args) },
-			}
-			for _, field := range op.Fields {
-				if field.Note != nil {
-					read.FieldNotesRU = append(read.FieldNotesRU, field.Name+fieldNoteSeparator+field.Note.RU)
-					read.FieldNotesEN = append(read.FieldNotesEN, field.Name+fieldNoteSeparator+field.Note.EN)
+			e := mod.Declaration(op)
+			if mod.Contract == currentContract {
+				switch m.tokens.(type) {
+				case ProfileTokenSource, *ProfileTokenSource:
+					e.TokenSource = "profile"
+				case FileTokenSource, *FileTokenSource:
+					e.TokenSource = "file"
+				default:
+					e.TokenSource = "env"
 				}
 			}
-			reads = append(reads, read)
+			if op.Profile == mutationProfile {
+				e.Plan = func(ctx context.Context, args map[string]any) (map[string]any, error) {
+					return m.plan(ctx, mod, op, args)
+				}
+				e.Send = func(ctx context.Context, args map[string]any) (string, bool) { return m.send(ctx, mod, op, args) }
+			} else {
+				e.Handler = func(ctx context.Context, args map[string]any) (string, bool) { return m.call(ctx, mod, op, args) }
+			}
+			ops = append(ops, e)
 		}
 	}
-	return snapshot, reads, nil
+	return snapshot, ops, nil
 }
 
 // Keep the advertised contract and destination fixed for this registry.
@@ -124,6 +119,9 @@ func (m *mount) admitted(mod Module) (Module, Result, error) {
 	}
 	for _, next := range snap.Modules {
 		if next.Module == mod.Module {
+			if mod.Contract == currentContract && next.ManifestSHA256 != mod.ManifestSHA256 {
+				return Module{}, Result{}, errManifestChanged
+			}
 			mod.Version = next.Version
 			if reflect.DeepEqual(mod.Manifest, next.Manifest) {
 				return next, snap, nil
@@ -135,10 +133,28 @@ func (m *mount) admitted(mod Module) (Module, Result, error) {
 }
 
 func (m *mount) call(parent context.Context, mod Module, op Operation, args map[string]any) (string, bool) {
-	ctx, cancel := context.WithTimeout(parent, callTimeout)
+	if op.Profile == mutationProfile {
+		return failure(mod, "", errOperation)
+	}
+	result, err := m.exchange(parent, mod, op, args, nil, callTimeout)
+	if err != nil {
+		return failure(mod, result.token, err)
+	}
+	return moduleAnswer(mod, result.token, result.out)
+}
+
+type exchangeResult struct {
+	token string
+	sent  bool
+	out   map[string]any
+}
+
+func (m *mount) exchange(parent context.Context, mod Module, op Operation, args map[string]any, secrets []string, timeout time.Duration) (exchangeResult, error) {
+	var result exchangeResult
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	if err := op.ProviderInputSchema().Validate(args); err != nil {
-		return failure(mod, "", errObject)
+		return result, errObject
 	}
 	u, _ := url.Parse(mod.Endpoint)
 	host := strings.ToLower(u.Hostname())
@@ -146,74 +162,104 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 		host = addr.Unmap().String()
 	}
 	if !m.limits.acquire(host) {
-		return failure(mod, "", errRate)
+		return result, errRate
 	}
 	defer m.limits.release(host)
 	current, admission, err := m.admitted(mod)
 	if err != nil {
-		return failure(mod, "", err)
+		return result, err
 	}
 	if ctx.Err() != nil {
-		return failure(mod, "", ctx.Err())
+		return result, ctx.Err()
 	}
 	profile := false
 	switch m.tokens.(type) {
 	case ProfileTokenSource, *ProfileTokenSource:
 		if !isPlatformHost(current.Endpoint) {
-			return failure(mod, "", errProfileHost)
+			return result, errProfileHost
 		}
 		profile = true
 	}
 	token, err := m.tokens.Token(ctx, current.Auth)
+	result.token = token
 	if parent.Err() != nil {
-		return failure(mod, token, parent.Err())
+		return result, parent.Err()
 	}
 	if ctx.Err() != nil {
-		return failure(mod, token, ctx.Err())
+		return result, ctx.Err()
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return failure(mod, token, err)
+		return result, err
 	}
 	if ce, ok := err.(*clerrors.CLIError); profile && ok {
 		// ProfileTokenSource returns only sanitized errors, local to evo.
-		return failureReply(ce.Code, ce.Message)
+		return result, ce
 	}
 	if _, invalid := checkToken(token); err != nil || invalid != nil {
-		return failure(mod, token, errToken)
+		return result, errToken
 	}
 	started := clock.Now()
 	if !admission.validAt(started) {
-		return failure(mod, token, errTime)
+		return result, errTime
 	}
 	budget := min(sessionLifetime, admission.ExpiresAt.Sub(started))
 	sessionCtx, stop := context.WithTimeout(ctx, budget)
 	defer stop()
 	s := session{ctx: sessionCtx, client: m.client, endpoint: current.Endpoint, version: m.catalog.core, token: token, end: started.Add(budget)}
-	request := map[string]any{"project_id": args["project_id"], "id": args["id"]}
-	out, err := s.read(current, op, request)
-	if parent.Err() != nil {
+	defer s.close()
+	if err := s.open(current, op); err != nil {
+		if parent.Err() != nil {
+			err = parent.Err()
+		}
+		return result, err
+	}
+	s.secrets = secrets
+	if op.Profile == mutationProfile {
+		// A signed catalog can change while discovery is in progress.
+		if _, _, err := m.admitted(mod); err != nil {
+			return result, err
+		}
+		result.out, err = s.sendMutation(op, args)
+		result.sent = s.sent
+	} else {
+		result.out, err = s.read(op, args)
+	}
+	if parent.Err() != nil && (err != nil || !s.sent) {
 		err = parent.Err()
 	}
-	if err != nil {
-		return failure(mod, token, err)
+	if err == nil && reflected(result.out, append([]string{token}, secrets...)) {
+		err = errProvider
 	}
-	return moduleAnswer(mod, token, out)
+	return result, err
+}
+
+// Recheck after visibleText escaping, before encoding any response.
+func reflected(value any, secrets []string) bool {
+	switch v := value.(type) {
+	case string:
+		return reflects(v, secrets)
+	case map[string]any:
+		for k, child := range v {
+			if reflects(k, secrets) || reflected(child, secrets) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if reflected(child, secrets) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func moduleAnswer(mod Module, token string, out map[string]any) (string, bool) {
-	// ProjectResponse produces a flat string object. Check visibleText's
-	// result before JSON escaping can split a reflected token.
-	answer, ok := out["module_answer"].(map[string]any)
-	if !ok {
+	if _, ok := out["module_answer"].(map[string]any); !ok || reflected(out, []string{token}) {
 		return failure(mod, token, errProvider)
 	}
-	for _, v := range answer {
-		if value, ok := v.(string); !ok || strings.Contains(value, token) {
-			return failure(mod, token, errProvider)
-		}
-	}
 	data, err := json.Marshal(out)
-	if err != nil || strings.Contains(string(data), token) {
+	if err != nil || mod.Contract == legacyContract && strings.Contains(string(data), token) {
 		return failure(mod, token, errProvider)
 	}
 	return string(data), false
@@ -222,9 +268,21 @@ func moduleAnswer(mod Module, token string, out map[string]any) (string, bool) {
 // Never forward provider diagnostics, headers, URLs, token-source errors or
 // response fragments. Contact details come only from the signed manifest.
 func failure(mod Module, token string, err error) (string, bool) {
+	ce := failureError(mod, token, err)
+	return failureReply(ce.Code, ce.Message)
+}
+
+func failureError(mod Module, token string, err error) *clerrors.CLIError {
+	if ce, ok := err.(*clerrors.CLIError); ok {
+		return ce
+	}
 	code := clerrors.CodeAPIError
 	why := i18n.T("request failed", "ошибка запроса")
 	switch {
+	case err == errPageSize || err == errRefused:
+		why = err.Error()
+	case err == errForbidden:
+		code, why = clerrors.CodeAuthFailed, err.Error()
 	case err == errUnauthorized:
 		why = errUnauthorized.Error()
 	case err == errAbsent:
@@ -248,7 +306,7 @@ func failure(mod Module, token string, err error) (string, bool) {
 	if token != "" && strings.Contains(message, token) {
 		message = why
 	}
-	return failureReply(code, message)
+	return clerrors.New(code, message, "")
 }
 
 func failureReply(code, message string) (string, bool) {

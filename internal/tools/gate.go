@@ -411,7 +411,7 @@ func (op *ExternalOp) preview(args, current map[string]any) map[string]any {
 	case "paid":
 		cost = i18n.T("Paid operation, price unknown", "Платная операция, цена неизвестна")
 	case "free":
-		cost = i18n.Tf("Free according to %s", "Бесплатно по тарифу %s", op.CostSource)
+		cost = i18n.Tf("Free according to %s", "Бесплатно по тарифу: %s", op.CostSource)
 	}
 	p := map[string]any{"operation": op.Name, "project_id": args["project_id"], "arguments": shown,
 		"module": map[string]any{"name": op.Module, "version": op.Version}, "cost": cost, "effects": i18n.T(op.EffectsEN, op.EffectsRU)}
@@ -530,7 +530,8 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 			end(toJSON(map[string]any{"reason": clierrors.ReasonInterrupted}), true)
 		}
 	}()
-	send, cancel := context.WithTimeout(httpretry.Once(ctx), 22*time.Second)
+	// The gateway bounds discovery and the write to 22s. Keep 8s for read-back.
+	send, cancel := context.WithTimeout(httpretry.Once(ctx), 30*time.Second)
 	defer cancel()
 	op.noteSecrets(send)
 	text, failed := op.Send(send, input)

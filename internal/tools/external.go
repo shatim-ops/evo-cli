@@ -442,5 +442,14 @@ func (e ExternalOp) tool() Tool {
 		t.Handler = nil
 	}
 	prepareTemplate(&t)
+	if e.Kind == "mutation" {
+		t.ArgDescriptionsRU["preview_id"] = "Из одобренного превью"
+	}
 	return t
+}
+
+// ExternalRefusal preserves a definite refusal until the intent is
+// settled. The outer handler removes the private marker before delivery.
+func ExternalRefusal(message string) string {
+	return toJSON(map[string]any{"error": message, "reason": clierrors.CodeAPIError, apiRefusedField: true})
 }

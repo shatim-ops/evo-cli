@@ -126,7 +126,7 @@ same. The service's own text is passed through in its original language.`, `Лю
 С --json сообщения evo английские. Ключи JSON и коды статусов одинаковы
 в обоих языках. Собственный текст сервиса передаётся на языке источника.`),
 	})
-	cmd.AddCommand(newToolsListCmd(reg), newToolsDescribeCmd(), newToolsCallCmd())
+	cmd.AddCommand(newToolsListCmd(reg), newToolsDescribeCmd(), newToolsCallCmd(reg))
 	return cmd
 }
 
@@ -379,7 +379,8 @@ func completeToolNames(cmd *cobra.Command, args []string, _ string) ([]string, c
 
 // --- tools call ---
 
-func newToolsCallCmd() *cobra.Command {
+func newToolsCallCmd(reg *tools.Registry) *cobra.Command {
+	files := map[string]string{}
 	var (
 		argPairs []string
 		argsJSON string
@@ -393,7 +394,7 @@ func newToolsCallCmd() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeToolNames,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runToolsCall(cmd, args[0], argsFile, argsJSON, argPairs, wait)
+			return runToolsCall(cmd, args[0], argsFile, argsJSON, argPairs, wait, files)
 		},
 	}
 	cmd.Flags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Use the preview_token from a previous preview", "Использовать preview_token из предыдущего превью"))
@@ -402,6 +403,20 @@ func newToolsCallCmd() *cobra.Command {
 	cmd.Flags().StringVar(&argsFile, "args-file", "", i18n.T("Read tool arguments from a JSON file", "Прочитать аргументы инструмента из файла JSON"))
 	cmd.Flags().BoolVar(&wait, "wait", false, i18n.T("For tools that take wait (provision, deploy_apply, the deletes): their wait argument, --wait=false answers at once. For tools that take wait_seconds (*_operation, stack_status): wait for the final state, polling with backoff up to the tool's limit",
 		"Для инструментов с wait (provision, deploy_apply, удаления) — их аргумент wait, --wait=false отвечает сразу. Для инструментов с wait_seconds (*_operation, stack_status) — ждать конечного состояния, опрашивая с нарастающей паузой до предела инструмента"))
+	// Only named file flags can supply an external secret, including
+	// when the generic call command is used instead of a group command.
+	for _, t := range reg.Tools() {
+		if !t.Decl.External {
+			continue
+		}
+		for arg := range t.CLI.SecretFiles {
+			flag := secretFileFlag(strings.ReplaceAll(arg, "_", "-"))
+			if cmd.Flags().Lookup(flag) == nil {
+				files[flag] = arg
+				cmd.Flags().String(flag, "", i18n.T("Module secret file or '-' for stdin", "Файл секрета модуля или '-' для stdin"))
+			}
+		}
+	}
 	return cmd
 }
 
@@ -451,12 +466,26 @@ with a code (API_UNREACHABLE, AUTH_FAILED, ...) exits as that code does for
 any other command (see docs/exit-codes.md); without a code, 4 when the tool
 reported that something was not found, 5 otherwise.`
 
-func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs []string, wait bool) error {
+func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs []string, wait bool, files map[string]string) error {
 	t, err := lookupTool(cmd, name)
 	if err != nil {
 		return err
 	}
-	callArgs, err := buildToolArgs(t, argsFile, argsJSON, argPairs)
+	secrets := map[string]any{}
+	for flag, arg := range files {
+		if !cmd.Flags().Changed(flag) {
+			continue
+		}
+		if !t.Decl.External || !t.CLI.SecretFiles[arg] {
+			return externalArgError(arg)
+		}
+		value, _, err := externalFlag(cmd, param{Name: arg, Type: "string"}, strings.TrimSuffix(flag, "-file"), true)
+		if err != nil {
+			return err
+		}
+		secrets[arg] = value
+	}
+	callArgs, err := buildToolArgs(t, argsFile, argsJSON, argPairs, secrets)
 	if err != nil {
 		if unknown, ok := err.(*unknownGroupError); ok {
 			return moduleLookupError(cmd, unknown.Message, unknown.Hint)
@@ -489,8 +518,11 @@ func (e *unknownGroupError) Unwrap() error { return e.CLIError }
 
 // buildToolArgs merges the argument sources and checks them against the
 // tool's schema.
-func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[string]any, error) {
+func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, fileSecrets ...map[string]any) (map[string]any, error) {
 	args := map[string]any{}
+	for _, values := range fileSecrets {
+		maps.Copy(args, values)
+	}
 	if file != "" {
 		var data []byte
 		var err error

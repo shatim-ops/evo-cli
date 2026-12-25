@@ -38,6 +38,8 @@ type World struct {
 	tokens    map[string]string
 	sessions  map[string]session
 	objects   map[string]*object
+	entries   map[string]map[string]message
+	serial    int
 }
 
 // New starts HTTPS loopback servers for GET, MCP and the redirect target.

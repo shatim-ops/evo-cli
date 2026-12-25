@@ -68,68 +68,11 @@ type EngineFactory = tools.EngineFactory
 // the model via the MCP isError field, not as a JSON-RPC protocol error).
 type toolHandler func(ctx context.Context, args map[string]any) (text string, isError bool)
 
-// Tool is an MCP tool definition advertised via tools/list.
-type Tool struct {
-	Title       string         `json:"title,omitempty"`
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
-	Annotations Annotations    `json:"annotations"`
-}
+// Keep the wire definition and the gateway admission measurement identical.
+type Tool = tools.MCPTool
+type Annotations = tools.MCPAnnotations
 
-// Annotations are the MCP tool hints (spec 2025-03-26+): clients read them
-// to approve reads without asking and to always ask before a destructive
-// call. They are hints, not the gate: mutating tools still need
-// confirmed=true. Clients of older revisions ignore the field.
-//
-// destructiveHint means something only for a mutation and defaults to true,
-// so a mutation always carries it (false for one that only adds or changes
-// in place) and a read leaves it out; readOnlyHint and idempotentHint
-// default to false and are written only when true; openWorldHint defaults
-// to true, which is what every evo tool is (cloud or state outside the
-// conversation), so it is not written. tools/list goes to every session: no
-// bytes for what the defaults already say.
-type Annotations struct {
-	OpenWorldHint   bool  `json:"openWorldHint,omitempty"`
-	ReadOnlyHint    bool  `json:"readOnlyHint,omitempty"`
-	DestructiveHint *bool `json:"destructiveHint,omitempty"`
-	IdempotentHint  bool  `json:"idempotentHint,omitempty"`
-}
-
-// annotations derives the hints from the registry (tools.EffectOf, the
-// decision the catalog's «Меняет» takes too): a read is read-only and
-// idempotent, a mutation is destructive by tools.IsDestructive. A tool that
-// reveals a secret (tools.IsSensitive: secret_value, cert_private_key) is
-// not read-only, so the client asks the person before the call; it changes
-// nothing, so it is idempotent and says destructiveHint false (the default
-// of a tool that is not read-only is true). A read with side effects
-// (tools.HasSideEffects: stack_status, k8s_kubeconfig) is neither
-// read-only nor idempotent, and destroys nothing.
-func annotations(t tools.Tool) Annotations {
-	// A provider's claim of read-only behavior is no basis for automatic
-	// approval or retries. Make the external interaction explicit.
-	if t.Decl.External {
-		a := Annotations{OpenWorldHint: true}
-		if tools.IsDestructive(t) {
-			a.DestructiveHint = new(true)
-		}
-		return a
-	}
-	no, yes := false, true
-	switch tools.EffectOf(t) {
-	case tools.EffectSecret:
-		return Annotations{DestructiveHint: &no, IdempotentHint: true}
-	case tools.EffectSideEffects:
-		// Not a read although it takes no consent: the stack advances, a
-		// token is minted; nothing is destroyed.
-		return Annotations{DestructiveHint: &no}
-	case tools.EffectDestructive:
-		return Annotations{DestructiveHint: &yes}
-	case tools.EffectMutating:
-		return Annotations{DestructiveHint: &no}
-	}
-	return Annotations{ReadOnlyHint: true, IdempotentHint: true}
-}
+func annotations(t tools.Tool) Annotations { return t.MCPAnnotations() }
 
 // Server is an MCP server exposing evo operations over stdio.
 type Server struct {
@@ -193,27 +136,11 @@ func NewWithRegistry(reg *tools.Registry, version string) *Server {
 	// The tools live in internal/tools, shared with the CLI; this package is
 	// only the transport.
 	for _, t := range s.reg.Tools() {
-		omitRepeatedLabels(t.InputSchema)
-		s.tools = append(s.tools, Tool{Name: t.Name, Title: t.Title, Description: t.Description, InputSchema: t.InputSchema,
-			Annotations: annotations(t)})
+		s.tools = append(s.tools, t.MCPEntry())
 		s.handlers[t.Name] = toolHandler(t.Handler)
 	}
 	s.selectToolsets(nil)
 	return s
-}
-
-// Omit descriptions that just spell out the property name in tools/list.
-// The server owns its registry's schema maps, including later additions
-// for project-bound calls. CLI registries keep their help labels.
-func omitRepeatedLabels(schema map[string]any) {
-	props, _ := schema["properties"].(map[string]any)
-	for key, raw := range props {
-		prop, _ := raw.(map[string]any)
-		desc, _ := prop["description"].(string)
-		if strings.EqualFold(desc, strings.ReplaceAll(key, "_", " ")) {
-			delete(prop, "description")
-		}
-	}
 }
 
 // SetConfigNote sets what every tools/call answer carries as

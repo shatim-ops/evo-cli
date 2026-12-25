@@ -16,7 +16,9 @@ type Snapshot struct {
 	DiscoveryCalls   int
 	ToolCalls        int
 	SessionDeletes   int
-	Mutations        int // Rejected write attempts, excluding MCP session management.
+	Mutations        int // Write attempts, excluding MCP session management.
+	Writes           int // Applied changes.
+	LastAttempt      string
 	RedirectHits     int
 	RedirectAuth     int // Requests carrying Authorization. Values are never recorded.
 	HeaderViolations int

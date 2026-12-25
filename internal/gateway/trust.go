@@ -152,9 +152,10 @@ func (idx admissionIndex) entries(core string) ([]entry, error) {
 		}
 		var e entry
 		switch {
-		case decode(fields["contract"], &e.Contract) != nil || e.Contract != knownContract:
+		case decode(fields["contract"], &e.Contract) != nil || (e.Contract != legacyContract && e.Contract != currentContract):
 			e.rejection = errContract
-		case decode(fields["min_core"], &e.MinCore) != nil || decode(fields["max_core_exclusive"], &e.MaxCore) != nil || !e.compatible(core):
+		case decode(fields["min_core"], &e.MinCore) != nil || decode(fields["max_core_exclusive"], &e.MaxCore) != nil || !e.compatible(core) ||
+			e.Contract == currentContract && semver.Compare("v"+fullVersion.FindString(e.MinCore), "v1.11.0") < 0:
 			e.rejection = errCore
 		}
 
