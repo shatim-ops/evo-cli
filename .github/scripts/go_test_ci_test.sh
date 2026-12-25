@@ -28,14 +28,20 @@ test)
 	shift
 	echo "$*" >>"$d/calls"
 	n=$(awk 'END {print NR}' "$d/calls")
-	# Проходы Linux и macOS идут вместе, в любом порядке: ответ — по виду
-	# прохода (половина A internal/cli — -run, B — -skip, остальные
-	# пакеты — rest), а не по номеру вызова.
+	# Проходы Linux идут вместе, на macOS — две волны (rest, затем A и B
+	# вместе): ответ — по виду прохода (половина A internal/cli — -run,
+	# B — -skip, остальные пакеты — rest), а не по номеру вызова.
 	case " $* " in
 	*" -run "*) n=A ;;
 	*" -skip "*) n=B ;;
 	*) [ -f "$d/test.rest" ] && n=rest ;;
 	esac
+	if [ -f "$d/trace_waves" ]; then
+		case "$n" in
+		A|B) echo "cli-start-$n" >>"$d/events" ;;
+		*) echo "rest-start" >>"$d/events"; sleep 0.2; echo "rest-done" >>"$d/events" ;;
+		esac
+	fi
 	if [ -f "$d/test.$n" ]; then cat "$d/test.$n"; exit "$(cat "$d/test.$n.rc")"; fi
 	pkg=pkg
 	for a in "$@"; do case $a in github.com/*) pkg=$a; break ;; esac; done
@@ -98,6 +104,27 @@ fresh windows-pr
 EVENT=pull_request case_ windows-pr Windows 0 "" "$flags ./internal/cli ./internal/config ./internal/gateway ./internal/intent ./internal/journal ./internal/engine" "$alone"
 fresh linux-pr
 EVENT=pull_request case_ linux-pr Linux 0 "" "${together[@]}"
+
+# macOS: две последовательные волны — сначала rest завершается целиком,
+# затем обе половины internal/cli идут вместе.
+fresh macos-waves
+: >"$FAKE_DIR/trace_waves"
+EVENT=pull_request case_ macos-waves macOS 0 "" "${together[@]}"
+events=$(cat "$FAKE_DIR/events" 2>/dev/null)
+first_two=$(head -n 2 "$FAKE_DIR/events" 2>/dev/null)
+if [ "$first_two" != $'rest-start\nrest-done' ] || ! grep -q '^cli-start-A$' "$FAKE_DIR/events" || ! grep -q '^cli-start-B$' "$FAKE_DIR/events"; then
+	printf 'FAIL macos-waves: волна 1 (rest) не завершилась до старта половин cli:\n%s\n' "$events"
+	fail=1
+fi
+
+fresh crash-macos
+answer rest 1 <<<"$crash"
+case_ crash-macos macOS 0 "$tools" "${together[@]}"
+
+fresh half-fail-macos
+answer B 1 <<<"$(printf -- '--- FAIL: TestZ (0.01s)\nFAIL\nFAIL\t%s/internal/cli\t1.0s\n' "$m")"
+case_ half-fail-macos macOS 1 "" "${together[@]}"
+grep -q -- '--- FAIL: TestZ' "$FAKE_DIR/out" || { echo "FAIL half-fail-macos: вывод половины B не в журнале"; fail=1; }
 
 # Сбой рантайма в internal/tools: код 0, tools — к повтору.
 fresh crash

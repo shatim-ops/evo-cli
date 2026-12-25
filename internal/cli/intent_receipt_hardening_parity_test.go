@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,11 +29,33 @@ import (
 
 func deadProcessPID(t *testing.T) int {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$")
+	var cmd *exec.Cmd
+	if runtime.GOOS == "darwin" {
+		// Avoid starting another race-instrumented test binary just to get a PID.
+		if _, err := os.Stat("/usr/bin/true"); err == nil {
+			cmd = exec.CommandContext(t.Context(), "/usr/bin/true")
+		}
+	}
+	if cmd == nil {
+		cmd = exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$")
+	}
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("spawn dead pid helper: %v", err)
 	}
 	return cmd.Process.Pid
+}
+
+func TestDeadProcessPID_ReturnsDistinctDeadPIDs(t *testing.T) {
+	first, second := deadProcessPID(t), deadProcessPID(t)
+	if first <= 0 || second <= 0 || first == second {
+		t.Fatalf("want distinct positive PIDs, got %d and %d", first, second)
+	}
+	for _, pid := range []int{first, second} {
+		owner := intent.Intent{PID: pid, StartedAt: clock.Now()}
+		if pid == os.Getpid() || owner.InFlight() {
+			t.Errorf("PID %d is still alive", pid)
+		}
+	}
 }
 
 // Two disk_create receipts (exact A with AcceptedID=D + ID-less B sharing the

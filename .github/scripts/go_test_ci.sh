@@ -59,15 +59,37 @@ else
 	# shellcheck disable=SC2207 # import paths have no spaces
 	rest=($(go list ./... | grep -vxF "$cli"))
 	passes=("${rest[*]}" "$cli -run $cliHalf" "$cli -skip $cliHalf")
-	together=1
+	if [ "${RUNNER_OS:-}" = macOS ]; then
+		# На 3-ядерном раннере macOS одновременный запуск rest (tools,
+		# testrules, repolayout) и обеих половин internal/cli создаёт 4+
+		# тяжёлых -race-процесса на 3 ядрах и доводит половину A до предела
+		# 30m (PR #3026, job 160084399428: internal/cli 1800.199s).
+		# Две последовательные волны: сначала rest на всех ядрах, затем две
+		# половины internal/cli вместе — без пропуска тестов и ослабления флагов.
+		together=waves
+	else
+		together=1
+	fi
 fi
 
 set -f
 # Проходы вместе: каждый в свой журнал, журналы — в вывод по порядку
-# после всех; код каждого — в файл рядом с журналом.
+# после всех; код каждого — в файл рядом с журналом. При together=waves
+# первый проход (rest) завершается до старта обеих половин internal/cli.
 if [ "${together:-}" = 1 ]; then
 	i=0
 	for pkgs in "${passes[@]}"; do
+		i=$((i + 1))
+		# shellcheck disable=SC2086 # the package list and the flag are split on purpose
+		{ "$@" $pkgs >"$logs/$i.log" 2>&1; echo $? >"$logs/$i.rc"; } &
+	done
+	wait
+elif [ "${together:-}" = waves ]; then
+	# shellcheck disable=SC2086 # the package list is split on purpose
+	"$@" ${passes[0]} >"$logs/1.log" 2>&1
+	echo $? >"$logs/1.rc"
+	i=1
+	for pkgs in "${passes[@]:1}"; do
 		i=$((i + 1))
 		# shellcheck disable=SC2086 # the package list and the flag are split on purpose
 		{ "$@" $pkgs >"$logs/$i.log" 2>&1; echo $? >"$logs/$i.rc"; } &
@@ -82,7 +104,7 @@ for pkgs in "${passes[@]}"; do
 	i=$((i + 1))
 	log="$logs/$i.log"
 	# Полный вывод первой попытки остаётся в журнале шага даже при повторе.
-	if [ "${together:-}" = 1 ]; then
+	if [ "${together:-}" = 1 ] || [ "${together:-}" = waves ]; then
 		cat "$log" || exit 1
 		rc=$(cat "$logs/$i.rc")
 	else
