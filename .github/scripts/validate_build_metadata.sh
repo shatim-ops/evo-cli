@@ -6,11 +6,20 @@ export LC_ALL=C
 ver=$1 commit=$2 date_iso=$3
 
 # SemVer без префикса v, с тем же ограничением длины, что у шлюза.
-num='(0|[1-9][0-9]*)'
-pre="($num|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-id='[0-9A-Za-z-]+'
-version_re="^${num}[.]${num}[.]${num}(-$pre([.]$pre)*)?([+]$id([.]$id)*)?$"
-if [[ ${#ver} -gt 64 || ! $ver =~ $version_re ]]; then
+valid_version() {
+  local version_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+  [[ ${#ver} -le 64 && $ver =~ $version_re ]] || return 1
+
+  # В ядре и prerelease числовые идентификаторы не начинаются с 0,
+  # кроме самого 0. В build metadata ведущие нули допустимы.
+  local core_pre=${ver%%+*} build=${BASH_REMATCH[2]:-}
+  core_pre=${core_pre/-/.}
+  [[ ! .${core_pre}. =~ [.]0[0-9]+[.] ]] || return 1
+  # Пустые идентификаторы запрещены в обеих частях.
+  [[ .${core_pre}${build/+/.}. != *..* ]]
+}
+
+if ! valid_version; then
   echo "::error::Недопустимая версия сборки" >&2
   exit 1
 fi

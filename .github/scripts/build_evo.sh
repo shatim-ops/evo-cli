@@ -15,15 +15,15 @@ if [ -z "$ver" ]; then
     refs/tags/v*) ver="${GITHUB_REF#refs/tags/v}" ;;
     refs/heads/release/[0-9]*.[0-9]*)
       line="$(printf '%s' "${GITHUB_REF#refs/heads/release/}" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')"
-      ver="${line}.0-ci.${commit:0:12}"
+      ver="${line}.0-ci.g${commit:0:12}"
       ;;
     *)
       last="$(sed -nE 's/^## \[([0-9]+)\.([0-9]+)\.[0-9]+\].*/\1 \2/p' CHANGELOG.md | head -n 1)"
       if [ -n "$last" ]; then
         read -r maj min <<<"$last"
-        ver="${maj}.$((min + 1)).0-ci.${commit:0:12}"
+        ver="${maj}.$((min + 1)).0-ci.g${commit:0:12}"
       else
-        ver="0.0.0-ci.${commit:0:12}"
+        ver="0.0.0-ci.g${commit:0:12}"
       fi
       ;;
   esac

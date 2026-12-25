@@ -1181,6 +1181,34 @@ func TestWorkflows_ContractDownloadEndsBeforeTheJob(t *testing.T) {
 	}
 }
 
+// Both release paths must wait for the same checks even on a direct tag push.
+func TestWorkflows_ReleaseTagGate(t *testing.T) {
+	jobs := readWorkflows(t)["release.yml"].Jobs
+	for job, need := range map[string]string{
+		"verify-tag": "approve", "ci": "verify-tag", "goreleaser": "ci", "image": "ci",
+	} {
+		j := jobs[job]
+		if j.Needs != need || j.If != "" || j.ContinueOnError {
+			t.Errorf("release.yml: %s must require successful %s", job, need)
+		}
+	}
+	fullHistory := false
+	for _, step := range jobs["verify-tag"].Steps {
+		if step.If != "" || step.ContinueOnError {
+			continue
+		}
+		if strings.HasPrefix(step.Uses, "actions/checkout@") && step.With["fetch-depth"] == 0 {
+			fullHistory = true
+		}
+		if fullHistory && strings.Contains(step.Run, `git merge-base --is-ancestor "$sha" refs/remotes/origin/main`) &&
+			strings.Contains(step.Run, `git ls-tree -r --name-only "$sha" -- changelog.d/`) &&
+			strings.Contains(step.Run, `"$files" != changelog.d/README.md`) {
+			return
+		}
+	}
+	t.Error("release.yml: verify-tag must check main ancestry and folded changelog fragments after full checkout")
+}
+
 // The logs of cloud-e2e and api-probe are public: every job there builds evo
 // with build_evo.sh, which puts on PATH a wrapper whose stderr to the log or
 // a pipe goes through redact.sed, instead of a mask at each call (k8s-smoke,
@@ -1214,7 +1242,7 @@ func TestWorkflows_BuildMetadata(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires bash")
 	}
-	const sha = "0123456789abcdef0123456789abcdef01234567"
+	const sha = "012345678901abcdef0123456789abcdef012345"
 	const date = "2026-01-02T03:04:05Z"
 	for _, tc := range []struct {
 		version, commit, timestamp string
@@ -1222,7 +1250,15 @@ func TestWorkflows_BuildMetadata(t *testing.T) {
 	}{
 		{"1.2.3", sha, date, true},
 		{"1.2.3-rc.1", sha, "2026-01-02T03:04:05-07:00", true},
-		{"1.2.3-ci." + sha[:12], sha, "2026-01-02T03:04:05+03:00", true},
+		{"1.2.3-ci.g" + sha[:12], sha, "2026-01-02T03:04:05+03:00", true},
+		{"1.2.3-ci." + sha[:12], sha, date, false},
+		{"1.2.3-rc.0+build.001", sha, date, true},
+		{"1.2.3-01a", sha, date, true},
+		{"1.2.3.4", sha, date, false},
+		{"1.2.3-rc_1", sha, date, false},
+		{"1.2.3-rc..1", sha, date, false},
+		{"1.2.3+build.", sha, date, false},
+		{"1.02.3", sha, date, false},
 		{"1.2.3 -X main.version=dev", sha, date, false},
 		{"1.2.3\n-X main.version=dev", sha, date, false},
 		{"1.2.3", sha + "\n-X main.commit=dev", date, false},
