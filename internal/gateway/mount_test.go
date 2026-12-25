@@ -449,7 +449,7 @@ func TestModuleAnswerReflectedTokenBeforeEscaping(t *testing.T) {
 }
 
 func TestModuleProfileIAMAndTLS(t *testing.T) {
-	x := newBenchForHost(t, "widget.cloud.ru")
+	x := newBenchForHost(t, "api.cloud.ru")
 	creds := auth.Credentials{KeyID: "fixture-key-id", Secret: "fixture-secret"}
 	bearer := x.Token(gatewayworld.S1)
 	var exchanges atomic.Int32
@@ -522,7 +522,7 @@ func TestModuleProfileIAMAndTLS(t *testing.T) {
 }
 
 func TestModuleProfileHost(t *testing.T) {
-	if !isPlatformHost("https://a.Widget.CLOUD.RU:8443/mcp") {
+	if !isPlatformHost("https://a.Containers.CLOUD.RU:8443/mcp") {
 		t.Fatal("nested platform host refused")
 	}
 	for _, host := range []string{"widget.invalid", "evil-cloud.ru", "cloud.ru.evil.com", "cloud.ru"} {
@@ -564,7 +564,7 @@ func TestModuleProfileHost(t *testing.T) {
 }
 
 func TestModuleProfileRefusedBeforeNetwork(t *testing.T) {
-	x := newBenchForHost(t, "widget.cloud.ru")
+	x := newBenchForHost(t, "api.cloud.ru")
 	read := x.handler(t)
 	old, lang := auth.IAMEndpoint, i18n.Lang()
 	t.Cleanup(func() { auth.IAMEndpoint = old; i18n.SetLang(lang) })

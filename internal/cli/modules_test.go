@@ -75,7 +75,7 @@ func mountFixture(t *testing.T) *mountedFixture {
 		case "bad":
 			return gateway.Result{}, nil, errors.New("unsafe catalog")
 		}
-		snapshot := gateway.Result{Modules: []gateway.Module{{Manifest: gateway.Manifest{Module: "widget", Group: "widget", Owner: "team", OnCall: "duty", Endpoint: "https://widget.cloud.ru/mcp"}}}}
+		snapshot := gateway.Result{Modules: []gateway.Module{{Manifest: gateway.Manifest{Module: "widget", Group: "widget", Owner: "team", OnCall: "duty", Endpoint: "https://api.cloud.ru/mcp"}}}}
 		if filepath.Base(dir) == "partial" {
 			snapshot.Rejected = []gateway.Rejection{{Module: "sample", Cause: errors.New("invalid declaration")}}
 		}
@@ -179,7 +179,7 @@ func TestModulesEarlyFlagsAndIsolation(t *testing.T) {
 	}
 	for _, dir := range []string{"bad", "catalog"} {
 		_, out, errOut = runCLI(t, "", "doctor", "--json", "--modules", dir)
-		if dir == "bad" && !strings.Contains(out, "unsafe catalog") || dir == "catalog" && !strings.Contains(out, "host=widget.cloud.ru owner=team on_call=duty") || strings.Contains(out, "/mcp") {
+		if dir == "bad" && !strings.Contains(out, "unsafe catalog") || dir == "catalog" && !strings.Contains(out, "host=api.cloud.ru owner=team on_call=duty") || strings.Contains(out, "/mcp") {
 			t.Fatalf("doctor %.600s %.140s", out, errOut)
 		}
 	}
@@ -263,7 +263,7 @@ func TestModulesStdioSelectionAndProjectPin(t *testing.T) {
 	for _, groups := range []string{"widget", "all,widget", "widget,all", "all", "vm"} {
 		code, out, errOut := runCLI(t, request, "mcp", "--modules", "catalog", "--read-only", "--toolsets", groups)
 		enabled := strings.Contains(groups, "widget")
-		if code != 0 || !json.Valid([]byte(strings.Split(strings.TrimSpace(out), "\n")[0])) || strings.Contains(out, "widget.cloud.ru") || strings.Contains(errOut, "/mcp") || strings.Contains(errOut, "host=widget.cloud.ru") != enabled || strings.Contains(out, "alpha") != enabled || strings.Contains(out, "-32602") == enabled {
+		if code != 0 || !json.Valid([]byte(strings.Split(strings.TrimSpace(out), "\n")[0])) || strings.Contains(out, "api.cloud.ru") || strings.Contains(errOut, "/mcp") || strings.Contains(errOut, "host=api.cloud.ru") != enabled || strings.Contains(out, "alpha") != enabled || strings.Contains(out, "-32602") == enabled {
 			t.Fatalf("stdio %s %d %s %s", groups, code, out, errOut)
 		}
 	}
@@ -462,7 +462,7 @@ func TestModulesOfflineAndIAMRefusal(t *testing.T) {
 	}{
 		{[]string{"widget", "item-get", "--help"}, "Record state", 0},
 		{[]string{"tools", "list", "--group", "widget"}, "widget_item_get", 0},
-		{[]string{"doctor"}, "host=widget.cloud.ru", clerrors.ExitAuth},
+		{[]string{"doctor"}, "host=api.cloud.ru", clerrors.ExitAuth},
 	} {
 		code, out, _ := runCLI(t, "", append([]string{"--modules", "catalog", "--json"}, tc.args...)...)
 		if code != tc.exit || !strings.Contains(out, tc.want) {
