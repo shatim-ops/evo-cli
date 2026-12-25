@@ -1210,6 +1210,34 @@ func TestWorkflows_CloudE2EStderrRedacted(t *testing.T) {
 	}
 }
 
+func TestWorkflows_BuildMetadata(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires bash")
+	}
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	const date = "2026-01-02T03:04:05Z"
+	for _, tc := range []struct {
+		version, commit, timestamp string
+		valid                      bool
+	}{
+		{"1.2.3", sha, date, true},
+		{"1.2.3-rc.1", sha, "2026-01-02T03:04:05-07:00", true},
+		{"1.2.3-ci." + sha[:12], sha, "2026-01-02T03:04:05+03:00", true},
+		{"1.2.3 -X main.version=dev", sha, date, false},
+		{"1.2.3\n-X main.version=dev", sha, date, false},
+		{"1.2.3", sha + "\n-X main.commit=dev", date, false},
+		{"1.2.3", sha[:12], date, false},
+		{"1.2.3", sha, date + "\n-X main.date=dev", false},
+		{"1.2.3", sha, "123", false},
+	} {
+		cmd := exec.Command("bash", "../../.github/scripts/validate_build_metadata.sh", tc.version, tc.commit, tc.timestamp)
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != tc.valid || strings.Contains(string(out), "-X") {
+			t.Errorf("build metadata %+v: %v, output %q", tc, err, out)
+		}
+	}
+}
+
 // Credentials and cloud error text may appear on either stream of configure.
 // Each workflow that configures a profile uses the same fixed result publisher.
 func TestWorkflows_ConfigurePublishedSafely(t *testing.T) {

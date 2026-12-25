@@ -29,6 +29,7 @@ if [ -z "$ver" ]; then
   esac
 fi
 
+.github/scripts/validate_build_metadata.sh "$ver" "$commit" "$date_iso"
 go build -trimpath -ldflags "-s -w -X main.version=${ver} -X main.commit=${commit} -X main.date=${date_iso}" -o "$bin/evo-real" ./cmd/evo
 "$bin/evo-real" version --json | jq -e --arg v "$ver" --arg c "$commit" \
   '.version == $v and .commit == $c and .version != "dev"' >/dev/null || {

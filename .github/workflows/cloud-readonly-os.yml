@@ -51,6 +51,7 @@ jobs:
           read -r maj min <<<"${last:-1 10}"
           ver="${maj}.$((min + 1)).0-ci.${commit:0:12}"
           out="$RUNNER_TEMP/evo$(go env GOEXE)"
+          .github/scripts/validate_build_metadata.sh "$ver" "$commit" "$date_iso"
           go build -trimpath -ldflags "-s -w -X main.version=${ver} -X main.commit=${commit} -X main.date=${date_iso}" -o "$out" ./cmd/evo
           "$out" version --json | jq -e --arg v "$ver" --arg c "$commit" '.version == $v and .commit == $c and .version != "dev"' >/dev/null || {
             echo "::error::cloud-readonly-os: evo version --json не совпал с version=${ver} commit=${commit}"
