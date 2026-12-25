@@ -330,7 +330,7 @@ func (m Manifest) validateMutation(op Operation, args map[string]Argument) error
 			return rule("mutation.read_after")
 		}
 	}
-	if mu.ResultObjectKind != "" && (mu.Kind != "create" && mu.Kind != "action" ||
+	if mu.ResultObjectKind != "" && (mu.Kind != "action" ||
 		mu.ResultMode != "object" || !fieldName.MatchString(mu.ResultObjectKind) || len(mu.ResultObjectKind) > 64) {
 		return rule("mutation.result_object_kind")
 	}

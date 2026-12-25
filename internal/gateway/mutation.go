@@ -114,7 +114,7 @@ func (m *mount) send(ctx context.Context, mod Module, op Operation, args map[str
 			delete(out, "next_args")
 		}
 	}
-	if reflected(out, append(secrets, result.token)) {
+	if reflected(out, result.token, secrets) {
 		return failureReply(clerrors.CodeAPIError, mu.unknownOutcome())
 	}
 	return moduleAnswer(mod, result.token, out)

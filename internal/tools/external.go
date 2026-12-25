@@ -296,7 +296,7 @@ func (e ExternalOp) keyless() bool { return e.TokenSource == "env" || e.TokenSou
 func ReservedExternalCLIArg(name string) bool {
 	switch strings.ReplaceAll(name, "-", "_") {
 	case "dry_run", "yes", "json", "verbose", "no_color", "help", "version",
-		"region", "profile", "modules", "module_token_source", "module_tokens_dir",
+		"region", "profile", "wait", "wait_seconds", "modules", "module_token_source", "module_tokens_dir",
 		"arg", "args", "args_json", "args_file", "confirm_preview":
 		return true
 	}

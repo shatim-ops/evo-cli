@@ -68,7 +68,16 @@ func gatewaySends(files map[string][]byte) error {
 				k := owner + " " + sel.Sel.Name
 				c := calls[sel]
 				switch sel.Sel.Name {
-				case "post", "request", "Do", "RoundTrip", "sendMutation", "read", "NoteWriteStrict":
+				case "post", "request", "Do", "RoundTrip", "sendMutation", "read", "NoteWriteStrict",
+					"Post", "Head", "PostForm", "Dial", "DialTimeout":
+				case "DialContext":
+					if owner == "moduleHTTP" && render(sel) == "dialer.DialContext" {
+						return true
+					}
+				case "Get":
+					if x, ok := sel.X.(*ast.SelectorExpr); ok && (x.Sel.Name == "Header" || x.Sel.Name == "Tag") {
+						return true
+					}
 				default:
 					return true
 				}
@@ -100,6 +109,35 @@ func gatewaySends(files map[string][]byte) error {
 			})
 			if err != nil {
 				return err
+			}
+			if owner == "mount.exchange" || owner == "mount.send" {
+				var inLoop error
+				var checkLoops func(n ast.Node, loop bool)
+				checkLoops = func(n ast.Node, loop bool) {
+					if n == nil || inLoop != nil {
+						return
+					}
+					switch x := n.(type) {
+					case *ast.ForStmt, *ast.RangeStmt:
+						loop = true
+					case *ast.CallExpr:
+						if sel, ok := x.Fun.(*ast.SelectorExpr); ok && loop && (sel.Sel.Name == "sendMutation" || sel.Sel.Name == "exchange") {
+							inLoop = fmt.Errorf("looped gateway send %s.%s at %v", owner, sel.Sel.Name, fs.Position(sel.Pos()))
+							return
+						}
+					}
+					ast.Inspect(n, func(child ast.Node) bool {
+						if child == n || child == nil || inLoop != nil {
+							return child == n
+						}
+						checkLoops(child, loop)
+						return false
+					})
+				}
+				checkLoops(fd.Body, false)
+				if inLoop != nil {
+					return inLoop
+				}
 			}
 			if owner != "session.read" && owner != "session.sendMutation" {
 				continue
@@ -159,5 +197,10 @@ func TestGatewaySend(t *testing.T) {
 		if gatewaySends(mutant) == nil {
 			t.Fatal("uncounted write passed")
 		}
+	}
+	loopMutant := maps.Clone(files)
+	loopMutant["mount.go"] = bytes.Replace(files["mount.go"], []byte("result.out, err = s.sendMutation(op, args)"), []byte("for range 1 { result.out, err = s.sendMutation(op, args) }"), 1)
+	if gatewaySends(loopMutant) == nil {
+		t.Fatal("looped sendMutation passed")
 	}
 }

@@ -164,7 +164,7 @@ func (s *session) post(method string, params any) (objectMap, error) {
 	if s.legacy {
 		result, err = readRPC(resp.Body, media == "text/event-stream", s.serial, s.token)
 	} else {
-		guard := responseGuard{secrets: append([]string{s.token}, s.secrets...)}
+		guard := responseGuard{token: s.token, secrets: s.secrets}
 		result, err = guard.readRPC(resp.Body, media == "text/event-stream", s.serial)
 	}
 	if s.ctx.Err() != nil || !clock.Now().Before(s.end) {

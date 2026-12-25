@@ -55,7 +55,7 @@ func sampleMutation(kind string) ExternalOp {
 	op.Cost, op.EffectsEN, op.EffectsRU = "unknown", "Changes immediately", "Меняется сразу"
 	op.SecretArgs, op.ObjectArgs = []string{"value"}, []string{"settings"}
 	props := op.InputSchema["properties"].(map[string]any)
-	props["name"], props["value"], props["settings"], props["wait"] = strProp("Name"), strProp("Value"), map[string]any{"type": "object"}, boolProp("Wait")
+	props["name"], props["value"], props["settings"], props["active"] = strProp("Name"), strProp("Value"), map[string]any{"type": "object"}, boolProp("Active")
 	if kind == "create" {
 		op.IDArgName = ""
 		delete(props, "id")
@@ -74,7 +74,7 @@ func sampleFixture(t *testing.T, kind, source string) *sampleCall {
 	t.Setenv("HOME", root)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
 	f := &sampleCall{t: t, root: root, ctx: WithConsentSession(t.Context(), "mcp:sample"),
-		args:    map[string]any{"project_id": sampleProject, "name": "one", "value": "hidden-sample", "settings": map[string]any{"z": "nested-sample", "a": 1}, "wait": false},
+		args:    map[string]any{"project_id": sampleProject, "name": "one", "value": "hidden-sample", "settings": map[string]any{"z": "nested-sample", "a": 1}, "active": false},
 		current: map[string]any{"id": "a", "state": "open"}}
 	op := sampleMutation(kind)
 	if kind != "create" {
@@ -328,7 +328,7 @@ func TestExternalPreviewBinding(t *testing.T) {
 		"operation": func(f *sampleCall) { f.tl.Decl.Op.Name = "sample_action" },
 		"project":   func(f *sampleCall) { f.args["project_id"] = "00000000-0000-0000-0000-000000000002" },
 		"secret":    func(f *sampleCall) { f.args["value"] = "other" },
-		"wait":      func(f *sampleCall) { f.args["wait"] = true },
+		"active":    func(f *sampleCall) { f.args["active"] = true },
 		"object":    func(f *sampleCall) { f.args["settings"] = map[string]any{"a": 2} },
 		"id":        func(f *sampleCall) { f.current["id"] = "b" },
 		"field":     func(f *sampleCall) { f.current["state"] = "closed" },

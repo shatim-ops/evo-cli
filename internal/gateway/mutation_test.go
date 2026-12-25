@@ -93,9 +93,25 @@ func TestSecretReflection(t *testing.T) {
 		{"abcdefgh", "zabcdefgh", true}, {"abcdefg", "zabcdefg", false}, {"abcdefg", "abcdefg", true}, {"&<>sample", "escaped &<>sample", true}, {"x\ny", "x\ny", true},
 	} {
 		raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"discarded": tc.value}})
-		_, err := responseGuard{secrets: []string{"bearer-canary", tc.secret}}.readRPC(strings.NewReader(string(raw)), false, 1)
+		_, err := responseGuard{token: "bearer-canary", secrets: []string{tc.secret}}.readRPC(strings.NewReader(string(raw)), false, 1)
 		if (err != nil) != tc.blocked {
 			t.Errorf("reflection length %d: %v", len(tc.secret), err)
 		}
+	}
+}
+
+func TestShortBearerReflectionContract11(t *testing.T) {
+	const shortTok = "tok123"
+	raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"discarded": "Bearer " + shortTok}})
+	if _, err := (responseGuard{token: shortTok}).readRPC(strings.NewReader(string(raw)), false, 1); err == nil {
+		t.Fatal("short Bearer token (< 8 B) bypassed contract 1.1 responseGuard")
+	}
+	out := map[string]any{"module_answer": map[string]any{"title": "auth=" + shortTok}}
+	if !reflected(out, shortTok, nil) {
+		t.Fatal("short Bearer token bypassed reflected")
+	}
+	mod := Module{Manifest: Manifest{Contract: currentContract, Module: "m", Owner: "o", OnCall: "c"}}
+	if _, isErr := moduleAnswer(mod, shortTok, out); !isErr {
+		t.Fatal("short Bearer token bypassed moduleAnswer on contract 1.1")
 	}
 }

@@ -299,7 +299,7 @@ func TestManifestReservedCLIArgs(t *testing.T) {
 func TestMutationResultObjectKind(t *testing.T) {
 	b := ledger(t)
 	f := newFixture(t, b)
-	for _, kind := range []string{"update", "delete"} {
+	for _, kind := range []string{"create", "update", "delete"} {
 		t.Run(kind, func(t *testing.T) {
 			mod := f.valid(t).Modules[0]
 			for i, op := range mod.Tools {

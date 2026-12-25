@@ -38,12 +38,12 @@ func reflects(value string, secrets []string) bool {
 }
 
 type responseGuard struct {
-	legacyToken string
-	secrets     []string
+	token   string
+	secrets []string
 }
 
 func (g responseGuard) contains(s string) bool {
-	return g.legacyToken != "" && strings.Contains(s, g.legacyToken) || reflects(s, g.secrets)
+	return g.token != "" && strings.Contains(s, g.token) || reflects(s, g.secrets)
 }
 
 func (g responseGuard) checkRPCValue(d *json.Decoder, depth int) bool {
@@ -101,7 +101,7 @@ func stringField(data []byte) string {
 func (g responseGuard) rpcResult(data []byte, id int) (objectMap, error) {
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
-	if !utf8.Valid(data) || g.legacyToken != "" && bytes.Contains(data, []byte(g.legacyToken)) || !g.checkRPCValue(d, 0) {
+	if !utf8.Valid(data) || g.token != "" && bytes.Contains(data, []byte(g.token)) || !g.checkRPCValue(d, 0) {
 		return nil, errJSON
 	}
 	msg := asObject(data)
@@ -121,7 +121,7 @@ func (g responseGuard) rpcResult(data []byte, id int) (objectMap, error) {
 // The original contract rejects even short token substrings and classifies
 // failures while reading a response body as malformed responses.
 func readRPC(r io.Reader, sse bool, id int, token string) (objectMap, error) {
-	result, err := responseGuard{legacyToken: token}.readRPC(r, sse, id)
+	result, err := responseGuard{token: token}.readRPC(r, sse, id)
 	if err == errNetwork {
 		err = errJSON
 	}

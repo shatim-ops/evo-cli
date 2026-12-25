@@ -227,26 +227,26 @@ func (m *mount) exchange(parent context.Context, mod Module, op Operation, args 
 	if parent.Err() != nil && (err != nil || !s.sent) {
 		err = parent.Err()
 	}
-	if err == nil && reflected(result.out, append([]string{token}, secrets...)) {
+	if err == nil && reflected(result.out, token, secrets) {
 		err = errProvider
 	}
 	return result, err
 }
 
 // Recheck after visibleText escaping, before encoding any response.
-func reflected(value any, secrets []string) bool {
+func reflected(value any, token string, secrets []string) bool {
 	switch v := value.(type) {
 	case string:
-		return reflects(v, secrets)
+		return token != "" && strings.Contains(v, token) || reflects(v, secrets)
 	case map[string]any:
 		for k, child := range v {
-			if reflects(k, secrets) || reflected(child, secrets) {
+			if token != "" && strings.Contains(k, token) || reflects(k, secrets) || reflected(child, token, secrets) {
 				return true
 			}
 		}
 	case []any:
 		for _, child := range v {
-			if reflected(child, secrets) {
+			if reflected(child, token, secrets) {
 				return true
 			}
 		}
@@ -255,11 +255,11 @@ func reflected(value any, secrets []string) bool {
 }
 
 func moduleAnswer(mod Module, token string, out map[string]any) (string, bool) {
-	if _, ok := out["module_answer"].(map[string]any); !ok || reflected(out, []string{token}) {
+	if _, ok := out["module_answer"].(map[string]any); !ok || reflected(out, token, nil) {
 		return failure(mod, token, errProvider)
 	}
 	data, err := json.Marshal(out)
-	if err != nil || mod.Contract == legacyContract && strings.Contains(string(data), token) {
+	if err != nil || token != "" && strings.Contains(string(data), token) {
 		return failure(mod, token, errProvider)
 	}
 	return string(data), false
