@@ -147,7 +147,33 @@ func externalSecretKey(key string) bool {
 	case "dsn", "pass", "pwd", "auth", "пароль":
 		return true
 	}
-	return strings.Contains(n, "пароль")
+	if strings.Contains(n, "пароль") || strings.HasSuffix(n, "dsn") {
+		return true
+	}
+	words := secretsent.KeyWords(key)
+	for len(words) > 1 && isAllASCIIDigits(words[len(words)-1]) {
+		words = words[:len(words)-1]
+	}
+	if len(words) == 0 {
+		return false
+	}
+	if slices.Contains(words, "dsn") {
+		return true
+	}
+	last := strings.TrimRight(words[len(words)-1], "0123456789")
+	return last == "dsn" || last == "auth"
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (v *externalValue) walk(depth int) error {
