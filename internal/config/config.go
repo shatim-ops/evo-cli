@@ -137,6 +137,9 @@ type Options struct {
 	ProjectFile string
 	// Flags maps Config field names to values set via CLI flags.
 	Flags map[string]any
+	// SkipCredentials resolves local module targets without opening
+	// credentials.yaml or reading access keys from the environment.
+	SkipCredentials bool
 }
 
 // DefaultTimeout is how many seconds deploy, evo vm create and MCP
@@ -219,7 +222,7 @@ func resolve(opts Options) (Config, map[string]string, error) {
 	cfg.Profile = name
 
 	// Layer 1: profile from $CONFIG/evo.
-	if err := applyProfile(&cfg, name, explicit, origins); err != nil {
+	if err := applyProfile(&cfg, name, explicit, opts.SkipCredentials, origins); err != nil {
 		return Config{}, nil, err
 	}
 
@@ -237,6 +240,9 @@ func resolve(opts Options) (Config, map[string]string, error) {
 
 	// Layer 3: env vars. An empty variable counts as unset.
 	for _, m := range envMapping {
+		if opts.SkipCredentials && (m.field == "S3AccessKey" || m.field == "S3SecretKey") {
+			continue
+		}
 		val := os.Getenv(m.envVar)
 		if val == "" {
 			continue
@@ -248,8 +254,10 @@ func resolve(opts Options) (Config, map[string]string, error) {
 		}
 		origins[m.field] = OriginEnv
 	}
-	if err := applyEnvCredentials(&cfg, origins); err != nil {
-		return Config{}, nil, err
+	if !opts.SkipCredentials {
+		if err := applyEnvCredentials(&cfg, origins); err != nil {
+			return Config{}, nil, err
+		}
 	}
 
 	// .evo.yaml or CLOUDRU_PROJECT_ID silently taking over the profile's
@@ -432,16 +440,20 @@ func splitLegacyKey(v string) (keyID, secret string, ok bool) {
 }
 
 // applyProfile merges config.yaml and credentials.yaml entries of profile.
-func applyProfile(cfg *Config, name string, explicit bool, origins map[string]string) error {
+func applyProfile(cfg *Config, name string, explicit, skipCredentials bool, origins map[string]string) error {
 	settings, err := readSettingsFile()
 	if err != nil {
 		return err
 	}
-	creds, credWarn, err := readCredentialsFile()
-	if err != nil {
-		return err
+	var creds credentialsFile
+	if !skipCredentials {
+		var credWarn []string
+		creds, credWarn, err = readCredentialsFile()
+		if err != nil {
+			return err
+		}
+		cfg.Warnings = append(cfg.Warnings, credWarn...)
 	}
-	cfg.Warnings = append(cfg.Warnings, credWarn...)
 
 	p, hasSettings := settings.Profiles[name]
 	c, hasCreds := creds.Profiles[name]

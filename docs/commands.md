@@ -287,7 +287,7 @@ evo [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
   -h, --help                         Справка по evo
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -366,7 +366,7 @@ evo agent [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -480,7 +480,7 @@ evo agent setup --client <client> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -537,7 +537,7 @@ evo agent skill [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -570,7 +570,7 @@ evo ar [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -630,7 +630,7 @@ evo ar create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -683,7 +683,7 @@ evo ar delete <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -732,7 +732,7 @@ evo ar get <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -790,7 +790,7 @@ evo ar list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -841,7 +841,7 @@ evo ar operation <operation-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -874,7 +874,7 @@ evo audit [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -929,7 +929,7 @@ evo audit events [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -962,7 +962,7 @@ evo backup [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1016,7 +1016,7 @@ evo backup create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1062,7 +1062,7 @@ evo backup delete <backup-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1105,7 +1105,7 @@ evo backup get <backup-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1162,7 +1162,7 @@ evo backup list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1211,7 +1211,7 @@ evo backup restore <backup-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1244,7 +1244,7 @@ evo billing [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1297,7 +1297,7 @@ evo billing balance [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1350,7 +1350,7 @@ evo billing consumption [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1405,7 +1405,7 @@ evo billing finops [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1437,7 +1437,7 @@ evo ca [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1497,7 +1497,7 @@ evo ca delete <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1560,7 +1560,7 @@ evo ca deploy <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1610,7 +1610,7 @@ evo ca get <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1665,7 +1665,7 @@ evo ca list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1717,7 +1717,7 @@ evo ca logs <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1768,7 +1768,7 @@ evo ca start <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1819,7 +1819,7 @@ evo ca stop <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1852,7 +1852,7 @@ evo cert [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1915,7 +1915,7 @@ evo cert delete <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -1965,7 +1965,7 @@ evo cert get <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2021,7 +2021,7 @@ evo cert import <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2075,7 +2075,7 @@ evo cert issue-le <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2133,7 +2133,7 @@ evo cert list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2184,7 +2184,7 @@ evo cert operation <operation-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2237,7 +2237,7 @@ evo cert private-key <certificate-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2289,7 +2289,7 @@ evo cert renew <certificate-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2338,7 +2338,7 @@ evo cert usage <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2388,7 +2388,7 @@ evo cert versions <certificate-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2423,7 +2423,7 @@ evo cleanup [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2467,7 +2467,7 @@ evo cleanup receipts [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2515,7 +2515,7 @@ evo cleanup resolve <receipt-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2557,7 +2557,7 @@ evo completion [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2620,7 +2620,7 @@ evo completion bash
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2672,7 +2672,7 @@ evo completion fish [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2720,7 +2720,7 @@ evo completion powershell [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2781,7 +2781,7 @@ evo completion zsh [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2856,7 +2856,7 @@ evo configure [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2892,7 +2892,7 @@ evo configure delete <profile> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2927,7 +2927,7 @@ evo configure list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -2973,7 +2973,7 @@ evo configure s3 [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3045,7 +3045,7 @@ evo deploy [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3100,7 +3100,7 @@ evo deploy apply <plan-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3150,7 +3150,7 @@ evo deploy list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3219,7 +3219,7 @@ evo deploy plan [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3271,7 +3271,7 @@ evo destroy [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3317,7 +3317,7 @@ evo diag [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3366,7 +3366,7 @@ evo diag export [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3401,7 +3401,7 @@ evo diag off [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3436,7 +3436,7 @@ evo diag on [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3471,7 +3471,7 @@ evo diag status [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3504,7 +3504,7 @@ evo disk [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3558,7 +3558,7 @@ evo disk attach <disk-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3607,7 +3607,7 @@ evo disk create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3652,7 +3652,7 @@ evo disk delete <disk-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3698,7 +3698,7 @@ evo disk detach <disk-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3741,7 +3741,7 @@ evo disk get <disk-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3802,7 +3802,7 @@ evo disk list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3848,7 +3848,7 @@ evo disk resize <disk-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3891,7 +3891,7 @@ evo disk types [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3924,7 +3924,7 @@ evo dns [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -3985,7 +3985,7 @@ evo dns operation <operation-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4044,7 +4044,7 @@ evo dns record-create <zone-id> <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4098,7 +4098,7 @@ evo dns record-delete <record-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4149,7 +4149,7 @@ evo dns record-get <record-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4205,7 +4205,7 @@ evo dns records <zone-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4262,7 +4262,7 @@ evo dns zone-create <domain> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4316,7 +4316,7 @@ evo dns zone-delete <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4367,7 +4367,7 @@ evo dns zone-get <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4420,7 +4420,7 @@ evo dns zone-unlink <zone-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4476,7 +4476,7 @@ evo dns zones [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4535,7 +4535,7 @@ evo doctor [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4587,7 +4587,7 @@ evo history [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4619,7 +4619,7 @@ evo iam [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4676,7 +4676,7 @@ evo iam service-accounts [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4708,7 +4708,7 @@ evo image [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4773,7 +4773,7 @@ evo image create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4825,7 +4825,7 @@ evo image delete <image-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4876,7 +4876,7 @@ evo image get <image-id|image> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4932,7 +4932,7 @@ evo image list [query] [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -4994,7 +4994,7 @@ evo init [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5029,7 +5029,7 @@ evo intent [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5072,7 +5072,7 @@ evo intent close <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5105,7 +5105,7 @@ evo k8s [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5183,7 +5183,7 @@ evo k8s add-addon <cluster-id> <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5237,7 +5237,7 @@ evo k8s add-nodepool <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5288,7 +5288,7 @@ evo k8s addon-versions <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5343,7 +5343,7 @@ evo k8s addons [query] [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5390,7 +5390,7 @@ evo k8s apply <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5446,7 +5446,7 @@ evo k8s create [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5492,7 +5492,7 @@ evo k8s delete <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5535,7 +5535,7 @@ evo k8s get <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5587,7 +5587,7 @@ evo k8s helm <cluster-id> <action> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5639,7 +5639,7 @@ evo k8s kubeconfig <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5685,7 +5685,7 @@ evo k8s kubectl <cluster-id> <args>... [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5741,7 +5741,7 @@ evo k8s list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5787,7 +5787,7 @@ evo k8s nodepool-delete <nodepool-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5830,7 +5830,7 @@ evo k8s nodepool-get <nodepool-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5876,7 +5876,7 @@ evo k8s nodepool-scale <nodepool-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5922,7 +5922,7 @@ evo k8s nodepool-upgrade <nodepool-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -5977,7 +5977,7 @@ evo k8s nodepools <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6021,7 +6021,7 @@ evo k8s operation <operation-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6064,7 +6064,7 @@ evo k8s options [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6118,7 +6118,7 @@ evo k8s plan [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6164,7 +6164,7 @@ evo k8s upgrade <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6197,7 +6197,7 @@ evo kafka [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6265,7 +6265,7 @@ evo kafka create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6318,7 +6318,7 @@ evo kafka delete <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6368,7 +6368,7 @@ evo kafka get <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6425,7 +6425,7 @@ evo kafka list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6476,7 +6476,7 @@ evo kafka operation <operation-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6530,7 +6530,7 @@ evo kafka specs [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6579,7 +6579,7 @@ evo kafka versions [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6612,7 +6612,7 @@ evo lb [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6678,7 +6678,7 @@ evo lb create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6731,7 +6731,7 @@ evo lb delete <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6781,7 +6781,7 @@ evo lb get <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6839,7 +6839,7 @@ evo lb list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6890,7 +6890,7 @@ evo lb operation <operation-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6950,7 +6950,7 @@ evo login [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -6993,7 +6993,7 @@ evo logout [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7037,7 +7037,7 @@ evo logs [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7070,7 +7070,7 @@ evo marketplace [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7118,7 +7118,7 @@ evo marketplace list [query] [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7236,7 +7236,7 @@ evo mcp [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7269,7 +7269,7 @@ evo metrics [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7322,7 +7322,7 @@ evo metrics history <match> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7372,7 +7372,7 @@ evo metrics scrape [match] [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7405,7 +7405,7 @@ evo org [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7462,7 +7462,7 @@ evo org projects [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7513,7 +7513,7 @@ evo org quotas [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7545,7 +7545,7 @@ evo pg [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7605,7 +7605,7 @@ evo pg backup-create <cluster-id> <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7660,7 +7660,7 @@ evo pg backups <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7724,7 +7724,7 @@ evo pg create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7776,7 +7776,7 @@ evo pg databases <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7824,7 +7824,7 @@ evo pg db-create <cluster-id> <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7869,7 +7869,7 @@ evo pg db-delete <cluster-id> <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7915,7 +7915,7 @@ evo pg delete <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -7958,7 +7958,7 @@ evo pg get <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8014,7 +8014,7 @@ evo pg list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8058,7 +8058,7 @@ evo pg operation <operation-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8104,7 +8104,7 @@ evo pg specs [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8157,7 +8157,7 @@ evo pg user-create <cluster-id> <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8202,7 +8202,7 @@ evo pg user-delete <cluster-id> <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8254,7 +8254,7 @@ evo pg users <cluster-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8297,7 +8297,7 @@ evo pg versions [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8332,7 +8332,7 @@ evo project [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8382,7 +8382,7 @@ evo project list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8436,7 +8436,7 @@ evo project use <UUID|name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8469,7 +8469,7 @@ evo redis [flags]
 
 ```
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8538,7 +8538,7 @@ evo redis create <name> [flags]
 ```
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8591,7 +8591,7 @@ evo redis delete <cluster-id> [flags]
 ```
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8641,7 +8641,7 @@ evo redis get <cluster-id> [flags]
 ```
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8698,7 +8698,7 @@ evo redis list [flags]
 ```
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8749,7 +8749,7 @@ evo redis operation <operation-id> [flags]
 ```
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8803,7 +8803,7 @@ evo redis specs [flags]
 ```
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8852,7 +8852,7 @@ evo redis versions [flags]
 ```
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8885,7 +8885,7 @@ evo s3 [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8938,7 +8938,7 @@ evo s3 bucket-create <bucket> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -8983,7 +8983,7 @@ evo s3 bucket-delete <bucket> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9036,7 +9036,7 @@ evo s3 buckets [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9079,7 +9079,7 @@ evo s3 get <bucket> <key> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9133,7 +9133,7 @@ evo s3 ls <bucket> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9181,7 +9181,7 @@ evo s3 put <bucket> <key> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9226,7 +9226,7 @@ evo s3 rm <bucket> <key> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9259,7 +9259,7 @@ evo secret [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9312,7 +9312,7 @@ evo secret add-version <path> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9368,7 +9368,7 @@ evo secret create <path> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9414,7 +9414,7 @@ evo secret delete <path> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9457,7 +9457,7 @@ evo secret get <path> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9510,7 +9510,7 @@ evo secret list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9556,7 +9556,7 @@ evo secret value <path> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9589,7 +9589,7 @@ evo snat [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9650,7 +9650,7 @@ evo snat create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9702,7 +9702,7 @@ evo snat delete <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9760,7 +9760,7 @@ evo snat list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9793,7 +9793,7 @@ evo stack [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9849,7 +9849,7 @@ evo stack apply <job-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9901,7 +9901,7 @@ evo stack destroy <job-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -9956,7 +9956,7 @@ evo stack plan [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10007,7 +10007,7 @@ evo stack status <job-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10064,7 +10064,7 @@ evo status [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10097,7 +10097,7 @@ evo tg [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10156,7 +10156,7 @@ evo tg create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10209,7 +10209,7 @@ evo tg delete <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10258,7 +10258,7 @@ evo tg get <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10316,7 +10316,7 @@ evo tg list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10369,7 +10369,7 @@ evo tools [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10447,7 +10447,7 @@ evo tools call <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10489,7 +10489,7 @@ evo tools describe <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10532,7 +10532,7 @@ evo tools list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10588,7 +10588,7 @@ evo verify [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10623,7 +10623,7 @@ evo version [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10656,7 +10656,7 @@ evo vm [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10711,7 +10711,7 @@ evo vm console <vm-id|name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10786,7 +10786,7 @@ evo vm create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10839,7 +10839,7 @@ evo vm delete <vm-id|name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10897,7 +10897,7 @@ evo vm flavors [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10949,7 +10949,7 @@ evo vm get <vm-id|name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -10992,7 +10992,7 @@ evo vm history <vm-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11054,7 +11054,7 @@ evo vm list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11099,7 +11099,7 @@ evo vm reboot <vm-id|name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11145,7 +11145,7 @@ evo vm resize <vm-id|name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11190,7 +11190,7 @@ evo vm start <vm-id|name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11235,7 +11235,7 @@ evo vm stop <vm-id|name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11278,7 +11278,7 @@ evo vm zones [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11311,7 +11311,7 @@ evo vpc [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11381,7 +11381,7 @@ evo vpc close-ports <security-group> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11427,7 +11427,7 @@ evo vpc create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11473,7 +11473,7 @@ evo vpc delete <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11519,7 +11519,7 @@ evo vpc fip-attach <fip> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11565,7 +11565,7 @@ evo vpc fip-release [id] [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11622,7 +11622,7 @@ evo vpc fips [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11665,7 +11665,7 @@ evo vpc get <id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11708,7 +11708,7 @@ evo vpc interface-get <interface-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11767,7 +11767,7 @@ evo vpc interfaces [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11820,7 +11820,7 @@ evo vpc list [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11877,7 +11877,7 @@ evo vpc open-ports <security-group> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11921,7 +11921,7 @@ evo vpc operation <operation-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -11975,7 +11975,7 @@ evo vpc route-create <vpc-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -12020,7 +12020,7 @@ evo vpc route-delete <vpc-id> <route-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -12068,7 +12068,7 @@ evo vpc routes <vpc-id> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -12123,7 +12123,7 @@ evo vpc security-groups [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -12175,7 +12175,7 @@ evo vpc sg-rule-create <security-group> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -12222,7 +12222,7 @@ evo vpc sg-rule-delete <security-group> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -12274,7 +12274,7 @@ evo vpc subnet-create <name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -12319,7 +12319,7 @@ evo vpc subnet-delete <subnet-id|name> [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -12376,7 +12376,7 @@ evo vpc subnets [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
@@ -12429,7 +12429,7 @@ evo whoami [flags]
 ```
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
-      --module-token-source string   Источник токена модуля: file или env (CI) (по умолчанию "file")
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
       --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")

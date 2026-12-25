@@ -182,11 +182,20 @@ Unicode и разделители строк и абзацев отобража�
 возвращает `content: []`. Код HTTP, включая 401, 403, 404 и 429, сам по себе
 ничего не говорит о наличии объекта.
 
-Файловый источник перечитывает имя ссылки в отдельном доверенном каталоге
+По умолчанию (`--module-token-source profile`) после проверки допуска К1
+шлюз получает часовой IAM Bearer-токен активного профиля evo (`evo login`)
+из общего кеша или от IAM. На подписанный HTTPS-адрес уходит только
+Bearer-токен с правами аккаунта. Шлюз не передаёт `KeyID` и `Secret`.
+HTTP 401 модуля даёт `API_ERROR` (код 5) с подсказкой обновить вход или
+токен модуля. Шлюз не сбрасывает кеш основного токена и не повторяет запрос.
+
+Для изолированных сервисных аккаунтов и CI доступны `--module-token-source file`
+и `--module-token-source env`. Оба источника работают без ключа Cloud.ru.
+Файловый источник перечитывает файл по имени ссылки в отдельном доверенном каталоге
 на каждый вызов. Файл принадлежит текущему пользователю с правами 0400 или
 0600 на Unix, на Windows доступ ограничен пользователем, SYSTEM и Administrators.
 До 8192 байт, печатный ASCII без пробелов, допускается одно окончание строки.
-Источник из окружения для CI выбирается отдельно.
+Источник `env` читает переменную с именем ссылки.
 
 ## Проверки на локальном стенде
 
@@ -203,7 +212,7 @@ stdio до TLS проходит через подписанный каталог
 | V03 | Безопасные файлы и каталог | `TestUnsafeDirectoryAndFiles` |
 | V04 | Подпись, версии ядра и контракт | `TestA03SignatureAndRotation`, `TestIndexEntryIsolation` |
 | V05 | Срок, перечитывание корня, версия и откат | `TestMountRefreshAndRollback` |
-| V06 | Файловый источник и явный выбор окружения | `TestTokenSources`, `cli.TestModulesCLIParity` |
+| V06 | Профиль по умолчанию, отдельный файл и окружение | `TestModuleProfileIAMAndTLS`, `cli.TestModulesDefaultProfile`, `TestTokenSources`, `cli.TestModulesIsolatedSources` |
 | V07 | Ротация токена и смена проекта | `TestMountedReadAndRotation` |
 | V08 | Аргументы до выбора проекта, отказ без проекта | `tools.TestNewWithExternalRegistration`, `cli.TestModulesMissingProject` |
 | V09 | Инициализация, JSON, SSE и закрытие | `TestMountedReadAndRotation` |
@@ -239,7 +248,7 @@ stdio до TLS проходит через подписанный каталог
 Проверки [политики HTTP](../../docs/mcp.md) выполняются вместе с тестами
 пакета `mcp`. H1–H7, H10 и H11 охватывает `mcp.TestHTTPPolicy_ClosedList`.
 Для H8 используется `mcp.TestSec_HTTPConcurrentToolCallsLimited`, для H9 и H16
-с модулями — `cli.TestModulesStdioSelectionAndProjectPin`. H12 проверяют
+с модулями — `cli.TestModulesStdioSelectionAndProjectPin` и `cli.TestModulesProfileStdioConfigChange`. H12 проверяют
 `mcp.TestAudit_HTTPBodySizeLimited` и `mcp.TestContract_LineLimitBoundary`, H13 —
 `mcp.TestProgress_HTTP`, H14 — `mcp.TestP77H14Families`, H15 —
 `mcp.TestDestroy_PreviewByNameRequiresVMIDAndBlocksNameSwapOverStdioAndHTTP`,

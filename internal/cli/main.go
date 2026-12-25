@@ -654,12 +654,20 @@ func buildEngine(flagOverrides map[string]any) (*engine.Engine, error) {
 	applyScopeFlags(flagOverrides)
 
 	printer := output.New(flagJSON, flagNoColor)
-	cfg, err := configOf(flagOverrides)
+	targetOnly, _ := flagOverrides[tools.ExternalTarget].(bool)
+	delete(flagOverrides, tools.ExternalTarget)
+	cfg, err := resolveProfile(flagOverrides, targetOnly)
 	if err != nil {
+		if targetOnly {
+			return nil, clerrors.New(clerrors.CodeConfigInvalid, i18n.T("cannot load module project settings", "не удалось прочитать настройки проекта для модуля"), "")
+		}
 		return nil, err
 	}
 	if !shown {
 		printWarnings(printer, cfg.Warnings)
+	}
+	if targetOnly {
+		return &engine.Engine{Config: cfg}, nil
 	}
 
 	cwd, err := stateDir()

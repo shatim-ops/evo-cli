@@ -37,7 +37,7 @@ var secretIntake = map[string]string{
 // notSecretFlags are flags whose name reads as a secret but which take
 // none, with the reason.
 var notSecretFlags = map[string]string{
-	"module-token-source": "selects file or env only. Credentials and file names cannot be supplied here",
+	"module-token-source": "selects profile, file or env only. Credentials and file names cannot be supplied here",
 	"allow-secret-export": "a policy switch of the MCP server",
 	"page-token":          "a cursor of the next page of audit events",
 	"embed-token":         "a switch: the kubeconfig carries the token by the user's choice, behind consent (k8s_kubeconfig)",

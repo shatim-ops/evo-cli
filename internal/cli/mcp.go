@@ -458,7 +458,7 @@ func (t *sessionTargets) targets() (project, region string, ok bool) {
 	defer t.mu.Unlock()
 	if !t.set {
 		// Module calls work without a cloud key. Pin their project at startup.
-		cfg, err := configOf(scopeOverrides())
+		cfg, err := resolveProfile(scopeOverrides(), t.modules)
 		if err != nil || !t.modules && cfg.KeyID == "" {
 			return "", "", false
 		}
@@ -488,7 +488,7 @@ func (t *sessionTargets) note() string {
 	if !ok {
 		return ""
 	}
-	cfg, err := configOf(scopeOverrides())
+	cfg, err := resolveProfile(scopeOverrides(), t.modules)
 	if err != nil {
 		return ""
 	}

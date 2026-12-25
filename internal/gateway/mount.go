@@ -165,6 +165,9 @@ func (m *mount) call(parent context.Context, mod Module, op Operation, args map[
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return failure(mod, token, err)
 	}
+	if err == errProfileToken {
+		return failure(mod, token, errProfileToken)
+	}
 	if _, invalid := checkToken(token); err != nil || invalid != nil {
 		return failure(mod, token, errToken)
 	}
@@ -212,6 +215,8 @@ func failure(mod Module, token string, err error) (string, bool) {
 	code := clerrors.CodeAPIError
 	why := i18n.T("request failed", "ошибка запроса")
 	switch {
+	case err == errUnauthorized:
+		why = errUnauthorized.Error()
 	case err == errAbsent:
 		code, why = clerrors.CodeNotFound, i18n.T("object not found or hidden", "объект не найден или скрыт")
 	case err == errNetwork || errors.Is(err, context.DeadlineExceeded):
@@ -220,7 +225,7 @@ func failure(mod Module, token string, err error) (string, bool) {
 		code, why = clerrors.ReasonInterrupted, i18n.T("interrupted", "вызов прерван")
 	case err == errRate:
 		code, why = clerrors.CodeAPIRateLimited, i18n.T("request limit reached", "достигнут лимит вызовов")
-	case err == errToken || err == errRoot || err == errTime || err == errRollback || err == errDirectory ||
+	case err == errProfileToken || err == errToken || err == errRoot || err == errTime || err == errRollback || err == errDirectory ||
 		err == errCatalog || err == errSignature || err == errIndex || err == errCore:
 		code, why = clerrors.CodeConfigInvalid, err.Error()
 	}

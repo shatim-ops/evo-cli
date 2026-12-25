@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/gateway"
@@ -31,7 +32,7 @@ type moduleErrorKey struct{}
 func moduleFlags(root *cobra.Command) {
 	fs := root.PersistentFlags()
 	fs.String("modules", "", i18n.T("Experimental signed module directory (CLI and MCP stdio)", "Экспериментальный каталог подписанных модулей (CLI и MCP stdio)"))
-	fs.String("module-token-source", "file", i18n.T("Module token source: file or env (CI)", "Источник токена модуля: file или env (CI)"))
+	fs.String("module-token-source", "profile", i18n.T("Module token source: profile (evo login), file or env (CI)", "Источник токена модуля: profile (evo login), file или env (CI)"))
 	noEmptyValue(fs, "modules", "module-token-source")
 }
 
@@ -40,7 +41,7 @@ func hasModuleFlag(args []string) bool {
 }
 
 func sourceUsage() error {
-	return clerrors.New(clerrors.CodeUsage, i18n.T("--module-token-source takes file or env", "--module-token-source принимает file или env"), "")
+	return clerrors.New(clerrors.CodeUsage, i18n.T("--module-token-source takes profile, file or env", "--module-token-source принимает profile, file или env"), "")
 }
 
 func checkModuleFlags(cmd *cobra.Command) error {
@@ -51,7 +52,7 @@ func checkModuleFlags(cmd *cobra.Command) error {
 	}
 	if cmd.Flags().Changed("module-token-source") {
 		source, _ := cmd.Flags().GetString("module-token-source")
-		if source != "file" && source != "env" {
+		if source != "profile" && source != "file" && source != "env" {
 			return sourceUsage()
 		}
 	}
@@ -62,7 +63,7 @@ func checkModuleFlags(cmd *cobra.Command) error {
 // arguments passed through to another program. Only Cobra's final flags
 // can select modules for MCP stdio.
 func earlyModules(root *cobra.Command, args []string) moduleOptions {
-	opts := moduleOptions{source: "file"}
+	opts := moduleOptions{source: "profile"}
 	if len(args) > 0 && (args[0] == "__complete" || args[0] == "__completeNoDesc") {
 		args = args[1:]
 	}
@@ -149,6 +150,16 @@ func (o moduleOptions) load(root *cobra.Command) (gateway.Result, []tools.Extern
 	}
 	var tokens gateway.TokenSource
 	switch o.source {
+	case "profile":
+		tokens = gateway.ProfileTokenSource(func(ctx context.Context) (auth.Token, error) {
+			// Cobra has parsed --profile by now. Project selection (including
+			// the MCP session pin) belongs exclusively to call admission.
+			cfg, err := configOf(scopeOverrides())
+			if err != nil {
+				return auth.Token{}, err
+			}
+			return tokenProvider(cfg).Token(ctx)
+		})
 	case "file":
 		var path string
 		if base := config.DefaultDir(); base != "" {

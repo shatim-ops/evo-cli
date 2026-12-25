@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,9 +23,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
@@ -431,6 +435,95 @@ func TestModuleAnswerReflectedTokenBeforeEscaping(t *testing.T) {
 		text, failed := moduleAnswer(mod, token, out)
 		if !failed || !strings.Contains(text, "API_ERROR") || strings.Contains(text, "module_answer") {
 			t.Fatal("reflected token was not rejected")
+		}
+	}
+}
+
+func TestModuleProfileIAMAndTLS(t *testing.T) {
+	x := newBench(t)
+	creds := auth.Credentials{KeyID: "fixture-key-id", Secret: "fixture-secret"}
+	bearer := x.Token(gatewayworld.S1)
+	var exchanges atomic.Int32
+	iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		exchanges.Add(1)
+		var got struct{ KeyID, Secret string }
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/auth/token" || json.NewDecoder(r.Body).Decode(&got) != nil || got.KeyID != creds.KeyID || got.Secret != creds.Secret {
+			t.Error("unexpected IAM exchange")
+			http.Error(w, "refused", http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprintf(w, `{"access_token":%q,"expires_in":3600}`, bearer)
+	}))
+	t.Cleanup(iam.Close)
+	old, lang := auth.IAMEndpoint, i18n.Lang()
+	t.Cleanup(func() { auth.IAMEndpoint = old; i18n.SetLang(lang) })
+	auth.IAMEndpoint = iam.URL + "/api/v1/auth/token"
+	cache := auth.FileCache{Path: filepath.Join(t.TempDir(), "token.json")}
+	provider := auth.NewIAMProvider(creds, iam.Client(), cache)
+	x.tokens = ProfileTokenSource(provider.Token)
+	base := x.client.Transport
+	x.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		raw, err := httputil.DumpRequest(r, true)
+		if err != nil || bytes.Contains(raw, []byte(creds.KeyID)) || bytes.Contains(raw, []byte(creds.Secret)) ||
+			len(r.Header.Values("Authorization")) != 1 || r.Header.Get("Authorization") != "Bearer "+bearer || bytes.Count(raw, []byte(bearer)) != 1 {
+			t.Fatal("unexpected credentials in module request")
+		}
+		return base.RoundTrip(r)
+	})
+	read := x.handler(t)
+	if exchanges.Load() != 0 || x.Snapshot().AuthChecks != 0 {
+		t.Fatal("mount authenticated")
+	}
+	args := map[string]any{"id": "X"}
+	if out, failed := read(t.Context(), args); failed || !strings.Contains(out, "module_answer") || !strings.Contains(out, "alpha") || strings.Contains(out, bearer) {
+		t.Fatal("profile read failed or leaked token")
+	}
+	x.Configure(gatewayworld.Variant{InitializeFault: true, HTTPStatus: http.StatusUnauthorized})
+	for lang, hint := range map[string]string{
+		"en": "token rejected by module — refresh evo login or module token",
+		"ru": "модуль отклонил токен — обновите вход evo или токен модуля",
+	} {
+		i18n.SetLang(lang)
+		before := x.Snapshot().AuthChecks
+		out, failed := read(t.Context(), args)
+		if !failed || !strings.Contains(out, "API_ERROR") || !strings.Contains(out, hint+" (widget, owner widget-team, on_call example-duty)") || strings.Contains(out, bearer) || x.Snapshot().AuthChecks != before+1 {
+			t.Fatal("unsafe or retried 401", lang)
+		}
+		if tok, ok := cache.Load(auth.CacheKey(creds)); !ok || tok.Value != bearer {
+			t.Fatal("module rejection evicted disk cache")
+		}
+		if tok, err := provider.Token(t.Context()); err != nil || tok.Value != bearer || exchanges.Load() != 1 {
+			t.Fatal("module rejection triggered another IAM exchange")
+		}
+	}
+	// Reflect the IAM token in a valid object reply.
+	x.Configure(gatewayworld.Variant{})
+	x.client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		raw, err := httputil.DumpRequest(r, true)
+		if err == nil && bytes.Contains(raw, []byte("tools/call")) {
+			return rpcResponse(4, map[string]any{"content": []any{}, "structuredContent": map[string]any{
+				"project_id": gatewayworld.A, "id": "X", "name": bearer, "status": "ready",
+			}}), nil
+		}
+		return base.RoundTrip(r)
+	})
+	if out, failed := read(t.Context(), args); !failed || !strings.Contains(out, "API_ERROR") || strings.Contains(out, bearer) || strings.Contains(out, "module_answer") {
+		t.Fatal("reflected profile token")
+	}
+}
+
+func TestModuleProfileRefusedBeforeNetwork(t *testing.T) {
+	x := newBench(t)
+	read := x.handler(t)
+	for _, source := range []ProfileTokenSource{
+		auth.NewIAMProvider(auth.Credentials{}, nil, nil).Token,
+		func(context.Context) (auth.Token, error) { return auth.Token{}, fmt.Errorf("private-path-canary") },
+		func(context.Context) (auth.Token, error) { return auth.Token{Value: "canary\nheader"}, nil },
+	} {
+		x.tokens = source
+		out, failed := read(t.Context(), map[string]any{"id": "X"})
+		if !failed || !strings.Contains(out, "CONFIG_INVALID") || strings.Contains(out, "canary") || strings.Contains(out, "on_call") || x.Snapshot().AuthChecks != 0 {
+			t.Fatal("unsafe profile refusal")
 		}
 	}
 }

@@ -31,10 +31,11 @@ const (
 )
 
 var (
-	errNetwork  = i18n.Err("unreachable", "недоступен")
-	errProvider = i18n.Err("provider failure", "ошибка поставщика")
-	errRate     = i18n.Err("rate limited", "лимит запросов")
-	errAbsent   = i18n.Err("absent or hidden", "отсутствует или скрыт")
+	errUnauthorized = i18n.Err("token rejected by module — refresh evo login or module token", "модуль отклонил токен — обновите вход evo или токен модуля")
+	errNetwork      = i18n.Err("unreachable", "недоступен")
+	errProvider     = i18n.Err("provider failure", "ошибка поставщика")
+	errRate         = i18n.Err("rate limited", "лимит запросов")
+	errAbsent       = i18n.Err("absent or hidden", "отсутствует или скрыт")
 )
 
 func publicDestination(_ context.Context, _ string, address string, _ syscall.RawConn) error {
@@ -118,6 +119,10 @@ func (s *session) post(method string, params any) (objectMap, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// Never run Cloud.ru's rejection/renewal hooks for a module response.
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, errUnauthorized
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, errRate
 	}

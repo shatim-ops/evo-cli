@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -21,6 +22,20 @@ var errToken = i18n.Err("module token unavailable or unsafe", "токен мод
 // dependency of admission, schema generation or argument validation.
 type TokenSource interface {
 	Token(context.Context, string) (string, error)
+}
+
+var errProfileToken = i18n.Err("cannot get IAM token for the active profile — check evo login", "не удалось получить токен IAM активного профиля — проверьте вход через evo login")
+
+// ProfileTokenSource gets only the access token. A manifest cannot choose
+// a profile, credential or environment variable for this source.
+type ProfileTokenSource func(context.Context) (auth.Token, error)
+
+func (s ProfileTokenSource) Token(ctx context.Context, _ string) (string, error) {
+	tok, err := s(ctx)
+	if err != nil {
+		return "", errProfileToken
+	}
+	return checkToken(tok.Value)
 }
 
 // FileTokenSource reads <Dir>/<ref> afresh. Dir is a trusted host setting,
