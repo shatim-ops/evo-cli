@@ -595,6 +595,11 @@ jobs:
 
       - id: areas
         env:
+          E2E_CORE: ${{ inputs.e2e_core }}
+          OS_SMOKE: ${{ inputs.os_smoke }}
+          K8S_SMOKE: ${{ inputs.k8s_smoke }}
+          DBAAS_SMOKE: ${{ inputs.dbaas_smoke }}
+          REDIS_SA: ${{ inputs.redis_standalone_probe }}
           DISK: ${{ inputs.disk_smoke }}
           NET: ${{ inputs.net_smoke }}
           DNS: ${{ inputs.dns_smoke }}
@@ -629,6 +634,11 @@ jobs:
             read -ra a <<<"$(git diff --name-only origin/main...HEAD | .github/scripts/classify.sh |
               sed -n 's/^before=//p' | tr ' ' '\n' | grep -vx e2e | tr '\n' ' ')"
             echo "::notice title=live-plan::области не выбраны; по изменениям ветки: ${a[*]:-нет}"
+          fi
+          if [ ${#a[@]} = 0 ] && [ "$E2E_CORE" != true ] && [ "$OS_SMOKE" != true ] &&
+            [ "$K8S_SMOKE" != true ] && [ "$DBAAS_SMOKE" != true ] && [ "$REDIS_SA" != true ]; then
+            echo "::error::live-plan: пустой прогон cloud-e2e (e2e_core=false и не выбрана ни одна область/сервис)"
+            exit 1
           fi
           echo "areas=$(printf '%s\n' "${a[@]}" | jq -Rnc '[inputs | select(. != "")]')" >> "$GITHUB_OUTPUT"
 

@@ -118,7 +118,9 @@ func TestWorkflows_APIProbeChangesNothing(t *testing.T) {
 			}
 			// Isolate each curl (including command substitutions). In
 			// particular a later pipe to base64 -d is not a request body.
-			if !probeCurl.MatchString(l) && probeMethod.MatchString(l) {
+			// Go linker -X flags in "go build -ldflags ..." are not HTTP methods.
+			isGoBuild := strings.HasPrefix(l, "go build ") && !strings.Contains(l, "http://") && !strings.Contains(l, "https://")
+			if !probeCurl.MatchString(l) && !isGoBuild && probeMethod.MatchString(l) {
 				t.Errorf("%s: request method outside an explicit curl: %s", src.name, l)
 			}
 			for _, tail := range probeCurl.Split(l, -1)[1:] {

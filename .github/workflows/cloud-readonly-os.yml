@@ -42,8 +42,22 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Сборка
-        # evo.exe на Windows: без расширения bash его не запустит.
-        run: go build -o "$RUNNER_TEMP/evo$(go env GOEXE)" ./cmd/evo && echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+        # evo.exe на Windows: без расширения bash его не запустит. Явная версия
+        # (не dev) нужна для допуска каталогов шлюза модулей 1.11.
+        run: |
+          commit="${GITHUB_SHA:-$(git rev-parse HEAD)}"
+          date_iso="$(git show -s --format=%cI HEAD 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+          last="$(sed -nE 's/^## \[([0-9]+)\.([0-9]+)\.[0-9]+\].*/\1 \2/p' CHANGELOG.md | head -n 1)"
+          read -r maj min <<<"${last:-1 10}"
+          ver="${maj}.$((min + 1)).0-ci.${commit:0:12}"
+          out="$RUNNER_TEMP/evo$(go env GOEXE)"
+          go build -trimpath -ldflags "-s -w -X main.version=${ver} -X main.commit=${commit} -X main.date=${date_iso}" -o "$out" ./cmd/evo
+          "$out" version --json | jq -e --arg v "$ver" --arg c "$commit" '.version == $v and .commit == $c and .version != "dev"' >/dev/null || {
+            echo "::error::cloud-readonly-os: evo version --json не совпал с version=${ver} commit=${commit}"
+            exit 1
+          }
+          echo "evo built: version=${ver} commit=${commit:0:12}"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: configure
         env:

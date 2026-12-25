@@ -58,6 +58,22 @@ jobs:
           # Changelog строится по коммитам от предыдущего тега.
           fetch-depth: 0
 
+      # Прямой push тега минует tag.yml: повторяем проверку предка main и
+      # свёрнутых фрагментов changelog.d до сборки и подписи (docs/RELEASING.md).
+      - name: Проверка коммита тега и changelog.d
+        run: |
+          sha="$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$sha" origin/main || {
+            echo "::error::тег $GITHUB_REF_NAME ($sha) не входит в origin/main"
+            exit 1
+          }
+          left="$(git ls-tree --name-only "$sha" changelog.d/ | grep -vx 'changelog.d/README.md' || true)"
+          [ -z "$left" ] || {
+            echo "::error::на теге $GITHUB_REF_NAME ($sha) остались несвёрнутые фрагменты changelog.d: $(printf '%s' "$left" | tr '\n' ' ')"
+            exit 1
+          }
+          echo "tag verified: $GITHUB_REF_NAME sha=$sha"
+
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           # Та же версия, что в ci.yml: ниже не опускать без govulncheck.
