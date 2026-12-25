@@ -273,3 +273,47 @@ func TestTypedArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestReservedCLIArgs(t *testing.T) {
+	b := ledger(t)
+	f := newFixture(t, b)
+	for _, name := range []string{
+		"dry_run", "yes", "json", "verbose", "no_color", "help", "version",
+		"modules", "module_token_source", "module_tokens_dir",
+		"arg", "args", "args_json", "args_file", "confirm_preview",
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := change(t, b, `"name": "state"`, `"name":"`+name+`"`)
+			if name == "args" {
+				bad = change(t, b, `"name": "access_code"`, `"name":"args"`)
+			}
+			g := f.replaceFile(t, bad)
+			got, err := g.verify(g.sign(t, "first"))
+			if err != nil || len(got.Modules) != 0 || len(got.Rejected) != 1 || !strings.Contains(got.Rejected[0].Cause.Error(), "args.reserved") {
+				t.Fatalf("want args.reserved, got %v %v", got.Rejected, err)
+			}
+		})
+	}
+}
+
+func TestMutationResultObjectKind(t *testing.T) {
+	b := ledger(t)
+	f := newFixture(t, b)
+	for _, kind := range []string{"update", "delete"} {
+		t.Run(kind, func(t *testing.T) {
+			mod := f.valid(t).Modules[0]
+			for i, op := range mod.Tools {
+				if op.Mutation != nil && op.Mutation.Kind == kind {
+					mod.Tools[i].Mutation.ResultMode = "object"
+					mod.Tools[i].Result = mod.operation("ledger_entry_update").Result
+					mod.Tools[i].Mutation.ResultObjectKind = "other"
+				}
+			}
+			g := f.replaceFile(t, encode(t, mod.Manifest))
+			got, err := g.verify(g.sign(t, "first"))
+			if err != nil || len(got.Modules) != 0 || len(got.Rejected) != 1 || !strings.Contains(got.Rejected[0].Cause.Error(), "mutation.result_object_kind") {
+				t.Fatalf("want mutation.result_object_kind, got %v %v", got.Rejected, err)
+			}
+		})
+	}
+}

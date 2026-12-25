@@ -763,6 +763,11 @@ var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 
 // treeArgs turns positionals and changed flags into the tool's arguments.
 func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, flagArgs []param, args []string) (map[string]any, error) {
+	if op := t.Decl.Op; t.Decl.External && op != nil {
+		if err := checkExternalStdin(cmd, "", slices.Concat(op.SecretArgs, op.ObjectArgs)); err != nil {
+			return nil, err
+		}
+	}
 	out := map[string]any{}
 	i := 0
 	for _, p := range pos {
@@ -896,6 +901,23 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			helpHint(cmd))
 	}
 	return out, nil
+}
+
+// Check all external file sources before reading any of them. A second
+// consumer would see EOF and the first could receive the wrong secret.
+func checkExternalStdin(cmd *cobra.Command, argsFile string, fileArgs []string) error {
+	used := argsFile == "-"
+	for _, name := range fileArgs {
+		flag := cmd.Flags().Lookup(secretFileFlag(strings.ReplaceAll(name, "_", "-")))
+		if flag == nil || !flag.Changed || flag.Value.String() != "-" {
+			continue
+		}
+		if used {
+			return clerrors.New(clerrors.CodeUsage, i18n.T("Only one file flag can read from stdin", "Только один файловый флаг может читать из stdin"), "")
+		}
+		used = true
+	}
+	return nil
 }
 
 func externalFile(path string, stdin io.Reader) ([]byte, error) {

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -406,14 +407,15 @@ func newToolsCallCmd(reg *tools.Registry) *cobra.Command {
 	// Only named file flags can supply an external secret, including
 	// when the generic call command is used instead of a group command.
 	for _, t := range reg.Tools() {
-		if !t.Decl.External {
+		op := t.Decl.Op
+		if !t.Decl.External || op == nil {
 			continue
 		}
-		for arg := range t.CLI.SecretFiles {
+		for _, arg := range slices.Concat(op.SecretArgs, op.ObjectArgs) {
 			flag := secretFileFlag(strings.ReplaceAll(arg, "_", "-"))
 			if cmd.Flags().Lookup(flag) == nil {
 				files[flag] = arg
-				cmd.Flags().String(flag, "", i18n.T("Module secret file or '-' for stdin", "Файл секрета модуля или '-' для stdin"))
+				cmd.Flags().String(flag, "", i18n.T("Module argument file or '-' for stdin", "Файл аргумента модуля или '-' для stdin"))
 			}
 		}
 	}
@@ -471,21 +473,34 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 	if err != nil {
 		return err
 	}
-	secrets := map[string]any{}
+	// File flags are registered across operations. Count all of them
+	// before an unsupported flag can compete for the selected tool's input.
+	if err := checkExternalStdin(cmd, argsFile, slices.Collect(maps.Values(files))); err != nil {
+		return err
+	}
+	input := toolFileInput{stdin: cmd.InOrStdin(), values: map[string]any{}}
 	for flag, arg := range files {
 		if !cmd.Flags().Changed(flag) {
 			continue
 		}
-		if !t.Decl.External || !t.CLI.SecretFiles[arg] {
+		p := param{Name: arg, Type: "string"}
+		secret := t.CLI.SecretFiles[arg]
+		if !t.Decl.External || t.Decl.Op == nil {
 			return externalArgError(arg)
 		}
-		value, _, err := externalFlag(cmd, param{Name: arg, Type: "string"}, strings.TrimSuffix(flag, "-file"), true)
+		if !secret {
+			if !slices.Contains(t.Decl.Op.ObjectArgs, arg) {
+				return externalArgError(arg)
+			}
+			p.Type = "object"
+		}
+		value, _, err := externalFlag(cmd, p, strings.TrimSuffix(flag, "-file"), secret)
 		if err != nil {
 			return err
 		}
-		secrets[arg] = value
+		input.values[arg] = value
 	}
-	callArgs, err := buildToolArgs(t, argsFile, argsJSON, argPairs, secrets)
+	callArgs, err := buildToolArgs(t, argsFile, argsJSON, argPairs, input)
 	if err != nil {
 		if unknown, ok := err.(*unknownGroupError); ok {
 			return moduleLookupError(cmd, unknown.Message, unknown.Hint)
@@ -516,18 +531,27 @@ type unknownGroupError struct{ *clerrors.CLIError }
 
 func (e *unknownGroupError) Unwrap() error { return e.CLIError }
 
+type toolFileInput struct {
+	stdin  io.Reader
+	values map[string]any
+}
+
 // buildToolArgs merges the argument sources and checks them against the
 // tool's schema.
-func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, fileSecrets ...map[string]any) (map[string]any, error) {
+func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, files ...toolFileInput) (map[string]any, error) {
 	args := map[string]any{}
-	for _, values := range fileSecrets {
-		maps.Copy(args, values)
+	var input toolFileInput
+	if len(files) != 0 {
+		input = files[0]
 	}
 	if file != "" {
 		var data []byte
 		var err error
 		if op := t.Decl.Op; op != nil && op.Kind != "" {
-			data, err = externalFile(file, os.Stdin)
+			if file == "-" && input.stdin == nil {
+				return nil, externalArgError("--args-file")
+			}
+			data, err = externalFile(file, input.stdin)
 			if err != nil {
 				return nil, externalArgError("--args-file")
 			}
@@ -622,6 +646,12 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, fileSecre
 			return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--arg %s: %v", name, err), "")
 		}
 		args[name] = v
+	}
+	for name, value := range input.values {
+		if _, exists := args[name]; exists {
+			return nil, externalArgError(name)
+		}
+		args[name] = value
 	}
 	if _, ok := args["confirmed"]; ok {
 		return nil, clerrors.New(clerrors.CodeUsage, i18n.T("confirmed is not an argument here", "confirmed здесь не аргумент"),

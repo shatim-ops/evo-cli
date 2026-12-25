@@ -897,3 +897,24 @@ func TestExternalLockCreateTwoProcesses(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalOpReservedCLIArgs(t *testing.T) {
+	for _, name := range []string{
+		"dry_run", "yes", "json", "verbose", "no_color", "help", "version",
+		"modules", "module_token_source", "module_tokens_dir",
+		"arg", "args", "args_json", "args_file", "confirm_preview",
+		"wait", "wait_seconds", "dry-run", "args-file",
+	} {
+		t.Run(name, func(t *testing.T) {
+			op := sampleMutation("create")
+			props := op.InputSchema["properties"].(map[string]any)
+			props[name] = strProp("Input")
+			if name == "args" {
+				op.SecretArgs = append(op.SecretArgs, name)
+			}
+			if r, err := NewWithExternal(nil, []ExternalOp{op}); err == nil || r != nil {
+				t.Fatal("reserved argument registered")
+			}
+		})
+	}
+}

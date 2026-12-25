@@ -12,6 +12,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 const (
@@ -125,8 +126,7 @@ func httpsURL(s string) bool {
 }
 
 func (a Argument) validate(target string, write bool) error {
-	switch a.Name {
-	case "limit", "page_token", "wait", "wait_seconds", "region", "profile":
+	if tools.ReservedExternalCLIArg(a.Name) || a.Name == "limit" || a.Name == "page_token" || a.Name == "wait" || a.Name == "wait_seconds" {
 		return rule("args.reserved")
 	}
 	if !fieldName.MatchString(a.Name) || len(a.Name) > 64 || reservedFields[a.Name] && (a.Name != "id" || target != "id") ||
@@ -330,7 +330,8 @@ func (m Manifest) validateMutation(op Operation, args map[string]Argument) error
 			return rule("mutation.read_after")
 		}
 	}
-	if mu.ResultObjectKind != "" && (!fieldName.MatchString(mu.ResultObjectKind) || len(mu.ResultObjectKind) > 64 || mu.ResultMode != "object") {
+	if mu.ResultObjectKind != "" && (mu.Kind != "create" && mu.Kind != "action" ||
+		mu.ResultMode != "object" || !fieldName.MatchString(mu.ResultObjectKind) || len(mu.ResultObjectKind) > 64) {
 		return rule("mutation.result_object_kind")
 	}
 	switch mu.ResultMode {

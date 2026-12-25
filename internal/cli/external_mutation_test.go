@@ -293,3 +293,76 @@ func TestExternalReadOnlyToolsetsBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalToolsCallStdin(t *testing.T) {
+	prev, js, dry := flagYes, flagJSON, flagDryRun
+	defer func() { flagYes, flagJSON, flagDryRun = prev, js, dry }()
+	flagYes, flagJSON, flagDryRun = false, true, true
+	leaf, tl, r := sampleLeaf(t, func(context.Context, map[string]any) (string, bool) { panic("send") })
+	for _, tc := range []struct {
+		name  string
+		tree  bool
+		args  []string
+		input string
+		valid bool
+	}{
+		{"args", false, []string{"--args-file", "-"}, `{"project_id":"00000000-0000-4000-8000-000000000001","size":17}`, true},
+		{"object", false, []string{"--arg", "project_id=00000000-0000-4000-8000-000000000001", "--settings-file", "-"}, `{"size":17}`, true},
+		{"args and secret", false, []string{"--args-file", "-", "--code-file", "-"}, "untouched", false},
+		{"args and object", false, []string{"--args-file", "-", "--settings-file", "-"}, "untouched", false},
+		{"secret and object", false, []string{"--code-file", "-", "--settings-file", "-"}, "untouched", false},
+		{"named secret and object", true, []string{"--code-file", "-", "--settings-file", "-"}, "untouched", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := strings.NewReader(tc.input)
+			if tc.tree {
+				leaf.SetIn(input)
+				_, err := sampleFlags(t, leaf, tl, tc.args...)
+				if clerrors.Reason(err) != clerrors.CodeUsage || input.Len() != len(tc.input) {
+					t.Fatalf("expected USAGE before reading input, got %v, %d bytes left", err, input.Len())
+				}
+				return
+			}
+			cmd := newToolsCallCmd(r)
+			cmd.SetContext(withRegistry(t.Context(), r))
+			cmd.SetIn(input)
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			err := cmd.RunE(cmd, []string{tl.Name})
+			if tc.valid {
+				var compact bytes.Buffer
+				if err != nil || input.Len() != 0 || json.Compact(&compact, out.Bytes()) != nil || !strings.Contains(compact.String(), `"size":17`) {
+					t.Fatalf("command input: %v, %d bytes left, %s", err, input.Len(), out.String())
+				}
+			} else if clerrors.Reason(err) != clerrors.CodeUsage || input.Len() != len(tc.input) || strings.Contains(out.String(), tc.input) {
+				t.Fatalf("expected USAGE before reading input, got %v, %d bytes left", err, input.Len())
+			}
+		})
+	}
+}
+
+func TestExternalStdinAcrossOperations(t *testing.T) {
+	send := func(context.Context, map[string]any) (string, bool) { panic("send") }
+	op, other := sampleCommandOp(send), sampleCommandOp(send)
+	other.Name, other.Verb = "sample_second", "second"
+	other.SecretArgs = append(other.SecretArgs, "other_code")
+	other.InputSchema["properties"].(map[string]any)["other_code"] = map[string]any{"type": "string"}
+	r, err := tools.NewWithExternal(nil, []tools.ExternalOp{op, other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := newToolsCallCmd(r)
+	cmd.SetContext(withRegistry(t.Context(), r))
+	input := strings.NewReader("untouched")
+	cmd.SetIn(input)
+	if err := cmd.ParseFlags([]string{"--code-file", "-", "--other-code-file", "-"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.RunE(cmd, []string{op.Name}); clerrors.Reason(err) != clerrors.CodeUsage || input.Len() != len("untouched") {
+		t.Fatalf("expected USAGE before reading input, got %v, %d bytes left", err, input.Len())
+	}
+}

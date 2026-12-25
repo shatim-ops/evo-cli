@@ -290,6 +290,19 @@ func NewWithExternal(factory EngineFactory, ext []ExternalOp) (*Registry, error)
 
 func (e ExternalOp) keyless() bool { return e.TokenSource == "env" || e.TokenSource == "file" }
 
+// ReservedExternalCLIArg protects root and tools call flags in both
+// signed manifests and directly registered operations. Cobra spells
+// underscores as hyphens. A file input named args would claim --args-file.
+func ReservedExternalCLIArg(name string) bool {
+	switch strings.ReplaceAll(name, "-", "_") {
+	case "dry_run", "yes", "json", "verbose", "no_color", "help", "version",
+		"region", "profile", "modules", "module_token_source", "module_tokens_dir",
+		"arg", "args", "args_json", "args_file", "confirm_preview":
+		return true
+	}
+	return false
+}
+
 func (e ExternalOp) valid() bool {
 	if !e.External || e.ValidateArgs == nil ||
 		!externalGroup.MatchString(e.Group) || !externalVerb.MatchString(e.Verb) || e.Verb == "help" ||
@@ -353,6 +366,9 @@ func (e ExternalOp) valid() bool {
 		}
 	}
 	for name, raw := range props {
+		if ReservedExternalCLIArg(name) {
+			return false
+		}
 		prop, _ := raw.(map[string]any)
 		if prop["type"] == "object" && !slices.Contains(e.ObjectArgs, name) {
 			return false

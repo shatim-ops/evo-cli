@@ -381,6 +381,11 @@ func (p Property) validText(s string) bool {
 	return safeText(s)
 }
 
+// Only UUIDs have case-insensitive identity. Opaque IDs are byte-exact.
+func (p Property) sameID(want, got string) bool {
+	return want == got || p.Format == "uuid" && strings.EqualFold(want, got)
+}
+
 // ProjectResponse verifies the provider's structured object and isolates
 // it from evo fields in {"module_answer": {...}, "_untrusted":["module_answer"]}.
 func (op Operation) ProjectResponse(args map[string]any, b []byte) (map[string]any, error) {
@@ -394,7 +399,7 @@ func (op Operation) ProjectResponse(args map[string]any, b []byte) (map[string]a
 		return nil, err
 	}
 	want, got := args["project_id"].(string), obj["project_id"].(string)
-	if want != got && !((op.Profile == getProfile || op.Profile == "") && strings.EqualFold(want, got)) {
+	if !strings.EqualFold(want, got) {
 		return nil, errIdentity
 	}
 	delete(obj, "project_id")
@@ -405,13 +410,13 @@ func (op Operation) ProjectResponse(args map[string]any, b []byte) (map[string]a
 		}
 	case mutationProfile:
 		mu := op.Mutation
-		if mu.ResultMode == "object" && (mu.Kind == "update" || mu.Kind == "delete") && obj["id"] != args[mu.TargetArg] {
+		if mu.ResultMode == "object" && mu.Kind != "create" && mu.ResultObjectKind == "" &&
+			!output.Properties["id"].sameID(args[mu.TargetArg].(string), obj["id"].(string)) {
 			return nil, errIdentity
 		}
 		escapeFields(output, obj)
 	default:
-		id := args["id"].(string)
-		if id != obj["id"] && !(op.ID.Format == "uuid" && strings.EqualFold(id, obj["id"].(string))) {
+		if !output.Properties["id"].sameID(args["id"].(string), obj["id"].(string)) {
 			return nil, errIdentity
 		}
 		escapeFields(output, obj)
@@ -453,7 +458,7 @@ func projectList(args, obj map[string]any, item Schema) error {
 		if item.Properties["id"].Format == "uuid" {
 			id = strings.ToLower(id)
 		}
-		if fields["project_id"] != args["project_id"] || seen[id] {
+		if !strings.EqualFold(fields["project_id"].(string), args["project_id"].(string)) || seen[id] {
 			return errIdentity
 		}
 		seen[id] = true
