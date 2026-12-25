@@ -106,7 +106,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if d.External {
 		op := d.Op
 		in.External, in.Module, in.Version, in.Operation = true, op.Module, op.Version, op.Name
-		in.TokenSource, in.TargetID = op.TokenSource, stringArg(args, op.TargetArg)
+		in.TokenSource, in.TargetID = op.TokenSource, canonicalExternalTarget(stringArg(args, op.TargetArg))
 		in.ProjectID = firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"))
 		in.ExternalCanon = in.Canon
 	} else {
@@ -2719,9 +2719,9 @@ func (r *Registry) externalCalls(ctx context.Context, name string, args map[stri
 	if err != nil {
 		return nil, nil, err
 	}
-	target := stringArg(args, op.TargetArg)
+	target := canonicalExternalTarget(stringArg(args, op.TargetArg))
 	for _, in := range all {
-		if !in.External || in.Module != op.Module || in.Operation != op.Name || in.ProjectID != project || (op.MutationKind != "create" && in.TargetID != target) {
+		if !in.External || in.Module != op.Module || in.Operation != op.Name || in.ProjectID != project || (op.MutationKind != "create" && canonicalExternalTarget(in.TargetID) != target) {
 			continue
 		}
 		if in.InFlight() {

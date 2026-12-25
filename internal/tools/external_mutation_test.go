@@ -578,3 +578,67 @@ func TestExternalHistoryNamespace(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalUUIDCaseCutAndLock(t *testing.T) {
+	const lowerUUID = "11111111-1111-4111-8111-11111111111a"
+	const upperUUID = "11111111-1111-4111-8111-11111111111A"
+
+	f := sampleFixture(t, "update", "env")
+	f.args["id"] = lowerUUID
+	f.interrupt()
+
+	// Switching UUID case on retry must still match the interrupted intent.
+	f.args["id"] = upperUUID
+	cut := f.reg.cutCalls(f.ctx, f.tl.Name, f.args)
+	if len(cut) != 1 {
+		t.Fatalf("expected 1 interrupted call for uppercase UUID, got %d", len(cut))
+	}
+	res := f.call("")
+	if res["interrupted"] == nil {
+		t.Fatalf("expected interrupted warning in preview for uppercase UUID, got %#v", res)
+	}
+
+	// Parallel in-flight call with uppercase UUID must be blocked as concurrent.
+	f2 := sampleFixture(t, "update", "env")
+	f2.args["id"] = lowerUUID
+	send := f2.tl.Decl.Op.Send
+	f2.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any) (string, bool) {
+		f2.args["id"] = upperUUID
+		if len(f2.reg.callsGoingOn(ctx, f2.tl.Name, f2.args)) != 1 {
+			t.Error("in-flight operation not matched for uppercase UUID")
+		}
+		if got := f2.call(""); got["reason"] != "API_RATE_LIMITED" {
+			t.Errorf("concurrent uppercase UUID call admitted: %#v", got)
+		}
+		return send(ctx, args)
+	}
+	if f2.call(f2.preview())["status"] != "updated" || f2.sent != 1 {
+		t.Fatal("wrong send count")
+	}
+}
+
+func TestExternalObjectRejectsSecretsAndEmptyKeys(t *testing.T) {
+	for _, raw := range []string{
+		`{"": "x"}`,
+		`{"settings": {"": "x"}}`,
+		`{"settings": {"   ": "x"}}`,
+		`{"settings": {"pass": "s"}}`,
+		`{"settings": {"auth": "s"}}`,
+		`{"settings": {"dsn": "postgres://user:MySecret@db/app"}}`,
+		`{"settings": {"endpoint": "postgres://user:MySecret@db/app"}}`,
+		`{"settings": {"nested": ["postgres://user:MySecret@db/app"]}}`,
+		`{"settings": {"пароль": "s"}}`,
+	} {
+		err := CheckExternalJSON([]byte(raw), "secret_dsn")
+		if err == nil {
+			t.Fatalf("expected CheckExternalJSON(%s) to fail", raw)
+		}
+		if strings.Contains(err.Error(), "MySecret") {
+			t.Fatalf("secret leaked in error: %v", err)
+		}
+	}
+	// Legitimate declared secret:true argument carrying a URL with password must remain accepted.
+	if err := CheckExternalJSON([]byte(`{"secret_dsn": "postgres://user:MySecret@db/app"}`), "secret_dsn"); err != nil {
+		t.Fatalf("declared secret arg rejected: %v", err)
+	}
+}

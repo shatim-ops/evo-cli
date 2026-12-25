@@ -498,7 +498,7 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 	root, _ := r.stateDir()
 	holder := ctx
 	ctx = httpretry.CountWrites(ctx, func() (bool, error) { return markSent(holder, nil) })
-	scope := []string{"external", op.Module, t.Name, callProject(ctx), stringArg(input, op.TargetArg)}
+	scope := []string{"external", op.Module, t.Name, callProject(ctx), canonicalExternalTarget(stringArg(input, op.TargetArg))}
 	key, _ := json.Marshal(scope)
 	lock, err := intent.LockCreate(ctx, intent.Dir(root), string(key))
 	if err != nil {

@@ -83,7 +83,7 @@ func checkExternalJSON(raw []byte, legacy bool, secretArgs []string) error {
 	for d.More() {
 		k, err := d.Token()
 		name, ok := k.(string)
-		if err != nil || !ok || seen[name] || (!legacy && !externalText(name, false)) {
+		if err != nil || !ok || seen[name] || (!legacy && (strings.TrimSpace(name) == "" || !externalText(name, false))) {
 			return invalid
 		}
 		seen[name] = true
@@ -98,7 +98,7 @@ func checkExternalJSON(raw []byte, legacy bool, secretArgs []string) error {
 		if obj && len(v) > 16<<10 {
 			return invalid
 		}
-		check := externalValue{problem: invalid, d: json.NewDecoder(bytes.NewReader(v)), multiline: obj || slices.Contains(secretArgs, name)}
+		check := externalValue{problem: invalid, d: json.NewDecoder(bytes.NewReader(v)), multiline: obj || slices.Contains(secretArgs, name), inObject: obj}
 		check.d.UseNumber()
 		if err := check.walk(1); err != nil {
 			return err
@@ -128,6 +128,26 @@ type externalValue struct {
 	problem     error
 	nodes, keys int
 	multiline   bool
+	inObject    bool
+}
+
+func canonicalExternalTarget(target string) string {
+	if projectscope.IsUUID(target) {
+		return strings.ToLower(target)
+	}
+	return target
+}
+
+func externalSecretKey(key string) bool {
+	if secretsent.HasRoot(key) || secretsent.PairNameSecret("", key, false) {
+		return true
+	}
+	n := secretsent.NormKey(key)
+	switch n {
+	case "dsn", "pass", "pwd", "auth", "пароль":
+		return true
+	}
+	return strings.Contains(n, "пароль")
 }
 
 func (v *externalValue) walk(depth int) error {
@@ -141,6 +161,9 @@ func (v *externalValue) walk(depth int) error {
 		if !externalText(token, v.multiline) {
 			return v.problem
 		}
+		if v.inObject && secretsent.HasURLUserinfo(token) {
+			return clierrors.New(clierrors.CodeUsage, i18n.T("Secret value in object", "Секретное значение в объекте"), "")
+		}
 	case json.Delim:
 		if depth > 4 {
 			return v.problem
@@ -151,10 +174,10 @@ func (v *externalValue) walk(depth int) error {
 				k, err := v.d.Token()
 				key, ok := k.(string)
 				v.keys++
-				if err != nil || !ok || v.keys > 64 || seen[key] || !externalText(key, false) {
+				if err != nil || !ok || strings.TrimSpace(key) == "" || v.keys > 64 || seen[key] || !externalText(key, false) {
 					return v.problem
 				}
-				if secretsent.HasRoot(key) {
+				if externalSecretKey(key) {
 					return clierrors.New(clierrors.CodeUsage, i18n.Tf("Secret key %q in object", "Секретный ключ %q в объекте", key), "")
 				}
 				seen[key] = true
