@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -652,5 +653,197 @@ func TestExternalObjectRejectsSecretsAndEmptyKeys(t *testing.T) {
 	// Legitimate declared secret:true argument carrying a URL with password must remain accepted.
 	if err := CheckExternalJSON([]byte(`{"secret_dsn": "postgres://user:MySecret@db/app"}`), "secret_dsn"); err != nil {
 		t.Fatalf("declared secret arg rejected: %v", err)
+	}
+}
+
+func TestExternalJSONNumericBoundaries(t *testing.T) {
+	// Out-of-range float (1e400) must fail early with USAGE before consent.
+	if err := CheckExternalJSON([]byte(`{"settings": {"n": 1e400}}`)); err == nil {
+		t.Fatal("accepted non-finite JSON number 1e400")
+	}
+	// Large int64 (> 2^53) must pass CheckExternalJSON and remain exact through preview->confirmed.
+	const bigInt = `9007199254740993`
+	if err := CheckExternalJSON([]byte(`{"settings": {"big": ` + bigInt + `}}`)); err != nil {
+		t.Fatalf("rejected exact int64 > 2^53: %v", err)
+	}
+	f := sampleFixture(t, "update", "env")
+	var parsed map[string]any
+	dec := json.NewDecoder(strings.NewReader(`{"big":` + bigInt + `}`))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err != nil {
+		t.Fatal(err)
+	}
+	f.args["settings"] = parsed
+	var sentBig string
+	origSend := f.tl.Decl.Op.Send
+	f.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any) (string, bool) {
+		m := args["settings"].(map[string]any)
+		sentBig = fmt.Sprint(m["big"])
+		return origSend(ctx, args)
+	}
+	if got := f.call(f.preview()); got["status"] != "updated" || f.sent != 1 {
+		t.Fatalf("bigInt preview->confirmed failed: %#v", got)
+	}
+	if sentBig != bigInt {
+		t.Fatalf("bigInt rounded during preview->confirmed: got %q, want %q", sentBig, bigInt)
+	}
+}
+
+func TestHelperExternalLockProcess(t *testing.T) {
+	root := os.Getenv("EVO_TEST_EXT_LOCK_ROOT")
+	if root == "" {
+		return
+	}
+	readyFile := os.Getenv("EVO_TEST_EXT_LOCK_READY")
+	goFile := os.Getenv("EVO_TEST_EXT_LOCK_GO")
+	outFile := os.Getenv("EVO_TEST_EXT_LOCK_OUT")
+	role := os.Getenv("EVO_TEST_EXT_LOCK_ROLE")
+
+	prev, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(prev)
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	ctx := WithConsentSession(t.Context(), "two-proc-"+role)
+	op := sampleMutation("update")
+	op.TokenSource = "env"
+	sent := 0
+	op.Plan = func(context.Context, map[string]any) (map[string]any, error) {
+		return map[string]any{"id": "11111111-1111-4111-8111-11111111111a", "state": "open"}, nil
+	}
+	op.Send = func(ctx context.Context, _ map[string]any) (string, bool) {
+		if err := httpretry.NoteWriteStrict(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sent++
+		if readyFile != "" {
+			_ = os.WriteFile(readyFile, []byte("in-send"), 0600)
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(goFile); err == nil {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
+		return `{"id":"11111111-1111-4111-8111-11111111111a","status":"updated"}`, false
+	}
+	reg, err := NewWithExternal(nil, []ExternalOp{op})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.SetStateDir(root)
+	tl, _ := reg.Lookup(op.Name)
+	args := map[string]any{
+		"project_id": sampleProject,
+		"id":         "11111111-1111-4111-8111-11111111111a",
+		"name":       "one",
+		"value":      "hidden-sample",
+		"settings":   map[string]any{"a": 1},
+		"wait":       false,
+	}
+	if role == "second" {
+		args["id"] = "11111111-1111-4111-8111-11111111111A"
+	}
+	text, _ := tl.Handler(ctx, args)
+	var pre map[string]any
+	_ = json.Unmarshal([]byte(text), &pre)
+	if pid, _ := pre["preview_id"].(string); pid != "" {
+		confirmArgs := map[string]any{
+			"project_id": sampleProject,
+			"id":         args["id"],
+			"name":       "one",
+			"value":      "hidden-sample",
+			"settings":   map[string]any{"a": 1},
+			"wait":       false,
+			"confirmed":  true,
+			"preview_id": pid,
+		}
+		text, _ = tl.Handler(ctx, confirmArgs)
+	}
+	res := map[string]any{"sent": sent, "reply": text, "preview": pre}
+	b, _ := json.Marshal(res)
+	_ = os.WriteFile(outFile, b, 0600)
+}
+
+func TestExternalLockCreateTwoProcesses(t *testing.T) {
+	root := t.TempDir()
+	readyFile := filepath.Join(root, "p1.ready")
+	goFile := filepath.Join(root, "p1.go")
+	out1 := filepath.Join(root, "p1.out")
+	out2 := filepath.Join(root, "p2.out")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd1 := exec.Command(exe, "-test.run=^TestHelperExternalLockProcess$")
+	cmd1.Env = append(os.Environ(),
+		"EVO_TEST_EXT_LOCK_ROOT="+root,
+		"EVO_TEST_EXT_LOCK_READY="+readyFile,
+		"EVO_TEST_EXT_LOCK_GO="+goFile,
+		"EVO_TEST_EXT_LOCK_OUT="+out1,
+		"EVO_TEST_EXT_LOCK_ROLE=first",
+	)
+	if err := cmd1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		_ = cmd1.Process.Kill()
+		t.Fatal("first process never reached Send")
+	}
+
+	cmd2 := exec.Command(exe, "-test.run=^TestHelperExternalLockProcess$")
+	cmd2.Env = append(os.Environ(),
+		"EVO_TEST_EXT_LOCK_ROOT="+root,
+		"EVO_TEST_EXT_LOCK_OUT="+out2,
+		"EVO_TEST_EXT_LOCK_ROLE=second",
+	)
+	if out, err := cmd2.CombinedOutput(); err != nil {
+		_ = os.WriteFile(goFile, []byte("go"), 0600)
+		_ = cmd1.Wait()
+		t.Fatalf("second process failed: %v\n%s", err, out)
+	}
+	_ = os.WriteFile(goFile, []byte("go"), 0600)
+	if err := cmd1.Wait(); err != nil {
+		t.Fatalf("first process wait: %v", err)
+	}
+
+	readOut := func(p string) (int, map[string]any) {
+		t.Helper()
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		var wrap struct {
+			Sent  int    `json:"sent"`
+			Reply string `json:"reply"`
+		}
+		if err := json.Unmarshal(b, &wrap); err != nil {
+			t.Fatal(err)
+		}
+		var reply map[string]any
+		_ = json.Unmarshal([]byte(wrap.Reply), &reply)
+		return wrap.Sent, reply
+	}
+	sent1, rep1 := readOut(out1)
+	sent2, rep2 := readOut(out2)
+	if sent1 != 1 || rep1["status"] != "updated" {
+		t.Fatalf("process 1 unexpected: sent=%d reply=%#v", sent1, rep1)
+	}
+	if sent2 != 0 || rep2["reason"] != "API_RATE_LIMITED" {
+		t.Fatalf("process 2 must be blocked by cross-process LockCreate: sent=%d reply=%#v", sent2, rep2)
 	}
 }

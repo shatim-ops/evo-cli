@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -183,6 +184,13 @@ func (v *externalValue) walk(depth int) error {
 		return v.problem
 	}
 	switch token := x.(type) {
+	case json.Number:
+		if _, err := token.Int64(); err != nil {
+			f, err := token.Float64()
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return v.problem
+			}
+		}
 	case string:
 		if !externalText(token, v.multiline) {
 			return v.problem
