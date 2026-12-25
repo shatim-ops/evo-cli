@@ -315,12 +315,8 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 	if err != nil {
 		return err
 	}
-	if err := srv.SetToolsets(toolsets); err != nil {
-		return clerrors.Wrap(clerrors.CodeUsage, i18n.Tf("--toolsets: %v", "--toolsets: %v", err),
-			i18n.T("Groups are listed by 'evo tools list'.", "Группы — в выводе 'evo tools list'."), err)
-	}
-	if readOnly {
-		srv.SetReadOnly()
+	if err := configureMCPToolsets(srv, readOnly, toolsets); err != nil {
+		return err
 	}
 	if len(toolsets) == 0 {
 		// The stderr of both transports: over stdio it is no protocol
@@ -391,6 +387,18 @@ func newMCPServer(allowProjects []string) *mcp.Server {
 	srv := mcp.New(mcpEngineFactory(policy, targets), version)
 	configureServer(srv, targets)
 	return srv
+}
+
+// Measure the external tool budget after hiding writes in read-only mode.
+func configureMCPToolsets(srv *mcp.Server, readOnly bool, toolsets []string) error {
+	if readOnly {
+		srv.SetReadOnly()
+	}
+	if err := srv.SetToolsets(toolsets); err != nil {
+		return clerrors.Wrap(clerrors.CodeUsage, i18n.Tf("--toolsets: %v", "--toolsets: %v", err),
+			i18n.T("Groups are listed by 'evo tools list'.", "Группы — в выводе 'evo tools list'."), err)
+	}
+	return nil
 }
 
 func moduleServer(allowProjects []string, reads []tools.ExternalRead) (*mcp.Server, error) {

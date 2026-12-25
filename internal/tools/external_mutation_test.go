@@ -95,8 +95,11 @@ func sampleFixture(t *testing.T, kind, source string) *sampleCall {
 		if err := httpretry.NoteWriteStrict(ctx); err != nil {
 			t.Fatal(err)
 		}
-		records := slices.DeleteFunc(f.pending(), func(in intent.Intent) bool { return in.ProjectID != args["project_id"] })
-		if len(records) != 1 || !records[0].Sent || !records[0].InFlight() {
+		// Previous interrupted receipts remain visible until Send returns.
+		records := slices.DeleteFunc(f.pending(), func(in intent.Intent) bool {
+			return in.ProjectID != args["project_id"] || !in.InFlight()
+		})
+		if len(records) != 1 || !records[0].Sent {
 			t.Fatalf("send without its own marked record: %d", len(records))
 		}
 		f.record = records[0]
@@ -395,5 +398,183 @@ func TestExternalTargetInFlight(t *testing.T) {
 	}
 	if f.call(f.preview())["status"] != "updated" || f.sent != 1 {
 		t.Fatal("wrong send count")
+	}
+}
+
+func TestExternalCutSurvivesUnsentRetry(t *testing.T) {
+	for _, failure := range []string{"discovery", "budget", "deadline"} {
+		t.Run(failure, func(t *testing.T) {
+			f := sampleFixture(t, "action", "env")
+			f.interrupt()
+			old := f.record.ID
+			id := f.preview()
+			original := f.ctx
+			switch failure {
+			case "budget":
+				f.reg.SetCallBudget(29 * time.Second)
+			case "deadline":
+				var cancel context.CancelFunc
+				f.ctx, cancel = context.WithTimeout(f.ctx, 29*time.Second)
+				defer cancel()
+			}
+			syncs := 0
+			syncFile := intent.DurableSyncFile
+			t.Cleanup(func() { intent.DurableSyncFile = syncFile })
+			intent.DurableSyncFile = func(file *os.File) error {
+				syncs++
+				return syncFile(file)
+			}
+			discovered := false
+			f.tl.Decl.Op.Send = func(context.Context, map[string]any) (string, bool) {
+				discovered = true
+				if len(f.pending()) != 2 {
+					t.Error("previous receipt must remain open during discovery")
+				}
+				return `{"reason":"API_UNREACHABLE","error":"discovery failed"}`, true
+			}
+			if out := f.call(id); out["reason"] == nil || discovered != (failure == "discovery") {
+				t.Fatalf("retry result %v, discovery %v", out, discovered)
+			}
+			if failure != "discovery" && syncs != 0 {
+				t.Errorf("wrote a receipt with insufficient time: %d syncs", syncs)
+			}
+			f.ctx = original
+			f.reg.SetCallBudget(0)
+			if rows := f.pending(); len(rows) != 1 || rows[0].ID != old || !strings.Contains(toJSON(f.call("")["interrupted"]), old) {
+				t.Fatal("lost the original interruption or kept an unsent intent")
+			}
+		})
+	}
+}
+
+func TestExternalPreviewResolvedProject(t *testing.T) {
+	f := sampleFixture(t, "update", "profile")
+	delete(f.args, "project_id")
+	preview := f.call("")
+	shown := preview["preview"].(map[string]any)["arguments"].(map[string]any)
+	f.args["project_id"] = shown["project_id"]
+	if f.args["project_id"] != sampleProject || f.call(stringArg(preview, "preview_id"))["status"] != "updated" || f.sent != 1 {
+		t.Fatal("explicitly repeating the resolved project invalidated approval")
+	}
+}
+
+func TestExternalSecretRefusal(t *testing.T) {
+	for _, arg := range []string{"secret", "object"} {
+		t.Run(arg, func(t *testing.T) {
+			f := sampleFixture(t, "update", "file")
+			if arg == "object" {
+				f.tl.Decl.Op.SecretArgs = nil
+				delete(f.args, "value")
+			} else {
+				f.tl.Decl.Op.ObjectArgs = nil
+				delete(f.args, "settings")
+			}
+			f.tl.Decl.Op.Send = func(ctx context.Context, _ map[string]any) (string, bool) {
+				if err := httpretry.NoteWriteStrict(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return `{"reason":"API_ERROR","_api_refused":true,"error":"never-print"}`, true
+			}
+			out := f.call(f.preview())
+			text := toJSON(out)
+			if out["reason"] != "API_ERROR" || !strings.Contains(text, "refused") || strings.Contains(text, "unknown") ||
+				strings.Contains(text, "never-print") || out[apiRefusedField] != nil || stringArg(out, "hint") == "" || len(f.pending()) != 0 {
+				t.Errorf("definite refusal lost or exposed provider data: %v", out)
+			}
+		})
+	}
+}
+
+func TestExternalHistoryWithoutModules(t *testing.T) {
+	f := sampleFixture(t, "update", "env")
+	f.interrupt()
+	if f.call(f.preview())["status"] != "updated" {
+		t.Fatal("retry failed")
+	}
+	root := f.root
+	dir := history.DirOf(intent.Dir(root))
+	created := history.Line{
+		Tool: "redis_create", Kind: resourceKind("redis_create"), Outcome: history.Created,
+		Time: clock.Now().UTC().Format(time.RFC3339), ProjectID: sampleProject, StateDir: root,
+		ResourceID: "a", OperationID: "op", IntentID: "0100000000000001",
+	}
+	subnet := created
+	subnet.Tool, subnet.Kind = "subnet_create", resourceKind("subnet_create")
+	subnet.OperationID, subnet.CreateReceipt, subnet.IntentID = "", true, "0100000000000002"
+	for _, line := range []history.Line{created, subnet} {
+		if err := history.Append(dir, line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := New(nil)
+	r.SetStateDir(root)
+	a, _ := callHistory(t, r, nil)
+	seenUnknown, seenChanged := false, false
+	for _, l := range a.Lines {
+		if l.Tool == f.tl.Name {
+			if l.Check != "" || l.Kind != "sample/widget" {
+				t.Errorf("unsafe check or wrong kind: %+v", l)
+			}
+			seenUnknown = seenUnknown || l.Outcome == history.Unknown
+			seenChanged = seenChanged || l.Outcome == history.Changed
+		}
+	}
+	if a.Skipped != 0 || !seenUnknown || !seenChanged {
+		t.Errorf("missing external history, skipped=%d", a.Skipped)
+	}
+	for _, name := range []string{"redis_delete", "subnet_delete"} {
+		if p := r.journalProvenance(name, sampleProject, "a"); p.CreatedByEvo != engine.ProvenanceYes {
+			t.Errorf("%s lost creation evidence: %+v", name, p)
+		}
+	}
+	pruned, err := history.Prune(dir, clock.Now().AddDate(1, 0, 0), r.historyCheck)
+	if err != nil || len(pruned.Retired) == 0 {
+		t.Fatalf("pruning %+v, %v", pruned, err)
+	}
+	live, err := os.ReadFile(filepath.Join(dir, history.LiveName))
+	if err != nil || strings.Contains(string(live), f.record.ID) || !strings.Contains(string(live), created.IntentID) {
+		t.Fatalf("incorrect retained receipts: %v", err)
+	}
+}
+
+func TestExternalHistoryNamespace(t *testing.T) {
+	f := sampleFixture(t, "action", "env")
+	plain := New(nil)
+	line := history.Line{Tool: f.tl.Name, Kind: "sample/widget"}
+	if !plain.historyCheck(line) || !f.reg.historyCheck(line) {
+		t.Error("valid external history rejected")
+	}
+	if f.reg.historyCheck(history.Line{Tool: f.tl.Name, Kind: "sample/other"}) || f.reg.historyCheck(history.Line{Tool: "sample_other", Kind: "sample/widget"}) {
+		t.Error("unknown operation or mismatched kind accepted in mounted group")
+	}
+	for _, l := range []history.Line{
+		{Tool: "disk_create", Kind: "sample/widget"}, {Tool: "login", Kind: "sample/widget"},
+		{Tool: f.tl.Name, Kind: "disk"}, {Tool: "disk_other", Kind: "disk/widget"},
+		{Tool: "tools_other", Kind: "tools/widget"}, {Tool: "sample_other", Kind: "ledger/widget"},
+		{Tool: "sample_", Kind: "sample/widget"}, {Tool: "sample_bad-name", Kind: "sample/widget"},
+		{Tool: "sample_action", Kind: "sample/widget/other"}, {Tool: "sample_action", Kind: "sample/"},
+		{Tool: "sample_action", Kind: "sample/widget", Reason: "BAD_REASON"},
+	} {
+		if plain.historyCheck(l) || f.reg.historyCheck(l) {
+			t.Errorf("accepted mismatched history: %+v", l)
+		}
+	}
+	in, err := intent.Open(intent.Dir(f.root), intent.Intent{
+		External: true, Module: "ledger", Tool: f.tl.Name, ProjectID: sampleProject,
+		StartedAt: clock.Now(), Sent: true, Ended: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer intent.Discard(in)
+	for _, tc := range []struct {
+		reg         *Registry
+		kind, check string
+	}{{f.reg, "sample/widget", "sample_get"}, {plain, "ledger", ""}} {
+		tc.reg.SetStateDir(f.root)
+		a, _ := callHistory(t, tc.reg, nil)
+		if len(a.Live) != 1 || a.Live[0].Kind != tc.kind || a.Live[0].Check != tc.check {
+			t.Errorf("open receipt: %+v", a.Live)
+		}
 	}
 }

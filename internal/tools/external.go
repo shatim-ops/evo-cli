@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -187,14 +188,9 @@ func BuiltinNames() (names, commands []string) {
 	return names, commands
 }
 
-// NewWithExternal adds operations to this instance only. Never modify the
-// templates or their shared lookup index, even on a partial failure.
-func NewWithExternal(factory EngineFactory, ext []ExternalOp) (*Registry, error) {
-	templates, idx := staticToolTemplates()
-	if len(ext) == 0 {
-		return newRegistry(factory, templates, idx), nil
-	}
-	templates, idx = slices.Clone(templates), maps.Clone(idx)
+// Registration and offline journal validation must reserve the same names.
+// The immutable snapshot also covers built-in command and tool prefixes.
+var reservedExternalGroups = sync.OnceValue(func() map[string]bool {
 	builtinGroups := map[string]bool{}
 	names, commands := BuiltinNames()
 	for _, group := range commands {
@@ -204,6 +200,18 @@ func NewWithExternal(factory EngineFactory, ext []ExternalOp) (*Registry, error)
 		prefix, _, _ := strings.Cut(name, "_")
 		builtinGroups[prefix] = true
 	}
+	return builtinGroups
+})
+
+// NewWithExternal adds operations to this instance only. Never modify the
+// templates or their shared lookup index, even on a partial failure.
+func NewWithExternal(factory EngineFactory, ext []ExternalOp) (*Registry, error) {
+	templates, idx := staticToolTemplates()
+	if len(ext) == 0 {
+		return newRegistry(factory, templates, idx), nil
+	}
+	templates, idx = slices.Clone(templates), maps.Clone(idx)
+	builtinGroups := reservedExternalGroups()
 	// One module can have several verbs, all sharing a single group card.
 	type groupHelp struct{ module, ru, en string }
 	externalGroups := map[string]groupHelp{}

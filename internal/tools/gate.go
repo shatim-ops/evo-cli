@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -471,7 +472,7 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 		}
 		session := consentSession(ctx)
 		ids := externalIDs(cut)
-		binding, err := externalBinding(session, op, project, args, current, ids)
+		binding, err := externalBinding(session, op, project, input, current, ids)
 		if err != nil {
 			return nil, clierrors.New(clierrors.CodeUsage, i18n.T("Invalid preview data", "Некорректные данные превью"), "")
 		}
@@ -511,6 +512,13 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 		}
 		return errResult(externalBusy()), true
 	}
+	// Recheck after waiting for the reservation, before publishing a receipt.
+	left, bounded := budgetLeft(ctx)
+	deadline, timed := ctx.Deadline()
+	if (bounded && left < 30*time.Second) || (timed && deadline.Before(time.Now().Add(30*time.Second))) || ctx.Err() != nil {
+		lock.Close()
+		return errResult(context.DeadlineExceeded), true
+	}
 	end, err := r.beginIntent(ctx, t.Name, input)
 	lock.Close()
 	if err != nil {
@@ -522,23 +530,22 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 			end(toJSON(map[string]any{"reason": clierrors.ReasonInterrupted}), true)
 		}
 	}()
-	if err := r.closeExternal(ctx, cut); err != nil {
-		returned = true
-		return end(errResult(err), true), true
-	}
-	left, bounded := budgetLeft(ctx)
-	deadline, timed := ctx.Deadline()
-	if (bounded && left < 30*time.Second) || (timed && deadline.Before(time.Now().Add(30*time.Second))) || ctx.Err() != nil {
-		returned = true
-		return end(errResult(context.DeadlineExceeded), true), true
-	}
 	send, cancel := context.WithTimeout(httpretry.Once(ctx), 22*time.Second)
 	defer cancel()
 	op.noteSecrets(send)
 	text, failed := op.Send(send, input)
+	// Discovery may fail before the write. Only an actual send retires
+	// earlier interruptions. A local cleanup error must not undo its result.
+	sent := callSent(ctx)
+	if sent && len(cut) != 0 {
+		if err := r.closeExternal(ctx, cut); err != nil {
+			config.Warn(i18n.T("Could not close a previous module call. Check the history before retrying.",
+				"Не удалось закрыть прежний вызов модуля. Проверьте историю перед повтором."))
+		}
+	}
 	if err := httpretry.WriteRefused(ctx); err != nil {
 		text, failed = errResult(r.intentWriteError(t.Name, err)), true
-	} else if !failed && !callSent(ctx) {
+	} else if !failed && !sent {
 		text, failed = errResult(clierrors.New(clierrors.CodeAPIError, i18n.T("Missing module write receipt", "Нет отметки об отправке модулю"), "")), true
 	}
 	returned = true

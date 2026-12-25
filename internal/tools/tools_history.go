@@ -8,6 +8,7 @@ import (
 	"context"
 	stderrors "errors"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -165,6 +166,9 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	} else {
 		live = history.Live(j.Lines)
 	}
+	// An external receipt without its declaration only has the module
+	// name, so its kind alone cannot distinguish it from a built-in.
+	unmounted := map[receipt]bool{}
 	for _, in := range pending {
 		if s.projectBound {
 			if in.OpenedHere() {
@@ -173,8 +177,17 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 			in.ProjectID = projectscope.Canonical(in.ProjectID)
 		}
 		if !written[keyOf(in.ID, in.ProjectID)] && shown(in.ProjectID) {
+			kind := resourceKind(in.Tool)
+			if in.External {
+				kind = in.Module
+				if d := s.declOf(in.Tool); d.Op != nil {
+					kind = d.Group + "/" + d.Op.ObjectKind
+				} else {
+					unmounted[keyOf(in.ID, in.ProjectID)] = true
+				}
+			}
 			live = append(live, history.Line{Time: in.StartedAt.UTC().Format(time.RFC3339), Tool: in.Tool, Surface: in.Surface, Key: in.Key,
-				ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target, Kind: resourceKind(in.Tool), Outcome: history.Unknown, IntentID: in.ID})
+				ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target, Kind: kind, Outcome: history.Unknown, IntentID: in.ID})
 			if s.projectBound {
 				written[keyOf(in.ID, in.ProjectID)] = true
 			}
@@ -224,6 +237,9 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	for i, l := range live {
 		if shown(l.ProjectID) && results[i] != checkGone {
 			hl := s.historyLineOf(l)
+			if unmounted[keyOf(l.IntentID, l.ProjectID)] {
+				hl.Check = ""
+			}
 			hl.CheckResult = results[i]
 			liveLines = append(liveLines, hl)
 		}
@@ -301,14 +317,40 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	return toJSON(ans), false
 }
 
-// historyCheck takes a line whose tool is of the registry (or evo login)
-// and whose reason is a code of evo: the rest of a line is checked by its
-// form (history.ReadAll).
+// External object kinds and operation suffixes use the manifest's field syntax.
+var historyIdent = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*$`)
+
+// historyCheck also runs without a module catalog. Keep external lines in
+// their own namespace so they cannot settle a built-in resource.
 func (s *Registry) historyCheck(l history.Line) bool {
-	if _, ok := s.Lookup(l.Tool); !ok && l.Tool != "login" {
+	if l.Reason != "" && !clierrors.IsCode(l.Reason) && l.Reason != clierrors.ReasonInterrupted && l.Reason != clierrors.ReasonGeneral {
 		return false
 	}
-	return l.Reason == "" || clierrors.IsCode(l.Reason) || l.Reason == clierrors.ReasonInterrupted || l.Reason == clierrors.ReasonGeneral
+	t, known := s.Lookup(l.Tool)
+	if l.Tool == "login" || (known && !t.Decl.External) {
+		return !strings.Contains(l.Kind, "/")
+	}
+	if known {
+		return t.Decl.Op != nil && l.Kind == t.Decl.Group+"/"+t.Decl.Op.ObjectKind
+	}
+
+	group, kind, hasSlash := strings.Cut(l.Kind, "/")
+	if !hasSlash || !externalGroup.MatchString(group) || reservedExternalGroups()[group] ||
+		len(kind) > 64 || !historyIdent.MatchString(kind) {
+		return false
+	}
+	op, ok := strings.CutPrefix(l.Tool, group+"_")
+	if !ok || len(l.Tool) > 64 || op == "help" || !historyIdent.MatchString(op) {
+		return false
+	}
+	// A mounted group must declare the operation, even when a toolset
+	// filter hides it from the current client.
+	for i := range s.tools {
+		if s.tools[i].Group == group {
+			return false
+		}
+	}
+	return true
 }
 
 // historyLineOf is l as history answers it, with the read that tells an
@@ -318,7 +360,11 @@ func (s *Registry) historyLineOf(l history.Line) historyLine {
 		Target: l.Target, Kind: l.Kind, Parent: l.Parent, ResourceID: l.ResourceID, Outcome: l.Outcome, Reason: l.Reason, OperationID: l.OperationID,
 		IntentID: l.IntentID, JobID: l.JobID}
 	if l.Outcome == history.Unknown && l.Tool != "login" {
-		out.Check = s.listToolOf(l.Tool)
+		// Preserve legacy built-in read hints. For an external operation
+		// only the mounted declaration can name a safe read.
+		if !strings.Contains(l.Kind, "/") || s.declOf(l.Tool).Op != nil {
+			out.Check = s.listToolOf(l.Tool)
+		}
 	}
 	return out
 }

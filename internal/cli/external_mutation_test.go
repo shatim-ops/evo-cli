@@ -8,24 +8,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
-func sampleLeaf(t *testing.T, send tools.Handler) (*cobra.Command, tools.Tool, *tools.Registry) {
-	t.Helper()
-	op := tools.ExternalOp{
+func sampleCommandOp(send tools.Handler) tools.ExternalOp {
+	return tools.ExternalOp{
 		External: true, Group: "sample", Module: "sample", Name: "sample_create", Verb: "create",
 		Kind: "mutation", MutationKind: "create", ObjectKind: "widget", Version: "1",
 		ManifestSHA256: strings.Repeat("a", 64), Address: "https://example.invalid",
@@ -42,6 +44,11 @@ func sampleLeaf(t *testing.T, send tools.Handler) (*cobra.Command, tools.Tool, *
 		}},
 		Plan: func(context.Context, map[string]any) (map[string]any, error) { return nil, nil },
 		Send: send, ValidateArgs: func(map[string]any) error { return nil }}
+}
+
+func sampleLeaf(t *testing.T, send tools.Handler) (*cobra.Command, tools.Tool, *tools.Registry) {
+	t.Helper()
+	op := sampleCommandOp(send)
 	r, err := tools.NewWithExternal(nil, []tools.ExternalOp{op})
 	if err != nil {
 		t.Fatal(err)
@@ -190,5 +197,99 @@ func TestExternalLegacyJSON(t *testing.T) {
 	tl := tools.Tool{Decl: tools.Decl{External: true, Op: &tools.ExternalRead{}}}
 	if err := mergeJSONArgs(tl, map[string]any{}, []byte(`{"id":1e400}`), "--args-json"); err == nil || !strings.Contains(err.Error(), "--args-json") {
 		t.Fatalf("legacy parse error changed: %v", err)
+	}
+}
+
+func TestExternalYesAfterUnsentRetry(t *testing.T) {
+	prev, js, dry := flagYes, flagJSON, flagDryRun
+	defer func() { flagYes, flagJSON, flagDryRun = prev, js, dry }()
+	flagYes, flagJSON, flagDryRun = true, true, false
+	for _, failure := range []string{"discovery", "budget"} {
+		t.Run(failure, func(t *testing.T) {
+			attempts := 0
+			cmd, tl, r := sampleLeaf(t, func(ctx context.Context, _ map[string]any) (string, bool) {
+				attempts++
+				if attempts == 1 {
+					if err := httpretry.NoteWriteStrict(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return `{"error":"cut","reason":"API_UNREACHABLE"}`, true
+			})
+			root := t.TempDir()
+			r.SetStateDir(root)
+			args := func() map[string]any { return map[string]any{"project_id": "00000000-0000-0000-0000-000000000001"} }
+			yes := func() int {
+				_, err := invokeTool(cmd.Context(), cmd, tl, args(), true, toolHints{})
+				return clerrors.ExitCode(err)
+			}
+			if yes() != 1 || attempts != 1 {
+				t.Fatal("missing initial interruption")
+			}
+			ctx := tools.WithConsentSession(cmd.Context(), "mcp:sample")
+			preview, failed := tl.Handler(ctx, args())
+			var obj map[string]any
+			if !failed || json.Unmarshal([]byte(preview), &obj) != nil || obj["interrupted"] == nil || obj["preview_id"] == nil {
+				t.Fatal("no interrupted preview")
+			}
+			retry := args()
+			retry["confirmed"], retry["preview_id"] = true, obj["preview_id"]
+			if failure == "budget" {
+				r.SetCallBudget(29 * time.Second)
+			}
+			if _, failed = tl.Handler(ctx, retry); !failed {
+				t.Fatal("unsent retry succeeded")
+			}
+			r.SetCallBudget(0)
+			before := attempts
+			if code := yes(); code != 3 || attempts != before || len(intent.Pending(intent.Dir(root))) != 1 {
+				t.Errorf("--yes bypassed interrupted question, code=%d calls=%d", code, attempts)
+			}
+		})
+	}
+}
+
+func TestExternalReadOnlyToolsetsBudget(t *testing.T) {
+	op := sampleCommandOp(func(context.Context, map[string]any) (string, bool) { panic("send") })
+	read := tools.ExternalOp{
+		External: true, Group: op.Group, Module: op.Module, GroupHelpRU: op.GroupHelpRU, GroupHelpEN: op.GroupHelpEN,
+		Name: "sample_list", Verb: "list", Kind: "list", DescriptionEN: "List", DescriptionRU: "Список",
+		InputSchema: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+			"project_id": map[string]any{"type": "string", "format": "uuid"},
+		}},
+		ValidateArgs: op.ValidateArgs, Handler: func(context.Context, map[string]any) (string, bool) { panic("read") },
+	}
+	ops := []tools.ExternalOp{read}
+	op.DescriptionEN = strings.Repeat("x", 400)
+	for i := range 31 {
+		op.Verb = fmt.Sprintf("create%d", i)
+		op.Name = op.Group + "_" + op.Verb
+		ops = append(ops, op)
+	}
+	for _, readOnly := range []bool{false, true} {
+		r, err := tools.NewWithExternal(nil, ops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := mcp.NewWithRegistry(r, "test")
+		err = configureMCPToolsets(srv, readOnly, []string{"sample"})
+		if !readOnly {
+			if err == nil || !strings.Contains(err.Error(), "32768") {
+				t.Fatalf("missing budget error: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := []string{}
+		for _, tool := range srv.ListTools() {
+			if strings.HasPrefix(tool.Name, "sample_") {
+				got = append(got, tool.Name)
+			}
+		}
+		if !slices.Equal(got, []string{"sample_list"}) {
+			t.Fatalf("read-only selection %v", got)
+		}
 	}
 }
