@@ -109,7 +109,7 @@ func withConfirmed(args map[string]any, confirmed bool) map[string]any {
 // is written.
 func TestDiskChange_TransientStateRefusedBeforeTheQuestion(t *testing.T) {
 	for name, args := range diskChanges {
-		for _, st := range []string{"attaching", "detaching", "extending", "creating"} {
+		for _, st := range []string{"attaching", "detaching", "extending", "creating", "reimaging", "backing_up", "image_creating"} {
 			for _, confirmed := range []bool{false, true} {
 				c := &transientDiskCloud{faultCloud: &faultCloud{}, from: st}
 				m, text, isErr := callNamed(t, transientDiskRegistry(t, c), name, withConfirmed(args, confirmed))

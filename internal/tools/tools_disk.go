@@ -471,7 +471,11 @@ func settlingPlan(err error, diskID, tool string, args map[string]any) (*Plan, e
 // disk_can_not_be_detached_from_current_state: cloud-e2e of the 1.5
 // candidate, run 142, #521). Any other state — known or not — is left to
 // the platform, as before D53.
-var diskTransient = map[string]bool{"attaching": true, "detaching": true, "extending": true, "creating": true}
+// Image and backup operations also block deletion without waiting.
+var diskTransient = map[string]struct{ blockDelete bool }{
+	"attaching": {}, "detaching": {}, "extending": {}, "creating": {},
+	"reimaging": {blockDelete: true}, "backing_up": {blockDelete: true}, "image_creating": {blockDelete: true},
+}
 
 // diskSettleTimeout bounds the wait before the question for a disk in a
 // transient state (D53, the owner's answer to #542: 30 s, under the call
@@ -488,21 +492,37 @@ func settledDisk(ctx context.Context, eng *engine.Engine, diskID string) (map[st
 	if err != nil {
 		return nil, err
 	}
-	if st, _ := d["state"].(string); !diskTransient[st] {
+	if _, busy := diskTransient[diskState(d)]; !busy {
 		return d, nil
 	}
 	last, timedOut, err := waitDisk(ctx, eng, diskID, eng.Config.ProjectID, diskSettleTimeout,
 		i18n.T("Disk %s: %s, waiting until it settles…", "Диск %s: %s, жду, пока состояние устоится…"),
-		func(st string) (bool, error) { return !diskTransient[st], nil })
+		func(st string) (bool, error) {
+			_, busy := diskTransient[st]
+			return !busy, nil
+		})
 	switch {
 	case err != nil:
 		return nil, err
 	case timedOut > 0:
-		return nil, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("disk %s is in state %s: it cannot be changed until the state settles", "диск %s в состоянии %s: менять его можно, когда состояние устоится", diskID, quoteCloud(firstNonEmptyStr(last, "unknown"))),
-			i18n.T("Repeat the call when disk_list shows the disk available or in_use.", "Повторите вызов, когда disk_list покажет диск в available или in_use."))
+		return nil, diskBusyError(diskID, last)
 	}
-	return checkedDisk(ctx, eng.Cloud, diskID)
+	d, err = checkedDisk(ctx, eng.Cloud, diskID)
+	if err != nil {
+		return nil, err
+	}
+	// The card can still be busy even after the list reports a settled state.
+	st := diskState(d)
+	if _, busy := diskTransient[st]; busy {
+		return nil, diskBusyError(diskID, st)
+	}
+	return d, nil
+}
+
+func diskBusyError(diskID, state string) error {
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.Tf("disk %s is in state %s: it cannot be changed until the state settles", "диск %s в состоянии %s: менять его можно, когда состояние устоится", diskID, quoteCloud(firstNonEmptyStr(state, "unknown"))),
+		i18n.T("Repeat the call when disk_list shows the disk available or in_use.", "Повторите вызов, когда disk_list покажет диск в available или in_use."))
 }
 
 // planDiskAttach plans the attach of an existing disk to a VM (gate.go):
@@ -803,6 +823,9 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	}
 	if deleting := alreadyDeleting(label, state, map[string]any{"id": diskID, "name": name, "status": state}); deleting != nil {
 		return deleting, nil
+	}
+	if diskTransient[state].blockDelete {
+		return nil, diskBusyError(diskID, state)
 	}
 	if vms, err := diskAttachedError(diskID, disk); err != nil {
 		return answered(errAnswer(err, map[string]any{"disk_id": diskID, "attached_vms": vms}), true), nil

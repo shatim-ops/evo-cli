@@ -20,12 +20,12 @@ import (
 // through: nothing on such a VM answers — not SSH, not its service.
 var vmStoppedStates = map[string]bool{"stopped": true, "stopping": true}
 
-// vmTransitStates are the states vm_start and vm_reboot take a VM through
+// vmTransitStates are the states a VM can go through after a start, reboot or rebuild
 // on its way to running: SSH and the service may not answer yet. A command
 // goes its way and waits as it did (D104), and a failure then names the
 // state as its cause (VMInTransitError; the interim delta audit of 1.9,
 // FB19I-5).
-var vmTransitStates = map[string]bool{"starting": true, "rebooting": true}
+var vmTransitStates = map[string]bool{"starting": true, "rebooting": true, "rebuilding": true}
 
 // VMStateCovered reports whether logs, verify and deploy say something of a
 // VM in state beyond the failure of SSH or of the probe: stopped, or on its

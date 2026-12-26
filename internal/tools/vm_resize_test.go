@@ -447,6 +447,7 @@ var vmResizeStateRows = map[string]map[string]vmStateRow{
 		"rebooting":      rowRefused,
 		"creating":       rowRefused,
 		"updating":       rowRefused,
+		"rebuilding":     rowRefused,
 		"deleting":       rowRefused,
 		"error_deleting": rowRefused,
 		"error_creating": rowRefused,
