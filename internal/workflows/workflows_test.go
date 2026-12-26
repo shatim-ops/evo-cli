@@ -33,12 +33,13 @@ type workflow struct {
 	Env  map[string]string `yaml:"env"`
 	Jobs map[string]struct {
 		// Name: the check's name, when the job sets its own.
-		Name           string `yaml:"name"`
-		If             string `yaml:"if"`
-		TimeoutMinutes int    `yaml:"timeout-minutes"`
-		Permissions    any    `yaml:"permissions"`
-		Uses           string `yaml:"uses"`
-		RunsOn         string `yaml:"runs-on"`
+		Name           string         `yaml:"name"`
+		If             string         `yaml:"if"`
+		TimeoutMinutes int            `yaml:"timeout-minutes"`
+		Permissions    any            `yaml:"permissions"`
+		Uses           string         `yaml:"uses"`
+		With           map[string]any `yaml:"with"`
+		RunsOn         string         `yaml:"runs-on"`
 		// Needs: a job name or a list of them.
 		Needs any `yaml:"needs"`
 		// Concurrency: the group of the job itself.

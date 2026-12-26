@@ -8,7 +8,8 @@ MODULE_PROBES_JSON is a protected map keyed by group. Example entry:
 
 Only the list is needed for readonly. Isolation requires a positive get in
 the same project (local_id) and a known foreign_id. CRUD needs an object
-with a readable name, and uses its signed delete operation. Manual cleanup
+with a readable name and uses its signed delete operation. Supply update
+and update_args only if this object kind supports updates. Manual cleanup
 requires an independently confirmed ID and run name in the environment.
 """
 import hashlib
@@ -19,6 +20,7 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 
 GROUPS = ("cnapp", "wf", "repo")
@@ -91,24 +93,45 @@ def credentials(group, source):
             (directory / ref).write_text(token)
 
 
-def evo(*args, data=None, absent=False):
+class NotFound(Exception):
+    """A verified CLI absence response."""
+
+
+def evo(*args, data=None, timeout=90):
     cmd = ["evo", "--modules", str(catalog), "--module-token-source", source, "--json", *args]
     result = subprocess.run(cmd, cwd=work, input=json.dumps(data).encode() if data is not None else b"",
-                            capture_output=True, timeout=90)
+                            capture_output=True, timeout=timeout)
     print("exit=%d" % result.returncode)
-    if absent:
-        require(result.returncode == 4 and not result.stdout and
-                json.loads(result.stderr)["error"]["reason"] == "NOT_FOUND")
+    if result.returncode == 4:
+        require(not result.stdout and json.loads(result.stderr)["error"]["reason"] == "NOT_FOUND")
         print("reason=NOT_FOUND")
-        return
+        raise NotFound
     require(result.returncode == 0)
     return json.loads(result.stdout)
 
 
-def call(op, args, *, absent=False):
+def call(op, args, *, timeout=90):
     require("project_id" not in args)
     flags = ["--yes"] if op["profile"] == "mutation/1" else []
-    return evo("tools", "call", op["name"], "--args-file", "-", *flags, data=args, absent=absent)
+    return evo("tools", "call", op["name"], "--args-file", "-", *flags, data=args, timeout=timeout)
+
+
+def confirm_absent(get, identifier, *, pending=False):
+    # Only an acknowledged asynchronous delete permits another read.
+    # Include the CLI calls themselves in the 30-second polling budget.
+    deadline = time.monotonic() + 30 if pending else None
+    for delay in ((0, 1, 2, 4, 8) if pending else (0,)):
+        if delay:
+            require(time.monotonic() + delay < deadline)
+            time.sleep(delay)
+        timeout = deadline - time.monotonic() if pending else 90
+        require(timeout > 0)
+        try:
+            result = call(get, {"id": identifier}, timeout=timeout)
+        except NotFound:
+            return
+        require(pending and result["module_answer"]["id"] == identifier)
+    raise ValueError("deletion not confirmed")
 
 
 def mutation(op, kind):
@@ -157,7 +180,7 @@ def exercise(ops, fixture, stage, cleanup):
         local, foreign = fixture["local_id"], fixture["foreign_id"]
         require(local and foreign and local != foreign)
         require(call(get, {"id": local})["module_answer"]["id"] == local)
-        call(get, {"id": foreign}, absent=True)
+        confirm_absent(get, foreign)
         return
     require(stage == "crud_e2e" or manual)
     create = ops[fixture["create"]]
@@ -171,14 +194,21 @@ def exercise(ops, fixture, stage, cleanup):
         check_owner(get, record)
         obj = call(delete, {removal["target_arg"]: record["id"]})
         require(obj["status"] in ("deleted", "deletion_requested"))
-        call(get, {"id": record["id"]}, absent=True)
+        confirm_absent(get, record["id"], pending=obj["status"] == "deletion_requested")
         print("removed=1")
         return
-    update = ops[fixture["update"]]
-    change = mutation(update, "update")
-    fields = fixture["update_args"]
-    require(change["preflight_get"] == get["name"] and fields and "name" not in fields
-            and change["target_arg"] not in fields)
+    updates = {name for name, op in ops.items()
+               if op["profile"] == "mutation/1" and op["mutation"]["kind"] == "update"
+               and op["object_kind"] == get["object_kind"]}
+    if updates:
+        require(fixture.get("update") in updates)
+        update = ops[fixture["update"]]
+        change = update["mutation"]
+        fields = fixture["update_args"]
+        require(change["preflight_get"] == get["name"] and fields and "name" not in fields
+                and change["target_arg"] not in fields)
+    else:
+        require("update" not in fixture)
     require(any(f["name"] == "name" for f in get["fields"]))
     require(listing["object_kind"] == get["object_kind"])
     marker = "evo-ci-%s-%s-%s" % (os.environ["GITHUB_RUN_ID"],
@@ -190,9 +220,10 @@ def exercise(ops, fixture, stage, cleanup):
     saved.write_text(json.dumps(record))
     require(created["status"] == "created")
     check_owner(get, record)
-    updated = call(update, {**fields, change["target_arg"]: record["id"]})
-    require(updated["status"] == "updated" and updated["id"] == record["id"])
-    check_owner(get, record)
+    if updates:
+        updated = call(update, {**fields, change["target_arg"]: record["id"]})
+        require(updated["status"] == "updated" and updated["id"] == record["id"])
+        check_owner(get, record)
 
 
 def receipts():

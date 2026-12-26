@@ -60,5 +60,6 @@ jobs:
       issues: write
     uses: ./.github/workflows/weekly-issue.yml
     with:
+      expected_sha: ${{ inputs.expected_sha }}
       title: "weekly-mutation: инвариант не видит мутацию"
       what: "Мутация из .github/mutations.tsv выжила (тест зелёный) или негодна (не применилась, не собирается). Какая — в сводке job. Выжившая — строка бэклога «Процесса» с инвариантом, который её поймает."

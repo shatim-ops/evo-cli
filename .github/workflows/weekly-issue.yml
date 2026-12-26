@@ -8,6 +8,11 @@ name: weekly-issue
 on:
   workflow_call:
     inputs:
+      expected_sha:
+        description: "Optional candidate commit selected by the caller"
+        type: string
+        required: false
+        default: ""
       title:
         description: "Issue title, one per kind of red run"
         type: string
@@ -21,7 +26,8 @@ permissions: {}
 
 jobs:
   issue:
-    if: github.ref == 'refs/heads/main'
+    # A dispatch from main may have checked out a different commit.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.expected_sha == '' || inputs.expected_sha == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

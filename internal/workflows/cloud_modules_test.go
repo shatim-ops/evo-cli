@@ -6,7 +6,6 @@ package workflows
 
 import (
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -80,7 +79,7 @@ func TestWorkflows_ModuleControls(t *testing.T) {
 	if modules["type"] != "choice" {
 		t.Fatal("expected module choices")
 	}
-	cmd := exec.Command(python3Command(), "-I", script, fmt.Sprint(modules["options"]))
+	cmd := isolatedPython(t, script, fmt.Sprint(modules["options"]))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("offline module controls: %v: %s", err, out)
 	}
