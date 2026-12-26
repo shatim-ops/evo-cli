@@ -74,6 +74,23 @@ const (
 // Variant applies to GET, tools/list and tools/call. The zero value serves
 // normal JSON responses and accepts DELETE with 204.
 type Variant struct {
+	ExtraLedgerPage bool // shift the call ID by one real discovery exchange
+	WrongMutationID bool
+	MutationAmount  int // nonzero overrides only the returned amount
+
+	Ledger                                                      bool
+	ObserveLedger                                               func(string, json.RawMessage) // synchronous, before applying any fault or effect
+	MutationDelay                                               time.Duration
+	ProviderText                                                string
+	BeforeMutation                                              func() // after receiving tools/call, before applying the change
+	Reject                                                      string
+	MutationHTTP                                                int
+	MutationFault                                               Fault
+	AfterWrite                                                  Fault
+	AfterStatus                                                 int
+	ReadFault                                                   Fault
+	ReflectSecret, ReflectBearer, ForeignProject, MissingResult bool
+
 	Delay            time.Duration
 	Fault            Fault
 	HTTPStatus       int // 401, 403, 404, 429 or 500
@@ -99,6 +116,13 @@ type Variant struct {
 func (w *World) ResetObjects() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.entries = map[string]map[string]message{}
+	for _, p := range []string{A, B} {
+		w.entries[p] = map[string]message{
+			X:   {"id": X, "project_id": p, "name": "alpha", "amount": 1, "active": true},
+			"Y": {"id": "Y", "project_id": p, "name": "beta", "amount": 2, "active": false},
+		}
+	}
 	w.objects = map[string]*object{
 		A: {project: A, id: X, name: "alpha", status: "ready"},
 		B: {project: B, id: X, name: "beta", status: "paused"},

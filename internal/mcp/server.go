@@ -68,64 +68,9 @@ type EngineFactory = tools.EngineFactory
 // the model via the MCP isError field, not as a JSON-RPC protocol error).
 type toolHandler func(ctx context.Context, args map[string]any) (text string, isError bool)
 
-// Tool is an MCP tool definition advertised via tools/list.
-type Tool struct {
-	Title       string         `json:"title,omitempty"`
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
-	Annotations Annotations    `json:"annotations"`
-}
-
-// Annotations are the MCP tool hints (spec 2025-03-26+): clients read them
-// to approve reads without asking and to always ask before a destructive
-// call. They are hints, not the gate: mutating tools still need
-// confirmed=true. Clients of older revisions ignore the field.
-//
-// destructiveHint means something only for a mutation and defaults to true,
-// so a mutation always carries it (false for one that only adds or changes
-// in place) and a read leaves it out; readOnlyHint and idempotentHint
-// default to false and are written only when true; openWorldHint defaults
-// to true, which is what every evo tool is (cloud or state outside the
-// conversation), so it is not written. tools/list goes to every session: no
-// bytes for what the defaults already say.
-type Annotations struct {
-	OpenWorldHint   bool  `json:"openWorldHint,omitempty"`
-	ReadOnlyHint    bool  `json:"readOnlyHint,omitempty"`
-	DestructiveHint *bool `json:"destructiveHint,omitempty"`
-	IdempotentHint  bool  `json:"idempotentHint,omitempty"`
-}
-
-// annotations derives the hints from the registry (tools.EffectOf, the
-// decision the catalog's «Меняет» takes too): a read is read-only and
-// idempotent, a mutation is destructive by tools.IsDestructive. A tool that
-// reveals a secret (tools.IsSensitive: secret_value, cert_private_key) is
-// not read-only, so the client asks the person before the call; it changes
-// nothing, so it is idempotent and says destructiveHint false (the default
-// of a tool that is not read-only is true). A read with side effects
-// (tools.HasSideEffects: stack_status, k8s_kubeconfig) is neither
-// read-only nor idempotent, and destroys nothing.
-func annotations(t tools.Tool) Annotations {
-	// A provider's claim of read-only behavior is no basis for automatic
-	// approval or retries. Make the external interaction explicit.
-	if t.Decl.External {
-		return Annotations{OpenWorldHint: true}
-	}
-	no, yes := false, true
-	switch tools.EffectOf(t) {
-	case tools.EffectSecret:
-		return Annotations{DestructiveHint: &no, IdempotentHint: true}
-	case tools.EffectSideEffects:
-		// Not a read although it takes no consent: the stack advances, a
-		// token is minted; nothing is destroyed.
-		return Annotations{DestructiveHint: &no}
-	case tools.EffectDestructive:
-		return Annotations{DestructiveHint: &yes}
-	case tools.EffectMutating:
-		return Annotations{DestructiveHint: &no}
-	}
-	return Annotations{ReadOnlyHint: true, IdempotentHint: true}
-}
+// Keep the wire definition and the gateway admission measurement identical.
+type Tool = tools.MCPTool
+type Annotations = tools.MCPAnnotations
 
 // Server is an MCP server exposing evo operations over stdio.
 type Server struct {
@@ -189,27 +134,11 @@ func NewWithRegistry(reg *tools.Registry, version string) *Server {
 	// The tools live in internal/tools, shared with the CLI; this package is
 	// only the transport.
 	for _, t := range s.reg.Tools() {
-		omitRepeatedLabels(t.InputSchema)
-		s.tools = append(s.tools, Tool{Name: t.Name, Title: t.Title, Description: t.Description, InputSchema: t.InputSchema,
-			Annotations: annotations(t)})
+		s.tools = append(s.tools, t.MCPEntry())
 		s.handlers[t.Name] = toolHandler(t.Handler)
 	}
 	s.selectToolsets(nil)
 	return s
-}
-
-// Omit descriptions that just spell out the property name in tools/list.
-// The server owns its registry's schema maps, including later additions
-// for project-bound calls. CLI registries keep their help labels.
-func omitRepeatedLabels(schema map[string]any) {
-	props, _ := schema["properties"].(map[string]any)
-	for key, raw := range props {
-		prop, _ := raw.(map[string]any)
-		desc, _ := prop["description"].(string)
-		if strings.EqualFold(desc, strings.ReplaceAll(key, "_", " ")) {
-			delete(prop, "description")
-		}
-	}
 }
 
 // SetConfigNote sets what every tools/call answer carries as
@@ -272,8 +201,39 @@ func (s *Server) SetToolsets(groups []string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.externalBudget(want); err != nil {
+		return err
+	}
 	s.selectToolsets(want)
 	return nil
+}
+
+// Measure final wire entries before publishing the selection. Count the
+// enclosing array and separators once, independently of built-in groups.
+func (s *Server) externalBudget(want []string) error {
+	const limit = 32 << 10
+	total := 1
+	sizes := map[string]int{}
+	for i, t := range s.reg.Tools() {
+		if !t.Decl.External || !slices.Contains(want, t.Group) || (s.readOnly && tools.AlwaysNeedsConsent(t)) {
+			continue
+		}
+		b, err := json.Marshal(s.tools[i])
+		if err != nil {
+			return err
+		}
+		total += len(b) + 1
+		sizes[t.Group] += len(b) + 1
+	}
+	if total <= limit {
+		return nil
+	}
+	var groups []string
+	for g, n := range sizes {
+		groups = append(groups, fmt.Sprintf("%s=%d", g, n))
+	}
+	slices.Sort(groups)
+	return fmt.Errorf(i18n.T("external tools/list exceeds %d bytes (%d): %s", "tools/list внешних групп превышает %d Б (%d): %s"), limit, total, strings.Join(groups, ", "))
 }
 
 func (s *Server) selectToolsets(want []string) {
@@ -787,8 +747,32 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 			ProgressToken json.RawMessage `json:"progressToken"`
 		} `json:"_meta"`
 	}
+	var raw struct {
+		Name      string
+		Arguments json.RawMessage
+		Meta      struct {
+			ProgressToken json.RawMessage `json:"progressToken"`
+		} `json:"_meta"`
+	}
 	if len(req.Params) > 0 {
-		if err := json.Unmarshal(req.Params, &p); err != nil {
+		// Keep the original decoder (including its protocol errors) for
+		// built-ins and object-get/1. Only typed module calls need exact
+		// numbers and recursive validation before map decoding.
+		rawErr := json.Unmarshal(req.Params, &raw)
+		t, _ := s.reg.Lookup(raw.Name)
+		if op := t.Decl.Op; rawErr == nil && op != nil && op.Kind != "" && (s.enabled == nil || s.enabled[raw.Name]) {
+			p.Name, p.Meta = raw.Name, raw.Meta
+			if raw.Arguments != nil {
+				if err := t.CheckExternalSource(raw.Arguments); err != nil {
+					return s.toolResult(req, tools.ErrResult(err), true)
+				}
+				dec := json.NewDecoder(bytes.NewReader(raw.Arguments))
+				dec.UseNumber()
+				if dec.Decode(&p.Arguments) != nil {
+					return s.fail(req, codeInvalidParams, "Invalid module arguments")
+				}
+			}
+		} else if err := json.Unmarshal(req.Params, &p); err != nil {
 			return s.fail(req, codeInvalidParams, "invalid tool call params: "+tools.JSONProblem(err))
 		}
 	}
@@ -810,11 +794,10 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 		return s.fail(req, codeInvalidParams, "Unknown tool: "+p.Name)
 	}
 
-	if tool, found := s.reg.Lookup(p.Name); found && tool.Decl.External {
-		var raw struct{ Arguments json.RawMessage }
-		if json.Unmarshal(req.Params, &raw) != nil || raw.Arguments != nil && tools.CheckExternalJSON(raw.Arguments) != nil {
-			return s.fail(req, codeInvalidParams, "Invalid module arguments")
-		}
+	tool, _ := s.reg.Lookup(p.Name)
+	if tool.Decl.External && (tool.Decl.Op == nil || tool.Decl.Op.Kind == "") &&
+		raw.Arguments != nil && tool.CheckExternalSource(raw.Arguments) != nil {
+		return s.fail(req, codeInvalidParams, "Invalid module arguments")
 	}
 	ctx = tools.WithVMAccessMode(ctx, s.vmAccessMode)
 	ctx = tools.WithRequireDestroyUUID(ctx)
@@ -822,7 +805,8 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 		ctx = tools.WithConsentSession(ctx, "mcp:stdio")
 	}
 	text, isErr := s.callHandler(withProgress(ctx, p.Meta.ProgressToken), handler, p.Name, p.Arguments)
-	text = withApprovalNoteFor(p.Name, p.Arguments, text)
+	props, _ := tool.InputSchema["properties"].(map[string]any)
+	text = withApprovalNoteFor(p.Name, p.Arguments, text, props["preview_id"] != nil)
 	if s.configNote != nil {
 		if note := s.configNote(); note != "" {
 			text = withField(text, "config_changed", note)
@@ -904,7 +888,7 @@ const approvalNoteDestroyByName = "Stop here. Show this preview to the user and 
 // confirmation_required answer and leaves every other answer as it is.
 // Re-encoding sorts the keys and indents: tools already answer that way
 // (toJSON over a map), so nothing a client relies on changes.
-func withApprovalNoteFor(tool string, args map[string]any, text string) string {
+func withApprovalNoteFor(tool string, args map[string]any, text string, requiresPreview ...bool) string {
 	if !bytes.Contains([]byte(text), []byte(`"confirmation_required"`)) {
 		return text
 	}
@@ -923,12 +907,10 @@ func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 		note = "Stop here. Do not retry the write or ask for approval. The previous request may have succeeded. Wait and use the suggested read to check its outcome."
 	case isWaitOrUnverifiedStop(obj):
 		note = waitApprovalNote
-	case tool == "k8s_upgrade" || tool == "k8s_nodepool_upgrade":
-		if id, _ := obj["preview_id"].(string); id != "" {
-			note = approvalNote + " Include the returned one-use preview_id in the same session."
-		} else {
-			note = "Stop here. Establish an MCP session and request a new preview to obtain a one-use preview_id. Ask for explicit approval only after showing that preview."
-		}
+	case obj["preview_id"] != nil:
+		note = approvalNote + " Include the returned one-use preview_id in the same session."
+	case len(requiresPreview) > 0 && requiresPreview[0]:
+		note = "Stop here. Establish an MCP session and request a new preview to obtain a one-use preview_id. Ask for explicit approval only after showing that preview."
 	case tool == "subnet_delete" && hasPreviewTargetID(obj):
 		note = approvalNote + " Use subnet_id=target.id from this preview and omit name."
 	case tool == "deploy" && hasPreviewToken(obj):

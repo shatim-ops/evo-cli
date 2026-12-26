@@ -38,6 +38,12 @@ type publicObject struct {
 	keys  fieldSet
 }
 
+func (op *ExternalOp) noteSecrets(ctx context.Context) {
+	if len(op.SecretArgs) > 0 || len(op.ObjectArgs) > 0 {
+		secretsent.Note(ctx)
+	}
+}
+
 // secretWrites are the tools with a secret input (CLISpec.SecretFiles):
 // the service that took the secret may quote it back, in the text of a
 // refusal or in a field of what it made. Their answer shows of the
@@ -127,7 +133,7 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	if st, ok := m[apiStatusField].(float64); ok {
 		status = int(st)
 	}
-	unknown := intent.OutcomeUnknown(reason, status)
+	unknown := !refused && intent.OutcomeUnknown(reason, status)
 	var msg string
 	switch {
 	case status == http.StatusRequestTimeout:
@@ -206,7 +212,7 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 		if provision.IsRejectedSeeMessageHint(hint) {
 			delete(out, "hint")
 		}
-	case provision.IsRejectedSeeMessageHint(hint) || (hint == "" && isHiddenClientRejection(status)):
+	case provision.IsRejectedSeeMessageHint(hint) || (hint == "" && (refused || isHiddenClientRejection(status))):
 		out["hint"] = hiddenRefusalHint(status)
 	}
 	if c := callerOf(ctx); c != nil && c.Err != nil {

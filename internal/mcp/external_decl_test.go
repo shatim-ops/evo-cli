@@ -30,7 +30,7 @@ func TestExternalDeclToolsetsAndH18(t *testing.T) {
 			return `{"ok":true}`, false
 		}}
 	s.reg.Tools()[i] = tl
-	s.tools[i] = Tool{Name: name, Annotations: annotations(tl)}
+	s.tools[i] = Tool{Name: name, Annotations: tl.MCPAnnotations()}
 	s.handlers[name] = toolHandler(tl.Handler)
 	const other = "another_object_get"
 	delete(s.handlers, s.tools[i-1].Name)
@@ -38,7 +38,7 @@ func TestExternalDeclToolsetsAndH18(t *testing.T) {
 		Decl: tools.Decl{External: true, Group: "another", AlwaysListed: "fixture"}}
 	s.tools[i-1] = Tool{Name: other}
 	s.handlers[other] = toolHandler(tl.Handler)
-	if a := annotations(tl); a.ReadOnlyHint || a.IdempotentHint || a.DestructiveHint != nil || !a.OpenWorldHint {
+	if a := tl.MCPAnnotations(); a.ReadOnlyHint || a.IdempotentHint || a.DestructiveHint != nil || !a.OpenWorldHint {
 		t.Fatalf("unverified provider got trusted hints: %+v", a)
 	}
 	listed := func(name string) bool {

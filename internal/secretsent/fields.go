@@ -131,29 +131,36 @@ func NormKey(k string) string {
 	}, k)
 }
 
-// KeyWords splits a key into lowercase words at a separator (KeySep) and a
-// capital letter after a lowercase one or a digit.
+// KeyWords splits a key into lowercase words at a separator (KeySep), a
+// capital letter after a lowercase one or a digit, and an acronym-to-TitleCase
+// boundary (e.g. DBPass -> ["db", "pass"]).
 func KeyWords(k string) []string {
 	var words []string
 	var cur []rune
-	var prev rune
+	runes := []rune(k)
 	flush := func() {
 		if len(cur) > 0 {
 			words = append(words, strings.ToLower(string(cur)))
 			cur = nil
 		}
 	}
-	for _, r := range k {
+	for i, r := range runes {
+		var prev rune
+		if i > 0 {
+			prev = runes[i-1]
+		}
 		switch {
 		case KeySep(r):
 			flush()
 		case unicode.IsUpper(r) && (unicode.IsLower(prev) || unicode.IsDigit(prev)):
 			flush()
 			cur = append(cur, r)
+		case unicode.IsUpper(prev) && unicode.IsUpper(r) && i+1 < len(runes) && unicode.IsLower(runes[i+1]):
+			flush()
+			cur = append(cur, r)
 		default:
 			cur = append(cur, r)
 		}
-		prev = r
 	}
 	flush()
 	return words
@@ -292,22 +299,88 @@ func PairSecret(tool, name string, value any) bool {
 	return PairNameSecret(tool, name, HoldsObjects(value))
 }
 
+func scanURLCandidates(s string, visit func(cand string) bool) {
+	if visit(strings.TrimSpace(s)) {
+		return
+	}
+	rest := s
+	for {
+		idx := strings.Index(rest, "://")
+		if idx < 0 {
+			break
+		}
+		start := idx
+		for start > 0 && isSchemeChar(rest[start-1]) {
+			start--
+		}
+		for start < idx && !('a' <= rest[start] && rest[start] <= 'z' || 'A' <= rest[start] && rest[start] <= 'Z') {
+			start++
+		}
+		end := idx + 3
+		inBracket := false
+		for end < len(rest) {
+			c := rest[end]
+			if isURLStop(c) {
+				break
+			}
+			if c == '[' && (end == idx+3 || rest[end-1] == '@') {
+				inBracket = true
+			} else if c == ']' && inBracket {
+				inBracket = false
+			}
+			end++
+		}
+		if start < idx {
+			candEnd := end
+			for candEnd > idx+3 {
+				last := rest[candEnd-1]
+				if strings.IndexByte(".,;)>!:", last) >= 0 {
+					candEnd--
+					continue
+				}
+				if last == ']' {
+					auth := rest[idx+3 : candEnd]
+					if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+						auth = auth[at+1:]
+					}
+					if strings.HasPrefix(auth, "[") && strings.Count(auth, "[") == strings.Count(auth, "]") {
+						break
+					}
+					candEnd--
+					continue
+				}
+				break
+			}
+			if visit(rest[start:candEnd]) {
+				return
+			}
+		}
+		rest = rest[idx+3:]
+	}
+}
+
 // HasURLUserinfo reports whether s contains a URL with userinfo (even when the
 // password carries unencoded '/', '?' or '#' before '@host').
 func HasURLUserinfo(s string) bool {
 	if !strings.Contains(s, "://") {
 		return false
 	}
-	if _, _, hasUser := extractURLUserinfo(strings.TrimSpace(s)); hasUser {
+	found := false
+	scanURLCandidates(s, func(cand string) bool {
+		if _, _, hasUser := extractURLUserinfo(cand); hasUser {
+			found = true
+			return true
+		}
+		if u, err := url.Parse(cand); err == nil && u.User != nil {
+			found = true
+			return true
+		}
+		return false
+	})
+	if found {
 		return true
 	}
-	if len(URLPasswords(s)) > 0 {
-		return true
-	}
-	if u, err := url.Parse(strings.TrimSpace(s)); err == nil && u.User != nil {
-		return true
-	}
-	return false
+	return len(URLPasswords(s)) > 0
 }
 
 // URLPasswords extracts userinfo passwords from any scheme://[user]:pass@host
@@ -353,36 +426,10 @@ func URLPasswords(s string) []string {
 			}
 		}
 	}
-	addURL(strings.TrimSpace(s))
-	rest := s
-	for {
-		idx := strings.Index(rest, "://")
-		if idx < 0 {
-			break
-		}
-		start := idx
-		for start > 0 && isSchemeChar(rest[start-1]) {
-			start--
-		}
-		end := idx + 3
-		inBracket := false
-		for end < len(rest) {
-			c := rest[end]
-			if c == '[' {
-				inBracket = true
-			} else if c == ']' {
-				inBracket = false
-			} else if !inBracket && isURLStop(c) {
-				break
-			}
-			end++
-		}
-		if start < idx {
-			cand := strings.TrimRight(rest[start:end], ".,;)>")
-			addURL(cand)
-		}
-		rest = rest[idx+3:]
-	}
+	scanURLCandidates(s, func(cand string) bool {
+		addURL(cand)
+		return false
+	})
 	return out
 }
 

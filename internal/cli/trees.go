@@ -20,6 +20,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -527,6 +528,25 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 					"так пароль не попадает в командную строку и историю оболочки)"))
 			continue
 		}
+		if t.Decl.External {
+			switch {
+			case c.SecretFiles[p.Name]:
+				cmd.Flags().String(secretFileFlag(name), "", desc+note(" (file or '-' for stdin)", " (файл или '-' для stdin)"))
+				continue
+			case p.Type == "object":
+				cmd.Flags().String(secretFileFlag(name), "", note("JSON file or '-' for stdin", "Файл JSON или '-' для stdin"))
+			case p.Type == "integer" || p.Type == "boolean":
+				// Parse values ourselves: pflag errors echo the supplied value.
+				cmd.Flags().String(name, "", desc)
+				if p.Type == "boolean" {
+					cmd.Flags().Lookup(name).NoOptDefVal = "true"
+				}
+				continue
+			case p.Type == "array":
+				cmd.Flags().StringArray(name, nil, desc+note(" (repeatable)", " (флаг повторяется)"))
+				continue
+			}
+		}
 		if c.SecretFiles[p.Name] {
 			file := secretFileFlag(name)
 			// The pair is one argument: the file flag points at the value
@@ -743,6 +763,11 @@ var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 
 // treeArgs turns positionals and changed flags into the tool's arguments.
 func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, flagArgs []param, args []string) (map[string]any, error) {
+	if op := t.Decl.Op; t.Decl.External && op != nil {
+		if err := checkExternalStdin(cmd, "", slices.Concat(op.SecretArgs, op.ObjectArgs)); err != nil {
+			return nil, err
+		}
+	}
 	out := map[string]any{}
 	i := 0
 	for _, p := range pos {
@@ -776,6 +801,16 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 	}
 	for _, p := range flagArgs {
 		name := c.flagName(p.Name)
+		if t.Decl.External {
+			v, set, err := externalFlag(cmd, p, name, c.SecretFiles[p.Name])
+			if err != nil {
+				return nil, err
+			}
+			if set {
+				out[p.Name] = v
+			}
+			continue
+		}
 		if c.SecretFiles[p.Name] && cmd.Flags().Changed(secretFileFlag(name)) {
 			v, err := secretFileArg(cmd, name)
 			if err != nil {
@@ -852,7 +887,9 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 	for _, p := range schemaParams(t) {
 		if _, ok := out[p.Name]; p.Required && !ok {
 			flag := "--" + c.flagName(p.Name)
-			if c.SecretFiles[p.Name] {
+			if t.Decl.External && c.SecretFiles[p.Name] {
+				flag = secretFileFlag(flag)
+			} else if c.SecretFiles[p.Name] {
 				flag = i18n.Tf("%s or --%s", "%s или --%s", flag, secretFileFlag(c.flagName(p.Name)))
 			}
 			missing = append(missing, flag)
@@ -864,6 +901,81 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			helpHint(cmd))
 	}
 	return out, nil
+}
+
+// Check all external file sources before reading any of them. A second
+// consumer would see EOF and the first could receive the wrong secret.
+func checkExternalStdin(cmd *cobra.Command, argsFile string, fileArgs []string) error {
+	used := argsFile == "-"
+	for _, name := range fileArgs {
+		flag := cmd.Flags().Lookup(secretFileFlag(strings.ReplaceAll(name, "_", "-")))
+		if flag == nil || !flag.Changed || flag.Value.String() != "-" {
+			continue
+		}
+		if used {
+			return clerrors.New(clerrors.CodeUsage, i18n.T("Only one file flag can read from stdin", "Только один файловый флаг может читать из stdin"), "")
+		}
+		used = true
+	}
+	return nil
+}
+
+func externalFile(path string, stdin io.Reader) ([]byte, error) {
+	if path != "-" {
+		return config.ReadFileNoFollowLimit(path, 64<<10)
+	}
+	data, err := io.ReadAll(io.LimitReader(stdin, (64<<10)+1))
+	if err != nil || len(data) > 64<<10 {
+		return nil, externalArgError("file")
+	}
+	return data, nil
+}
+
+func externalFlag(cmd *cobra.Command, p param, name string, secret bool) (any, bool, error) {
+	flags := cmd.Flags()
+	file := secretFileFlag(name)
+	if (secret || p.Type == "object") && flags.Changed(file) {
+		if flags.Changed(name) {
+			return nil, false, externalArgError(p.Name)
+		}
+		path, _ := flags.GetString(file)
+		if secret && path == "-" && cmd.InOrStdin() == os.Stdin && stdinIsTerminal() {
+			s, err := secretFileArg(cmd, name)
+			if err != nil {
+				return nil, false, externalArgError(p.Name)
+			}
+			return s, true, nil
+		}
+		data, err := externalFile(path, cmd.InOrStdin())
+		if err != nil {
+			return nil, false, externalArgError(p.Name)
+		}
+		if secret {
+			s := secretText(string(data))
+			if s == "" {
+				return nil, false, externalArgError(p.Name)
+			}
+			return s, true, nil
+		}
+		v, err := externalArg(p, string(data))
+		return v, true, err
+	}
+	if !flags.Changed(name) {
+		return nil, false, nil
+	}
+	if secret {
+		return nil, false, externalArgError(p.Name)
+	}
+	if p.Type == "array" {
+		values, _ := flags.GetStringArray(name)
+		list := make([]any, len(values))
+		for i, v := range values {
+			list[i] = v
+		}
+		return list, true, nil
+	}
+	v, err := externalArg(p, flags.Lookup(name).Value.String())
+	return v, true, err
 }
 
 // hasPreviewTokenPattern reports whether the tool schema accepts preview_token
@@ -1118,6 +1230,15 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	// sanitized (output.SanitizeCell).
 	if m, ok := v.(map[string]any); ok {
 		delete(m, "_untrusted")
+		if answer, ok := m["module_answer"].(map[string]any); ok {
+			if items, ok := answer["items"].([]any); ok {
+				renderList(p, w, items, view)
+				if token, _ := answer["next_page_token"].(string); token != "" {
+					fmt.Fprintln(w, "next_page_token:", output.SanitizeCell(token))
+				}
+				return nil
+			}
+		}
 		if view.Tool == "dns_record_delete" && m["next_tool"] == "dns_record_get" {
 			args, _ := m["next_args"].(map[string]any)
 			id, _ := args["record_id"].(string)

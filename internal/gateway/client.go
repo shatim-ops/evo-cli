@@ -7,7 +7,9 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"mime"
 	"net"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/netguard"
 )
@@ -31,6 +34,8 @@ const (
 )
 
 var (
+	errRefused      = i18n.Err("module refused the request", "модуль отклонил запрос")
+	errForbidden    = i18n.Err("operation not authorized", "операция не разрешена")
 	errUnauthorized = i18n.Err("token rejected by module — refresh evo login or module token", "модуль отклонил токен — обновите вход evo или токен модуля")
 	errNetwork      = i18n.Err("unreachable", "недоступен")
 	errProvider     = i18n.Err("provider failure", "ошибка поставщика")
@@ -60,6 +65,9 @@ func moduleHTTP() *http.Client {
 // Each call owns a fresh MCP session. IDs and credentials never enter a
 // shared pool. There is no replay, including after a session HTTP 404.
 type session struct {
+	legacy                       bool
+	secrets                      []string
+	sent                         bool
 	ctx                          context.Context
 	client                       *http.Client
 	endpoint, token, id, version string
@@ -120,6 +128,9 @@ func (s *session) post(method string, params any) (objectMap, error) {
 	}
 	defer resp.Body.Close()
 	// Never run Cloud.ru's rejection/renewal hooks for a module response.
+	if s.sent && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		return nil, errRefused
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		return nil, errUnauthorized
 	}
@@ -149,32 +160,68 @@ func (s *session) post(method string, params any) (objectMap, error) {
 	if err != nil || len(resp.Header.Values("Content-Type")) != 1 || media != "application/json" && media != "text/event-stream" {
 		return nil, errProvider
 	}
-	result, err := readRPC(resp.Body, media == "text/event-stream", s.serial, s.token)
+	var result objectMap
+	if s.legacy {
+		result, err = readRPC(resp.Body, media == "text/event-stream", s.serial, s.token)
+	} else {
+		guard := responseGuard{token: s.token, secrets: s.secrets}
+		result, err = guard.readRPC(resp.Body, media == "text/event-stream", s.serial)
+	}
 	if s.ctx.Err() != nil || !clock.Now().Before(s.end) {
 		return nil, errNetwork
 	}
 	return result, err
 }
 
-func (s *session) read(m Module, op Operation, args map[string]any) (map[string]any, error) {
-	defer s.close()
+func (s *session) open(m Module, op Operation) error {
+	s.legacy = m.Contract == legacyContract
 	init, err := s.post("initialize", map[string]any{
 		"protocolVersion": protocol, "capabilities": struct{}{},
 		"clientInfo": map[string]string{"name": "evo", "version": s.version},
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if stringField(init["protocolVersion"]) != protocol || asObject(asObject(init["capabilities"])["tools"]) == nil {
-		return nil, errProvider
+		return errProvider
 	}
 	if _, err := s.post("notifications/initialized", nil); err != nil {
-		return nil, err
+		return err
 	}
 	if err := s.discover(m.Tools, op.UpstreamName); err != nil {
-		return nil, err
+		return err
+	}
+	return nil
+}
+
+func (s *session) read(op Operation, args map[string]any) (map[string]any, error) {
+	if op.Profile != getProfile && op.Profile != listProfile {
+		return nil, errOperation
 	}
 	result, err := s.post("tools/call", map[string]any{"name": op.UpstreamName, "arguments": args})
+	if err != nil {
+		return nil, err
+	}
+	return op.projectResult(args, result)
+}
+
+// sendMutation is the only transition from an authenticated, discovered
+// session to a write. No retry or session repair follows this point.
+func (s *session) sendMutation(op Operation, args map[string]any) (map[string]any, error) {
+	if op.Profile != mutationProfile {
+		return nil, errOperation
+	}
+	var id [16]byte
+	rand.Read(id[:])
+	id[6] = id[6]&0x0f | 0x40
+	id[8] = id[8]&0x3f | 0x80
+	attempt := fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+	params := map[string]any{"name": op.UpstreamName, "arguments": args, "_meta": map[string]string{"cloud.ru/attemptId": attempt}}
+	if err := httpretry.NoteWriteStrict(s.ctx); err != nil {
+		return nil, err
+	}
+	s.sent = true
+	result, err := s.post("tools/call", params)
 	if err != nil {
 		return nil, err
 	}

@@ -7840,6 +7840,13 @@ var consentWordless = map[string]string{
 	"ca_delete":           "a container app: a setting; its image stays in the registry",
 }
 
+func (t Tool) consentText() string {
+	if op := t.Decl.Op; op != nil {
+		return "External " + op.MutationKind + ". " + consentNote
+	}
+	return consentText(t.Name)
+}
+
 // consentText is the consent note of tool name, with the word of its class.
 func consentText(name string) string {
 	if w := consentWords[name]; w != "" {

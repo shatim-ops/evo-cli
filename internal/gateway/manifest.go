@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	knownContract      = "1.0"
-	maxTools           = 16
+	legacyContract     = "1.0"
+	currentContract    = "1.1"
+	maxLegacyTools     = 16
+	maxTools           = 32
 	maxFields          = 32
 	maxEnum            = 64
 	maxNoteRunes       = 160
@@ -76,10 +78,16 @@ type Operation struct {
 	CLI          struct {
 		Verb string `json:"verb"`
 	} `json:"cli"`
-	Title       string     `json:"title,omitempty"`
-	Description Text       `json:"description"`
-	ID          Identifier `json:"id"`
-	Fields      []Field    `json:"fields"`
+	Title        string      `json:"title,omitempty"`
+	Description  Text        `json:"description"`
+	ProjectProof string      `json:"project_proof,omitempty"`
+	Args         []Argument  `json:"args,omitempty"`
+	AtMostOne    [][]string  `json:"at_most_one,omitempty"`
+	Item         *ObjectSpec `json:"item,omitempty"`
+	Mutation     *Mutation   `json:"mutation,omitempty"`
+	Result       *ObjectSpec `json:"result,omitempty"`
+	ID           Identifier  `json:"id,omitzero"`
+	Fields       []Field     `json:"fields,omitempty"`
 }
 
 type Identifier struct {
@@ -91,17 +99,18 @@ type Identifier struct {
 }
 
 type Field struct {
+	Type      string   `json:"type,omitempty"`
 	Name      string   `json:"name"`
 	RU        string   `json:"ru"`
 	EN        string   `json:"en"`
-	MaxLength int      `json:"maxLength"`
+	MaxLength int      `json:"maxLength,omitempty"`
 	Enum      []string `json:"enum,omitempty"`
 	Optional  bool     `json:"optional,omitempty"`
 	Note      *Text    `json:"note,omitempty"`
 }
 
 func (m Manifest) validate() error {
-	if m.Contract != knownContract || !moduleName.MatchString(m.Module) || !validVersion(m.Version) ||
+	if (m.Contract != legacyContract && m.Contract != currentContract) || m.Contract == legacyContract && len(m.Tools) > maxLegacyTools || !moduleName.MatchString(m.Module) || !validVersion(m.Version) ||
 		!bounded(m.Owner, 128, 256) || !bounded(m.OnCall, 128, 256) || !prefix.MatchString(m.Prefix) || m.Prefix != m.Group+"_" ||
 		!m.GroupHelp.valid(256, 512) || len(m.Tools) == 0 || len(m.Tools) > maxTools {
 		return errManifest
@@ -114,7 +123,7 @@ func (m Manifest) validate() error {
 	}
 	names, upstream := map[string]bool{}, map[string]bool{}
 	for _, op := range m.Tools {
-		if op.Profile != "object-get/1" || !fieldName.MatchString(op.ObjectKind) || len(op.ObjectKind) > 64 ||
+		if (m.Contract == legacyContract && op.Profile != "object-get/1") || !fieldName.MatchString(op.ObjectKind) || len(op.ObjectKind) > 64 ||
 			!upstreamName.MatchString(op.UpstreamName) || !verb.MatchString(op.CLI.Verb) || op.CLI.Verb == "help" ||
 			op.Name != m.Prefix+strings.ReplaceAll(op.CLI.Verb, "-", "_") || len(op.Name) > 64 ||
 			op.Title != "" && !bounded(op.Title, 128, 256) || !op.Description.valid(512, 1024) {
@@ -124,9 +133,23 @@ func (m Manifest) validate() error {
 			return errCollision
 		}
 		names[op.Name], upstream[op.UpstreamName] = true, true
+		if m.Contract == currentContract {
+			continue
+		}
+		if op.ProjectProof != "" || op.Args != nil || op.AtMostOne != nil || op.Item != nil || op.Mutation != nil || op.Result != nil {
+			return errJSON
+		}
+		for _, f := range op.Fields {
+			if f.Type != "" {
+				return errJSON
+			}
+		}
 		if err := op.validateFields(); err != nil {
 			return err
 		}
+	}
+	if m.Contract == currentContract {
+		return m.validateProfiles()
 	}
 	return nil
 }

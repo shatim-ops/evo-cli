@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -27,7 +28,25 @@ type objectMap map[string]json.RawMessage
 // Keep exact key spelling and original bytes until the profile validates
 // structuredContent. Even discarded text, metadata and notifications may
 // contain duplicates or an escaped copy of the credential.
-func checkRPCValue(d *json.Decoder, secret string, depth int) bool {
+func reflects(value string, secrets []string) bool {
+	for _, secret := range secrets {
+		if secret != "" && (value == secret || len(secret) >= 8 && strings.Contains(value, secret)) {
+			return true
+		}
+	}
+	return false
+}
+
+type responseGuard struct {
+	token   string
+	secrets []string
+}
+
+func (g responseGuard) contains(s string) bool {
+	return g.token != "" && strings.Contains(s, g.token) || reflects(s, g.secrets)
+}
+
+func (g responseGuard) checkRPCValue(d *json.Decoder, depth int, expectedID json.Number) bool {
 	if depth > maxDepth {
 		return false
 	}
@@ -41,11 +60,20 @@ func checkRPCValue(d *json.Decoder, secret string, depth int) bool {
 		for d.More() {
 			key, err := d.Token()
 			k, ok := key.(string)
-			if err != nil || !ok || seen[k] || !safeText(k) || strings.Contains(k, secret) {
+			if err != nil || !ok || seen[k] || !safeText(k) || g.contains(k) {
 				return false
 			}
 			seen[k] = true
-			if !checkRPCValue(d, secret, depth+1) {
+			if depth == 0 && k == "id" {
+				// Only the exact integer issued by this client is correlation
+				// data. Nested IDs and every key remain provider-controlled.
+				id, err := d.Token()
+				if err != nil || id != expectedID {
+					return false
+				}
+				continue
+			}
+			if !g.checkRPCValue(d, depth+1, expectedID) {
 				return false
 			}
 		}
@@ -53,15 +81,23 @@ func checkRPCValue(d *json.Decoder, secret string, depth int) bool {
 		return err == nil && end == json.Delim('}')
 	case json.Delim('['):
 		for d.More() {
-			if !checkRPCValue(d, secret, depth+1) {
+			if !g.checkRPCValue(d, depth+1, expectedID) {
 				return false
 			}
 		}
 		end, err := d.Token()
 		return err == nil && end == json.Delim(']')
 	default:
-		str, ok := tok.(string)
-		return !ok || !strings.Contains(str, secret)
+		switch v := tok.(type) {
+		case string:
+			return !g.contains(v)
+		case json.Number:
+			return !g.contains(v.String())
+		case bool:
+			return !g.contains(strconv.FormatBool(v))
+		default:
+			return true
+		}
 	}
 }
 
@@ -79,10 +115,10 @@ func stringField(data []byte) string {
 	return s
 }
 
-func rpcResult(data []byte, id int, secret string) (objectMap, error) {
+func (g responseGuard) rpcResult(data []byte, id int) (objectMap, error) {
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
-	if !utf8.Valid(data) || bytes.Contains(data, []byte(secret)) || !checkRPCValue(d, secret, 0) {
+	if !utf8.Valid(data) || g.token != "" && bytes.Contains(data, []byte(g.token)) || !g.checkRPCValue(d, 0, json.Number(strconv.Itoa(id))) {
 		return nil, errJSON
 	}
 	msg := asObject(data)
@@ -93,19 +129,32 @@ func rpcResult(data []byte, id int, secret string) (objectMap, error) {
 		return nil, nil
 	}
 	result := asObject(msg["result"])
-	if msg["method"] != nil || string(msg["id"]) != strconv.Itoa(id) || result == nil {
+	if msg["method"] != nil || msg["id"] == nil || result == nil {
 		return nil, errJSON
 	}
 	return result, nil
 }
 
-func readRPC(r io.Reader, sse bool, id int, secret string) (objectMap, error) {
+// The original contract rejects even short token substrings and classifies
+// failures while reading a response body as malformed responses.
+func readRPC(r io.Reader, sse bool, id int, token string) (objectMap, error) {
+	result, err := responseGuard{token: token}.readRPC(r, sse, id)
+	if err == errNetwork {
+		err = errJSON
+	}
+	return result, err
+}
+
+func (g responseGuard) readRPC(r io.Reader, sse bool, id int) (objectMap, error) {
 	if !sse {
-		data, err := readDocument(r, maxReplyBytes)
+		data, err := io.ReadAll(io.LimitReader(r, maxReplyBytes+1))
 		if err != nil {
-			return nil, err
+			return nil, errNetwork
 		}
-		result, err := rpcResult(data, id, secret)
+		if len(data) > maxReplyBytes {
+			return nil, errSize
+		}
+		result, err := g.rpcResult(data, id)
 		if result == nil {
 			return nil, errJSON
 		}
@@ -121,6 +170,9 @@ func readRPC(r io.Reader, sse bool, id int, secret string) (objectMap, error) {
 		used += len(line)
 		if used > maxReplyBytes {
 			return nil, errSize
+		}
+		if err != nil && err != io.EOF {
+			return nil, errNetwork
 		}
 		if err != nil {
 			return nil, errJSON
@@ -143,7 +195,7 @@ func readRPC(r io.Reader, sse bool, id int, secret string) (objectMap, error) {
 		if events > maxEvents {
 			return nil, errSize
 		}
-		result, err := rpcResult(event.Bytes(), id, secret)
+		result, err := g.rpcResult(event.Bytes(), id)
 		if err != nil || result != nil {
 			return result, err
 		}
@@ -151,16 +203,38 @@ func readRPC(r io.Reader, sse bool, id int, secret string) (objectMap, error) {
 	}
 }
 
-// Only the required input names bind a live operation. Extra optional
-// properties, annotations and the provider's output schema grant nothing.
-func matchesInputs(raw []byte) bool {
+// Preserve the required-name binding for old reads. New profiles also
+// bind the advertised properties and their types. Descriptions and
+// provider annotations never supply any local rules.
+func (op Operation) matchesInputs(raw []byte) bool {
 	schema := asObject(raw)
 	var required []string
-	if stringField(schema["type"]) != "object" || json.Unmarshal(schema["required"], &required) != nil || len(required) != 2 {
+	expected := op.ProviderInputSchema()
+	if stringField(schema["type"]) != "object" || json.Unmarshal(schema["required"], &required) != nil {
 		return false
 	}
-	a, b := required[0], required[1]
-	return a == "id" && b == "project_id" || a == "project_id" && b == "id"
+	slices.Sort(required)
+	slices.Sort(expected.Required)
+	if !slices.Equal(required, expected.Required) {
+		return false
+	}
+	if op.Profile == getProfile || op.Profile == "" {
+		return true
+	}
+	props := asObject(schema["properties"])
+	if len(props) != len(expected.Properties) {
+		return false
+	}
+	for k, want := range expected.Properties {
+		prop := asObject(props[k])
+		if stringField(prop["type"]) != want.Type {
+			return false
+		}
+		if want.Items != nil && stringField(asObject(prop["items"])["type"]) != want.Items.Type {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *session) discover(operations []Operation, target string) error {
@@ -184,7 +258,11 @@ func (s *session) discover(operations []Operation, target string) error {
 			}
 			names[name]++
 			if name == target {
-				valid = matchesInputs(tool["inputSchema"])
+				for _, op := range operations {
+					if op.UpstreamName == name {
+						valid = op.matchesInputs(tool["inputSchema"])
+					}
+				}
 			}
 		}
 		if page["nextCursor"] == nil {
@@ -213,6 +291,25 @@ func (op Operation) projectResult(args map[string]any, result objectMap) (map[st
 	if flag := result["isError"]; flag != nil && string(flag) != "false" {
 		meta := asObject(result["_meta"])
 		status := stringField(meta["cloud.ru/objectStatus"])
+		if op.Profile == mutationProfile {
+			if string(flag) != "true" || present {
+				return nil, errObject
+			}
+			if len(meta) == 1 && status == NotFoundOrHidden {
+				return nil, errAbsent
+			}
+			if len(meta) == 2 && stringField(meta["cloud.ru/outcome"]) == "rejected_before_effect" {
+				switch stringField(meta["cloud.ru/reason"]) {
+				case "invalid", "conflict":
+					return nil, errRefused
+				case "forbidden":
+					return nil, errForbidden
+				case "rate_limited":
+					return nil, errRate
+				}
+			}
+			return nil, errObject
+		}
 		if IsNotFoundOrHidden(string(flag) == "true", map[string]any{"cloud.ru/objectStatus": status}, present) {
 			return nil, errAbsent
 		}

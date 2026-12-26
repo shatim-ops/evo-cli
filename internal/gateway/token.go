@@ -28,9 +28,45 @@ type TokenSource interface {
 
 var errProfileHost = i18n.Err("profile token is restricted to *.cloud.ru module hosts", "токен профиля передаётся только на хосты модулей *.cloud.ru")
 
+// ProfileResolver reads local settings and checks that credentials are
+// available. Only the returned source may contact IAM. Never retain it
+// across preview, confirmation and dispatch.
+type ProfileResolver func() (ProfileTokenSource, error)
+
+type profileSource interface {
+	TokenSource
+	localProfile() (ProfileTokenSource, error)
+}
+
+func (s ProfileResolver) localProfile() (ProfileTokenSource, error) {
+	if s == nil {
+		return nil, errToken
+	}
+	source, err := s()
+	if err != nil {
+		return nil, profileTokenError(err)
+	}
+	return source.localProfile()
+}
+
+func (s ProfileResolver) Token(ctx context.Context, ref string) (string, error) {
+	source, err := s.localProfile()
+	if err != nil {
+		return "", err
+	}
+	return source.Token(ctx, ref)
+}
+
 // ProfileTokenSource gets only the access token. A manifest cannot choose
 // a profile, credential or environment variable for this source.
 type ProfileTokenSource func(context.Context) (auth.Token, error)
+
+func (s ProfileTokenSource) localProfile() (ProfileTokenSource, error) {
+	if s == nil {
+		return nil, errToken
+	}
+	return s, nil
+}
 
 func (s ProfileTokenSource) Token(ctx context.Context, _ string) (string, error) {
 	tok, err := s(ctx)

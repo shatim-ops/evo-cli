@@ -294,3 +294,65 @@ func TestFreeTextAndStrictIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectResponseUUIDCase(t *testing.T) {
+	mod := newFixture(t, ledger(t)).valid(t).Modules[0]
+	const projectID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const targetID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	upperProject, upperTarget := strings.ToUpper(projectID), strings.ToUpper(targetID)
+	id := Identifier{Format: "uuid", MinLength: 36, MaxLength: 36, EN: "ID", RU: "Код"}
+	list := mod.operation("ledger_entry_list")
+	list.Item.ID = id
+	row := map[string]any{"id": targetID, "project_id": projectID, "name": "one"}
+	page := map[string]any{"project_id": projectID, "items": []any{row}}
+	args := map[string]any{"project_id": upperProject}
+	for _, top := range []string{projectID, upperProject} {
+		page["project_id"] = top
+		if _, err := list.ProjectResponse(args, encode(t, page)); err != nil {
+			t.Errorf("list %s: %v", top, err)
+		}
+	}
+	second := maps.Clone(row)
+	second["id"] = upperTarget
+	page["items"] = []any{row, second}
+	if _, err := list.ProjectResponse(args, encode(t, page)); err != errIdentity {
+		t.Errorf("duplicate UUID: %v", err)
+	}
+	args["id"] = upperTarget
+	for _, verb := range []string{"get", "update", "delete", "run"} {
+		t.Run(verb, func(t *testing.T) {
+			op := mod.operation("ledger_entry_" + verb)
+			if op.Mutation == nil {
+				op.ID = id
+			} else {
+				op.Mutation.ResultMode = "object"
+				op.Mutation.ResultObjectKind = ""
+				op.Result = &ObjectSpec{ID: id, Fields: mod.operation("ledger_entry_get").Fields}
+			}
+			for _, p := range []string{projectID, upperProject} {
+				reply := maps.Clone(row)
+				reply["project_id"] = p
+				if _, err := op.ProjectResponse(args, encode(t, reply)); err != nil {
+					t.Errorf("project %s: %v", p, err)
+				}
+			}
+		})
+	}
+}
+
+func TestActionResultIdentity(t *testing.T) {
+	op := newFixture(t, ledger(t)).valid(t).Modules[0].operation("ledger_entry_run")
+	args := map[string]any{"project_id": project, "id": "Alpha"}
+	reply := map[string]any{"project_id": project, "id": "run-1"}
+	if _, err := op.ProjectResponse(args, encode(t, reply)); err != nil {
+		t.Fatal(err)
+	}
+	op.Mutation.ResultObjectKind = ""
+	for _, id := range []string{"run-1", "alpha", "Alpha"} {
+		reply["id"] = id
+		_, err := op.ProjectResponse(args, encode(t, reply))
+		if id == "Alpha" && err != nil || id != "Alpha" && err != errIdentity {
+			t.Errorf("id %s: %v", id, err)
+		}
+	}
+}

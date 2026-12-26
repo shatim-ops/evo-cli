@@ -22,6 +22,8 @@ type Decl struct {
 	// built-in name prefix nor a declaration of read-only behavior grants
 	// it access to cloud completions or to the HTTP transport.
 	External bool
+	// Op is an instance-local copy of a verified external declaration.
+	Op *ExternalOp
 	// Group help comes from the same signed declaration as the descriptions.
 	GroupHelpRU, GroupHelpEN string
 	// Group is the tool's group when its name does not start with the
@@ -259,6 +261,13 @@ func declareTexts() {
 
 // Built-in writes and their stored records can refer to another tool by
 // name alone. Calls and cards use the declaration of their own instance.
+func (r *Registry) declOf(name string) Decl {
+	if i, ok := r.byName[name]; ok && i < len(r.tools) && r.tools[i].Decl.External {
+		return r.tools[i].Decl
+	}
+	return decls[name]
+}
+
 func groupOf(name string) string { return decls[name].group(name) }
 
 func targetArgs(name string) []idArg { return decls[name].targetArgs() }

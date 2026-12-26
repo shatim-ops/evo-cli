@@ -53,19 +53,27 @@ func TestSetToolsets(t *testing.T) {
 		t.Errorf("pg_list outside the toolsets: %s", b)
 	}
 
-	// No selection resets the server. An explicit empty item is invalid.
-	if err := s.SetToolsets([]string{""}); err == nil || len(s.ListTools()) != len(got) {
-		t.Error("an empty item must fail without changing the selected groups")
+	// No selection resets the server. An explicit empty item is invalid and leaves
+	// the exact selected tool list and schemas untouched.
+	beforeReject, _ := json.Marshal(s.ListTools())
+	if err := s.SetToolsets([]string{""}); err == nil {
+		t.Error("an empty item must fail")
 	}
-	for _, reset := range [][]string{{"all"}, nil, {}} {
-		if err := s.SetToolsets(reset); err != nil || len(s.ListTools()) != all {
-			t.Errorf("SetToolsets(%q): %d tools, %v; want all %d", reset, len(s.ListTools()), err, all)
-		}
+	if afterEmpty, _ := json.Marshal(s.ListTools()); string(afterEmpty) != string(beforeReject) {
+		t.Error("an empty item must not alter the selected tools or schemas")
 	}
 	// Named by its place, not repeated: what is typed may be a secret
 	// (Астра, #2371).
 	if err := s.SetToolsets([]string{"vm", "nosuch"}); err == nil || !strings.Contains(err.Error(), "item 2") || strings.Contains(err.Error(), "nosuch") {
 		t.Errorf("unknown toolset: %v", err)
+	}
+	if afterUnknown, _ := json.Marshal(s.ListTools()); string(afterUnknown) != string(beforeReject) {
+		t.Error("an unknown toolset must not alter the selected tools or schemas")
+	}
+	for _, reset := range [][]string{{"all"}, nil, {}} {
+		if err := s.SetToolsets(reset); err != nil || len(s.ListTools()) != all {
+			t.Errorf("SetToolsets(%q): %d tools, %v; want all %d", reset, len(s.ListTools()), err, all)
+		}
 	}
 }
 

@@ -2,7 +2,7 @@
 // SPDX-FileContributor: Тимур Шакирбеков
 // SPDX-License-Identifier: Apache-2.0
 
-// Package gateway admits signed catalogs offline and mounts bounded object reads.
+// Package gateway admits signed catalogs offline and mounts verified module operations.
 package gateway
 
 import (
@@ -56,6 +56,7 @@ type Result struct {
 type Module struct {
 	Manifest
 	PassportSHA256 string
+	ManifestSHA256 string
 }
 
 type Rejection struct {
@@ -175,5 +176,14 @@ func (e entry) verifyManifest(b []byte) (Module, error) {
 	if m.Module != e.Module || m.Version != e.Version || m.Contract != e.Contract || m.Endpoint != e.Endpoint || m.Auth != e.CredentialRef {
 		return Module{}, errBinding
 	}
-	return Module{m, e.PassportSHA256}, nil
+	mod := Module{Manifest: m, PassportSHA256: e.PassportSHA256}
+	if m.Contract == currentContract {
+		mod.ManifestSHA256 = e.ManifestSHA256
+		for _, op := range mod.Tools {
+			if err := mod.checkEntrySize(op); err != nil {
+				return Module{}, err
+			}
+		}
+	}
+	return mod, nil
 }

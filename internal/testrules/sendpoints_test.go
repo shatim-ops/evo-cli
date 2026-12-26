@@ -34,11 +34,12 @@ var sendCalls = map[string]bool{"CombinedOutput": true, "Output": true, "Run": t
 
 // uncountedClients are the HTTP clients of production code whose requests
 // are not counted as writes of a call: "file<TAB>function" → why; such a
-// function sends GET or HEAD alone. Every
+// function builds only GET or HEAD requests here. The gateway instead
+// counts the mutation RPC at sendMutation (TestGatewaySend). Every
 // other client goes over httpretry.Transport or httpretry.UserAgent, which
 // count (httpretry.CountWrites).
 var uncountedClients = map[string]string{
-	"internal/gateway/client.go\tmoduleHTTP":              "object-get/1 sends read RPCs and closes its MCP session only. No cloud writes or retries.",
+	"internal/gateway/client.go\tmoduleHTTP":              "Session setup, discovery, reads and close share this transport. sendMutation counts the sole write with NoteWriteStrict before tools/call. No retries.",
 	"internal/verify/verify.go\tget":                      "a liveness probe of a port: a GET, which is no write",
 	"internal/cli/mcp.go\tnewMCPHealthcheckCmd":           "the healthcheck of evo's own server: a GET of 127.0.0.1",
 	"internal/updatecheck/updatecheck.go\tfetchLatestTag": "a read-only HEAD of github.com/cloud-ru/evo-cmcp/releases/latest (no writes, no retries, no X-Request-Id)",

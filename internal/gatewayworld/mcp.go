@@ -89,7 +89,7 @@ func (w *World) mcp(rw http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		data, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, 64<<10))
+		data, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, (64<<10)+1024))
 		if err != nil || json.Unmarshal(data, &req) != nil || !req.valid() {
 			rw.WriteHeader(http.StatusBadRequest)
 			return
@@ -110,7 +110,7 @@ func (w *World) mcp(rw http.ResponseWriter, r *http.Request) {
 			Cursor string `json:"cursor"`
 		}
 		if (len(req.Params) > 0 && json.Unmarshal(req.Params, &params) != nil) ||
-			(params.Cursor != "" && params.Cursor != "next") {
+			(params.Cursor != "" && params.Cursor != "next" && !(v.Ledger && v.ExtraLedgerPage && params.Cursor == "last")) {
 			rpcError(rw, req.ID, -32602, "Invalid params")
 			return
 		}
@@ -210,6 +210,12 @@ func (v Variant) list(cursor string) message {
 			"outputSchema": outputSchema("reply"),
 		}}, "nextCursor": "next"}
 	}
+	if v.Ledger {
+		if v.ExtraLedgerPage && cursor == "next" {
+			return message{"tools": []message{}, "nextCursor": "last"}
+		}
+		return ledgerList(v)
+	}
 	projects := []string{A, B}
 	if v.Drift == Enum {
 		projects = []string{A}
@@ -253,11 +259,16 @@ func outputSchema(fields ...string) message {
 
 func (w *World) call(rw http.ResponseWriter, r *http.Request, req rpcRequest, subject, connection string, v Variant) {
 	var p struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
+		Name      string            `json:"name"`
+		Arguments json.RawMessage   `json:"arguments"`
+		Meta      map[string]string `json:"_meta"`
 	}
 	if json.Unmarshal(req.Params, &p) != nil || p.Name == "" {
 		rpcError(rw, req.ID, -32602, "Invalid params")
+		return
+	}
+	if v.Ledger {
+		w.ledgerCall(rw, r, req.ID, subject, connection, p.Name, p.Arguments, p.Meta["cloud.ru/attemptId"], v)
 		return
 	}
 	// The two advertised tools are the entire read-only allowlist.

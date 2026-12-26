@@ -2051,7 +2051,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 			}
 		}
 		note := callerOf(ctx) == nil && (!r.projectBound || ctx.Value(callRecordsKey{}) == nil)
-		own := &callRecords{readOnlyPreview: t.Decl.External}
+		own := &callRecords{readOnlyPreview: t.Decl.External && !takesConsent(t)}
 		ctx = context.WithValue(r.withCallStart(ctx), callRecordsKey{}, own)
 		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); hardBudget && bounded && !hasDeleteDeadline(ctx) {
 			// Start before project checks and the consent gate. A nested call
@@ -2085,35 +2085,7 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 			// Cache derived schema and text, keeping the original declaration
 			// so each registry binds built-in defaults when it is created.
 			original := t.Decl
-			t.bindDecl()
-			t.Mutating = isMutating(*t)
-			t.InputSchema["additionalProperties"] = false
-			if !takesConsent(*t) {
-				// checkArgs accepts and ignores confirmed on these tools. Keep
-				// it outside properties, which declares actual consent gates.
-				t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
-			}
-			if networkCreate(t.Name) || (t.Decl.RetryReview != nil && !t.Decl.Irreversible) {
-				declareRetryConfirmation(*t)
-			}
-			if supportsPreviewToken(t.Name) {
-				declarePreviewToken(*t)
-			}
-			if t.Decl.Irreversible {
-				declarePreviewID(*t)
-			}
-			if takesConsent(*t) && t.Decl.PartialConsent == nil {
-				t.Description += " " + consentText(t.Name)
-			}
-			t.deriveText()
-			spec := listSpecs[t.Name]
-			spec.declare(t)
-			noEmptyValue(t, scopeArgs...)
-			noEmptyValue(t, t.Decl.Place...)
-			noEmptyValue(t, t.Decl.Source...)
-			noEmptyValue(t, t.Decl.Choice...)
-			noEmptyValue(t, spec.own...)
-			declareLegacyAliases(t)
+			prepareTemplate(t)
 			t.Decl = original
 			idx[t.Name] = i
 		}
@@ -2123,7 +2095,44 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 	return toolTemplates, toolTemplateIndex
 }
 
-// deriveText is shared by built-ins and external reads. The declaration
+// prepareTemplate derives the same consent schema and descriptions for both
+// sources. The original object-get contract has a closed two-key schema.
+func prepareTemplate(t *Tool) {
+	t.bindDecl()
+	t.Mutating = isMutating(*t)
+	t.InputSchema["additionalProperties"] = false
+	if !takesConsent(*t) && !(t.Decl.External && t.Decl.Op.Kind == "") {
+		// checkArgs accepts and ignores confirmed on these tools. Keep
+		// it outside properties, which declares actual consent gates.
+		t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
+	}
+	if networkCreate(t.Name) || (t.Decl.RetryReview != nil && !t.Decl.Irreversible) {
+		declareRetryConfirmation(*t)
+	}
+	if supportsPreviewToken(t.Name) {
+		declarePreviewToken(*t)
+	}
+	if t.Decl.Irreversible || (t.Decl.External && takesConsent(*t)) {
+		declarePreviewID(*t)
+	}
+	if takesConsent(*t) && t.Decl.PartialConsent == nil {
+		t.Description += " " + t.consentText()
+	}
+	t.deriveText()
+	if t.Decl.External {
+		return
+	}
+	spec := listSpecs[t.Name]
+	spec.declare(t)
+	noEmptyValue(t, scopeArgs...)
+	noEmptyValue(t, t.Decl.Place...)
+	noEmptyValue(t, t.Decl.Source...)
+	noEmptyValue(t, t.Decl.Choice...)
+	noEmptyValue(t, spec.own...)
+	declareLegacyAliases(t)
+}
+
+// deriveText is shared by built-ins and external operations. The declaration
 // owns both the CLI translation and the warning attached to both languages.
 func (t *Tool) deriveText() {
 	if t.UntrustedOutput = t.Decl.Untrusted.workload; t.UntrustedOutput {
@@ -2164,7 +2173,9 @@ func newRegistry(factory EngineFactory, templates []Tool, idx map[string]int) *R
 		// in-place SetProjectBound updates.
 		t.InputSchema = deepCloneSchemaMap(t.InputSchema)
 		t.ArgDescriptionsRU = maps.Clone(t.ArgDescriptionsRU)
-		if t.Handler != nil {
+		if t.Decl.External && takesConsent(*t) {
+			r.handlers[t.Name] = r.gated(t.Name, r.externalPlanner(*t))
+		} else if t.Handler != nil {
 			r.handlers[t.Name] = t.Handler
 		}
 		if h := r.handlers[t.Name]; h != nil {
@@ -2931,6 +2942,9 @@ func HasSideEffects(t Tool) bool { return t.Decl.SideEffects != "" }
 // IsDestructive reports whether a mutating tool may delete or overwrite
 // data; the other mutating tools only add or change in place.
 func IsDestructive(t Tool) bool {
+	if t.Decl.External {
+		return t.Mutating && (t.Decl.Destructive || t.Decl.Op != nil && t.Decl.Op.MutationKind == "delete")
+	}
 	return t.Mutating && (strings.HasSuffix(t.Name, "_delete") || t.Decl.Destructive)
 }
 

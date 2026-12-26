@@ -189,7 +189,7 @@ func TestA06CanonicalVerb(t *testing.T) {
 func TestA03Cardinality(t *testing.T) {
 	b := sample(t)
 	f := newFixture(t, b)
-	for _, n := range []int{0, maxTools, maxTools + 1} {
+	for _, n := range []int{0, maxLegacyTools, maxLegacyTools + 1} {
 		var m Manifest
 		if err := json.Unmarshal(b, &m); err != nil {
 			t.Fatal(err)
@@ -203,7 +203,7 @@ func TestA03Cardinality(t *testing.T) {
 			m.Tools = append(m.Tools, op)
 		}
 		g := f.replaceFile(t, encode(t, m))
-		if n == maxTools {
+		if n == maxLegacyTools {
 			g.valid(t)
 		} else {
 			g.isolatedFailure(t, errManifest)

@@ -92,7 +92,12 @@ func decode[T any](b []byte, dst *T) error {
 	if !checkValue(dec, reflect.TypeFor[T]()) {
 		return errJSON
 	}
-	if _, err := dec.Token(); err != io.EOF || json.Unmarshal(b, dst) != nil {
+	if _, err := dec.Token(); err != io.EOF {
+		return errJSON
+	}
+	dec = json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if dec.Decode(dst) != nil {
 		return errJSON
 	}
 	return nil
@@ -113,10 +118,14 @@ func checkValue(dec *json.Decoder, typ reflect.Type) bool {
 	}
 	switch tok {
 	case json.Delim('{'):
+		if typ.Kind() == reflect.Interface {
+			typ = reflect.TypeFor[map[string]any]()
+		}
 		if typ.Kind() != reflect.Struct && typ.Kind() != reflect.Map {
 			return false
 		}
 		seen := map[string]bool{}
+		var kind string
 		for dec.More() {
 			token, err := dec.Token()
 			k, ok := token.(string)
@@ -137,13 +146,27 @@ func checkValue(dec *json.Decoder, typ reflect.Type) bool {
 					}
 				}
 			}
+			if typ == reflect.TypeFor[Field]() && k == "type" {
+				if dec.Decode(&kind) != nil || !safeText(kind) {
+					return false
+				}
+				continue
+			}
 			if child == nil || !checkValue(dec, child) {
 				return false
 			}
 		}
+		// Do not let an explicit zero look like an omitted property.
+		if typ == reflect.TypeFor[Field]() && kind != "" && kind != "string" && seen["maxLength"] ||
+			typ == reflect.TypeFor[Identifier]() && len(seen) == 0 {
+			return false
+		}
 		end, err := dec.Token()
 		return err == nil && end == json.Delim('}')
 	case json.Delim('['):
+		if typ.Kind() == reflect.Interface {
+			typ = reflect.TypeFor[[]any]()
+		}
 		if typ.Kind() != reflect.Slice {
 			return false
 		}

@@ -6,10 +6,12 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -91,8 +93,9 @@ func TestTokenSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(path, filepath.Join(linkDir, ref)); err != nil {
-		if runtime.GOOS == "windows" {
-			t.Skip("symlink privilege unavailable")
+		var errno syscall.Errno
+		if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || (errors.As(err, &errno) && errno == 1314)) {
+			t.Skipf("symlink privilege unavailable on Windows: %v", err)
 		}
 		t.Fatal(err)
 	}
