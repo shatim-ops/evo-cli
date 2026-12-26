@@ -72,6 +72,7 @@ func (w *World) ledgerCall(rw http.ResponseWriter, r *http.Request, id json.RawM
 		w.mu.Lock()
 		w.counts.Mutations++
 		w.counts.LastAttempt = attempt
+		w.counts.LastMutationID, _ = strconv.Atoi(string(id))
 		w.mu.Unlock()
 		if !attemptID.MatchString(attempt) {
 			rpcError(rw, id, -32602, "Missing attempt")
@@ -118,6 +119,12 @@ func (w *World) ledgerCall(rw http.ResponseWriter, r *http.Request, id json.RawM
 		if v.MissingResult {
 			ledgerReply(rw, id, message{"content": []message{}}, v)
 			return
+		}
+		if v.WrongMutationID {
+			id = json.RawMessage("99")
+		}
+		if v.MutationAmount != 0 {
+			out["amount"] = v.MutationAmount
 		}
 		if v.ReflectSecret {
 			out["name"] = args["access_code"]

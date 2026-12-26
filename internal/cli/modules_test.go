@@ -218,7 +218,7 @@ func TestModulesFlagValues(t *testing.T) {
 	} {
 		before := f.loads.Load()
 		newRootCmd(args...)
-		_, profile := f.tokens.(gateway.ProfileTokenSource)
+		_, profile := f.tokens.(gateway.ProfileResolver)
 		if !profile || f.loads.Load() != before+1 || filepath.Base(f.dir) != "catalog" {
 			t.Fatalf("wrong source or directory: %v", args)
 		}

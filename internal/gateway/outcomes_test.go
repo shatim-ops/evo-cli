@@ -5,6 +5,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/history"
@@ -43,10 +45,20 @@ var outcomes = []outcome{
 	{3, "missing", "NOT_FOUND", 4, 0, 0, false, variant{}},
 	{3, "hidden", "NOT_FOUND", 4, 0, 0, false, variant{}},
 	{4, "token", "CONFIG_INVALID", 2, 0, 0, false, variant{}},
+	{4, "file", "CONFIG_INVALID", 2, 0, 0, false, variant{}},
+	{4, "token-lost", "CONFIG_INVALID", 2, 0, 0, false, variant{}},
+	{4, "file-lost", "CONFIG_INVALID", 2, 0, 0, false, variant{}},
 	{4, "host", "CONFIG_INVALID", 2, 0, 0, false, variant{}},
 	{4, "changed", "CONFIG_INVALID", 2, 0, 0, false, variant{}},
 	{4, "signature", "CONFIG_INVALID", 2, 0, 0, false, variant{}},
 	{5, "iam", "AUTH_FAILED", 2, 0, 0, false, variant{}},
+	{5, "credentials", "AUTH_REQUIRED", 2, 0, 0, false, variant{}},
+	{5, "credentials-lost", "AUTH_REQUIRED", 2, 0, 0, false, variant{}},
+	{5, "iam-lost", "AUTH_FAILED", 2, 0, 0, false, variant{}},
+	{5, "remote-iam", "AUTH_FAILED", 2, 0, 0, false, variant{}},
+	{6, "quota", "API_RATE_LIMITED", 5, 0, 0, false, variant{}},
+	{6, "quota-lost", "API_RATE_LIMITED", 5, 0, 0, false, variant{}},
+	{6, "busy-lost", "API_RATE_LIMITED", 5, 0, 0, false, variant{}},
 	{6, "busy", "API_RATE_LIMITED", 5, 0, 0, false, variant{}},
 	{7, "connect", "API_UNREACHABLE", 1, 0, 0, false, variant{InitializeFault: true, Fault: gatewayworld.Drop}},
 	{7, "discover", "API_ERROR", 5, 0, 0, false, variant{Drift: gatewayworld.Schema}},
@@ -94,6 +106,76 @@ func TestLedgerOutcomes(t *testing.T) {
 	}
 	if slices.Contains(rows[:], false) {
 		t.Fatal("incomplete outcome matrix", rows)
+	}
+}
+
+// Availability can also change after the last plan, before dispatch.
+func TestCreateWithoutParentRechecksAtDispatch(t *testing.T) {
+	for _, mode := range []string{"token", "file", "iam", "busy", "quota"} {
+		t.Run(mode, func(t *testing.T) {
+			x, _ := newLedgerModule(t, "api.cloud.ru", ledger(t))
+			mod := x.f.valid(t).Modules[0]
+			op := mod.operation("ledger_entry_create")
+			args := doc{"project_id": gatewayworld.A, "name": "one"}
+			want := "CONFIG_INVALID"
+			var revoke func()
+			switch mode {
+			case "token":
+				revoke = func() { t.Setenv(mod.Auth, "") }
+			case "file":
+				dir, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				x.tokens = FileTokenSource{Dir: dir}
+				file := filepath.Join(dir, mod.Auth)
+				mustWrite(t, file, []byte(x.creds.value))
+				revoke = func() {
+					if err := os.Remove(file); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "iam":
+				want = "AUTH_FAILED"
+				refused := false
+				x.tokens = ProfileResolver(func() (ProfileTokenSource, error) {
+					if refused {
+						return nil, clerrors.New(clerrors.CodeAuthFailed, privateText, profileSecret)
+					}
+					return func(context.Context) (auth.Token, error) {
+						t.Fatal("unexpected IAM call")
+						return auth.Token{}, nil
+					}, nil
+				})
+				revoke = func() { refused = true }
+			case "busy":
+				want = "API_RATE_LIMITED"
+				revoke = func() {
+					for range maxProviderCalls {
+						if !x.limits.acquire(mod.providerHost()) {
+							t.Fatal("preview reserved a slot")
+						}
+					}
+				}
+			case "quota":
+				want = "API_RATE_LIMITED"
+				revoke = func() { fillGlobalSlots(x.limits) }
+			}
+			for range 2 {
+				if _, err := x.plan(t.Context(), mod, op, args); err != nil {
+					t.Fatal(err)
+				}
+			}
+			revoke()
+			text, bad := x.send(t.Context(), mod, op, args, func() error {
+				t.Error("opened an intent after local refusal")
+				return errOperation
+			})
+			got := x.Snapshot()
+			if !bad || parseDoc(t, text)["reason"] != want || got.AuthChecks != 0 || got.Mutations != 0 || got.Writes != 0 {
+				t.Fatalf("expected %s before dispatch, provider=%+v", want, got)
+			}
+		})
 	}
 }
 
@@ -168,9 +250,19 @@ func (tc outcome) check(t *testing.T, surface string) {
 	}
 	h.Configure(v)
 	var answer doc
+	// A local refusal must precede consent. Changes injected after a
+	// valid preview and a remote IAM denial must reach confirmation first.
+	late := strings.HasSuffix(tc.mode, "-lost") || tc.mode == "remote-iam" || tc.mode == "signature" || tc.mode == "changed"
+	localFailure := tc.row >= 4 && tc.row <= 6 && !late
 	if surface == "stdio" {
 		s := h.session()
 		answer = s.call(verb, args, true, nil)
+		if late && answer["status"] != "confirmation_required" {
+			t.Fatal("expected a valid preview before the change")
+		}
+		if localFailure && (answer["status"] == "confirmation_required" || answer["preview_id"] != nil || answer["preview"] != nil) {
+			t.Fatal("local refusal asked for consent")
+		}
 		if answer["status"] == "confirmation_required" {
 			checkPreview(t, answer, verb, args)
 		}
@@ -193,6 +285,12 @@ func (tc outcome) check(t *testing.T, surface string) {
 		}
 	} else {
 		argv, stdin := h.arguments(surface, verb, args)
+		if localFailure {
+			code, out, diag := h.run(append(slices.Clone(argv), "--json"), stdin, nil)
+			if code != tc.exit || out != "" || parseDoc(t, diag)["error"].(doc)["reason"] != tc.reason {
+				t.Fatal("expected local refusal without a prompt")
+			}
+		}
 		if tc.mode != "consent" {
 			argv = append(argv, "--yes")
 		}
@@ -216,7 +314,7 @@ func (tc outcome) check(t *testing.T, surface string) {
 				t.Fatalf("unexpected diagnostic %s", line)
 			}
 		}
-		if tc.row >= 7 && !approved || tc.mode == "host" && approved {
+		if (tc.row >= 7 || late) && !approved || localFailure && approved {
 			t.Fatal("unexpected approval state")
 		}
 		if tc.exit == 0 {
@@ -265,6 +363,12 @@ func (tc outcome) check(t *testing.T, surface string) {
 	// The simulator puts the ledger on the second page of tools/list.
 	if tc.row == 7 && (snapshot.AuthChecks == 0 || tc.mode == "discover" && snapshot.DiscoveryCalls != 2 || tc.mode == "connect" && snapshot.DiscoveryCalls != 0) {
 		t.Fatal("did not reach expected discovery phase")
+	}
+	if tc.row >= 4 && tc.row <= 6 {
+		_, err := os.Stat(filepath.Join(h.dir, "iam-request"))
+		if err != nil && !os.IsNotExist(err) || (err == nil) != (tc.mode == "remote-iam") {
+			t.Error("unexpected IAM request count")
+		}
 	}
 	if tc.row != 3 && tc.row <= 6 && snapshot.AuthChecks != 0 {
 		t.Error("early failure contacted provider")

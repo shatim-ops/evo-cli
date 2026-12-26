@@ -110,7 +110,7 @@ func (w *World) mcp(rw http.ResponseWriter, r *http.Request) {
 			Cursor string `json:"cursor"`
 		}
 		if (len(req.Params) > 0 && json.Unmarshal(req.Params, &params) != nil) ||
-			(params.Cursor != "" && params.Cursor != "next") {
+			(params.Cursor != "" && params.Cursor != "next" && !(v.Ledger && v.ExtraLedgerPage && params.Cursor == "last")) {
 			rpcError(rw, req.ID, -32602, "Invalid params")
 			return
 		}
@@ -211,6 +211,9 @@ func (v Variant) list(cursor string) message {
 		}}, "nextCursor": "next"}
 	}
 	if v.Ledger {
+		if v.ExtraLedgerPage && cursor == "next" {
+			return message{"tools": []message{}, "nextCursor": "last"}
+		}
 		return ledgerList(v)
 	}
 	projects := []string{A, B}

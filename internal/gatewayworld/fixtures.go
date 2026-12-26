@@ -74,6 +74,10 @@ const (
 // Variant applies to GET, tools/list and tools/call. The zero value serves
 // normal JSON responses and accepts DELETE with 204.
 type Variant struct {
+	ExtraLedgerPage bool // shift the call ID by one real discovery exchange
+	WrongMutationID bool
+	MutationAmount  int // nonzero overrides only the returned amount
+
 	Ledger                                                      bool
 	ObserveLedger                                               func(string, json.RawMessage) // synchronous, before applying any fault or effect
 	MutationDelay                                               time.Duration

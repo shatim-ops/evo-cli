@@ -46,7 +46,7 @@ func (g responseGuard) contains(s string) bool {
 	return g.token != "" && strings.Contains(s, g.token) || reflects(s, g.secrets)
 }
 
-func (g responseGuard) checkRPCValue(d *json.Decoder, depth int) bool {
+func (g responseGuard) checkRPCValue(d *json.Decoder, depth int, expectedID json.Number) bool {
 	if depth > maxDepth {
 		return false
 	}
@@ -64,7 +64,16 @@ func (g responseGuard) checkRPCValue(d *json.Decoder, depth int) bool {
 				return false
 			}
 			seen[k] = true
-			if !g.checkRPCValue(d, depth+1) {
+			if depth == 0 && k == "id" {
+				// Only the exact integer issued by this client is correlation
+				// data. Nested IDs and every key remain provider-controlled.
+				id, err := d.Token()
+				if err != nil || id != expectedID {
+					return false
+				}
+				continue
+			}
+			if !g.checkRPCValue(d, depth+1, expectedID) {
 				return false
 			}
 		}
@@ -72,7 +81,7 @@ func (g responseGuard) checkRPCValue(d *json.Decoder, depth int) bool {
 		return err == nil && end == json.Delim('}')
 	case json.Delim('['):
 		for d.More() {
-			if !g.checkRPCValue(d, depth+1) {
+			if !g.checkRPCValue(d, depth+1, expectedID) {
 				return false
 			}
 		}
@@ -109,7 +118,7 @@ func stringField(data []byte) string {
 func (g responseGuard) rpcResult(data []byte, id int) (objectMap, error) {
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
-	if !utf8.Valid(data) || g.token != "" && bytes.Contains(data, []byte(g.token)) || !g.checkRPCValue(d, 0) {
+	if !utf8.Valid(data) || g.token != "" && bytes.Contains(data, []byte(g.token)) || !g.checkRPCValue(d, 0, json.Number(strconv.Itoa(id))) {
 		return nil, errJSON
 	}
 	msg := asObject(data)
@@ -120,7 +129,7 @@ func (g responseGuard) rpcResult(data []byte, id int) (objectMap, error) {
 		return nil, nil
 	}
 	result := asObject(msg["result"])
-	if msg["method"] != nil || string(msg["id"]) != strconv.Itoa(id) || result == nil {
+	if msg["method"] != nil || msg["id"] == nil || result == nil {
 		return nil, errJSON
 	}
 	return result, nil

@@ -14,7 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -91,21 +91,69 @@ func ConfigureLedgerCommand(t *testing.T) {
 	}
 	production := newMount
 	newMount = func(dir, core string, names Namespace, tokens TokenSource) *mount {
-		if _, ok := tokens.(ProfileTokenSource); ok {
-			tokens = ProfileTokenSource(func(context.Context) (auth.Token, error) {
-				if mode == "iam" {
-					return auth.Token{}, clerrors.New(clerrors.CodeAuthFailed, privateText, profileSecret)
+		var refused atomic.Bool
+		refused.Store(mode == "iam")
+		if resolve, ok := tokens.(ProfileResolver); ok {
+			tokens = ProfileResolver(func() (ProfileTokenSource, error) {
+				if _, err := resolve(); err != nil {
+					return nil, err
 				}
-				return auth.Token{Value: os.Getenv("EVO_MODULE_LEDGER_TOKEN")}, nil
+				if refused.Load() {
+					return nil, clerrors.New(clerrors.CodeAuthFailed, privateText, profileSecret)
+				}
+				return func(context.Context) (auth.Token, error) {
+					mustWrite(t, "iam-request", []byte("yes"))
+					if mode == "remote-iam" {
+						return auth.Token{}, clerrors.New(clerrors.CodeAuthFailed, privateText, profileSecret)
+					}
+					return auth.Token{Value: os.Getenv("EVO_MODULE_LEDGER_TOKEN")}, nil
+				}, nil
 			})
 		}
+		var tokenFile string
+		if source, ok := tokens.(FileTokenSource); ok {
+			if err := os.MkdirAll(source.Dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			tokenFile = filepath.Join(source.Dir, "EVO_MODULE_LEDGER_TOKEN")
+			if mode == "file-lost" {
+				mustWrite(t, tokenFile, []byte(os.Getenv("EVO_MODULE_LEDGER_TOKEN")))
+			}
+		}
 		m := production(dir, core, names, tokens)
+		if mode == "quota" {
+			fillGlobalSlots(m.limits)
+		}
 		loads := 0
 		m.catalog.trust = func() (TrustRoot, error) {
 			loads++
 			// Registration, preview, then revalidation on confirmation.
 			if loads == 3 {
 				switch mode {
+				case "credentials-lost":
+					for _, key := range []string{"CLOUDRU_KEY_ID", "CLOUDRU_SECRET"} {
+						if err := os.Unsetenv(key); err != nil {
+							panic(err)
+						}
+					}
+				case "quota-lost":
+					fillGlobalSlots(m.limits)
+				case "token-lost":
+					if err := os.Unsetenv("EVO_MODULE_LEDGER_TOKEN"); err != nil {
+						panic(err)
+					}
+				case "file-lost":
+					if err := os.Remove(tokenFile); err != nil {
+						panic(err)
+					}
+				case "iam-lost":
+					refused.Store(true)
+				case "busy-lost":
+					for range maxProviderCalls {
+						if !m.limits.acquire(os.Getenv("LEDGER_HOST")) {
+							panic("slot unavailable before test")
+						}
+					}
 				case "expired":
 					expired.Store(true)
 				case "signature":
@@ -161,6 +209,15 @@ func ConfigureLedgerCommand(t *testing.T) {
 	}
 }
 
+// Fill other host buckets so only the process-wide limit can refuse.
+func fillGlobalSlots(l *slots) {
+	for i := range maxCalls {
+		if !l.acquire(fmt.Sprintf("sample-%d.example.invalid", i)) {
+			panic("could not fill global slots")
+		}
+	}
+}
+
 func mustWrite(t *testing.T, name string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(name, data, 0600); err != nil {
@@ -179,11 +236,17 @@ func newHarness(t *testing.T, mode string) *harness {
 	switch mode {
 	case "host":
 		source = "profile"
-	case "iam", "http401", "http403":
+	case "file", "file-lost":
+		source = "file"
+	case "iam", "iam-lost", "remote-iam", "credentials", "credentials-lost", "http401", "http403":
 		host, source = "api.cloud.ru", "profile"
 	}
 	x, _ := newLedgerModule(t, host, ledger(t))
-	h := &harness{x, t, t.TempDir(), host, mode, source, ""}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{x, t, dir, host, mode, source, ""}
 	if mode == "changed" {
 		next := x.f.replaceFile(t, append(bytes.Clone(x.f.files[0]), ' '))
 		next.index = change(t, next.index, `"sequence":7`, `"sequence":8`)
@@ -208,7 +271,7 @@ func (h *harness) command(argv ...string) *exec.Cmd {
 	cmd.Dir = h.dir
 	cmd.Env = []string{
 		"LEDGER_CHILD=1", "LEDGER_CASE=" + h.mode,
-		"HOME=" + h.dir, "USERPROFILE=" + h.dir, "TMPDIR=" + h.dir,
+		"HOME=" + h.dir, "USERPROFILE=" + h.dir, "TMPDIR=" + h.dir, "APPDATA=" + h.dir,
 		"CLOUDRU_CONFIG_DIR=" + filepath.Join(h.dir, "config"),
 		"EVO_LANG=en", "CI=true", "GORACE=atexit_sleep_ms=0", "EVO_NO_UPDATE_CHECK=1",
 	}
@@ -224,7 +287,7 @@ func (h *harness) command(argv ...string) *exec.Cmd {
 		}
 		cmd.Env = append(cmd.Env, "EVO_MODULE_LEDGER_TOKEN="+token)
 	}
-	if h.source == "profile" {
+	if h.source == "profile" && h.mode != "credentials" {
 		cmd.Env = append(cmd.Env, "CLOUDRU_KEY_ID="+gatewayworld.B, "CLOUDRU_SECRET="+profileSecret)
 	}
 	return cmd

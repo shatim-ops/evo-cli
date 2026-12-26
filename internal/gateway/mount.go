@@ -34,10 +34,20 @@ type slots struct {
 	hosts map[string]int
 }
 
+func (l *slots) available(host string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.availableLocked(host)
+}
+
+func (l *slots) availableLocked(host string) bool {
+	return l.total < maxCalls && l.hosts[host] < maxProviderCalls
+}
+
 func (l *slots) acquire(host string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.total >= maxCalls || l.hosts[host] >= maxProviderCalls {
+	if !l.availableLocked(host) {
 		return false
 	}
 	if l.hosts == nil {
@@ -89,7 +99,7 @@ func (m *mount) register() (Result, []tools.ExternalRead, error) {
 			e := mod.Declaration(op)
 			if mod.Contract == currentContract {
 				switch m.tokens.(type) {
-				case ProfileTokenSource, *ProfileTokenSource:
+				case profileSource:
 					e.TokenSource = "profile"
 				case FileTokenSource, *FileTokenSource:
 					e.TokenSource = "file"
@@ -155,6 +165,42 @@ type exchangeResult struct {
 	out   map[string]any
 }
 
+func (mod Module) providerHost() string {
+	u, _ := url.Parse(mod.Endpoint)
+	host := strings.ToLower(u.Hostname())
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	}
+	return host
+}
+
+// A parentless create has no preflight read. Check only local admission
+// here. Availability is a snapshot, never a reservation across consent.
+func (m *mount) checkLocal(ctx context.Context, mod Module) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mod, _, err := m.admitted(mod)
+	if err != nil {
+		return err
+	}
+	if !m.limits.available(mod.providerHost()) {
+		return errRate
+	}
+	switch source := m.tokens.(type) {
+	case profileSource:
+		if !isPlatformHost(mod.Endpoint) {
+			return errProfileHost
+		}
+		_, err := source.localProfile()
+		return err
+	case EnvTokenSource, *EnvTokenSource, FileTokenSource, *FileTokenSource:
+		_, err := source.Token(ctx, mod.Auth)
+		return err
+	}
+	return nil
+}
+
 func (m *mount) exchange(parent context.Context, mod Module, op Operation, args map[string]any, secrets []string, timeout time.Duration, begin func() error) (exchangeResult, error) {
 	var result exchangeResult
 	ctx, cancel := context.WithTimeout(parent, timeout)
@@ -162,11 +208,7 @@ func (m *mount) exchange(parent context.Context, mod Module, op Operation, args 
 	if err := op.ProviderInputSchema().Validate(args); err != nil {
 		return result, errObject
 	}
-	u, _ := url.Parse(mod.Endpoint)
-	host := strings.ToLower(u.Hostname())
-	if addr, err := netip.ParseAddr(host); err == nil {
-		host = addr.Unmap().String()
-	}
+	host := mod.providerHost()
 	if !m.limits.acquire(host) {
 		return result, errRate
 	}
@@ -178,13 +220,9 @@ func (m *mount) exchange(parent context.Context, mod Module, op Operation, args 
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
-	profile := false
-	switch m.tokens.(type) {
-	case ProfileTokenSource, *ProfileTokenSource:
-		if !isPlatformHost(current.Endpoint) {
-			return result, errProfileHost
-		}
-		profile = true
+	_, profile := m.tokens.(profileSource)
+	if profile && !isPlatformHost(current.Endpoint) {
+		return result, errProfileHost
 	}
 	token, err := m.tokens.Token(ctx, current.Auth)
 	result.token = token

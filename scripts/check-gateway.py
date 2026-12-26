@@ -33,6 +33,7 @@ PROJECT = """\twant, got := args["project_id"].(string), obj["project_id"].(stri
 """
 BIND = "input, err := json.Marshal(externalArgs(args))"
 SEND = "result.out, err = s.sendMutation(op, args)"
+EXCHANGE = "m.exchange(ctx, mod, op, args, secrets, mutationBudget, begin)"
 CONTROLS = [
     ("receipt", "gateway/client.go",
      [(GUARD, ""), ('\t"github.com/shatim-ops/evo-cli/internal/httpretry"\n', "")],
@@ -46,6 +47,9 @@ CONTROLS = [
      "gateway", "TestLedgerConsent", "isError=false, want true"),
     ("duplicate", "gateway/mount.go", [(SEND, SEND + "\n\t\t" + SEND)],
      "testrules", "TestGatewaySend", "unexpected gateway edge mount.exchange sendMutation"),
+    ("exchange", "gateway/mutation.go",
+     [(EXCHANGE, EXCHANGE + "\n\tresult, err = " + EXCHANGE)],
+     "testrules", "TestGatewaySend", "unexpected gateway edge mount.send exchange write"),
     ("dialer", "gateway/client.go",
      [("dialer.DialContext", "(&net.Dialer{Timeout: dialer.Timeout}).DialContext")],
      "testrules", "TestGatewaySend", "indirect send at client.go"),

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -581,5 +582,68 @@ func TestCreateWithoutParentRefusesForeignProfileHostBeforeConsent(t *testing.T)
 	}
 	if got := x.Snapshot(); got.AuthChecks != 0 || got.Mutations != 0 || got.Writes != 0 {
 		t.Fatalf("provider contacted on forbidden host: %+v", got)
+	}
+}
+
+// A second discovery cursor moves the call from ID 4 to ID 5 without
+// changing the client. Only the matching envelope ID may equal the secret.
+func TestScalarSecretCorrelation(t *testing.T) {
+	for _, id := range []int{4, 5} {
+		secret := strconv.Itoa(id)
+		for _, mode := range []string{"honest", "wrong-id", "amount"} {
+			t.Run(secret+"/"+mode, func(t *testing.T) {
+				x, r := newLedger(t)
+				v := gatewayworld.Variant{Ledger: true, ExtraLedgerPage: id == 5, SSE: id == 5, WrongMutationID: mode == "wrong-id"}
+				if mode == "amount" {
+					v.MutationAmount = id
+				}
+				x.Configure(v)
+				h, args := ledgerPreview(t, r, "create", doc{"name": "one", "access_code": secret})
+				text, bad := h(t.Context(), args)
+				got := x.Snapshot()
+				pending := intent.Pending(intent.Dir(r.StateDir()))
+				var reply struct{ Status, Reason, Error string }
+				if json.Unmarshal([]byte(text), &reply) != nil || got.Mutations != 1 || got.Writes != 1 || got.LastMutationID != id {
+					t.Fatalf("expected one applied call, got %+v", got)
+				}
+				// Successful writes open a second session for read-after.
+				pages := id - 2
+				if mode == "honest" {
+					if bad || reply.Status != "created" || reply.Reason != "" || len(pending) != 0 || got.DiscoveryCalls != 2*pages || got.ToolCalls != 2 {
+						t.Fatalf("honest reply: status=%s reason=%s pending=%d calls=%d", reply.Status, reply.Reason, len(pending), got.ToolCalls)
+					}
+				} else if !bad || reply.Reason != "API_ERROR" || reply.Error != (Mutation{ReadAfter: "ledger_entry_get"}).unknownOutcome() || len(pending) != 1 || !pending[0].Sent || got.DiscoveryCalls != pages || got.ToolCalls != 1 {
+					t.Fatalf("unsafe reply: reason=%s pending=%d calls=%d", reply.Reason, len(pending), got.ToolCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestScalarSecretEnvelope(t *testing.T) {
+	g := responseGuard{secrets: []string{"4"}}
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":5,"result":{}}`,
+		`{"jsonrpc":"2.0","id":"4","result":{}}`,
+		`{"jsonrpc":"2.0","id":4.0,"result":{}}`,
+		`{"jsonrpc":"2.0","id":4e0,"result":{}}`,
+		`{"jsonrpc":"2.0","id":4,"id":4,"result":{}}`,
+		`{"jsonrpc":"2.0","id":4,"result":{"id":4}}`,
+		`{"jsonrpc":"2.0","id":4,"result":{"nested":[{"id":"\u0034"}]}}`,
+		`{"jsonrpc":"2.0","id":4,"result":{"4":"value"}}`,
+		`{"jsonrpc":"2.0","id":4,"result":{},"_meta":{"value":4}}`,
+		`{"jsonrpc":"2.0","id":4,"error":{"code":4}}`,
+		`{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"id":4}}`,
+	} {
+		if _, err := g.rpcResult([]byte(body), 4); err == nil {
+			t.Errorf("unsafe envelope accepted: %s", body)
+		}
+	}
+	const honest = `{"jsonrpc":"2.0","id":4,"result":{"id":5}}`
+	if result, err := g.rpcResult([]byte(honest), 4); err != nil || string(result["id"]) != "5" {
+		t.Error("honest envelope rejected")
+	}
+	if _, err := (responseGuard{token: "4"}).rpcResult([]byte(honest), 4); err == nil {
+		t.Error("raw bearer check bypassed")
 	}
 }

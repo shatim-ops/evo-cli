@@ -19,6 +19,7 @@ type Snapshot struct {
 	Mutations        int // Write attempts, excluding MCP session management.
 	Writes           int // Applied changes.
 	LastAttempt      string
+	LastMutationID   int // JSON-RPC correlation ID of the last mutation
 	RedirectHits     int
 	RedirectAuth     int // Requests carrying Authorization. Values are never recorded.
 	HeaderViolations int

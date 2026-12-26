@@ -37,17 +37,8 @@ func (m *mount) plan(ctx context.Context, mod Module, op Operation, args map[str
 		name, arg = parent.Operation, parent.Arg
 	}
 	if name == "" {
-		// Even without a parent, do not ask for consent to a stale declaration
-		// or a module host forbidden by the active profile token source.
-		current, _, err := m.admitted(mod)
-		if err != nil {
+		if err := m.checkLocal(ctx, mod); err != nil {
 			return nil, failureError(mod, "", err)
-		}
-		switch m.tokens.(type) {
-		case ProfileTokenSource, *ProfileTokenSource:
-			if !isPlatformHost(current.Endpoint) {
-				return nil, failureError(mod, "", errProfileHost)
-			}
 		}
 		return nil, nil
 	}

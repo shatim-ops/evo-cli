@@ -32,6 +32,11 @@ func gatewaySends(files map[string][]byte) error {
 		"session.read post \"tools/call\"":                1,
 		"session.sendMutation post \"tools/call\"":        1,
 		"session.sendMutation NoteWriteStrict":            1,
+		"mount.register send":                             1,
+		"mount.call exchange read":                        1,
+		"mount.plan exchange read":                        1,
+		"mount.send exchange write":                       1,
+		"mount.send exchange read":                        1,
 		"mount.exchange sendMutation":                     1,
 		"mount.exchange read":                             1,
 	}
@@ -69,7 +74,7 @@ func gatewaySends(files map[string][]byte) error {
 				k := owner + " " + sel.Sel.Name
 				c := calls[sel]
 				switch sel.Sel.Name {
-				case "post", "request", "Do", "RoundTrip", "sendMutation", "read", "NoteWriteStrict",
+				case "post", "request", "Do", "RoundTrip", "sendMutation", "read", "NoteWriteStrict", "exchange", "send",
 					"Post", "Head", "PostForm", "Dial", "DialTimeout", "DialTCP", "DialIP", "DialUDP", "DialWithDialer":
 				case "DialContext":
 					if owner == "moduleHTTP" && render(sel) == "dialer.DialContext" && want[k] == 1 {
@@ -88,6 +93,27 @@ func gatewaySends(files map[string][]byte) error {
 					return false
 				}
 				switch sel.Sel.Name {
+				case "exchange":
+					// The write receives the receipt opener. Preflight and
+					// read-back must never carry this capability.
+					if len(c.Args) != 7 {
+						err = fmt.Errorf("invalid exchange at %v", fs.Position(c.Pos()))
+						return false
+					}
+					switch render(c.Args[6]) {
+					case "nil":
+						k += " read"
+					case "begin":
+						// A single call site in a closure can still execute twice.
+						if fd == nil || fd.Body == nil || render(c.Args[2]) != "op" || !directExchange(fd.Body, c) {
+							err = fmt.Errorf("indirect mutation exchange at %v", fs.Position(c.Pos()))
+							return false
+						}
+						k += " write"
+					default:
+						err = fmt.Errorf("unexpected receipt opener at %v", fs.Position(c.Pos()))
+						return false
+					}
 				case "post", "request":
 					if len(c.Args) < 2 {
 						err = fmt.Errorf("invalid call at %v", fs.Position(c.Pos()))
@@ -205,6 +231,15 @@ func gatewaySends(files map[string][]byte) error {
 	return nil
 }
 
+func directExchange(body *ast.BlockStmt, call *ast.CallExpr) bool {
+	for _, stmt := range body.List {
+		if a, ok := stmt.(*ast.AssignStmt); ok && len(a.Rhs) == 1 && a.Rhs[0] == call {
+			return true
+		}
+	}
+	return false
+}
+
 func TestGatewaySend(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("..", "gateway", "*.go"))
 	if err != nil {
@@ -240,6 +275,18 @@ func TestGatewaySend(t *testing.T) {
 	sendLoopMutant["mutation.go"] = bytes.Replace(files["mutation.go"], []byte("result, err := m.exchange(ctx, mod, op, args, secrets, mutationBudget, begin)"), []byte("var result exchangeResult; var err error; for range 1 { result, err = m.exchange(ctx, mod, op, args, secrets, mutationBudget, begin) }"), 1)
 	if gatewaySends(sendLoopMutant) == nil {
 		t.Fatal("looped exchange in send passed")
+	}
+	const exchange = "m.exchange(ctx, mod, op, args, secrets, mutationBudget, begin)"
+	closure := "run := func() (exchangeResult, error) { return " + exchange + " }; result, err := run(); result, err = run()"
+	wrapped := maps.Clone(files)
+	wrapped["mutation.go"] = bytes.Replace(files["mutation.go"], []byte("result, err := "+exchange), []byte(closure), 1)
+	if err := gatewaySends(wrapped); err == nil || !strings.Contains(err.Error(), "indirect mutation exchange") {
+		t.Fatalf("reused mutation closure: %v", err)
+	}
+	doubleExchangeMutant := maps.Clone(files)
+	doubleExchangeMutant["mutation.go"] = bytes.Replace(files["mutation.go"], []byte(exchange), []byte(exchange+"; result, err = "+exchange), 1)
+	if err := gatewaySends(doubleExchangeMutant); err == nil || !strings.Contains(err.Error(), "unexpected gateway edge mount.send exchange write") {
+		t.Fatalf("two sequential mutation exchanges: %v", err)
 	}
 	dialMutant := maps.Clone(files)
 	dialMutant["client.go"] = bytes.Replace(files["client.go"], []byte("dialer.DialContext"), []byte("(&net.Dialer{Timeout: dialer.Timeout}).DialContext"), 1)
