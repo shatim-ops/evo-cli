@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -689,161 +691,209 @@ func TestExternalJSONNumericBoundaries(t *testing.T) {
 	}
 }
 
+// After preflight, LockCreate polls Done only on contention. With the
+// reservation held, executeExternal checks Deadline just before beginIntent.
+// Observe the first of those checks without changing either result.
+type externalReservationContext struct {
+	context.Context
+	once    sync.Once
+	reached func(waiting bool)
+}
+
+func (c *externalReservationContext) Done() <-chan struct{} {
+	c.once.Do(func() { c.reached(true) })
+	return c.Context.Done()
+}
+
+func (c *externalReservationContext) Deadline() (time.Time, bool) {
+	c.once.Do(func() { c.reached(false) })
+	return c.Context.Deadline()
+}
+
+func (f *sampleCall) confirmAtReservation(id string, reached func(waiting bool)) map[string]any {
+	f.t.Helper()
+	// Instrument only Execute. Preflight creates and cancels its own context.
+	r, tool := f.reg, f.tl
+	plan := r.externalPlanner(tool)
+	gate := r.gated(tool.Name, func(ctx context.Context, args map[string]any) (*Plan, error) {
+		p, err := plan(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		execute := p.Execute
+		p.Execute = func(ctx context.Context) (string, bool) {
+			return execute(&externalReservationContext{Context: ctx, reached: reached})
+		}
+		return p, nil
+	})
+	defer func() { f.tl = tool }()
+	f.tl.Handler = r.budgeted(tool.Name, r.buildUncheckedTool(tool, gate))
+	return f.call(id)
+}
+
+const sampleLockTarget = "11111111-1111-4111-8111-11111111111a"
+
 func TestHelperExternalLockProcess(t *testing.T) {
 	root := os.Getenv("EVO_TEST_EXT_LOCK_ROOT")
 	if root == "" {
 		return
 	}
-	readyFile := os.Getenv("EVO_TEST_EXT_LOCK_READY")
-	goFile := os.Getenv("EVO_TEST_EXT_LOCK_GO")
-	outFile := os.Getenv("EVO_TEST_EXT_LOCK_OUT")
-	role := os.Getenv("EVO_TEST_EXT_LOCK_ROLE")
-
-	prev, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
+	kind := os.Getenv("EVO_TEST_EXT_LOCK_KIND")
+	f := sampleFixture(t, kind, "env")
+	f.root = root
+	f.reg.SetStateDir(root)
+	if kind == "update" {
+		f.args["id"], f.current["id"] = sampleLockTarget, sampleLockTarget
 	}
-	if err := os.Chdir(root); err != nil {
-		t.Fatal(err)
+	// Each event must be acknowledged by the other process. In particular,
+	// no timeout or scheduler delay can silently release the reservation.
+	pause := func(event string) {
+		t.Helper()
+		fmt.Println(event)
+		var signal [1]byte
+		if _, err := os.Stdin.Read(signal[:]); err != nil || signal[0] != '+' {
+			t.Fatalf("missing acknowledgement for %s: %v", event, err)
+		}
 	}
-	defer os.Chdir(prev)
-	t.Setenv("HOME", root)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
-	ctx := WithConsentSession(t.Context(), "two-proc-"+role)
-	op := sampleMutation("update")
-	op.TokenSource = "env"
-	sent := 0
-	op.Plan = func(context.Context, map[string]any) (map[string]any, error) {
-		return map[string]any{"id": "11111111-1111-4111-8111-11111111111a", "state": "open"}, nil
-	}
-	op.Send = func(ctx context.Context, _ map[string]any) (string, bool) {
+	f.tl.Decl.Op.Send = func(ctx context.Context, _ map[string]any) (string, bool) {
 		if err := httpretry.NoteWriteStrict(ctx); err != nil {
 			t.Fatal(err)
 		}
-		sent++
-		if readyFile != "" {
-			_ = os.WriteFile(readyFile, []byte("in-send"), 0600)
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				if _, err := os.Stat(goFile); err == nil {
-					break
-				}
-				time.Sleep(15 * time.Millisecond)
-			}
+		f.sent++
+		pause("sent")
+		return toJSON(map[string]any{"id": sampleLockTarget, "status": "updated"}), false
+	}
+	out := f.confirmAtReservation(f.preview(), func(waiting bool) {
+		if waiting {
+			t.Fatal("first process waited on an uncontested reservation")
 		}
-		return `{"id":"11111111-1111-4111-8111-11111111111a","status":"updated"}`, false
+		pause("reserved")
+	})
+	if f.sent != 1 || out["status"] != "updated" {
+		t.Fatalf("unexpected first result: sent=%d status=%v", f.sent, out["status"])
 	}
-	reg, err := NewWithExternal(nil, []ExternalOp{op})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reg.SetStateDir(root)
-	tl, _ := reg.Lookup(op.Name)
-	args := map[string]any{
-		"project_id": sampleProject,
-		"id":         "11111111-1111-4111-8111-11111111111a",
-		"name":       "one",
-		"value":      "hidden-sample",
-		"settings":   map[string]any{"a": 1},
-		"wait":       false,
-	}
-	if role == "second" {
-		args["id"] = "11111111-1111-4111-8111-11111111111A"
-	}
-	text, _ := tl.Handler(ctx, args)
-	var pre map[string]any
-	_ = json.Unmarshal([]byte(text), &pre)
-	if pid, _ := pre["preview_id"].(string); pid != "" {
-		confirmArgs := map[string]any{
-			"project_id": sampleProject,
-			"id":         args["id"],
-			"name":       "one",
-			"value":      "hidden-sample",
-			"settings":   map[string]any{"a": 1},
-			"wait":       false,
-			"confirmed":  true,
-			"preview_id": pid,
-		}
-		text, _ = tl.Handler(ctx, confirmArgs)
-	}
-	res := map[string]any{"sent": sent, "reply": text, "preview": pre}
-	b, _ := json.Marshal(res)
-	_ = os.WriteFile(outFile, b, 0600)
 }
 
 func TestExternalLockCreateTwoProcesses(t *testing.T) {
-	root := t.TempDir()
-	readyFile := filepath.Join(root, "p1.ready")
-	goFile := filepath.Join(root, "p1.go")
-	out1 := filepath.Join(root, "p1.out")
-	out2 := filepath.Join(root, "p2.out")
+	for _, kind := range []string{"update", "create"} {
+		t.Run(kind, func(t *testing.T) {
+			// The test process is the contender. Keep a separate, unused
+			// approval in the recovery session for the same operation.
+			t.Setenv("EVO_TEST_EXT_LOCK_ROLE", "second")
+			f := sampleFixture(t, kind, "env")
+			if kind == "update" {
+				f.args["id"], f.current["id"] = strings.ToUpper(sampleLockTarget), sampleLockTarget
+			}
+			recovery := f.ctx
+			old := f.preview()
+			f.ctx = WithConsentSession(f.ctx, "mcp:second")
+			approval := f.preview()
 
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd1 := exec.Command(exe, "-test.run=^TestHelperExternalLockProcess$")
-	cmd1.Env = append(os.Environ(),
-		"EVO_TEST_EXT_LOCK_ROOT="+root,
-		"EVO_TEST_EXT_LOCK_READY="+readyFile,
-		"EVO_TEST_EXT_LOCK_GO="+goFile,
-		"EVO_TEST_EXT_LOCK_OUT="+out1,
-		"EVO_TEST_EXT_LOCK_ROLE=first",
-	)
-	if err := cmd1.Start(); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(readyFile); err == nil {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if _, err := os.Stat(readyFile); err != nil {
-		_ = cmd1.Process.Kill()
-		t.Fatal("first process never reached Send")
-	}
-
-	cmd2 := exec.Command(exe, "-test.run=^TestHelperExternalLockProcess$")
-	cmd2.Env = append(os.Environ(),
-		"EVO_TEST_EXT_LOCK_ROOT="+root,
-		"EVO_TEST_EXT_LOCK_OUT="+out2,
-		"EVO_TEST_EXT_LOCK_ROLE=second",
-	)
-	if out, err := cmd2.CombinedOutput(); err != nil {
-		_ = os.WriteFile(goFile, []byte("go"), 0600)
-		_ = cmd1.Wait()
-		t.Fatalf("second process failed: %v\n%s", err, out)
-	}
-	_ = os.WriteFile(goFile, []byte("go"), 0600)
-	if err := cmd1.Wait(); err != nil {
-		t.Fatalf("first process wait: %v", err)
-	}
-
-	readOut := func(p string) (int, map[string]any) {
-		t.Helper()
-		b, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatalf("read %s: %v", p, err)
-		}
-		var wrap struct {
-			Sent  int    `json:"sent"`
-			Reply string `json:"reply"`
-		}
-		if err := json.Unmarshal(b, &wrap); err != nil {
-			t.Fatal(err)
-		}
-		var reply map[string]any
-		_ = json.Unmarshal([]byte(wrap.Reply), &reply)
-		return wrap.Sent, reply
-	}
-	sent1, rep1 := readOut(out1)
-	sent2, rep2 := readOut(out2)
-	if sent1 != 1 || rep1["status"] != "updated" {
-		t.Fatalf("process 1 unexpected: sent=%d reply=%#v", sent1, rep1)
-	}
-	if sent2 != 0 || rep2["reason"] != "API_RATE_LIMITED" {
-		t.Fatalf("process 2 must be blocked by cross-process LockCreate: sent=%d reply=%#v", sent2, rep2)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestHelperExternalLockProcess$")
+			cmd.Env = []string{
+				"EVO_TEST_EXT_LOCK_ROLE=first", "EVO_TEST_EXT_LOCK_ROOT=" + f.root, "EVO_TEST_EXT_LOCK_KIND=" + kind,
+				"TMPDIR=" + f.root, "TEMP=" + f.root, "TMP=" + f.root, "GORACE=atexit_sleep_ms=0",
+			}
+			cmd.Stderr = os.Stderr
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			}()
+			events := bufio.NewScanner(stdout)
+			expect := func(event string) {
+				t.Helper()
+				if !events.Scan() || events.Text() != event {
+					t.Fatalf("expected %s, got %q (%v)", event, events.Text(), events.Err())
+				}
+			}
+			resume := func() {
+				t.Helper()
+				if _, err := stdin.Write([]byte("+")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expect("reserved")
+			waited := false
+			out := f.confirmAtReservation(approval, func(waiting bool) {
+				if !waiting {
+					t.Fatal("second process acquired a separate reservation before Open")
+				}
+				waited = true
+				dir := intent.Dir(f.root)
+				if records, err := intent.ReadRecords(dir, nil); err != nil || len(records) != 0 {
+					t.Fatalf("receipt published before contention: count=%d err=%v", len(records), err)
+				}
+				// A cancelled probe can acquire a free lock but cannot wait.
+				target := strings.ToLower(stringArg(f.args, "id"))
+				scope, err := json.Marshal([]string{"external", "sample", f.tl.Name, sampleProject, target})
+				if err != nil {
+					t.Fatal(err)
+				}
+				probe, stop := context.WithCancel(t.Context())
+				stop()
+				lock, err := intent.LockCreate(probe, dir, string(scope))
+				if lock != nil {
+					lock.Close()
+				}
+				if err != context.Canceled {
+					t.Fatalf("expected the shared reservation to be held, got %v", err)
+				}
+				resume()
+			})
+			if !waited || out["reason"] != "API_RATE_LIMITED" || f.sent != 0 {
+				t.Fatalf("contender: waited=%t reason=%v sent=%d", waited, out["reason"], f.sent)
+			}
+			expect("sent")
+			live := f.pending()
+			if len(live) != 1 || !live[0].Sent || !live[0].InFlight() || live[0].PID != cmd.Process.Pid {
+				t.Fatal("expected one live sent receipt owned by the first process")
+			}
+			if kind == "update" {
+				resume()
+				if err := cmd.Wait(); err != nil || len(f.pending()) != 0 {
+					t.Fatalf("first process did not complete cleanly: %v", err)
+				}
+				return
+			}
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err == nil || ctx.Err() != nil {
+				t.Fatalf("expected abrupt exit before the reply: %v", err)
+			}
+			f.ctx = recovery
+			for _, id := range []string{old, ""} {
+				reply := f.call(id)
+				cut, _ := reply["interrupted"].(map[string]any)
+				fresh := stringArg(reply, "preview_id")
+				if reply["status"] != "confirmation_required" || fresh == "" || fresh == old ||
+					toJSON(cut["ids"]) != toJSON([]string{live[0].ID}) || f.sent != 0 {
+					t.Fatalf("expected renewed approval for the interrupted create, sent=%d", f.sent)
+				}
+				pending := f.pending()
+				if len(pending) != 1 || pending[0].ID != live[0].ID || !pending[0].Sent || pending[0].InFlight() {
+					t.Fatal("interrupted receipt lost or still owned after the crash")
+				}
+			}
+		})
 	}
 }

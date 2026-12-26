@@ -15,20 +15,6 @@ import (
 	"time"
 )
 
-var allowedKubeChildEnvKeys = map[string]bool{
-	"PATH": true, "PATHEXT": true, "SYSTEMROOT": true, "WINDIR": true,
-	"HOME": true, "USER": true, "USERPROFILE": true,
-	"HOMEDRIVE": true, "HOMEPATH": true, "APPDATA": true, "LOCALAPPDATA": true,
-	"TMP": true, "TEMP": true, "TMPDIR": true,
-	"LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TERM": true, "TZ": true,
-	"XDG_CACHE_HOME": true, "XDG_CONFIG_HOME": true, "XDG_DATA_HOME": true, "XDG_DATA_DIRS": true,
-	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
-	"HELM_REGISTRY_CONFIG": true, "HELM_REPOSITORY_CONFIG": true, "HELM_CACHE_HOME": true,
-	"HELM_PLUGINS": true, "DOCKER_CONFIG": true,
-	"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
-	"KUBERC": true, "KUBECONFIG": true,
-}
-
 func TestChildEnvDropsServerSecrets(t *testing.T) {
 	srcDir := t.TempDir()
 	srcFile := filepath.Join(srcDir, "probe.go")
@@ -38,7 +24,13 @@ import (
 	"os"
 )
 func main() {
-	_ = json.NewEncoder(os.Stdout).Encode(os.Environ())
+	info, err := os.Stat(os.Getenv("KUBECONFIG"))
+	if err != nil || !info.Mode().IsRegular() {
+		os.Exit(2)
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(os.Environ()); err != nil {
+		os.Exit(3)
+	}
 }
 `
 	if err := os.WriteFile(srcFile, []byte(probeSrc), 0600); err != nil {
@@ -63,7 +55,21 @@ func main() {
 		t.Fatal(err)
 	}
 
-	t.Setenv("PATH", binDir)
+	// Run the real launcher in a clean parent, independent of the user's
+	// environment. Only the two probes are on its search path.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := exec.CommandContext(t.Context(), exe, "-test.run=^TestHelperKubeChildEnv$")
+	parent.Env = []string{
+		"PATH=" + binDir, "HOME=" + srcDir, "TMPDIR=" + srcDir, "TEMP=" + srcDir, "TMP=" + srcDir,
+		"HTTPS_PROXY=http://proxy:3128", "ALL_PROXY=http://user:canary@proxy.invalid",
+		"http_proxy=user:canary@proxy.invalid", "DISPLAY=canary", "BROWSER=canary",
+	}
+	if runtime.GOOS == "windows" {
+		parent.Env = append(parent.Env, "SYSTEMROOT="+os.Getenv("SYSTEMROOT"))
+	}
 	for _, key := range []string{
 		"CLOUDRU_KEY_ID", "cloudru_key_id", "CLOUDRU_SECRET", "CLOUDRU_S3_SECRET_KEY",
 		"EVO_MODULE_SAMPLE_TOKEN", "evo_module_sample_token",
@@ -71,58 +77,52 @@ func main() {
 		"EVOLUTION_PROJECT_ID", "MCP_BEARER_TOKEN", "mcp_bearer_token",
 		"UNEXPECTED_EXTRA_CANARY", "KUBERC", "KUBECONFIG",
 	} {
-		t.Setenv(key, "canary")
+		parent.Env = append(parent.Env, key+"=canary")
 	}
-	t.Setenv("HTTPS_PROXY", "http://proxy:3128")
-	t.Setenv("ALL_PROXY", "http://user:canary@proxy.invalid")
-	t.Setenv("http_proxy", "user:canary@proxy.invalid")
-	t.Setenv("DISPLAY", "canary")
-	t.Setenv("BROWSER", "canary")
-
-	checkEnv := func(name string, env []string) {
-		t.Helper()
-		seen := map[string]string{}
-		for _, kv := range env {
-			k, v, ok := strings.Cut(kv, "=")
-			if !ok {
-				t.Fatalf("%s: malformed env entry %q", name, kv)
-			}
-			upper := strings.ToUpper(k)
-			if !allowedKubeChildEnvKeys[upper] {
-				t.Fatalf("%s: unexpected env var leaked into child: %s", name, k)
-			}
-			if (upper == "HTTP_PROXY" || upper == "HTTPS_PROXY" || upper == "ALL_PROXY" || upper == "NO_PROXY") && strings.Contains(v, "@") {
-				t.Fatalf("%s: proxy with userinfo leaked into child: %s", name, k)
-			}
-			seen[upper] = v
-		}
-		if seen["HTTPS_PROXY"] != "http://proxy:3128" {
-			t.Fatalf("%s: HTTPS_PROXY = %q, want http://proxy:3128", name, seen["HTTPS_PROXY"])
-		}
-		if _, ok := seen["ALL_PROXY"]; ok {
-			t.Fatalf("%s: ALL_PROXY with credentials was not stripped", name)
-		}
-		if _, ok := seen["HTTP_PROXY"]; ok {
-			t.Fatalf("%s: http_proxy with credentials was not stripped", name)
-		}
-		if seen["KUBERC"] != "off" {
-			t.Fatalf("%s: KUBERC = %q, want off", name, seen["KUBERC"])
-		}
-		kc := seen["KUBECONFIG"]
-		if kc == "" || kc == "canary" {
-			t.Fatalf("%s: KUBECONFIG = %q, want temp file", name, kc)
-		}
+	if out, err := parent.CombinedOutput(); err != nil {
+		t.Fatalf("launch probes: %v\n%s", err, out)
 	}
+}
 
+func TestHelperKubeChildEnv(t *testing.T) {
+	if os.Getenv("UNEXPECTED_EXTRA_CANARY") != "canary" {
+		return
+	}
 	for _, name := range []string{"kubectl", "helm"} {
 		out, err := run(t.Context(), "test", "", 10*time.Second, name)
 		if err != nil {
-			t.Fatalf("%s child environment: %v", name, err)
+			t.Fatalf("%s child probe (exit 2 means missing kubeconfig): %v", name, err)
 		}
-		var childEnv []string
-		if err := json.Unmarshal([]byte(out), &childEnv); err != nil {
-			t.Fatalf("%s decode child env %q: %v", name, out, err)
+		var env []string
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatalf("%s decode child env: %v", name, err)
 		}
-		checkEnv(name, childEnv)
+		home := os.Getenv("HOME")
+		want := map[string]string{
+			"PATH": os.Getenv("PATH"), "HOME": home, "TMPDIR": home, "TEMP": home, "TMP": home,
+			"HTTPS_PROXY": "http://proxy:3128", "KUBERC": "off", "KUBECONFIG": "",
+		}
+		if runtime.GOOS == "windows" {
+			want["SYSTEMROOT"] = os.Getenv("SYSTEMROOT")
+		}
+		for _, entry := range env {
+			key, value, ok := strings.Cut(entry, "=")
+			expected, known := want[key]
+			if !ok || !known {
+				t.Fatalf("%s: unexpected or duplicate variable %s", name, key)
+			}
+			delete(want, key)
+			if key == "KUBECONFIG" {
+				match, _ := filepath.Match("kubecfg-*.yaml", filepath.Base(value))
+				if !match || filepath.Dir(value) != home {
+					t.Fatalf("%s: expected a temporary kubeconfig in the isolated directory", name)
+				}
+			} else if value != expected {
+				t.Fatalf("%s: incorrect value for %s", name, key)
+			}
+		}
+		for key := range want {
+			t.Errorf("%s: missing variable %s", name, key)
+		}
 	}
 }
