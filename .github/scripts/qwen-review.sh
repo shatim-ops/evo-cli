@@ -71,15 +71,15 @@ sensitive() {
       # sensitivePaths: workflows with secrets, then secrets and consent.
       .github/* | internal/workflows/*) found=1 ;;
       *_test.go) ;;
-      internal/auth/* | internal/confirm/* | internal/config/* | \
+      internal/auth/* | internal/confirm/* | internal/config/* | internal/gateway/* | \
         internal/tools/gate.go | internal/tools/registry.go | internal/tools/decl.go | internal/tools/tools_secret.go | \
-        internal/tools/secret_writes.go | internal/tools/effect.go | internal/tools/cli_spec.go | \
+        internal/tools/secret_writes.go | internal/tools/effect.go | internal/tools/cli_spec.go | internal/tools/external.go | \
         internal/tools/intent.go | internal/tools/retry_confirmation.go | internal/tools/intent_targets.go | internal/tools/tools_stack.go | \
         internal/tools/network_retry.go | internal/tools/network_preflight.go | internal/tools/network_delete_receipt.go | internal/tools/namecheck.go | \
         internal/tools/provision_receipt.go | internal/tools/provision_access.go | internal/deployplan/apply.go | \
         internal/tools/history.go | internal/history/* | internal/tools/tools_history.go | internal/cli/history_view.go | \
         internal/tools/tools_auth.go | internal/intent/* | internal/secret/* | internal/secretsent/* | internal/login/flow.go | \
-        internal/cli/trees.go | internal/cli/login.go | internal/floatingip/floatingip.go | internal/receipt/receipt.go | \
+        internal/cli/trees.go | internal/cli/login.go | internal/cli/tools.go | internal/floatingip/floatingip.go | internal/receipt/receipt.go | \
         internal/tools/preview_args.go | internal/tools/made_repeat.go | internal/tools/errreason.go | internal/tools/delete_preview.go | \
         internal/tools/tools_backup.go | internal/tools/tools_k8s_upgrade.go | internal/tools/journal.go | internal/tools/card.go | internal/tools/completion.go | \
         internal/tools/untrusted.go | internal/journal/journal.go | internal/mcp/http.go | \
