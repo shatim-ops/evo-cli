@@ -10,7 +10,7 @@ on:
   push:
     tags: ["v*"]
   # Запуск из tag.yml (тег, поставленный GITHUB_TOKEN, push-событие не даёт).
-  # Только на теге: с ветки релиз не собирается (условие у job ci).
+  # Только на теге: с ветки релиз не собирается (условие у job approve).
   workflow_dispatch:
 
 # По умолчанию ничего; права выдаются по job.
@@ -30,11 +30,38 @@ jobs:
     steps:
       - run: echo "выпуск ${GITHUB_REF_NAME} одобрен"
 
+  # Прямой push тега минует tag.yml. Проверяем коммит до общего CI,
+  # чтобы без проверки не выпускались ни архивы, ни образ.
+  verify-tag:
+    needs: approve
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Проверка коммита тега и changelog.d
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$sha" refs/remotes/origin/main || {
+            echo "::error::тег $GITHUB_REF_NAME ($sha) не входит в origin/main"
+            exit 1
+          }
+          files="$(git ls-tree -r --name-only "$sha" -- changelog.d/)"
+          if [[ -n "$files" && "$files" != changelog.d/README.md ]]; then
+            echo "::error::на теге $GITHUB_REF_NAME ($sha) остались несвёрнутые фрагменты changelog.d"
+            exit 1
+          fi
+          echo "tag verified: $GITHUB_REF_NAME sha=$sha"
+
   # Тот же workflow, что на каждом push/PR: build, vet, gofmt, test -race на
   # трёх ОС, govulncheck, goreleaser check. Релиз не собирается, пока он
   # не зелёный.
   ci:
-    needs: approve
+    needs: verify-tag
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read

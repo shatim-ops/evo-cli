@@ -23,6 +23,10 @@ case "$1" in
 list)
 	[ "$2" = ./internal/tools ] && { echo github.com/shatim-ops/evo-cli/internal/tools; exit 0; }
 	[ "$2" = ./internal/cli ] && { echo github.com/shatim-ops/evo-cli/internal/cli; exit 0; }
+	if [ -f "$d/list_partial_fail" ]; then
+		echo github.com/shatim-ops/evo-cli/cmd/evo
+		exit 1
+	fi
 	printf '%s\n' github.com/shatim-ops/evo-cli/cmd/evo github.com/shatim-ops/evo-cli/internal/tools github.com/shatim-ops/evo-cli/internal/cli ;;
 test)
 	shift
@@ -290,6 +294,17 @@ answer 2 0 <<<"$(printf 'ok  \t%s/internal/tools\t300.0s\n' "$m")"
 times_ times-windows Windows 0 -race -timeout 20m
 [ "$(grep -c 'Время пакетов go test' "$FAKE_DIR/summary")" = 1 ] || { echo "FAIL times-windows: таблица не одна"; fail=1; }
 [ "$(grep '^| internal' "$FAKE_DIR/summary" | head -1)" = '| internal/tools | 300 |' ] || { echo "FAIL times-windows: порядок"; cat "$FAKE_DIR/summary"; fail=1; }
+
+# Ошибка go list ./... с частичным stdout не должна запускать урезанный список.
+fresh list-partial-fail
+: >"$FAKE_DIR/list_partial_fail"
+PATH="$work/bin:$PATH" RUNNER_OS=macOS GITHUB_EVENT_NAME=push GITHUB_OUTPUT="$FAKE_DIR/output" \
+	"$here/go_test_ci.sh" go test -race -count=1 -shuffle=off >"$FAKE_DIR/out" 2>&1
+rc=$?
+if [ "$rc" = 0 ] || [ -s "$FAKE_DIR/calls" ]; then
+	echo "FAIL list-partial-fail: код $rc, go test вызывался: $(cat "$FAKE_DIR/calls" 2>/dev/null)"
+	fail=1
+fi
 
 [ "$fail" = 0 ] && echo "go_test_ci: ok"
 exit "$fail"
