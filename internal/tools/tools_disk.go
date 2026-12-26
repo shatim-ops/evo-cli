@@ -471,10 +471,9 @@ func settlingPlan(err error, diskID, tool string, args map[string]any) (*Plan, e
 // disk_can_not_be_detached_from_current_state: cloud-e2e of the 1.5
 // candidate, run 142, #521). Any other state — known or not — is left to
 // the platform, as before D53.
-// Image and backup operations also block deletion without waiting.
-var diskTransient = map[string]struct{ blockDelete bool }{
-	"attaching": {}, "detaching": {}, "extending": {}, "creating": {},
-	"reimaging": {blockDelete: true}, "backing_up": {blockDelete: true}, "image_creating": {blockDelete: true},
+var diskTransient = map[string]bool{
+	"attaching": true, "detaching": true, "extending": true, "creating": true,
+	"reimaging": true, "backing_up": true, "image_creating": true,
 }
 
 // diskSettleTimeout bounds the wait before the question for a disk in a
@@ -492,15 +491,15 @@ func settledDisk(ctx context.Context, eng *engine.Engine, diskID string) (map[st
 	if err != nil {
 		return nil, err
 	}
-	if _, busy := diskTransient[diskState(d)]; !busy {
-		return d, nil
+	if st, _ := d["state"].(string); !diskTransient[st] {
+		// Some cards report only status. Prefer state when both are present.
+		if st != "" || !diskTransient[stringArg(d, "status")] {
+			return d, nil
+		}
 	}
 	last, timedOut, err := waitDisk(ctx, eng, diskID, eng.Config.ProjectID, diskSettleTimeout,
 		i18n.T("Disk %s: %s, waiting until it settles…", "Диск %s: %s, жду, пока состояние устоится…"),
-		func(st string) (bool, error) {
-			_, busy := diskTransient[st]
-			return !busy, nil
-		})
+		func(st string) (bool, error) { return !diskTransient[st], nil })
 	switch {
 	case err != nil:
 		return nil, err
@@ -512,8 +511,7 @@ func settledDisk(ctx context.Context, eng *engine.Engine, diskID string) (map[st
 		return nil, err
 	}
 	// The card can still be busy even after the list reports a settled state.
-	st := diskState(d)
-	if _, busy := diskTransient[st]; busy {
+	if st := diskState(d); diskTransient[st] {
 		return nil, diskBusyError(diskID, st)
 	}
 	return d, nil
@@ -824,7 +822,9 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	if deleting := alreadyDeleting(label, state, map[string]any{"id": diskID, "name": name, "status": state}); deleting != nil {
 		return deleting, nil
 	}
-	if diskTransient[state].blockDelete {
+	// Refuse deletion immediately during image and backup operations.
+	switch state {
+	case "reimaging", "backing_up", "image_creating":
 		return nil, diskBusyError(diskID, state)
 	}
 	if vms, err := diskAttachedError(diskID, disk); err != nil {
