@@ -665,7 +665,9 @@ jobs:
         run: |
           go install golang.org/x/tools/cmd/deadcode@v0.38.0
           fake="^($(jq -r 'del(._comment) | keys | map(. + "/") | join("|")' scripts/fake-servers.json))"
-          dead="$("$(go env GOPATH)/bin/deadcode" ./... | grep -Ev "$fake" || true)"
+          # Ошибка самого анализатора не скрывается за || true (допускается только пустой grep).
+          raw="$("$(go env GOPATH)/bin/deadcode" ./...)"
+          dead="$(printf '%s\n' "$raw" | grep -Ev "$fake" || true)"
           if [ -n "$dead" ]; then echo "недостижимый код:"; echo "$dead"; exit 1; fi
 
   # Сторож «тест не открывает соединений вне loopback» (строка плана 1.9 о
