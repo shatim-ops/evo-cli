@@ -98,16 +98,12 @@ func (m *mount) register() (Result, []tools.ExternalRead, error) {
 		for _, op := range mod.Tools {
 			e := mod.Declaration(op)
 			if mod.Contract == currentContract {
-				switch m.tokens.(type) {
-				case profileSource:
-					e.TokenSource = "profile"
-				case FileTokenSource, *FileTokenSource:
-					e.TokenSource = "file"
-				default:
-					e.TokenSource = "env"
-				}
+				e.TokenSource = m.sourceKind()
 			}
 			if op.Profile == mutationProfile {
+				e.CallerFingerprint = func(ctx context.Context) (string, error) {
+					return m.fingerprint(ctx, mod)
+				}
 				e.Plan = func(ctx context.Context, args map[string]any) (map[string]any, error) {
 					return m.plan(ctx, mod, op, args)
 				}
@@ -187,18 +183,11 @@ func (m *mount) checkLocal(ctx context.Context, mod Module) error {
 	if !m.limits.available(mod.providerHost()) {
 		return errRate
 	}
-	switch source := m.tokens.(type) {
-	case profileSource:
-		if !isPlatformHost(mod.Endpoint) {
-			return errProfileHost
-		}
-		_, err := source.localProfile()
-		return err
-	case EnvTokenSource, *EnvTokenSource, FileTokenSource, *FileTokenSource:
-		_, err := source.Token(ctx, mod.Auth)
+	fp, err := m.fingerprint(ctx, mod)
+	if err != nil {
 		return err
 	}
-	return nil
+	return tools.CheckExternalCaller(ctx, fp)
 }
 
 func (m *mount) exchange(parent context.Context, mod Module, op Operation, args map[string]any, secrets []string, timeout time.Duration, begin func() error) (exchangeResult, error) {
@@ -241,6 +230,13 @@ func (m *mount) exchange(parent context.Context, mod Module, op Operation, args 
 	}
 	if _, invalid := checkToken(token); err != nil || invalid != nil {
 		return result, errToken
+	}
+	// The resolver checks the key bound to its IAM provider. For file
+	// and env compare the exact bytes selected for this HTTP exchange.
+	if !profile {
+		if err := tools.CheckExternalCaller(ctx, callerMAC(m.sourceKind(), current.Auth, token)); err != nil {
+			return result, err
+		}
 	}
 	started := clock.Now()
 	if !admission.validAt(started) {

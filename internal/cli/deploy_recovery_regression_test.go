@@ -335,7 +335,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			unwrapJSONWorldCloud(t)
 			dir := w.dir
-			saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			saveTestDeployPlan(t, dir, planID, time.Hour)
 
 			var mu sync.Mutex
 			vmCreates, fipCreates := 0, 0
@@ -496,7 +496,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 		w, _ := withJSONWorld(t)
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
-		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		saveTestDeployPlan(t, dir, planID, time.Hour)
 
 		var mu sync.Mutex
 		vmCreates, fipCreates := 0, 0
@@ -602,7 +602,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 		w, _ := withJSONWorld(t)
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
-		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		saveTestDeployPlan(t, dir, planID, time.Hour)
 
 		var mu sync.Mutex
 		vmCreates, fipCreates := 0, 0
@@ -687,7 +687,7 @@ func TestDeploy_SavedPlanEmptyListBlocksDuplicate_CLIAndMCP(t *testing.T) {
 			dir := w.dir
 			writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n")
 
-			plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			plan := saveTestDeployPlan(t, dir, planID, time.Hour)
 			plan.Continuation = &deployplan.ContinuationBinding{
 				VMID:          vmUUID,
 				CreatedByPlan: true,
@@ -833,7 +833,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		w, _ := withJSONWorld(t)
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
-		plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		plan := saveTestDeployPlan(t, dir, planID, time.Hour)
 		plan.Continuation = &deployplan.ContinuationBinding{VMID: vmUUID, CreatedByPlan: true}
 		if err := deployplan.Save(dir, plan); err != nil {
 			t.Fatal(err)
@@ -859,7 +859,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		w, _ := withJSONWorld(t)
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
-		plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		plan := saveTestDeployPlan(t, dir, planID, time.Hour)
 		plan.Continuation = &deployplan.ContinuationBinding{VMID: vmUUID, CreatedByPlan: true}
 		if err := deployplan.Save(dir, plan); err != nil {
 			t.Fatal(err)
@@ -885,7 +885,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		w, _ := withJSONWorld(t)
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
-		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		saveTestDeployPlan(t, dir, planID, time.Hour)
 		world := w.rt.extra
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID {
@@ -906,7 +906,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		w, _ := withJSONWorld(t)
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
-		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		saveTestDeployPlan(t, dir, planID, time.Hour)
 		world := w.rt.extra
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet {
@@ -930,7 +930,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		w, _ := withJSONWorld(t)
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
-		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		saveTestDeployPlan(t, dir, planID, time.Hour)
 		world := w.rt.extra
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet {
@@ -982,7 +982,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		}
 
 		// Save a plan belonging to otherProjectID with Continuation.VMID = otherProjVM.
-		otherPlan := saveTestDeployPlan(t, dir, otherPlanID, time.Now().Add(time.Hour))
+		otherPlan := saveTestDeployPlan(t, dir, otherPlanID, time.Hour)
 		otherPlan.ProjectID = otherProjectID
 		otherPlan.Continuation = &deployplan.ContinuationBinding{VMID: otherProjVM, CreatedByPlan: true}
 		if err := deployplan.Save(dir, otherPlan); err != nil {
@@ -1075,7 +1075,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n")
 		_ = os.Remove(state.DefaultPath(dir))
 
-		plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		plan := saveTestDeployPlan(t, dir, planID, time.Hour)
 		plan.CreatedVM = &deployplan.CreatedVMBinding{VMID: vmUUID, Description: "evo-vm-test"}
 		plan.Continuation = &deployplan.ContinuationBinding{VMID: vmUUID, CreatedByPlan: true, Description: "evo-vm-test"}
 		if err := deployplan.Save(dir, plan); err != nil {
@@ -1121,7 +1121,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		}
 
 		// Ambiguity guard: with two valid continuation plans in the same project, vm_id must not be guessed.
-		plan2 := saveTestDeployPlan(t, dir, otherPlanID, time.Now().Add(time.Hour))
+		plan2 := saveTestDeployPlan(t, dir, otherPlanID, time.Hour)
 		plan2.CreatedVM = &deployplan.CreatedVMBinding{VMID: foreignVMUUID, Description: "evo-vm-test-2"}
 		plan2.Continuation = &deployplan.ContinuationBinding{VMID: foreignVMUUID, CreatedByPlan: true, Description: "evo-vm-test-2"}
 		if err := deployplan.Save(dir, plan2); err != nil {
@@ -1170,7 +1170,7 @@ func TestDeployApply_ConfirmedOwnVMCannotBeOverwrittenByPreview(t *testing.T) {
 	unwrapJSONWorldCloud(t)
 	dir := w.dir
 
-	plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+	plan := saveTestDeployPlan(t, dir, planID, time.Hour)
 	plan.Continuation = &deployplan.ContinuationBinding{
 		VMID:           vmA,
 		FloatingIPID:   fipA,
@@ -2087,7 +2087,7 @@ func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *test
 		t.Run("refuses/"+bc.name, func(t *testing.T) {
 			w, c := setupWorld(t)
 			dir := w.dir
-			saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			saveTestDeployPlan(t, dir, planID, time.Hour)
 			bc.breakState(t, state.DefaultPath(dir))
 
 			// 1. Standard MCP deploy_apply: preview, wait=true, wait=false, and explicit vm_id.
@@ -2188,7 +2188,7 @@ func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *test
 
 			// 1. MCP deploy_apply (wait=false)
 			w, c := setupWorld(t)
-			saveTestDeployPlan(t, w.dir, planID, time.Now().Add(time.Hour))
+			saveTestDeployPlan(t, w.dir, planID, time.Hour)
 			resetState(w.dir)
 			srv := newParityServer()
 			raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, "wait": false})
@@ -2206,7 +2206,7 @@ func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *test
 
 			// 2. CLI evo deploy apply --yes --wait=false --json
 			w2, c2 := setupWorld(t)
-			saveTestDeployPlan(t, w2.dir, planID, time.Now().Add(time.Hour))
+			saveTestDeployPlan(t, w2.dir, planID, time.Hour)
 			resetState(w2.dir)
 			newProcess()
 			code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--yes", "--wait=false", "--json")
@@ -2391,7 +2391,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 						deployplan.SSHPortWait = 100 * time.Millisecond
 						t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
 						dir := w.dir
-						plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+						plan := saveTestDeployPlan(t, dir, planID, time.Hour)
 						plan.Network.FloatingIP = nm.floatingIP
 						plan.Ports = []int{8080}
 						if err := deployplan.Save(dir, plan); err != nil {
@@ -2794,7 +2794,7 @@ func TestDeployApply_PublicRecordedFIP_UnavailablePrimary_CLIAndMCP(t *testing.T
 				t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
 				dir := w.dir
 
-				plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+				plan := saveTestDeployPlan(t, dir, planID, time.Hour)
 				plan.Network.FloatingIP = true
 				plan.Ports = []int{8080}
 				plan.Continuation = &deployplan.ContinuationBinding{
@@ -3331,7 +3331,7 @@ func TestDeployApply_PrimaryVsFIPConflictOrdering_CLIAndMCP(t *testing.T) {
 					t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
 					dir := w.dir
 
-					plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+					plan := saveTestDeployPlan(t, dir, planID, time.Hour)
 					plan.Network.FloatingIP = true
 					plan.Ports = []int{8080}
 					plan.Continuation = &deployplan.ContinuationBinding{
@@ -3596,7 +3596,7 @@ func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t
 			t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
 			dir := w.dir
 
-			plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			plan := saveTestDeployPlan(t, dir, planID, time.Hour)
 			plan.Network.FloatingIP = sc.floatingIP
 			plan.Ports = []int{8080}
 			plan.Continuation = &deployplan.ContinuationBinding{
@@ -3868,7 +3868,7 @@ func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t
 		w, _ := withJSONWorld(t)
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
-		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		saveTestDeployPlan(t, dir, planID, time.Hour)
 
 		world := w.rt.extra
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
@@ -3974,7 +3974,7 @@ func TestDeployApplyThenDestroy_UnconfirmedFIPBlocksDelete_CLIAndMCP(t *testing.
 				unwrapJSONWorldCloud(t)
 				dir := w.dir
 
-				p := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+				p := saveTestDeployPlan(t, dir, planID, time.Hour)
 				p.Network.FloatingIP = true
 				p.Network.AttachFIPID = fipID
 				p.Continuation = &deployplan.ContinuationBinding{
@@ -4413,7 +4413,7 @@ func TestTargetedDestroy_DeployApplyExternalIPFalseKeepsExternalFIP_CLIAndMCP(t 
 				unwrapJSONWorldCloud(t)
 				dir := w.dir
 
-				p := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+				p := saveTestDeployPlan(t, dir, planID, time.Hour)
 				p.Network.FloatingIP = false
 				p.Network.AttachFIPID = ""
 				if err := deployplan.Save(dir, p); err != nil {

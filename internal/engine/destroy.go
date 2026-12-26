@@ -412,7 +412,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 	prevStatus := active.Status
 	active.Status = "destroying"
-	active.UpdatedAt = time.Now()
+	active.UpdatedAt = clock.Now()
 	stateFile.UpsertDeployment(*active)
 	if err := state.Write(statePath, stateFile); err != nil {
 		return err

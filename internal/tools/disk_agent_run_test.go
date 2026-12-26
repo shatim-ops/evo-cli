@@ -170,3 +170,62 @@ func TestDiskDetach_ADiskNoVMHasIsARepeat(t *testing.T) {
 		}
 	}
 }
+
+func (c *agentDiskCloud) DeleteDisk(context.Context, string, string) error {
+	c.wrote("delete")
+	return nil
+}
+func (c *agentDiskCloud) ListDisks(context.Context, string) ([]map[string]any, error) {
+	return []map[string]any{c.disk}, nil
+}
+
+func TestDiskAttachmentsBeforeConsent(t *testing.T) {
+	bm := []any{map[string]any{"id": faultID(77), "name": "bm-1", "extra": "private-field"}}
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+		reason string
+	}{
+		{"server", map[string]any{"servers": bm}, "USAGE"},
+		{"empty", map[string]any{"vms": []any{}, "servers": []any{}}, "API_ERROR"},
+		{"bad", map[string]any{"servers": "bad", "state": "available"}, "API_ERROR"},
+		{"blank", map[string]any{"servers": []any{map[string]any{"id": " "}}, "vms": []any{}}, "API_ERROR"},
+		{"invalid vm", map[string]any{"vms": []any{map[string]any{"id": 7}}}, "API_ERROR"},
+		{"null", map[string]any{"vms": nil, "state": "available"}, "API_ERROR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := tc.fields
+			d["id"] = faultDisk
+			if d["state"] == nil {
+				d["state"] = "in_use"
+			}
+			r, c := agentDiskWorld(t, d)
+			for _, tool := range []string{"disk_delete", "disk_attach", "disk_detach"} {
+				for _, confirmed := range []bool{false, true} {
+					args := map[string]any{"disk_id": faultDisk, "confirmed": confirmed}
+					if tool != "disk_delete" {
+						args["vm"] = "web"
+					}
+					m, text, failed := callNamed(t, r, tool, args)
+					if !failed || m["reason"] != tc.reason || len(c.writes) != 0 || m["preview"] != nil || strings.Contains(text, "disk_detach") || tc.name == "server" && (!strings.Contains(text, "Bare Metal") || !strings.Contains(text, "bm-1")) {
+						t.Errorf("%s: %s", tool, text)
+					}
+				}
+			}
+			for _, tool := range []string{"disk_get", "disk_list"} {
+				args := map[string]any{}
+				if tool == "disk_get" {
+					args["disk_id"] = faultDisk
+				}
+				_, text, failed := callNamed(t, r, tool, args)
+				if failed || strings.Contains(text, "private-field") || tc.name == "server" && (!strings.Contains(text, "bm-1") || !strings.Contains(text, "servers") || strings.Contains(text, "attached_to")) || tc.name == "bad" && (!strings.Contains(text, "not_checked") || !strings.Contains(text, "servers")) {
+					t.Errorf("%s: %s", tool, text)
+				}
+			}
+		})
+	}
+	r, c := agentDiskWorld(t, map[string]any{"id": faultDisk, "state": "available"})
+	if _, text, failed := callNamed(t, r, "disk_delete", map[string]any{"disk_id": faultDisk, "confirmed": true}); failed || len(c.writes) != 1 {
+		t.Fatal(text)
+	}
+}

@@ -110,7 +110,7 @@
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
 |---|---|---|---|---|---|
 | `list_disk_types` | `evo disk types` | нет | — | List available Cloud.ru disk types (UUID + name, e.g. | Типы дисков (UUID и имя, например SSD или HDD) |
-| `disk_list` | `evo disk list` | нет | — | List block-storage disks (id, name, size_gb, state, disk_type, zone, attached VMs). | Диски: id, имя, размер, состояние, тип, зона, к каким ВМ подключены |
+| `disk_list` | `evo disk list` | нет | — | List block-storage disks (id, name, size_gb, state, disk_type, zone, attached VMs and Bare Metal servers). | Диски: id, имя, размер, состояние, тип, зона, подключения к ВМ и Bare Metal |
 | `disk_get` | `evo disk get` | нет | `disk_id` | Read a block-storage disk by UUID in one disk GET. | Карточка диска по UUID, включая шифрование и подключённые ВМ |
 | `disk_create` | `evo disk create` | да | `name`, `size_gb` | Create a disk. | Создать диск (с --attach-to — в зоне ВМ и сразу подключить) |
 | `disk_attach` | `evo disk attach` | да | `disk_id`, `vm` | Attach an existing disk to a VM (POST /disks/{id}/attach). | Подключить диск к ВМ (диск и ВМ должны быть в одной зоне) |

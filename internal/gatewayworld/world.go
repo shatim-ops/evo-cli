@@ -127,6 +127,15 @@ func (w *World) Token(subject string) string {
 	return w.tokens[subject]
 }
 
+// Refresh issues a new bearer for the same test subject.
+func (w *World) Refresh(subject string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.tokens[subject]; ok {
+		w.tokens[subject] = rand.Text()
+	}
+}
+
 // Revoke invalidates the bearer even for previously initialized sessions.
 func (w *World) Revoke(subject string) {
 	w.mu.Lock()

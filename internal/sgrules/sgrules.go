@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -748,7 +749,7 @@ func Close(ctx context.Context, cloud provision.CloudAPI, sf *state.File, recID,
 		res.addFailure(label, r)
 	}
 	rec.OpenedRules = left
-	rec.UpdatedAt = time.Now()
+	rec.UpdatedAt = clock.Now()
 	return res
 }
 
@@ -796,5 +797,5 @@ func Retire(sf *state.File, recID string) {
 		return
 	}
 	rec.Status = "destroyed"
-	rec.UpdatedAt = time.Now()
+	rec.UpdatedAt = clock.Now()
 }

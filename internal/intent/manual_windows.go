@@ -14,13 +14,13 @@ import (
 )
 
 // ManualCloseSupported returns an explicit refusal on Windows without touching
-// the filesystem. Native Windows support is planned for 1.11.
+// the filesystem.
 func ManualCloseSupported() error {
 	return clerrors.New(
 		clerrors.CodeConfigInvalid,
 		i18n.T(
-			"Manual closing of intent receipts is not supported on Windows yet and is planned for 1.11.",
-			"Ручное закрытие записей намерений на Windows пока не поддерживается и запланировано на 1.11.",
+			"Manual closing of intent receipts is not supported on Windows yet.",
+			"Ручное закрытие записей намерений на Windows пока не поддерживается.",
 		),
 		i18n.T(
 			"Use 'evo doctor' or 'evo history --check' to inspect open receipts.",

@@ -645,7 +645,7 @@ func registerTools() []Tool {
 			InputSchema: objSchema(map[string]any{
 				"backup_id":   uuidProp("Backup UUID (from backup_list); a disk's, created."),
 				"name":        strProp("Name of the new disk."),
-				"disk_type":   strProp("Disk type of the new disk (name or id, from disk_types). Default: the backup's; when it names none, the platform's."),
+				"disk_type":   strProp("Disk type of the new disk (name or id, from list_disk_types). Default: the backup's; when it names none, the platform's."),
 				"description": strProp("Description of the new disk."),
 				"wait":        boolPropTrue("false: answer once the platform took the restore. Default: wait until the disk is available (MCP: up to ~45 s)."),
 				"confirmed":   confirmedProp(),
@@ -653,12 +653,12 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "disk_list",
-			Description: "List block-storage disks (id, name, size_gb, state, disk_type, zone, attached VMs). Read-only.",
+			Description: "List block-storage disks (id, name, size_gb, state, disk_type, zone, attached VMs and Bare Metal servers). Read-only.",
 			InputSchema: objSchema(map[string]any{}),
 		},
 		{
 			Name:        "disk_get",
-			Description: "Read a block-storage disk by UUID in one disk GET. With --allow-project the server first checks the project's disk list. Returns size, type, zone, the reported bootable, encrypted, readonly and shared flags, serial_id and attached VMs. Fields the card could not establish are in not_checked.",
+			Description: "Read a block-storage disk by UUID in one disk GET. With --allow-project the server first checks the project's disk list. Returns size, type, zone, the reported bootable, encrypted, readonly and shared flags, serial_id, attached VMs and Bare Metal servers. Fields the card could not establish are in not_checked.",
 			InputSchema: objSchema(map[string]any{"disk_id": withMinLength(uuidProp("Disk UUID (from disk_list)."))}, "disk_id"),
 		},
 		{
@@ -2011,7 +2011,7 @@ func (s *Registry) uniqueSavedPlanVMID(eng *engine.Engine) string {
 	if err != nil {
 		return ""
 	}
-	now := time.Now()
+	now := clock.Now()
 	var vmID string
 	count := 0
 	for _, p := range plans {
@@ -3408,7 +3408,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	}
 	localKey := filled.KeyUsed
 	sshUser := firstNonEmptyStr(filled.Login, "user1")
-	createdAt := time.Now()
+	createdAt := clock.Now()
 	if adopted != nil {
 		sshUser, createdAt = firstNonEmptyStr(adoptRec.SSHUser, sshUser), adoptRec.CreatedAt
 		localKey = localKeyFingerprint != "" && localKeyFingerprint == provisionKeyFingerprint(in.PublicKey)
@@ -3788,7 +3788,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				SecurityGroupPorts:    ports.SecurityGroupPorts,
 				OpenedRules:           ports.OpenedRules,
 				CreatedAt:             createdAt,
-				UpdatedAt:             time.Now(),
+				UpdatedAt:             clock.Now(),
 			}
 			if clearPersonalAccess {
 				rec.ClearVMAccess()
@@ -3834,7 +3834,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	} else if boundID != "" {
 		return errResult(continuedVMGoneError("provision", boundID, callerOf(ctx) != nil)), true
 	} else {
-		createStart := time.Now()
+		createStart := clock.Now()
 		removeFile = false
 		created, err := provision.CreateVMChecked(ctx, eng.Cloud, req)
 		if err == nil && echoesVMPassword(created.ID, imgMeta, filled) {
@@ -6545,7 +6545,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				sf.ForgetDeployAttempt(matchedAttempt.Description)
 			}
 			if fipLeft || extraPending || receiptPending || (len(ids) > 0 && (fipListPending || (alreadyGone && finalRetained.Unknown))) {
-				rec := state.DeploymentRecord{ID: target.ID, VMID: target.ID, VMName: target.Name, ProjectID: projectID, CreatedAt: time.Now()}
+				rec := state.DeploymentRecord{ID: target.ID, VMID: target.ID, VMName: target.Name, ProjectID: projectID, CreatedAt: clock.Now()}
 				if matchedAttempt != nil && matchedAttempt.CreatedBy != nil {
 					rec.CreatedBy = matchedAttempt.CreatedBy
 				}
@@ -6562,7 +6562,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				rec.FloatingIPConflict = rec.FloatingIPConflict || fipRec.FloatingIPConflict
 				rec.FloatingIPUnconfirmed = rec.FloatingIPUnconfirmed || fipRec.FloatingIPUnconfirmed
 				rec.VMIP = firstNonEmptyStr(fipRec.VMIP, rec.VMIP)
-				rec.UpdatedAt = time.Now()
+				rec.UpdatedAt = clock.Now()
 				sf.UpsertDeployment(rec)
 				// Re-verify disk receipts under the state lock against only the
 				// preview-approved set (adjusted for this call's own confirmed
@@ -7544,7 +7544,7 @@ func checkpointDestroyLostApproval(path, projectID, vmID string, releaseIP bool,
 // a re-run after the VM is gone releases what it held. recorded: a record
 // holds it now.
 func markDestroying(statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string) (recorded bool, _ error) {
-	now := time.Now()
+	now := clock.Now()
 	stateErr := state.Update(statePath, stateLockWait, func(sf *state.File) error {
 		marked := false
 		for _, d := range sf.Deployments {

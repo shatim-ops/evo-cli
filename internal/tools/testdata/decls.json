@@ -338,7 +338,7 @@
     "id_args": [
       "disk_id why=\"\" target=false ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[id name state disk_type zone serial_id vms] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[id name state disk_type zone serial_id vms servers] whole:false own:[] workload:false deep:false}"
   },
   "disk_list": {
     "project": true,

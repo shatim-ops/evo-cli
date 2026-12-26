@@ -341,6 +341,10 @@ func liveWorld(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks/"+liveID {
+		_, _ = io.WriteString(w, `{"id":"`+liveID+`","name":"`+liveName+`","state":"available","project_id":"`+dbaasProject+`"}`)
+		return true
+	}
 	item := `{"id":"` + liveID + `","name":"` + liveName + `","status":"RUNNING"}`
 	_, _ = io.WriteString(w, `{"id":"`+liveID+`","name":"`+liveName+`","status":"RUNNING","project_id":"`+dbaasProject+`",`+
 		`"items":[`+item+`],"total":1,"databases":[`+item+`],"users":[`+item+`],"routes":[{"id":"`+liveID+`","subnet":"192.0.2.0/24"}]}`)

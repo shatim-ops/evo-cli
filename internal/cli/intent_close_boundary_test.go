@@ -108,7 +108,7 @@ func TestContract_ManualReviewPreservesHistoryAndGuards_D121(t *testing.T) {
 		if err := json.Unmarshal([]byte(stderr), &payload); err != nil {
 			t.Fatalf("D121: invalid JSON error: %v (%q)", err, stderr)
 		}
-		if payload.Error.Reason != clerrors.CodeConfigInvalid || !strings.Contains(payload.Error.Message, "Windows") || !strings.Contains(payload.Error.Message, "1.11") {
+		if payload.Error.Reason != clerrors.CodeConfigInvalid || !strings.Contains(payload.Error.Message, "Windows") || strings.Contains(payload.Error.Message, "1.11") {
 			t.Fatalf("D121: unexpected Windows refusal: %+v", payload.Error)
 		}
 		after, err := os.ReadFile(path)
@@ -184,8 +184,8 @@ func TestIntentClose_Refusals(t *testing.T) {
 				if code != clerrors.ExitAuth {
 					t.Fatalf("exit = %d, want %d (stderr=%q)", code, clerrors.ExitAuth, stderr)
 				}
-				if !strings.Contains(stderr, "Windows") || !strings.Contains(stderr, "1.11") {
-					t.Fatalf("stderr %q must explain Windows deferral to 1.11", stderr)
+				if !strings.Contains(stderr, "Windows") || strings.Contains(stderr, "1.11") {
+					t.Fatalf("stderr %q must explain Windows deferral", stderr)
 				}
 			})
 		}
@@ -278,7 +278,7 @@ func TestIntentClose_UnsupportedSkipsLegacyMigration(t *testing.T) {
 		manualCloseSupported = func() error {
 			return clerrors.New(
 				clerrors.CodeConfigInvalid,
-				"Manual closing of intent receipts is not supported on Windows yet and is planned for 1.11.",
+				"Manual closing of intent receipts is not supported on Windows yet.",
 				"Use 'evo doctor' or 'evo history --check' to inspect open receipts.",
 			)
 		}
@@ -312,8 +312,8 @@ func TestIntentClose_UnsupportedSkipsLegacyMigration(t *testing.T) {
 				if payload.Error.Reason != clerrors.CodeConfigInvalid {
 					t.Fatalf("reason = %q, want %q", payload.Error.Reason, clerrors.CodeConfigInvalid)
 				}
-			} else if !strings.Contains(stderr, "Windows") || !strings.Contains(stderr, "1.11") {
-				t.Fatalf("stderr = %q, want Windows 1.11 refusal", stderr)
+			} else if !strings.Contains(stderr, "Windows") || strings.Contains(stderr, "1.11") {
+				t.Fatalf("stderr = %q, want Windows refusal", stderr)
 			}
 			if _, err := os.Stat(modern); !os.IsNotExist(err) {
 				t.Fatalf("legacy config was migrated to %s during refused intent close: %v", modern, err)

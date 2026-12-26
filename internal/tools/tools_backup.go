@@ -405,9 +405,12 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 		return nil, err
 	}
 	for _, d := range disks {
-		vms, _ := d["vms"].([]any)
-		for _, x := range vms {
-			if v, ok := x.(map[string]any); ok && v["id"] == id {
+		vms, _, known, _ := parseDiskAttachments(d)
+		if !known {
+			return nil, incompleteAttachments()
+		}
+		for _, v := range vms {
+			if v["id"] == id {
 				src.disks++
 				src.sizeGB += int(numberOf(d["size"]))
 				if z, ok := nameOf(d["availability_zone"]).(string); ok && src.zone == "" {

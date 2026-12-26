@@ -52,6 +52,7 @@ func sampleMutation(kind string) ExternalOp {
 	op.Module, op.Version, op.ManifestSHA256, op.Address = "sample", "1", strings.Repeat("a", 64), "https://example.invalid"
 	op.TokenSource, op.ProjectProof, op.ReadAfter = "env", "object", "sample_get"
 	op.Handler = nil
+	op.CallerFingerprint = func(context.Context) (string, error) { return "fixture", nil }
 	op.Cost, op.EffectsEN, op.EffectsRU = "unknown", "Changes immediately", "Меняется сразу"
 	op.SecretArgs, op.ObjectArgs = []string{"value"}, []string{"settings"}
 	props := op.InputSchema["properties"].(map[string]any)
@@ -189,7 +190,7 @@ func TestExternalOpRegistration(t *testing.T) {
 		t.Fatal("changed input schema")
 	}
 	for _, modify := range []func(*ExternalOp){
-		func(e *ExternalOp) { e.Verb = op.Verb }, func(e *ExternalOp) { e.Module = "ledger" }, func(e *ExternalOp) { e.Name = op.Name }, func(e *ExternalOp) { e.Send = nil }, func(e *ExternalOp) { e.SecretArgs = []string{"id"} },
+		func(e *ExternalOp) { e.Verb = op.Verb }, func(e *ExternalOp) { e.Module = "ledger" }, func(e *ExternalOp) { e.Name = op.Name }, func(e *ExternalOp) { e.Send = nil }, func(e *ExternalOp) { e.CallerFingerprint = nil }, func(e *ExternalOp) { e.SecretArgs = []string{"id"} },
 	} {
 		other := sampleMutation("update")
 		modify(&other)
@@ -245,6 +246,11 @@ func TestExternalIntentKeyless(t *testing.T) {
 
 func TestExternalIntentHasNoSecrets(t *testing.T) {
 	f := sampleFixture(t, "update", "env")
+	const fp = "caller-fingerprint-canary"
+	f.tl.Decl.Op.CallerFingerprint = func(context.Context) (string, error) { return fp, nil }
+	if strings.Contains(toJSON(f.call("")), fp) {
+		t.Fatal("caller fingerprint in preview")
+	}
 	f.interrupt()
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(`{"a":1,"z":"nested-sample"}`)))
 	var canon map[string]any
@@ -256,7 +262,7 @@ func TestExternalIntentHasNoSecrets(t *testing.T) {
 			return err
 		}
 		b, err := os.ReadFile(path)
-		if strings.Contains(string(b), "hidden-sample") || strings.Contains(string(b), "nested-sample") {
+		if strings.Contains(string(b), fp) || strings.Contains(string(b), "hidden-sample") || strings.Contains(string(b), "nested-sample") {
 			t.Error("sensitive data on disk")
 		}
 		return err
@@ -323,6 +329,7 @@ func TestExternalDeleteAfterCut(t *testing.T) {
 
 func TestExternalPreviewBinding(t *testing.T) {
 	for name, change := range map[string]func(*sampleCall){
+		"source":    func(f *sampleCall) { f.tl.Decl.Op.TokenSource = "file" },
 		"session":   func(f *sampleCall) { f.ctx = WithConsentSession(f.ctx, "mcp:other") },
 		"module":    func(f *sampleCall) { f.tl.Decl.Op.Module = "ledger" },
 		"version":   func(f *sampleCall) { f.tl.Decl.Op.Version = "2" },
@@ -932,6 +939,20 @@ func TestExternalOpReservedCLIArgs(t *testing.T) {
 			}
 			if r, err := NewWithExternal(nil, []ExternalOp{op}); err == nil || r != nil {
 				t.Fatal("reserved argument registered")
+			}
+		})
+	}
+}
+
+func TestExternalCutMissingTarget(t *testing.T) {
+	for _, kind := range []string{"update", "delete", "action"} {
+		t.Run(kind, func(t *testing.T) {
+			f := sampleFixture(t, kind, "env")
+			f.interrupt()
+			f.missing = true
+			got := f.call("")
+			if got["reason"] != "NOT_FOUND" || f.sent != 1 || (len(f.pending()) == 1) != (kind == "action") {
+				t.Fatal("wrong settlement for missing target")
 			}
 		})
 	}

@@ -38,6 +38,7 @@ const (
 // up, the backups already kept, and the backup a POST makes — created after
 // readyAfter reads of its card.
 type createWorld struct {
+	badVMs     bool
 	mu         sync.Mutex
 	kept       []string // backups of the disk already kept: their JSON
 	posts      []string
@@ -66,6 +67,10 @@ func (w *createWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+bcVM:
 		_, _ = rec.WriteString(`{"id":"` + bcVM + `","name":"web","state":"running"}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks":
+		if w.badVMs {
+			_ = json.NewEncoder(rec).Encode(map[string]any{"items": []any{map[string]any{"id": bcDisk, "vms": "bad"}}, "total": 1})
+			break
+		}
 		_, _ = rec.WriteString(`{"items":[{"id":"x1","name":"boot","size":20,"availability_zone":{"name":"ru.AZ-1"},"vms":[{"id":"` + bcVM + `"}]},` +
 			`{"id":"x2","name":"data","size":30,"vms":[{"id":"` + bcVM + `"}]},{"id":"x3","name":"other","size":99,"vms":[]},` +
 			`{"id":"` + bcDisk + `","name":"data","size":10,"vms":[]}],"total":4}`)
@@ -441,5 +446,13 @@ func TestBackupCreate_AtTheLimitSaysTheReadsThatFailed(t *testing.T) {
 	m, text, _ = callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"disk_id": bcDisk, "name": "before-change", "confirmed": true, "wait": false})
 	if _, has := m["last_read_at"]; has || m["failed_reads"] != nil {
 		t.Errorf("wait=false: the answer names reads of a wait: %s", text)
+	}
+}
+
+func TestBackupCreateRejectsUnreadableDiskVMs(t *testing.T) {
+	w := &createWorld{badVMs: true}
+	m, text, failed := callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"name": "copy", "vm_id": bcVM})
+	if !failed || m["reason"] != "API_ERROR" || m["preview"] != nil || len(w.posts) != 0 {
+		t.Fatal(text)
 	}
 }

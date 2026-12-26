@@ -379,7 +379,7 @@ func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool)
 		return nil, fmt.Errorf(i18n.T("plan %q has no expires_at: deploy_plan did not make it; run deploy_plan again",
 			"у плана %q нет expires_at: его составил не deploy_plan; снова выполните deploy_plan"), planID)
 	}
-	if time.Now().After(p.ExpiresAt) {
+	if clock.Now().After(p.ExpiresAt) {
 		if cli {
 			return nil, fmt.Errorf(i18n.T("plan %q expired at %s; run evo deploy plan again",
 				"срок действия плана %q истёк %s. Снова выполните evo deploy plan"), planID, p.ExpiresAt.Format(time.RFC3339))
@@ -564,7 +564,7 @@ func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, 
 		if _, _, confirmed := p.ConfirmedCreatedVM(); !confirmed {
 			continue
 		}
-		if p.ExpiresAt.IsZero() || time.Now().After(p.ExpiresAt) {
+		if p.ExpiresAt.IsZero() || clock.Now().After(p.ExpiresAt) {
 			continue
 		}
 		if admits != nil {

@@ -382,13 +382,13 @@ var previewMACKey = sync.OnceValue(func() []byte {
 
 // externalBinding lives only in memory. JSON orders object keys, preserves
 // json.Number, and keeps types distinct. Each component is length-prefixed.
-func externalBinding(session string, op *ExternalOp, project string, args, current map[string]any, ids []string) (string, error) {
+func externalBinding(session string, op *ExternalOp, project, callerFP string, args, current map[string]any, ids []string) (string, error) {
 	h := hmac.New(sha256.New, previewMACKey())
 	add := func(b []byte) {
 		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(b))))
 		h.Write(b)
 	}
-	for _, s := range []string{session, op.Module, op.Version, op.ManifestSHA256, op.Address, op.Name, project} {
+	for _, s := range []string{session, op.Module, op.Version, op.ManifestSHA256, op.Address, op.Name, project, op.TokenSource, callerFP} {
 		add([]byte(s))
 	}
 	input, err := json.Marshal(externalArgs(args))
@@ -461,9 +461,17 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 			return nil, ruleErr(op.TargetArg, nil, i18n.Tf("%s is required", "нужен %s", op.TargetArg))
 		}
 		preflight, cancel := context.WithTimeout(ctx, 8*time.Second)
-		current, err := op.Plan(preflight, deepCloneSchemaMap(input))
+		callerFP, err := op.CallerFingerprint(preflight)
+		if err != nil || callerFP == "" {
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+			return nil, clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Missing module identity", "Не удалось определить учётные данные модуля"), "")
+		}
+		current, err := op.Plan(context.WithValue(preflight, externalCallerKey{}, callerFP), deepCloneSchemaMap(input))
 		cancel()
-		missing := op.MutationKind == "delete" && clierrors.Reason(err) == clierrors.CodeNotFound
+		missing := (op.MutationKind == "delete" || op.MutationKind == "update") && clierrors.Reason(err) == clierrors.CodeNotFound
 		if err != nil && !missing {
 			return nil, err
 		}
@@ -478,6 +486,9 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 						return nil, err
 					}
 				}
+				if op.MutationKind == "update" {
+					return nil, err
+				}
 				return nil, clierrors.New(clierrors.CodeNotFound, i18n.T("Object not found. The previous deletion may have succeeded.", "Объект не найден. Предыдущее удаление могло пройти."), "")
 			}
 			return nil, err
@@ -490,7 +501,7 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 		}
 		session := consentSession(ctx)
 		ids := externalIDs(cut)
-		binding, err := externalBinding(session, op, project, input, current, ids)
+		binding, err := externalBinding(session, op, project, callerFP, input, current, ids)
 		if err != nil {
 			return nil, clierrors.New(clierrors.CodeUsage, i18n.T("Invalid preview data", "Некорректные данные превью"), "")
 		}
@@ -500,9 +511,20 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 			out["message"] = i18n.T("The earlier call may have succeeded. Check its outcome before approving another change.", "Предыдущий вызов мог пройти. Проверьте исход перед согласием на ещё одно изменение.")
 		}
 		return &Plan{Preview: out, PreviewSession: session, PreviewBinding: binding, Execute: func(ctx context.Context) (string, bool) {
-			return r.executeExternal(ctx, t, input, ids)
+			return r.executeExternal(context.WithValue(ctx, externalCallerKey{}, callerFP), t, input, ids)
 		}}, nil
 	}
+}
+
+type externalCallerKey struct{}
+
+// CheckExternalCaller compares the credential selected for the exchange
+// with the one bound to consent. Standalone reads have no pin.
+func CheckExternalCaller(ctx context.Context, fingerprint string) error {
+	if expected, ok := ctx.Value(externalCallerKey{}).(string); ok && !hmac.Equal([]byte(expected), []byte(fingerprint)) {
+		return clierrors.New(clierrors.CodeConfirmationRequired, i18n.T("Module credentials changed. Request a new preview.", "Учётные данные модуля изменились. Запросите новое превью."), "")
+	}
+	return nil
 }
 
 func externalBusy() error {
@@ -533,7 +555,7 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 	// Recheck after waiting for the reservation, before publishing a receipt.
 	left, bounded := budgetLeft(ctx)
 	deadline, timed := ctx.Deadline()
-	if (bounded && left < 30*time.Second) || (timed && deadline.Before(time.Now().Add(30*time.Second))) || ctx.Err() != nil {
+	if (bounded && left < 30*time.Second) || (timed && time.Until(deadline) < 30*time.Second) || ctx.Err() != nil {
 		lock.Close()
 		return errResult(context.DeadlineExceeded), true
 	}
@@ -577,10 +599,11 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 		}
 		return errResult(clierrors.New(clierrors.CodeAPIError, i18n.T("Missing module write receipt", "Нет отметки об отправке модулю"), "")), true
 	}
-	// Discovery may fail before the write. Only an actual send retires
-	// earlier interruptions. A local cleanup error must not undo its result.
+	// A definite rejection settles only the new attempt. An unknown
+	// outcome replaces the earlier receipt while the new owner lock is held.
 	sent := callSent(ctx)
-	if sent && len(cut) != 0 {
+	absent := (op.MutationKind == "delete" || op.MutationKind == "update") && answerReason(text) == clierrors.CodeNotFound
+	if sent && len(cut) != 0 && (!failed || absent || externalOutcomeUnknown(ctx, text)) {
 		if err := r.closeExternal(ctx, cut); err != nil {
 			config.Warn(i18n.T("Could not close a previous module call. Check the history before retrying.",
 				"Не удалось закрыть прежний вызов модуля. Проверьте историю перед повтором."))

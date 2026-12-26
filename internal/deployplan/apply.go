@@ -499,7 +499,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	sensitiveVals := collectSensitiveValues(password, opts.SensitiveValues, meta, plan)
 
 	show.step(i18n.Tf("Creating VM %s…", "Создаю ВМ %s…", plan.VM.Name))
-	createStart := time.Now()
+	createStart := clock.Now()
 	if opts.OnCreateSent != nil {
 		opts.OnCreateSent()
 	}

@@ -362,7 +362,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 		fileID = accessID[0]
 	}
 	return state.Update(state.DefaultPath(stateDir), stateLockWait, func(sf *state.File) error {
-		now := time.Now()
+		now := clock.Now()
 		vmIP := res.PublicIP
 		expectedVMIP := ""
 		if !res.FIPConfirmed {
@@ -2359,7 +2359,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					old.FloatingIPExternal = false
 					old.FloatingIPConflict = false
 					old.PendingFloatingIPID = ""
-					old.UpdatedAt = time.Now()
+					old.UpdatedAt = clock.Now()
 					updatedRec = true
 				}
 			}
@@ -2406,7 +2406,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 						old.MarkFloatingIPNotOwned()
 					}
 					old.FloatingIPConflict = true
-					old.UpdatedAt = time.Now()
+					old.UpdatedAt = clock.Now()
 					updated = true
 				}
 			}

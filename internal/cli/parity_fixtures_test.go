@@ -965,7 +965,7 @@ func computeParity(r *http.Request) *httptest.ResponseRecorder {
 			`"bootable":false,"encrypted":true,"readonly":false,"serial_id":"test-serial","vms":[{"id":"`+parityVM+`","name":"web","primary":false,"state":"running"}]}`)
 	case "/api/v1/disks":
 		if r.Method != http.MethodPost {
-			items := `{"id":"` + parityVM + `","name":"old","size":20,"availability_zone":{"id":"` + pvZone + `"}}`
+			items := `{"id":"` + parityVM + `","name":"old","size":20,"state":"available","availability_zone":{"id":"` + pvZone + `"}}`
 			total := 1
 			parityRestored.Lock()
 			if parityRestored.name != "" {

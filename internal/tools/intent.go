@@ -197,7 +197,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			switch {
 			case !rec.Sent && !callSent(ctx):
 				intent.Discard(rec)
-			case isErr && (callerErr(ctx) != nil || answerOutcomeUnknown(answer) || out.Reason == ""):
+			case isErr && externalOutcomeUnknown(ctx, answer):
 				intent.End(rec, out)
 			default:
 				intent.Close(rec, out)
@@ -3828,6 +3828,10 @@ func answerLocalTimeout(answer string) bool {
 		LocalTimeout bool `json:"_api_local_timeout"`
 	}
 	return json.Unmarshal([]byte(answer), &a) == nil && a.LocalTimeout
+}
+
+func externalOutcomeUnknown(ctx context.Context, answer string) bool {
+	return callerErr(ctx) != nil || answerOutcomeUnknown(answer) || answerReason(answer) == ""
 }
 
 func answerOutcomeUnknown(answer string) bool {

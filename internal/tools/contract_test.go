@@ -134,6 +134,9 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodGet && r.URL.Host == "dns.api.cloud.ru" && r.URL.Path == "/v1/privateZones/"+contractID {
 				body = `{"id":"` + contractID + `","projectId":"` + contractID + `","state":"ok","linkedVpcIds":["` + contractID + `"]}`
 			}
+			if r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks/"+contractID {
+				body = `{"id":"` + contractID + `","name":"web","state":"available"}`
+			}
 			if override != "" {
 				body = override
 			}

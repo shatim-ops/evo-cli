@@ -107,15 +107,20 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 		if az, ok := d["availability_zone"].(map[string]any); ok {
 			row["zone"] = az["name"]
 		}
-		// attached VMs
-		if vms, ok := d["vms"].([]any); ok && len(vms) > 0 {
-			names := make([]any, 0, len(vms))
-			for _, x := range vms {
-				if vm, ok := x.(map[string]any); ok {
-					names = append(names, vm["name"])
-				}
+		vms, servers, vmsKnown, serversKnown := parseDiskAttachments(d)
+		var missing []map[string]any
+		if !vmsKnown {
+			missing = append(missing, fieldNotReported("vms"))
+		} else if len(vms) > 0 {
+			names := make([]string, 0, len(vms))
+			for _, vm := range vms {
+				names = append(names, firstNonEmptyStr(stringArg(vm, "name"), stringArg(vm, "id")))
 			}
 			row["attached_to"] = names
+		}
+		projectDiskServers(row, servers, serversKnown, &missing)
+		if len(missing) > 0 {
+			row["not_checked"] = missing
 		}
 		out = append(out, row)
 	}
@@ -530,18 +535,22 @@ func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_attach", args)
 	}
+	vms, err := diskVMsForChange(disk)
+	if err != nil {
+		return nil, err
+	}
 	// A repeat (D81, D26): the disk is attached to this VM already.
-	for _, v := range diskVMs(disk) {
+	for _, v := range vms {
 		if v["id"] == vmID {
 			return answered(toJSON(map[string]any{"status": "already_attached", "disk_id": diskID, "vm_id": vmID}), false), nil
 		}
 	}
-	if ans, refused := anotherVMsDisk(true, diskID, vmID, disk); refused {
+	if ans, refused := anotherVMsDisk(true, diskID, vmID, vms); refused {
 		return answered(ans, true), nil
 	}
 	return &Plan{Preview: map[string]any{
 		"message":     i18n.T("disk_attach attaches the disk to the VM.", "disk_attach подключает диск к ВМ."),
-		"will_attach": diskChangeTarget(diskID, disk, vm),
+		"will_attach": diskChangeTarget(diskID, disk, vm, vms),
 	},
 		Execute: func(ctx context.Context) (string, bool) {
 			r, err := eng.Cloud.AttachDisk(ctx, diskID, vmID, eng.Config.ProjectID)
@@ -570,7 +579,7 @@ func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Pl
 // read it before the question (axis 4; agent run of 1.7.0: the preview
 // named neither the disk nor the VM): the disk — its id, name and size —
 // and the VM — its id and name. The names are the cloud's (Decl.Untrusted).
-func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM) map[string]any {
+func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM, vms []map[string]any) map[string]any {
 	out := map[string]any{"disk_id": diskID, "vm_id": vm.ID, "vm_name": vm.Name}
 	if name, _ := disk["name"].(string); name != "" {
 		out["disk_name"] = name
@@ -580,7 +589,7 @@ func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM) map[
 	}
 	// The VM above is the argument; the VMs the disk is attached to are
 	// the cloud's answer, which may name another («Риск · 1.8», R-34).
-	if vms := diskVMs(disk); len(vms) > 0 {
+	if len(vms) > 0 {
 		out["attached_vms"] = vms
 	}
 	return out
@@ -595,8 +604,7 @@ func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM) map[
 // (attached_vms, the cloud's names marked untrusted) and the way: the VM
 // the disk is on, which the person chooses to take it from («Риск», R-41).
 // The answer and true when refused.
-func anotherVMsDisk(attaching bool, diskID, vmID string, disk map[string]any) (string, bool) {
-	vms := diskVMs(disk)
+func anotherVMsDisk(attaching bool, diskID, vmID string, vms []map[string]any) (string, bool) {
 	if len(vms) == 0 {
 		return "", false
 	}
@@ -639,22 +647,30 @@ func anotherVMsDisk(attaching bool, diskID, vmID string, disk map[string]any) (s
 	return errAnswer(err, map[string]any{"attached_vms": vms}), true
 }
 
-// diskVMs are the VMs disk is attached to, as its GetDisk answer names
-// them: id, name and whether it is the VM's boot disk.
-func diskVMs(disk map[string]any) []map[string]any {
-	list, _ := disk["vms"].([]any)
-	var vms []map[string]any
-	for _, v := range list {
-		vm, _ := v.(map[string]any)
-		if vm == nil {
-			continue
+// Only VM attachments may enter VM-specific hints or repeat handling.
+func diskVMsForChange(disk map[string]any) ([]map[string]any, error) {
+	list, servers, vmsKnown, serversKnown := parseDiskAttachments(disk)
+	if !vmsKnown || !serversKnown {
+		return nil, incompleteAttachments()
+	}
+	if len(servers) > 0 {
+		var names []string
+		for _, server := range servers {
+			names = append(names, quoteCloud(firstNonEmptyStr(stringArg(server, "name"), stringArg(server, "id"))))
 		}
+		return nil, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("Disk attached to Bare Metal: %s.", "Диск подключён к Bare Metal: %s.", strings.Join(names, ", ")),
+			i18n.T("Detach the disk from Bare Metal before deleting it or changing VM attachments.",
+				"Отключите диск от Bare Metal перед удалением или изменением подключения к ВМ."))
+	}
+	var vms []map[string]any
+	for _, vm := range list {
 		id, _ := vm["id"].(string)
 		name, _ := vm["name"].(string)
 		primary, _ := vm["primary"].(bool)
 		vms = append(vms, map[string]any{"id": id, "name": name, "primary": primary})
 	}
-	return vms
+	return vms, nil
 }
 
 // diskNotReady: the attach was refused because the disk is not ready yet
@@ -685,16 +701,20 @@ func (s *Registry) planDiskDetach(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_detach", args)
 	}
+	vms, err := diskVMsForChange(disk)
+	if err != nil {
+		return nil, err
+	}
 	// A repeat (D81, D26): no VM has the disk.
-	if st, _ := disk["state"].(string); st == "available" && len(diskVMs(disk)) == 0 {
+	if st, _ := disk["state"].(string); st == "available" && len(vms) == 0 {
 		return answered(toJSON(map[string]any{"status": "already_detached", "disk_id": diskID, "vm_id": vmID}), false), nil
 	}
-	if ans, refused := anotherVMsDisk(false, diskID, vmID, disk); refused {
+	if ans, refused := anotherVMsDisk(false, diskID, vmID, vms); refused {
 		return answered(ans, true), nil
 	}
 	return &Plan{Preview: map[string]any{
 		"message":     i18n.T("disk_detach detaches the disk from the VM.", "disk_detach отключает диск от ВМ."),
-		"will_detach": diskChangeTarget(diskID, disk, vm),
+		"will_detach": diskChangeTarget(diskID, disk, vm, vms),
 	},
 		Execute: func(ctx context.Context) (string, bool) {
 			r, err := eng.Cloud.DetachDisk(ctx, diskID, vmID, eng.Config.ProjectID)
@@ -814,6 +834,9 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 		return nil, diskBusyError(diskID, state)
 	}
 	if vms, err := diskAttachedError(diskID, disk); err != nil {
+		if len(vms) == 0 {
+			return nil, err
+		}
 		return answered(errAnswer(err, map[string]any{"disk_id": diskID, "attached_vms": vms}), true), nil
 	}
 	preview := map[string]any{"message": i18n.Tf("disk_delete permanently destroys disk %s and its data.",
@@ -838,7 +861,10 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 // are the VMs, for the answer's attached_vms (Decl.Untrusted). nil for a
 // disk no VM has.
 func diskAttachedError(diskID string, disk map[string]any) ([]map[string]any, error) {
-	vms := diskVMs(disk)
+	vms, err := diskVMsForChange(disk)
+	if err != nil {
+		return nil, err
+	}
 	var names, ways []string
 	for _, vm := range vms {
 		id, name, primary := vm["id"].(string), vm["name"].(string), vm["primary"].(bool)

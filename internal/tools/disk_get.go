@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -110,7 +111,8 @@ func projectDiskCard(raw map[string]any, id string) map[string]any {
 	for _, k := range []string{"bootable", "encrypted", "readonly", "shared"} {
 		putFlag(out, raw, k, "")
 	}
-	if vms, ok := diskVMObjects(raw["vms"]); ok {
+	vms, servers, vmsKnown, serversKnown := parseDiskAttachments(raw)
+	if vmsKnown {
 		rows := make([]map[string]any, 0, len(vms))
 		for i, vm := range vms {
 			row := map[string]any{}
@@ -125,27 +127,71 @@ func projectDiskCard(raw map[string]any, id string) map[string]any {
 	} else {
 		unknown("vms")
 	}
+	projectDiskServers(out, servers, serversKnown, &missing)
 	if len(missing) != 0 {
 		out["not_checked"] = missing
 	}
 	return out
 }
 
-// A malformed attachment list cannot establish that the disk is detached.
-func diskVMObjects(value any) ([]map[string]any, bool) {
-	items, ok := value.([]any)
-	if !ok {
-		return nil, false
-	}
-	vms := make([]map[string]any, 0, len(items))
-	for _, item := range items {
-		vm, ok := item.(map[string]any)
+// The legacy response omits servers (default []). A missing VM list
+// alone is not evidence of a free disk unless its state says so.
+func parseDiskAttachments(disk map[string]any) (vms, servers []map[string]any, vmsKnown, serversKnown bool) {
+	parse := func(value any) ([]map[string]any, bool) {
+		items, ok := value.([]any)
 		if !ok {
 			return nil, false
 		}
-		vms = append(vms, vm)
+		rows := make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			row, ok := item.(map[string]any)
+			id, _ := row["id"].(string)
+			if !ok || strings.TrimSpace(id) == "" {
+				return nil, false
+			}
+			rows = append(rows, row)
+		}
+		return rows, true
 	}
-	return vms, true
+	state := strings.TrimSpace(diskState(disk))
+	serversKnown = true
+	if value, ok := disk["servers"]; ok {
+		servers, serversKnown = parse(value)
+	}
+	if value, ok := disk["vms"]; ok {
+		vms, vmsKnown = parse(value)
+	} else {
+		vmsKnown = state == "available" || len(servers) > 0
+	}
+	if state == "in_use" && len(vms) == 0 && len(servers) == 0 {
+		vmsKnown = false
+	}
+	return
+}
+
+func projectDiskServers(out map[string]any, servers []map[string]any, known bool, missing *[]map[string]any) {
+	if !known {
+		*missing = append(*missing, fieldNotReported("servers"))
+		return
+	}
+	if servers == nil {
+		return
+	}
+	rows := make([]map[string]any, 0, len(servers))
+	for i, server := range servers {
+		row := map[string]any{"id": server["id"]}
+		if name, ok := server["name"].(string); ok {
+			row["name"] = name
+		} else {
+			*missing = append(*missing, fieldNotReported(fmt.Sprintf("servers[%d].name", i)))
+		}
+		rows = append(rows, row)
+	}
+	out["servers"] = rows
+}
+
+func incompleteAttachments() error {
+	return clierrors.New(clierrors.CodeAPIError, i18n.T("Cannot determine disk attachments from the disk card.", "По карточке диска невозможно определить его подключения."), "")
 }
 
 // checkedDisk validates each read, including the one after a transient state.

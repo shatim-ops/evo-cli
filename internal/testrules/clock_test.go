@@ -29,7 +29,7 @@ const (
 )
 
 // wallClockReads are the functions of production code that measure the
-// wall clock — time.Since, time.Until or time.Now().Sub —
+// wall clock — time.Since, time.Until or time.Now() —
 // "path<TAB>function" → how
 // many times and why. A new one, or one more in a function, fails the
 // test, and so does a line whose count is no longer there: a duration in
@@ -39,31 +39,61 @@ var wallClockReads = map[string]struct {
 	n   int
 	why string
 }{
-	// The interval between reports and the slow-SSH note are waits; the
-	// report itself prints its duration through internal/clock.
-	"internal/engine/deploy.go\tEngine.waitForSSH":              {2, wallWait}, // and D69: the bound of the deploy
-	"internal/engine/deploy.go\tEngine.provisionVM":             {1, wallWait}, // D69: the bound of the deploy
-	"internal/engine/deploy.go\thasBudgetForNextPoll":           {1, wallWait}, // remaining deadline budget before next FIP poll sleep
-	"internal/engine/stage.go\tEngine.runStage":                 {2, wallWait}, // D69: the bound of the deploy, the stage's limit, the margin of a start
-	"internal/engine/destroy.go\tEngine.waitAndDeleteVM":        {1, wallWait}, // interval between reports
-	"internal/auth/token.go\tToken.IsValid":                     {1, wallWait}, // the token's TTL against a minimum
-	"internal/deployplan/apply.go\twaitForSSHPort":              {2, wallWait},
-	"internal/deployplan/apply.go\tfinishApply":                 {2, wallWait}, // D69: the end of the call's budget
-	"internal/tools/opwait.go\twaitForOpJSON":                   {1, wallWait},
-	"internal/tools/opwait.go\twaitState":                       {1, wallWait}, // D69: the last sleep ends at the bound
-	"internal/tools/registry.go\tbudgetLeft":                    {1, wallWait}, // D69: what is left of the call budget
-	"internal/tools/tools_stack.go\tRegistry.handleStackStatus": {1, wallWait}, // the budget of one poll
-	"internal/mcp/http.go\tHTTPHandler.dispatch":                {1, wallLog},  // duration_ms of the log
-	"internal/mcp/http.go\tHTTPHandler.touchSession":            {1, wallWait}, // TTL of the session
-	"internal/tools/journal.go\tjournaled":                      {1, wallLog},  // ms of the session journal (D46)
-	"internal/tools/completion.go\treadCompletionCache":         {1, wallWait}, // TTL of the Tab cache
+	"internal/auth/iam.go\tIAMProvider.exchangeOnce":               {1, wallWait},
+	"internal/auth/token.go\tToken.IsValid":                        {1, wallWait},
+	"internal/cli/mcp.go\tattachMCPUpdateCheck":                    {1, wallWait},
+	"internal/config/profile.go\tlockProfiles":                     {2, wallWait},
+	"internal/deployplan/apply.go\tfinishApply":                    {4, wallWait},
+	"internal/deployplan/apply.go\twaitForSSHPort":                 {4, wallWait},
+	"internal/deployplan/apply.go\tfipWait.poll":                   {2, wallWait},
+	"internal/deployplan/apply.go\tensureFloatingIP":               {1, wallWait},
+	"internal/engine/deploy.go\tEngine.Deploy":                     {1, wallWait},
+	"internal/engine/deploy.go\tEngine.provisionVM":                {2, wallWait},
+	"internal/engine/deploy.go\thasBudgetForNextPoll":              {1, wallWait},
+	"internal/engine/deploy.go\tEngine.verifyExistingVMFloatingIP": {1, wallWait},
+	"internal/engine/deploy.go\tEngine.waitForSSH":                 {4, wallWait},
+	"internal/engine/deploy.go\tEngine.prepareDocker":              {2, wallWait},
+	"internal/engine/deploy.go\tEngine.waitVMGone":                 {2, wallWait},
+	"internal/engine/deploy_preview.go\tEngine.fipPreviewContext":  {1, wallWait},
+	"internal/engine/destroy.go\tEngine.waitAndDeleteVM":           {4, wallWait},
+	"internal/engine/stage.go\tEngine.runStage":                    {3, wallWait},
+	"internal/engine/timings.go\tnewPollTicker":                    {1, wallWait},
+	"internal/history/prune.go\tPrune":                             {3, wallWait},
+	"internal/httpretry/httpretry.go\tNoteWriteStrict":             {1, wallWait},
+	"internal/intent/manual.go\tManualSnapshot.Apply":              {1, wallLog},
+	"internal/journal/journal.go\tWrite":                           {1, wallLog},
+	"internal/journal/journal.go\tlock":                            {2, wallWait},
+	"internal/login/flow.go\thumanToken.Token":                     {1, wallWait},
+	"internal/loginworld/world.go\tWorld.now":                      {1, "test provider token issuance and expiry"},
+	"internal/mcp/http.go\tHTTPHandler.post":                       {1, wallWait},
+	"internal/mcp/http.go\tHTTPHandler.dispatch":                   {2, wallLog},
+	"internal/mcp/http.go\tHTTPHandler.newSession":                 {1, wallWait},
+	"internal/mcp/http.go\tHTTPHandler.touchSession":               {2, wallWait},
+	"internal/provision/adapter.go\tCloudRuAdapter.ListFlavors":    {2, wallWait},
+	"internal/state/lock.go\tLockWait":                             {2, wallWait},
+	"internal/state/lock.go\tFileLock":                             {2, wallWait},
+	"internal/tools/completion.go\treadCompletionCache":            {1, wallWait},
+	"internal/tools/completion.go\twriteCompletionCache":           {1, wallWait},
+	"internal/tools/gate.go\tRegistry.executeExternal":             {1, wallWait},
+	"internal/tools/journal.go\tjournaled":                         {2, wallLog},
+	"internal/tools/opwait.go\twaitForOpJSON":                      {2, wallWait},
+	"internal/tools/opwait.go\twaitState":                          {3, wallWait},
+	"internal/tools/registry.go\twritePersistedDeployPinsLocked":   {1, "TTL of stored preview approvals"},
+	"internal/tools/registry.go\tsavePersistedPlanPreview":         {1, "TTL of stored preview approvals"},
+	"internal/tools/registry.go\tRegistry.withCallStart":           {1, wallWait},
+	"internal/tools/registry.go\tbudgetLeft":                       {1, wallWait},
+	"internal/tools/tools.go\tRegistry.handleDeploy":               {1, wallWait},
+	"internal/tools/tools.go\tRegistry.handleLogs":                 {1, wallWait},
+	"internal/tools/tools_deploy.go\tRegistry.applyWithPlanLock":   {1, wallWait},
+	"internal/tools/tools_deploy.go\tRegistry.applyDeployPlan":     {1, wallWait},
+	"internal/tools/tools_stack.go\tRegistry.handleStackStatus":    {2, wallWait},
 }
 
 // A value of the time that goes into an answer goes through internal/clock
 // (CLAUDE.md §5); internal/clock covered the names (of a VM, a plan, a
 // floating IP), not the durations, and TestNoUnguardedWallClockBounds reads
 // only the tests. In production code of internal and cmd, every
-// time.Since, time.Until and time.Now().Sub is declared in wallClockReads.
+// time.Since, time.Until and time.Now() is declared in wallClockReads.
 func TestWallClockReadsDeclared(t *testing.T) {
 	root := filepath.Join("..", "..")
 	got := map[string]int{}
@@ -78,18 +108,21 @@ func TestWallClockReadsDeclared(t *testing.T) {
 				return err
 			}
 			rel, _ := filepath.Rel(root, path)
+			if filepath.ToSlash(filepath.Dir(rel)) == "internal/clock" {
+				return nil
+			}
 			for _, decl := range f.Decls {
-				fd, ok := decl.(*ast.FuncDecl)
-				if !ok {
-					continue
+				name := "package initialization"
+				if fd, ok := decl.(*ast.FuncDecl); ok {
+					name = funcName(fd)
 				}
-				key := filepath.ToSlash(rel) + "\t" + funcName(fd)
-				ast.Inspect(fd, func(n ast.Node) bool {
+				key := filepath.ToSlash(rel) + "\t" + name
+				ast.Inspect(decl, func(n ast.Node) bool {
 					if call, ok := n.(*ast.CallExpr); ok && readsWallClock(call) {
 						got[key]++
 						if wallClockReads[key].n == 0 {
 							t.Errorf("%s:%d: %s measures the wall clock — a duration in the output through internal/clock; a wait or a log declared in wallClockReads (wallWait, wallLog)",
-								filepath.ToSlash(rel), fset.Position(call.Pos()).Line, funcName(fd))
+								filepath.ToSlash(rel), fset.Position(call.Pos()).Line, name)
 						}
 					}
 					return true
@@ -108,17 +141,32 @@ func TestWallClockReadsDeclared(t *testing.T) {
 	}
 }
 
-// readsWallClock: time.Since(…), time.Until(…) or time.Now().Sub(…).
+// readsWallClock: time.Since(…), time.Until(…) or time.Now().
 func readsWallClock(call *ast.CallExpr) bool {
-	if isSel(call.Fun, "time", "Since") || isSel(call.Fun, "time", "Until") {
-		return true
+	return isSel(call.Fun, "time", "Now") || isSel(call.Fun, "time", "Since") || isSel(call.Fun, "time", "Until")
+}
+
+func TestWallClockReadsDeclared_DetectsAllForms(t *testing.T) {
+	for _, expr := range []string{"time.Since(t)", "time.Until(t)", "time.Now().Sub(t)", "t.Before(time.Now().Add(d))", "x := time.Now()", "clock.Now()"} {
+		f, err := parser.ParseFile(token.NewFileSet(), "probe.go", "package probe\nfunc f(){"+expr+"}", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reads := 0
+		ast.Inspect(f, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok && readsWallClock(c) {
+				reads++
+			}
+			return true
+		})
+		want := 1
+		if expr == "clock.Now()" {
+			want = 0
+		}
+		if reads != want {
+			t.Errorf("%s: got %d reads, want %d", expr, reads, want)
+		}
 	}
-	s, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || s.Sel.Name != "Sub" {
-		return false
-	}
-	now, ok := s.X.(*ast.CallExpr)
-	return ok && isSel(now.Fun, "time", "Now")
 }
 
 // funcName is a function's name, with its receiver's type for a method.
