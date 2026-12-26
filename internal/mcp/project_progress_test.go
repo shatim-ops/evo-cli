@@ -56,6 +56,7 @@ func TestBoundHTTPProgressStaysWithTheCall(t *testing.T) {
 	for _, name := range []string{"fixture-east", "fixture-west"} {
 		session := initSession(t, ts)
 		body := strings.Replace(progressCall(fmt.Sprintf("%q", name)), `"web"`, fmt.Sprintf("%q", name), 1)
+		body = approveHTTP(t, ts, session, body)
 		req := mcpRequest(t, t.Context(), ts, http.MethodPost, body, map[string]string{headerSessionID: session, "Accept": "text/event-stream"})
 		reply := make(chan stream, 1)
 		replies = append(replies, reply)

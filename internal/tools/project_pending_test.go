@@ -154,7 +154,7 @@ func TestProjectNotice_AnotherKeyAndLocalNotes(t *testing.T) {
 	}
 	for i := range 2 {
 		text := r.namedKept(ctx, "disk_create", args, labeledAnswer)
-		text = r.notePending(ctx, text, nil, callOn("disk_create", args))
+		text = r.notePending(ctx, text, nil, r.callOn("disk_create", args))
 		lines, labels, _ := noticeFields(t, text)
 		keyCount := 0
 		for _, line := range lines {

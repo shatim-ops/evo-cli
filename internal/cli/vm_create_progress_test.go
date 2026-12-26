@@ -195,9 +195,9 @@ func TestVMCreate_UnattachedIPLanguage(t *testing.T) {
 				args := map[string]any{"name": "web", "image": "Ubuntu-24.04", "confirmed": true, "image_metadata": map[string]any{"public_key": vmCreateOwnerKey}}
 				var reply map[string]any
 				if mode == "stdio" {
-					reply = stdioDetails(t, servers.stdio, "provision", args)
+					reply = toolTextDetails(t, "provision", approvedStdioRaw(t, servers.stdio, "provision", args))
 				} else {
-					reply = httpDetails(t, servers.http, "provision", args)
+					reply = toolTextDetails(t, "provision", approvedHTTPRaw(t, servers.http, "provision", args))
 				}
 				if reply["status"] != "partial" || reply["reason"] != clerrors.CodeAPIError {
 					t.Fatalf("expected partial creation: %v", reply)

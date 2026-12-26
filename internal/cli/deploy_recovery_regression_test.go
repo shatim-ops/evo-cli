@@ -4322,7 +4322,7 @@ func TestTargetedDestroy_UnconfirmedFIPAfterDeployAndProvisionBlocksDelete_CLIAn
 							t.Fatalf("CLI vm create envelope=%+v ok=%v, want API_ERROR/partial\nstderr=%s", env, ok, stderr)
 						}
 					} else {
-						raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-recovery", "image": imageID, "confirmed": true})
+						raw := approvedStdioRaw(t, srv, "provision", map[string]any{"name": "web-recovery", "image": imageID, "confirmed": true})
 						reply, _ := roDecode(t, raw)
 						got := parseObject(reply.text)
 						if !reply.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] != "partial" {
@@ -4742,7 +4742,7 @@ func TestProvision_FIPConfirmationErrorsUnifiedAPIError_CLIAndMCP(t *testing.T) 
 					}
 				case "mcp":
 					srv := newParityServer()
-					raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-fip-check", "image": imageID, "confirmed": true})
+					raw := approvedStdioRaw(t, srv, "provision", map[string]any{"name": "web-fip-check", "image": imageID, "confirmed": true})
 					reply, _ := roDecode(t, raw)
 					obj := parseObject(reply.text)
 					if !reply.isErr || obj["reason"] != clerrors.CodeAPIError || obj["status"] != "partial" || obj["vm_id"] != vmUUID || obj["floating_ip_id"] != fipA || obj["vm_ip"] != "" {
@@ -5208,7 +5208,7 @@ func TestProvision_VMFailedWithBootFIP_HonestWording_CLIAndMCP(t *testing.T) {
 					fullText = stdout + "\n" + stderr
 				case "mcp":
 					srv := newParityServer()
-					raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-fail", "image": imageID, "confirmed": true})
+					raw := approvedStdioRaw(t, srv, "provision", map[string]any{"name": "web-fail", "image": imageID, "confirmed": true})
 					reply, _ := roDecode(t, raw)
 					obj := parseObject(reply.text)
 					if !reply.isErr || obj["reason"] != clerrors.CodeVMProvisionFailed {

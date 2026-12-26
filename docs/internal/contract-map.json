@@ -91,7 +91,7 @@
     "destructive": false
   },
   "close_ports": {
-    "destructive": false,
+    "destructive": true,
     "deletes": {
       "arg": "ports",
       "parent": "security_group",
@@ -141,7 +141,7 @@
     }
   },
   "disk_detach": {
-    "destructive": false
+    "destructive": true
   },
   "disk_resize": {
     "destructive": false

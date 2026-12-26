@@ -35,29 +35,45 @@ const declsSnapshotPath = "testdata/decls.json"
 // snapshot an audit reads and a PR that changes a declaration shows in its
 // diff.
 type declSnap struct {
-	External       bool       `json:"external,omitempty"`
-	Group          string     `json:"group,omitempty"`
-	Project        bool       `json:"project,omitempty"`
-	RequiredOneOf  [][]string `json:"required_one_of,omitempty"`
-	TrimSelectors  []string   `json:"trim_selectors,omitempty"`
-	ExclusiveArgs  [][]string `json:"exclusive_args,omitempty"`
-	ArgAliases     [][]string `json:"arg_aliases,omitempty"`
-	ExclusiveFlags []string   `json:"exclusive_flags,omitempty"`
-	AlwaysListed   string     `json:"always_listed,omitempty"`
-	Sensitive      bool       `json:"sensitive,omitempty"`
-	SideEffects    string     `json:"side_effects,omitempty"`
-	Destructive    bool       `json:"destructive,omitempty"`
-	Irreversible   bool       `json:"irreversible,omitempty"`
-	PartialConsent string     `json:"partial_consent,omitempty"`
-	ValidateArgs   string     `json:"validate_args,omitempty"`
-	RetryReview    string     `json:"retry_review,omitempty"`
-	ReserveTarget  string     `json:"reserve_target,omitempty"`
-	Created        string     `json:"created,omitempty"`
-	CreateName     string     `json:"create_name,omitempty"`
-	Nameless       string     `json:"nameless,omitempty"`
-	Delete         string     `json:"delete,omitempty"`
-	IDArgs         []string   `json:"id_args,omitempty"`
-	RefArgs        []string   `json:"ref_args,omitempty"`
+	MatchDeletedScope         string           `json:"match_deleted_scope,omitempty"`
+	MatchListedRow            string           `json:"match_listed_row,omitempty"`
+	IntentScope               string           `json:"intent_scope,omitempty"`
+	PendingOutcome            string           `json:"pending_outcome,omitempty"`
+	ResolveIntentName         string           `json:"resolve_intent_name,omitempty"`
+	DurableTeardown           bool             `json:"durable_teardown,omitempty"`
+	SettleRequiresProvenOwner bool             `json:"settle_requires_proven_owner,omitempty"`
+	IsolateNestedRecords      bool             `json:"isolate_nested_records,omitempty"`
+	IntentListTool            string           `json:"intent_list_tool,omitempty"`
+	IntentZoneFromRegion      bool             `json:"intent_zone_from_region,omitempty"`
+	RememberPendingOp         bool             `json:"remember_pending_op,omitempty"`
+	PlanArg                   string           `json:"plan_arg,omitempty"`
+	Admission                 projectAdmission `json:"admission,omitempty"`
+	StrictVMRef               bool             `json:"strict_vm_ref,omitempty"`
+	BindCreatePreview         bool             `json:"bind_create_preview,omitempty"`
+	Change                    string           `json:"change,omitempty"`
+	External                  bool             `json:"external,omitempty"`
+	Group                     string           `json:"group,omitempty"`
+	Project                   bool             `json:"project,omitempty"`
+	RequiredOneOf             [][]string       `json:"required_one_of,omitempty"`
+	TrimSelectors             []string         `json:"trim_selectors,omitempty"`
+	ExclusiveArgs             [][]string       `json:"exclusive_args,omitempty"`
+	ArgAliases                [][]string       `json:"arg_aliases,omitempty"`
+	ExclusiveFlags            []string         `json:"exclusive_flags,omitempty"`
+	AlwaysListed              string           `json:"always_listed,omitempty"`
+	Sensitive                 bool             `json:"sensitive,omitempty"`
+	SideEffects               string           `json:"side_effects,omitempty"`
+	Destructive               bool             `json:"destructive,omitempty"`
+	Irreversible              bool             `json:"irreversible,omitempty"`
+	PartialConsent            string           `json:"partial_consent,omitempty"`
+	ValidateArgs              string           `json:"validate_args,omitempty"`
+	RetryReview               string           `json:"retry_review,omitempty"`
+	ReserveTarget             string           `json:"reserve_target,omitempty"`
+	Created                   string           `json:"created,omitempty"`
+	CreateName                string           `json:"create_name,omitempty"`
+	Nameless                  string           `json:"nameless,omitempty"`
+	Delete                    string           `json:"delete,omitempty"`
+	IDArgs                    []string         `json:"id_args,omitempty"`
+	RefArgs                   []string         `json:"ref_args,omitempty"`
 	// The rest of the declaration went into the snapshot after the move
 	// («Риск», conclusion 228): what of the answer is untrusted, what the
 	// preview echoes, and Tab's lists and exceptions.
@@ -79,8 +95,18 @@ func funcName(f any) string {
 // set says whether a function of a declaration is there.
 func set(f any) bool { v := reflect.ValueOf(f); return v.IsValid() && !v.IsNil() }
 
+func changeSnap(c changeRule) string {
+	if c.read == "" && !c.made {
+		return ""
+	}
+	return fmt.Sprintf("read=%s made=%v unbilled=%v separator=%q scoped=%v target=%v settled=%v observe=%s list=%s", c.read, c.made, c.notBilled, c.nameSeparator, c.projectScopedObserve, set(c.target), set(c.settledBy), funcName(c.observe), funcName(c.checkList))
+}
+
 func idArgSnap(a idArg) string {
 	s := fmt.Sprintf("%s why=%q target=%v ids=%v", a.name, a.why, a.target, set(a.ids))
+	if a.vmSelector != "" {
+		s += " vm=" + string(a.vmSelector)
+	}
 	if a.listTool != "" {
 		s += fmt.Sprintf(" list=%q", a.listTool)
 	}
@@ -97,19 +123,35 @@ func declsSnapshot() map[string]declSnap {
 	out := map[string]declSnap{}
 	for _, tl := range New(nil).Tools() {
 		s := declSnap{
-			External:       tl.Decl.External,
-			Group:          tl.Decl.Group,
-			Project:        tl.Decl.Project,
-			RequiredOneOf:  tl.Decl.RequiredOneOf,
-			TrimSelectors:  tl.Decl.TrimSelectors,
-			ExclusiveArgs:  tl.Decl.ExclusiveArgs,
-			ArgAliases:     tl.Decl.ArgAliases,
-			ExclusiveFlags: tl.Decl.ExclusiveFlags,
-			AlwaysListed:   tl.Decl.AlwaysListed,
-			Sensitive:      tl.Decl.Sensitive,
-			SideEffects:    tl.Decl.SideEffects,
-			Destructive:    tl.Decl.Destructive,
-			Irreversible:   tl.Decl.Irreversible,
+			MatchDeletedScope:         funcName(tl.Decl.MatchDeletedScope),
+			MatchListedRow:            funcName(tl.Decl.MatchListedRow),
+			IntentScope:               funcName(tl.Decl.IntentScope),
+			PendingOutcome:            funcName(tl.Decl.PendingOutcome),
+			ResolveIntentName:         funcName(tl.Decl.ResolveIntentName),
+			DurableTeardown:           tl.Decl.DurableTeardown,
+			SettleRequiresProvenOwner: tl.Decl.SettleRequiresProvenOwner,
+			IsolateNestedRecords:      tl.Decl.IsolateNestedRecords,
+			IntentListTool:            tl.Decl.IntentListTool,
+			IntentZoneFromRegion:      tl.Decl.IntentZoneFromRegion,
+			RememberPendingOp:         tl.Decl.RememberPendingOp,
+			PlanArg:                   tl.Decl.PlanArg,
+			Admission:                 tl.Decl.Admission,
+			StrictVMRef:               tl.Decl.StrictVMRef,
+			BindCreatePreview:         tl.Decl.BindCreatePreview,
+			Change:                    changeSnap(tl.Decl.Change),
+			External:                  tl.Decl.External,
+			Group:                     tl.Decl.Group,
+			Project:                   tl.Decl.Project,
+			RequiredOneOf:             tl.Decl.RequiredOneOf,
+			TrimSelectors:             tl.Decl.TrimSelectors,
+			ExclusiveArgs:             tl.Decl.ExclusiveArgs,
+			ArgAliases:                tl.Decl.ArgAliases,
+			ExclusiveFlags:            tl.Decl.ExclusiveFlags,
+			AlwaysListed:              tl.Decl.AlwaysListed,
+			Sensitive:                 tl.Decl.Sensitive,
+			SideEffects:               tl.Decl.SideEffects,
+			Destructive:               tl.Decl.Destructive,
+			Irreversible:              tl.Decl.Irreversible,
 		}
 		s.PartialConsent = funcName(tl.Decl.PartialConsent)
 		s.ValidateArgs = funcName(tl.Decl.ValidateArgs)
@@ -319,7 +361,7 @@ func TestRegistryDecisionSnapshot(t *testing.T) {
 		for key := range props {
 			sample[key] = key
 		}
-		name, target := intentResource(tool.Name, sample)
+		name, target := r.intentResource(tool.Name, sample)
 		var targets []string
 		for _, a := range targetArgs(tool.Name) {
 			targets = append(targets, a.name)

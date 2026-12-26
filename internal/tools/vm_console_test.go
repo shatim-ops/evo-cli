@@ -67,7 +67,7 @@ func TestVMConsole_AvailableOnlyWhileRunningAndNoNextStep(t *testing.T) {
 	}
 }
 
-// A name resolves strictly (strictVMRef): two VMs of the name are a USAGE
+// A name resolves strictly (Decl.StrictVMRef): two VMs of the name are a USAGE
 // refusal with both ids, a name no VM has is VM_NOT_FOUND (§2, У5).
 func TestVMConsole_NameResolvesStrictly(t *testing.T) {
 	r, w := vmStartWorld(t, "running")
@@ -93,8 +93,8 @@ func TestVMConsole_IsARead(t *testing.T) {
 	if tl.Mutating || takesConsent(tl) {
 		t.Errorf("vm_console: Mutating %v, consent %v; want a read", tl.Mutating, takesConsent(tl))
 	}
-	if !strictVMRef["vm_console"] {
-		t.Error("vm_console is not in strictVMRef")
+	if !decls["vm_console"].StrictVMRef {
+		t.Error("vm_console is not in Decl.StrictVMRef")
 	}
 }
 

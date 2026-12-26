@@ -812,7 +812,11 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 			forgetRun(w)
 			t.Setenv("EVO_LANG", i18n.EN)
 			i18n.SetLang(i18n.EN)
-			mcpRaw := string(stdioRaw(t, srv.stdio, tc.tool, tc.mcpArgs))
+			stdio := stdioRaw
+			if tc.tool == "provision" {
+				stdio = approvedStdioRaw
+			}
+			mcpRaw := string(stdio(t, srv.stdio, tc.tool, tc.mcpArgs))
 			var mcpEnv struct {
 				Result struct {
 					IsError bool `json:"isError"`
@@ -1594,7 +1598,7 @@ func TestVMCreate_HTTP408_GeneratedPasswordUnknownOutcome(t *testing.T) {
 				forgetRun(w)
 				t.Setenv("EVO_LANG", envLang)
 				i18n.SetLang(i18n.EN)
-				mcpRaw := string(stdioRaw(t, srv.stdio, "provision", tc.mcpArgs))
+				mcpRaw := string(approvedStdioRaw(t, srv.stdio, "provision", tc.mcpArgs))
 				var mcpEnv struct {
 					Result struct {
 						IsError bool `json:"isError"`

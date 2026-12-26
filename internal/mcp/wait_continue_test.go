@@ -110,11 +110,22 @@ func h14Call(t *testing.T, s *Server, handler *HTTPHandler, name string, args ma
 	}
 	req := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":%s}`, data)
 	var rpc map[string]any
+	sid := ""
+	if name == "provision" && args["vm_id"] == nil {
+		if handler == nil {
+			req = approveStdio(t, s, req)
+		} else {
+			req, sid = approveRecorder(t, handler, req)
+		}
+	}
 	if handler == nil {
 		rpc = roundTrip(t, s, req)
 	} else {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(req))
+		if sid != "" {
+			r.Header.Set(headerSessionID, sid)
+		}
 		r.Header.Set("Content-Type", "application/json")
 		handler.ServeHTTP(w, r)
 		if w.Code != http.StatusOK {
@@ -138,6 +149,14 @@ func h14Call(t *testing.T, s *Server, handler *HTTPHandler, name string, args ma
 	return answer
 }
 
+// The preflight GET sees a running app. Only polls after DELETE see it deleting.
+func caWaitAppCard(deletes int) string {
+	if deletes == 0 {
+		return `{"name":"web","status":"RUNNING"}`
+	}
+	return `{"name":"web","status":"DELETING"}`
+}
+
 // A fresh client follows the interrupted call's advice. The recorder sees the
 // server's result even when the original client has disconnected.
 func TestCAWait_InterruptedCallReturnsReadOnlyContinuation(t *testing.T) {
@@ -156,7 +175,7 @@ func TestCAWait_InterruptedCallReturnsReadOnlyContinuation(t *testing.T) {
 					switch r.Method {
 					case http.MethodGet:
 						reads++
-						body = `{"name":"web","status":"DELETING"}`
+						body = caWaitAppCard(deletes)
 					case http.MethodDelete:
 						deletes++
 						body = `{"done":false}`

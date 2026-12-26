@@ -5610,9 +5610,11 @@ kubeconfig кластера (по умолчанию со встроенным �
 ```text
 kubeconfig кластера (по умолчанию со встроенным токеном примерно на час).
 
-kubeconfig кластера Managed Kubernetes. По умолчанию в него встроен статический токен, и kubectl и helm работают сразу: исходный kubeconfig Cloud.ru требует exec-плагин cloudlogin, без него kubectl завершается ошибкой 'executable cloudlogin not found'. Токен действует около часа. Исходный kubeconfig с exec-плагином — --embed-token=false.
+kubeconfig кластера Managed Kubernetes. По умолчанию после подтверждения (--yes) в него встраивается OIDC-токен сервисного аккаунта, и kubectl и helm работают сразу: исходный kubeconfig Cloud.ru требует exec-плагин cloudlogin, без него kubectl завершается ошибкой 'executable cloudlogin not found'. Токен действует около часа. Исходный kubeconfig с exec-плагином — --embed-token=false.
 
 Вызывает инструмент k8s_kubeconfig (подробнее: 'evo tools describe k8s_kubeconfig').
+
+Показывает секрет, поэтому спрашивает подтверждение: вопрос на терминале, --yes — согласие заранее.
 ```
 
 ```

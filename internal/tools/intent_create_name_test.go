@@ -24,12 +24,12 @@ func TestIntentResource_TheNameTheCreateDeclares(t *testing.T) {
 		{"s3_bucket_create", map[string]any{"bucket": "b-1"}, "b-1"},
 		{"secret_create", map[string]any{"path": "app/db"}, "app/db"},
 	} {
-		if got, _ := intentResource(c.tool, c.args); got != c.want {
+		if got, _ := New(nil).intentResource(c.tool, c.args); got != c.want {
 			t.Errorf("%s %v: the record names %q, want %q", c.tool, c.args, got, c.want)
 		}
 	}
-	a, _ := intentResource("dns_zone_create", map[string]any{"domain": "a.example.com.", "vpc_id": "v-1"})
-	b, _ := intentResource("dns_zone_create", map[string]any{"domain": "b.example.com.", "vpc_id": "v-1"})
+	a, _ := New(nil).intentResource("dns_zone_create", map[string]any{"domain": "a.example.com.", "vpc_id": "v-1"})
+	b, _ := New(nil).intentResource("dns_zone_create", map[string]any{"domain": "b.example.com.", "vpc_id": "v-1"})
 	if a == b {
 		t.Errorf("two zones of one VPC are one record: %q", a)
 	}

@@ -529,18 +529,14 @@ func deleteReadKey(r *http.Request) string {
 // Where the specification has a terminal or deleting state, absence alone
 // does not exercise D61. Keep the target present. The healthy control must
 // reach the write; stop at that boundary without polling an operation.
-// Plan 2.3 (docs/internal/audits/1.10-phase0/plan.md): pending is the
-// known extra DELETE on main. Flip it to false when the zero-write control
-// passes; keep both the healthy and the terminal case.
 func TestDeleteTerminalStateOnlyShrinks(t *testing.T) {
 	for _, tc := range []struct {
 		tool, healthy, terminal, deletePath string
-		pending                             bool
 	}{
-		{"destroy", "running", "deleting", "/api/v1/vms/" + liveID, false},
-		{"pg_db_delete", "READY", "ERASING", "/v1/clusters/" + liveID + "/databases/" + liveName, true},
-		{"pg_user_delete", "READY", "ERASING", "/v1/clusters/" + liveID + "/users/" + liveName, true},
-		{"secret_delete", "ENABLED", "DESTROYED", "/v2/secret/" + liveName, true},
+		{"destroy", "running", "deleting", "/api/v1/vms/" + liveID},
+		{"pg_db_delete", "READY", "ERASING", "/v1/clusters/" + liveID + "/databases/" + liveName},
+		{"pg_user_delete", "READY", "ERASING", "/v1/clusters/" + liveID + "/users/" + liveName},
+		{"secret_delete", "ENABLED", "DESTROYED", "/v2/secret/" + liveName},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			for _, state := range []string{tc.healthy, tc.terminal} {
@@ -599,12 +595,8 @@ func TestDeleteTerminalStateOnlyShrinks(t *testing.T) {
 					}
 					continue
 				}
-				stateRefusal := failed && out["reason"] == "USAGE" && strings.Contains(strings.ToUpper(text), strings.ToUpper(state))
-				if !issued && (len(fake.calls) == 0 || !(stateRefusal || !failed && deleteSettledInTest(out))) {
-					t.Fatalf("terminal control inconclusive: %v %s", fake.calls, text)
-				}
-				if issued != tc.pending {
-					t.Errorf("state %s: DELETE=%t, recorded exception=%t; update shrinking baseline after fixing the delete: %s", state, issued, tc.pending, strings.Join(fake.calls, ", "))
+				if issued || len(fake.calls) == 0 || failed || !deleteSettledInTest(out) {
+					t.Fatalf("state %s must settle without DELETE: %v %s", state, fake.calls, text)
 				}
 			}
 		})
@@ -623,20 +615,16 @@ func deleteSettledInTest(out map[string]any) bool {
 	return false
 }
 
-// deletesWithoutStateCheck are the deletes of Decl.Delete that do not check a
-// resource's deleting state before sending DELETE, each with why. Any new
-// delete tool must check state before writing (or go through deletePlan).
+// deletesWithoutStateCheck is the remaining debt for stateful deletes.
 // The list only shrinks. Closes by 1.11.
-var deletesWithoutStateCheck = map[string]string{
-	"ca_delete":        "Container Apps API declares no resource state enum; handler does not inspect state before DELETE",
-	"cert_delete":      "Certificate Manager declares no deleting state; handler does not inspect state before DELETE",
-	"dns_zone_delete":  "DNS API declares no zone state enum; handler does not inspect state before DELETE",
-	"image_delete":     "Compute API declares no image state enum; handler does not inspect state before DELETE",
-	"pg_db_delete":     "does not check parent cluster ERASING state before DELETE",
-	"pg_user_delete":   "does not check parent cluster ERASING state before DELETE",
-	"s3_bucket_delete": "Object Storage buckets have no lifecycle state",
-	"s3_rm":            "Object Storage objects have no lifecycle state",
-	"secret_delete":    "does not check secret DESTROYED state before DELETE",
+var deletesWithoutStateCheck = map[string]string{}
+
+// statelessS3Deletes is a closed protocol exception, like noSpecStates.
+// S3 XML ListBucketResult has neither bucket nor object lifecycle status.
+// Exercise the live read and write instead of inventing a deleting state.
+var statelessS3Deletes = map[string]string{
+	"s3_bucket_delete": "an empty bucket may be deleted",
+	"s3_rm":            "an exact key match may be deleted",
 }
 
 // deleteContractDeletingState returns the real deleting (or terminal
@@ -663,22 +651,25 @@ func deleteContractDeletingState(specStates map[string][]string, name string, d 
 	return "deleting"
 }
 
-// Every delete of Decl.Delete is exercised against a live resource already in
-// its contract deleting state (or DESTROYED for secrets, parent cluster ERASING
-// for child PostgreSQL resources): tools that check state must settle with zero
-// DELETE requests; tools not yet checking state must be listed in
-// deletesWithoutStateCheck, which can only shrink.
+// Every stateful delete must settle with zero writes while the target
+// (or its PostgreSQL parent) is already being deleted.
 func TestDelete_ReadsStateBeforeDeleteOnlyShrinks(t *testing.T) {
+	if len(deletesWithoutStateCheck) != 0 {
+		t.Fatalf("unexpected state-check debt: %v", deletesWithoutStateCheck)
+	}
+	for name := range statelessS3Deletes {
+		if _, ok := deleteOf(name); !ok || (name != "s3_bucket_delete" && name != "s3_rm") {
+			t.Errorf("unexpected stateless S3 delete: %s", name)
+		}
+	}
 	specStates := loadSpecStates(t)
 	var names []string
 	for name := range allDeletes() {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	ran, ranPending, checked := 0, 0, 0
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
-			ran++
 			stackHome(t)
 			d := decls[name].Delete
 			state := deleteContractDeletingState(specStates, name, d)
@@ -769,38 +760,17 @@ func TestDelete_ReadsStateBeforeDeleteOnlyShrinks(t *testing.T) {
 			}}
 			reg := apiFakeS3Registry(t, fake)
 			out, text, failed := callNamed(t, reg, name, args)
-			pending := deletesWithoutStateCheck[name] != ""
-			if pending {
-				ranPending++
-			}
-			if writes > 0 {
-				if !pending {
-					t.Errorf("%s sent %d write(s) for a resource in %s and is not in deletesWithoutStateCheck: %s", name, writes, state, text)
+			if _, stateless := statelessS3Deletes[name]; stateless {
+				if len(fake.calls) < 2 || writes != 1 {
+					t.Errorf("expected a live S3 read then one write: %v %s", fake.calls, text)
 				}
 				return
 			}
 			settled := !failed && (deleteSettledInTest(out) || (name == "close_ports" && out["status"] == "ok"))
-			if len(fake.calls) == 0 || !settled {
-				t.Fatalf("%s made 0 writes without settling (reads=%d): %s", name, len(fake.calls), text)
+			if writes != 0 || len(fake.calls) == 0 || !settled {
+				t.Fatalf("%s in %s must settle without writing: %v %s", name, state, fake.calls, text)
 			}
-			if pending {
-				t.Errorf("%s now settles with 0 writes in %s: remove it from deletesWithoutStateCheck (the list only shrinks)", name, state)
-			}
-			checked++
 		})
-	}
-	for name := range deletesWithoutStateCheck {
-		if _, ok := deleteOf(name); !ok {
-			t.Errorf("deletesWithoutStateCheck names %s, which Decl.Delete does not have", name)
-		}
-	}
-	if want := ran - ranPending; checked != want {
-		t.Errorf("verified %d state-checking deletes, want %d of %d run", checked, want, ran)
-	}
-	if ran == len(names) {
-		if want := len(names) - len(deletesWithoutStateCheck); checked != want {
-			t.Errorf("verified %d state-checking deletes, want %d of %d", checked, want, len(names))
-		}
 	}
 }
 

@@ -165,7 +165,7 @@ func TestProvisionLostCreate_NoDuplicatePOST_CLIAndMCP(t *testing.T) {
 			"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
 			"confirmed":      true,
 		}
-		r1, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "provision", "arguments": args})
+		r1, _ := createWithApproval(t, agent, map[string]any{"name": "provision", "arguments": args})
 		if !r1.isErr || posts() != 1 {
 			t.Fatalf("initial MCP lost create: %+v posts=%d", r1, posts())
 		}
@@ -196,6 +196,7 @@ func TestProvisionLostCreate_NoDuplicatePOST_CLIAndMCP(t *testing.T) {
 		// Explicit retry_confirmation authorizes one new POST.
 		approvedArgs := copyArgs(args)
 		approvedArgs["retry_confirmation"] = token
+		approvedArgs["preview_id"] = parseObject(r3.text)["preview_id"]
 		r4, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "provision", "arguments": approvedArgs})
 		if r4.isErr || posts() != 2 {
 			t.Fatalf("MCP retry with explicit token failed: %+v posts=%d", r4, posts())
@@ -673,7 +674,7 @@ func TestProvisionAudit_FlipListCLIAndUnnamedMCP(t *testing.T) {
 			"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
 			"confirmed":      true,
 		}
-		r1, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "provision", "arguments": args})
+		r1, _ := createWithApproval(t, agent, map[string]any{"name": "provision", "arguments": args})
 		mu.Lock()
 		p1 := postCount
 		dropPost = false

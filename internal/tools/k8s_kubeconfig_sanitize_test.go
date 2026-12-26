@@ -151,7 +151,7 @@ users:
 			if !readOnly {
 				embOut, embErr := r.handlers["k8s_kubeconfig"](context.Background(), map[string]any{
 					"cluster_id":  clusterID,
-					"embed_token": true,
+					"embed_token": true, "confirmed": true,
 				})
 				if embErr {
 					t.Fatalf("k8s_kubeconfig(embed_token=true) failed: %s", embOut)

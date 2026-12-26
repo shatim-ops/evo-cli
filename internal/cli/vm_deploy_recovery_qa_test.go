@@ -10,11 +10,13 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode"
 
@@ -286,12 +288,12 @@ func TestProvision_CLIAndMCP_ErrorRecoveryParity(t *testing.T) {
 					case "mcp":
 						i18n.SetLang(i18n.EN)
 						servers := parityServers(t)
-						reply := stdioDetails(t, servers.stdio, "provision", map[string]any{
+						reply := toolTextDetails(t, "provision", approvedStdioRaw(t, servers.stdio, "provision", map[string]any{
 							"name":           "web-1",
 							"image":          "Ubuntu-24.04",
 							"confirmed":      true,
 							"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
-						})
+						}))
 						if reply["reason"] != sc.wantReason {
 							t.Fatalf("mcp reason=%v want=%q (%v)", reply["reason"], sc.wantReason, reply)
 						}
@@ -345,6 +347,43 @@ func TestProvision_CLIWithoutYes_UsesCLICommandName(t *testing.T) {
 	}
 }
 
+// Only polling should advance the VM and MCP deadlines. In particular,
+// persisting the accepted VM must not use up the call before its first GET.
+func runDeployRecovery(t *testing.T, surface string, check func(*testing.T, parityWorld)) {
+	t.Helper()
+	t.Run(surface, func(t *testing.T) {
+		// Deploy calls signal.Notify after VM creation. Start the process-wide
+		// signal watcher outside synctest even when running only the MCP case.
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, os.Interrupt)
+		signal.Stop(ch)
+
+		synctest.Test(t, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			t.Setenv("CLOUDRU_REGION", "ru.AZ-1")
+			writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
+
+			base := toolEngine
+			toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+				e, err := base(opts)
+				if err != nil {
+					return nil, err
+				}
+				e.SSHDial = func(context.Context, string) error {
+					t.Error("unexpected TCP probe before SSH")
+					return nil
+				}
+				e.Deployer = countingParityDeployer{onConnect: func() {
+					t.Error("unexpected SSH connection")
+				}}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = base })
+			check(t, w)
+		})
+	})
+}
+
 // `evo deploy` and MCP `deploy` when the created VM enters `error_creating`
 // must:
 //  1. Always quote non-UUID vm.id (including shell payloads and newlines) so
@@ -376,20 +415,7 @@ func TestDeploy_ErrorCreating_CLIAndMCP_HintsAndQuoting(t *testing.T) {
 	for _, idc := range idCases {
 		t.Run(idc.name, func(t *testing.T) {
 			for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
-				t.Run(surface, func(t *testing.T) {
-					w, _ := withJSONWorld(t)
-					// Allow a slow runner to observe error_creating on the first VM read.
-					base := toolEngine
-					toolEngine = func(opts map[string]any) (*engine.Engine, error) {
-						e, err := base(opts)
-						if err == nil {
-							e.Timings.VMPollTimeout = 5 * time.Second
-						}
-						return e, err
-					}
-					t.Cleanup(func() { toolEngine = base })
-					t.Setenv("CLOUDRU_REGION", "ru.AZ-1")
-					writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
+				runDeployRecovery(t, surface, func(t *testing.T, w parityWorld) {
 					world := w.rt.extra
 					vmIDJSON, _ := json.Marshal(idc.vmID)
 					vmPosts := 0
@@ -597,7 +623,7 @@ func TestProvision_MCP_ErrorCreating_BillingInFinalResult(t *testing.T) {
 			}
 
 			i18n.SetLang(i18n.EN)
-			raw := stdioRaw(t, newParityServer(), "provision", map[string]any{
+			raw := approvedStdioRaw(t, newParityServer(), "provision", map[string]any{
 				"name":           "web-1",
 				"image":          "Ubuntu-24.04",
 				"confirmed":      true,
@@ -706,10 +732,7 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
-				t.Run(surface, func(t *testing.T) {
-					w, _ := withJSONWorld(t)
-					t.Setenv("CLOUDRU_REGION", "ru.AZ-1")
-					writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
+				runDeployRecovery(t, surface, func(t *testing.T, w parityWorld) {
 					world := w.rt.extra
 					vmPosts, fipPuts := 0, 0
 					fipBody := `{"id":"` + fipUUID + `","name":"fip-boot","ip_address":"` + tc.fipIP + `","state":"` + tc.fipState + `"`

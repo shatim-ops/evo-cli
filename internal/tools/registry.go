@@ -1491,6 +1491,12 @@ func (r *Registry) rememberPreviewToken(ctx context.Context, key, sig, token, no
 }
 
 func (r *Registry) checkPreviewSigWithToken(ctx context.Context, key, token string) (string, previewSigStatus) {
+	return r.lookupPreviewSig(ctx, key, token, false)
+}
+
+// Consume a stateless creation token under the same lock as the lookup.
+// Concurrent confirmations must never both authorize a write.
+func (r *Registry) lookupPreviewSig(ctx context.Context, key, token string, consumeStateless bool) (string, previewSigStatus) {
 	if key == "" {
 		return "", previewSigAbsent
 	}
@@ -1514,6 +1520,14 @@ func (r *Registry) checkPreviewSigWithToken(ctx context.Context, key, token stri
 					r.previewTokens[tokKey] = e
 				}
 				return "", previewSigStale
+			}
+			if consumeStateless {
+				e.statelessUntil = time.Time{}
+				if len(e.scopes) == 0 {
+					delete(r.previewTokens, tokKey)
+				} else {
+					r.previewTokens[tokKey] = e
+				}
 			}
 			return e.sig, previewSigValid
 		}
@@ -2064,7 +2078,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 		}
 		text, isErr := next(ctx, args)
 		if note {
-			text = r.notePending(ctx, text, own.ids, callOn(name, args))
+			text = r.notePending(ctx, text, own.ids, r.callOn(name, args))
 		}
 		return text, isErr
 	}
@@ -2112,7 +2126,7 @@ func prepareTemplate(t *Tool) {
 	if supportsPreviewToken(t.Name) {
 		declarePreviewToken(*t)
 	}
-	if t.Decl.Irreversible || (t.Decl.External && takesConsent(*t)) {
+	if t.Decl.BindCreatePreview || t.Decl.Irreversible || (t.Decl.External && takesConsent(*t)) {
 		declarePreviewID(*t)
 	}
 	if takesConsent(*t) && t.Decl.PartialConsent == nil {
@@ -2479,7 +2493,7 @@ func (r *Registry) SetProjectBound() {
 				t.Decl.IDArgs = append(slices.Clone(t.Decl.IDArgs), idArg{name: "project_id", why: whyProjectArg})
 			}
 		}
-		if everySendIsAChange[t.Name].read != "" && len(t.Decl.targetArgs()) != 0 {
+		if t.Decl.RecordsChange() && len(t.Decl.targetArgs()) != 0 {
 			declareRetryConfirmation(*t)
 		}
 	}
@@ -2945,7 +2959,7 @@ func IsDestructive(t Tool) bool {
 	if t.Decl.External {
 		return t.Mutating && (t.Decl.Destructive || t.Decl.Op != nil && t.Decl.Op.MutationKind == "delete")
 	}
-	return t.Mutating && (strings.HasSuffix(t.Name, "_delete") || t.Decl.Destructive)
+	return t.Mutating && (t.Decl.Delete.arg != "" || t.Decl.Destructive)
 }
 
 // isMutating reports whether the tool changes state in the cloud.

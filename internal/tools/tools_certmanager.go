@@ -14,6 +14,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/certmanager"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // certClient builds an authenticated Certificate Manager client.
@@ -314,6 +315,9 @@ func (s *Registry) planCertDelete(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return answered(s.deleteFailed("cert_delete", id, err)), nil
 	}
+	if s.projectBound && (!projectscope.SameExactID(stringArg(cert, "id"), id) || !deleteProjectMatches(ctx, cert, cli.ProjectID())) {
+		return nil, notInProject(kindCert, id)
+	}
 	// One value of force for the preview and the DELETE (Астра, full audit
 	// 14.11, finding 04): the argument, false by default. What force means
 	// is the specification's (Certificate Manager, DELETE
@@ -327,8 +331,8 @@ func (s *Registry) planCertDelete(ctx context.Context, args map[string]any) (*Pl
 		preview["message"] = i18n.Tf("cert_delete permanently deletes certificate %q even if a service uses it (force=true): a load balancer or listener bound to it loses HTTPS.",
 			"cert_delete безвозвратно удаляет сертификат %q, даже если его использует сервис (force=true): привязанный балансировщик или обработчик теряет HTTPS.", id)
 	}
-	return &Plan{
-		provenProject: firstNonEmptyStr(stringArg(cert, "projectId"), stringArg(cert, "project_id")),
+	p := &Plan{
+		provenProject: projectField(cert),
 		provenNames:   nonEmptyStrings(stringArg(cert, "name")),
 		Preview:       preview,
 		Execute: func(ctx context.Context) (string, bool) {
@@ -338,7 +342,8 @@ func (s *Registry) planCertDelete(ctx context.Context, args map[string]any) (*Pl
 			out := map[string]any{"status": "deleted", "id": id, "force": force}
 			cloudText(out, "id")
 			return toJSON(out), false
-		}}, nil
+		}}
+	return s.deleteWithState("cert_delete", id, p, stringArg(cert, "state"), stringArg(cert, "status")), nil
 }
 
 func (s *Registry) handleCertUsage(ctx context.Context, args map[string]any) (string, bool) {

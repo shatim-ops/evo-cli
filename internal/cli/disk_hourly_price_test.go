@@ -62,6 +62,10 @@ func TestDiskCreate_HourlyPrice(t *testing.T) {
 			srv := parityServers(t)
 			stdio := stdioDetails(t, srv.stdio, "disk_create", toolArgs)
 			http := httpDetails(t, srv.http, "disk_create", toolArgs)
+			if stdio["preview_id"] == nil {
+				t.Fatal("missing disk preview ID")
+			}
+			delete(stdio, "preview_id")
 			if !reflect.DeepEqual(http, stdio) {
 				t.Fatalf("disk_create previews differ over HTTP and stdio: %v / %v", http, stdio)
 			}
@@ -98,6 +102,7 @@ func TestDiskCreate_HourlyPrice(t *testing.T) {
 				}
 				code, out, errOut = runCLI(t, "", append(args, "--json")...)
 				details, ok := dryRunDetails(out)
+				delete(details, "preview_id")
 				if code != 0 || !ok || !reflect.DeepEqual(details, stdio) {
 					t.Fatalf("%s JSON preview: exit %d: %s %s; MCP: %v", lang.code, code, out, errOut, stdio)
 				}

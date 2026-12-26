@@ -17,7 +17,7 @@ const shippedVMRefSecond = "00000000-0000-4000-8000-0000000000e7"
 // shippedVMRefCalls are the released tools that take a VM by its name and
 // resolve it at the one point (resolveVMFor): tool → its call with the VM
 // named ref. A released tool that begins to call the point gets a line; a
-// tool of strictVMRef has none — its answers are its own tests'.
+// tool of Decl.StrictVMRef has none — its answers are its own tests'.
 var shippedVMRefCalls = map[string]func(ref string) map[string]any{
 	"disk_attach": func(ref string) map[string]any { return map[string]any{"disk_id": faultDisk, "vm": ref} },
 	"disk_detach": func(ref string) map[string]any { return map[string]any{"disk_id": faultDisk, "vm": ref} },
@@ -29,7 +29,7 @@ var shippedVMRefCalls = map[string]func(ref string) map[string]any{
 }
 
 // The reference to a VM is resolved at one point, with the strictness
-// declared per tool (strictVMRef, D99): the tools of the first wave refuse
+// declared per tool (Decl.StrictVMRef, D99): the tools of the first wave refuse
 // a name two VMs have and answer VM_NOT_FOUND; the released ones keep the
 // answer they shipped with — the first VM of the name, and NOT_FOUND with
 // no hint for a name no VM has. Making the point strict for every caller
@@ -40,8 +40,8 @@ var shippedVMRefCalls = map[string]func(ref string) map[string]any{
 // decision; until it is made, their answers are these.
 func TestVMRef_ReleasedToolsKeepTheirAnswer(t *testing.T) {
 	for tool, args := range shippedVMRefCalls {
-		if strictVMRef[tool] {
-			t.Errorf("%s is strict (strictVMRef) and is listed as a released tool that keeps its answer: one of the two", tool)
+		if decls[tool].StrictVMRef {
+			t.Errorf("%s is strict (Decl.StrictVMRef) and is listed as a released tool that keeps its answer: one of the two", tool)
 			continue
 		}
 		world := func() *Registry {

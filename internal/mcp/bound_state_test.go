@@ -161,6 +161,10 @@ func (w *stateWorld) save(rows ...state.DeploymentRecord) {
 
 func (w *stateWorld) call(transport, name string, args map[string]any) (text string, failed bool, stages []string) {
 	w.t.Helper()
+	return w.callWithPreview(transport, name, args, false)
+}
+func (w *stateWorld) callWithPreview(transport, name string, args map[string]any, approve bool) (text string, failed bool, stages []string) {
+	w.t.Helper()
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -169,7 +173,7 @@ func (w *stateWorld) call(transport, name string, args map[string]any) (text str
 		w.t.Fatal(err)
 	}
 	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":%q,"arguments":%s,"_meta":{"progressToken":"update"}}}`, name, argBytes)
-	msgs := projectToolStream(w.t, w.server, transport, body)
+	msgs := projectStream(w.t, w.server, transport, body, approve)
 	if len(msgs) == 0 || string(msgs[len(msgs)-1].ID) != "9" {
 		w.t.Fatalf("%s without a final reply: %v", name, msgs)
 	}
@@ -508,7 +512,7 @@ func TestProjectProvisionRecoversAddress(t *testing.T) {
 				}
 				cloud.addresses = []*provision.FloatingIP{address}
 				args["confirmed"] = true
-				text, failed, _ := w.call(transport, "provision", args)
+				text, failed, _ := w.callWithPreview(transport, "provision", args, stage == "boot")
 				sf, err := state.Read(path)
 				if failed || err != nil || !strings.Contains(text, address.IPAddress) || !reflect.DeepEqual(sf.LostFloatingIPs, neighbors) ||
 					len(sf.Deployments) != len(rows)+1 || !reflect.DeepEqual(sf.Deployments[:len(rows)], rows) || sf.Deployments[len(rows)].FloatingIPID != addressID {

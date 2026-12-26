@@ -26,26 +26,13 @@ func looksUUID(s string) bool {
 	return len(s) == 36 && strings.Count(s, "-") == 4
 }
 
-// strictVMRef are the tools whose reference to a VM resolves strictly: a
-// name two VMs of the project have is refused with both ids, where the
-// others get the first («Риск», conclusion 111, У2), and a VM that is not
-// there is VM_NOT_FOUND, where the others answer without a code. The
-// platform refuses a second VM of a name (409 on create), so the first is
-// a guard, not a path. The tools of the first wave of second-day
-// operations (D99) are strict from their first release; whether the
-// released tools change their answer the same way is the owner's
-// decision, open — until then theirs stays, and this list is the one
-// place the difference lives. vm_console is strict from its first release
-// too (brief vm-console.md, §2, У5).
-var strictVMRef = map[string]bool{"vm_start": true, "vm_stop": true, "vm_reboot": true, "vm_resize": true, "vm_console": true}
-
 // resolveVM finds a VM by id or name, as the released tools do.
 func (s *Registry) resolveVM(ctx context.Context, ref, projectID string) (*provision.VM, error) {
 	return s.resolveVMFor(ctx, "", ref, projectID)
 }
 
 // resolveVMFor finds the VM tool names by id or name in the project's
-// list: the one point a reference to a VM is resolved at (strictVMRef).
+// list: the one point a reference to a VM is resolved at (Decl.StrictVMRef).
 func (s *Registry) resolveVMFor(ctx context.Context, tool, ref, projectID string) (*provision.VM, error) {
 	// Once a call: the layer of intents resolves the VM a call names
 	// before the plan of the tool does (changeRule.target).
@@ -73,7 +60,7 @@ func (s *Registry) listedVM(ctx context.Context, tool, ref, projectID string) (*
 			found = append(found, v)
 		}
 	}
-	strict := strictVMRef[tool]
+	strict := s.declOf(tool).StrictVMRef
 	switch {
 	case len(found) == 0 && strict:
 		return nil, clierrors.New(clierrors.CodeVMNotFound,
@@ -226,8 +213,7 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, commandForCaller(ctx, "disk_list")); refused {
 		return answered(ans, true), nil
 	}
-	// The preview is built for the question only: its price is a request
-	// a consented call does not make.
+	// Resolve the price for the initial preview and its consent check.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, eng, diskCreatePreview(eng, req, attachTo, vmID, stringArg(args, "zone")))
 		if err != nil {
@@ -243,7 +229,7 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: req.ProjectID, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		disk, err := eng.Cloud.CreateDisk(ctx, req)
 		diskID, _ := disk["id"].(string)
 		if err != nil || diskID == "" {
@@ -550,7 +536,7 @@ func (s *Registry) planDiskAttach(ctx context.Context, args map[string]any) (*Pl
 			return answered(toJSON(map[string]any{"status": "already_attached", "disk_id": diskID, "vm_id": vmID}), false), nil
 		}
 	}
-	if ans, refused := anotherVMsDisk("disk_attach", diskID, vmID, disk); refused {
+	if ans, refused := anotherVMsDisk(true, diskID, vmID, disk); refused {
 		return answered(ans, true), nil
 	}
 	return &Plan{Preview: map[string]any{
@@ -609,7 +595,7 @@ func diskChangeTarget(diskID string, disk map[string]any, vm *provision.VM) map[
 // (attached_vms, the cloud's names marked untrusted) and the way: the VM
 // the disk is on, which the person chooses to take it from («Риск», R-41).
 // The answer and true when refused.
-func anotherVMsDisk(tool, diskID, vmID string, disk map[string]any) (string, bool) {
+func anotherVMsDisk(attaching bool, diskID, vmID string, disk map[string]any) (string, bool) {
 	vms := diskVMs(disk)
 	if len(vms) == 0 {
 		return "", false
@@ -629,12 +615,12 @@ func anotherVMsDisk(tool, diskID, vmID string, disk map[string]any) (string, boo
 	on, other := strings.Join(labels, ", "), ids[0]
 	var err error
 	switch {
-	case tool == "disk_attach" && isUUID(other):
+	case attaching && isUUID(other):
 		err = clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("disk %s is attached to VM %s: Cloud.ru attaches a disk to one VM at a time; nothing was attached", "диск %s подключён к ВМ %s: Cloud.ru подключает диск только к одной ВМ; ничего не подключено", diskID, on),
 			i18n.Tf("To move it, detach it from that VM first (disk_detach disk_id=%s vm=%s) — whether that VM can lose it, ask the person.",
 				"Чтобы перенести диск, сначала отключите его от той ВМ (disk_detach disk_id=%s vm=%s) — может ли та ВМ остаться без него, спросите человека.", diskID, other))
-	case tool == "disk_attach":
+	case attaching:
 		err = clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("disk %s is attached to VM %s: Cloud.ru attaches a disk to one VM at a time; nothing was attached", "диск %s подключён к ВМ %s: Cloud.ru подключает диск только к одной ВМ; ничего не подключено", diskID, on),
 			i18n.T("To move it, detach it from that VM first; evo vm list shows the VM — whether that VM can lose it, ask the person.",
@@ -703,7 +689,7 @@ func (s *Registry) planDiskDetach(ctx context.Context, args map[string]any) (*Pl
 	if st, _ := disk["state"].(string); st == "available" && len(diskVMs(disk)) == 0 {
 		return answered(toJSON(map[string]any{"status": "already_detached", "disk_id": diskID, "vm_id": vmID}), false), nil
 	}
-	if ans, refused := anotherVMsDisk("disk_detach", diskID, vmID, disk); refused {
+	if ans, refused := anotherVMsDisk(false, diskID, vmID, disk); refused {
 		return answered(ans, true), nil
 	}
 	return &Plan{Preview: map[string]any{

@@ -549,7 +549,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		"preview":     willPreview(engine.ResourceBackup, name, src.zone, will, []string{"resource_type", "resource_state", "type", "resource_id", "resource_name", "resource_size_gb", "resource_disks", "backups_of_resource", "backups_of_resource_size_mb", "kept", "outlives", "description", "wait"}),
 		"will_create": will,
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: req.ProjectID, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		b, err := api.CreateBackup(ctx, req)
 		id := strings.TrimSpace(stringArg(b, "id"))
 		if err != nil || id == "" {
@@ -1021,7 +1021,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			"preview": p,
 		}, nil
 	}
-	return &Plan{provenProject: provenProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: pid, provenProject: provenProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		asked := clock.Now()
 		_, err := api.RestoreBackup(ctx, id, cfg)
 		if err != nil && definiteRefusal(err) {

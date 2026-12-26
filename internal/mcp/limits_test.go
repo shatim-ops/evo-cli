@@ -121,7 +121,7 @@ func TestCAWait_HTTPBudgetFreesSlotForAnotherSession(t *testing.T) {
 				body = `{"done":false}`
 			case http.MethodGet:
 				reads++
-				body = `{"name":"web","status":"DELETING"}`
+				body = caWaitAppCard(deletes)
 			default:
 				return nil, fmt.Errorf("unexpected app method %s", r.Method)
 			}

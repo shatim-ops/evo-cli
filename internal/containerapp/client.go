@@ -43,6 +43,9 @@ func New(token, projectID, baseURL string) *Client {
 	return &Client{http: httpretry.NewClient(60 * time.Second), base: baseURL, token: token, projectID: projectID}
 }
 
+// ProjectID is the project sent with every container request.
+func (c *Client) ProjectID() string { return c.projectID }
+
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any) ([]byte, int, error) {
 	if query == nil {
 		query = url.Values{}

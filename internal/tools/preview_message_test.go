@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -309,6 +310,17 @@ func TestContract_PreviewMessageHasNoConfirmedHint(t *testing.T) {
 			gated = append(gated, tl)
 		}
 	}
+	checkMessage := func(t *testing.T, lang, name, text string, m map[string]any) string {
+		t.Helper()
+		msg, _ := m["message"].(string)
+		if msg == "" {
+			t.Errorf("%s %s: a preview without a message: %.200s", lang, name, text)
+		}
+		if strings.Contains(strings.ToLower(msg), "confirmed") {
+			t.Errorf("%s %s: the preview message tells to call again with confirmed: %q", lang, name, msg)
+		}
+		return msg
+	}
 	reached := map[string]map[string]int{i18n.EN: {}, i18n.RU: {}}
 	check := func(lang, name, text string) {
 		t.Helper()
@@ -317,13 +329,7 @@ func TestContract_PreviewMessageHasNoConfirmedHint(t *testing.T) {
 			return
 		}
 		reached[lang][name]++
-		msg, _ := m["message"].(string)
-		if msg == "" {
-			t.Errorf("%s %s: a preview without a message: %.200s", lang, name, text)
-		}
-		if strings.Contains(strings.ToLower(msg), "confirmed") {
-			t.Errorf("%s %s: the preview message tells to call again with confirmed: %q", lang, name, msg)
-		}
+		checkMessage(t, lang, name, text, m)
 	}
 	last := map[string]string{}
 	for _, lang := range []string{i18n.EN, i18n.RU} {
@@ -369,6 +375,45 @@ func TestContract_PreviewMessageHasNoConfirmedHint(t *testing.T) {
 			text := run(t)
 			check(lang, name, text)
 			last[lang+" "+name] = text
+		}
+		// destroy(vm_id) builds its own message. The deployment preview
+		// above must not count as reaching this consent prompt (or vice versa).
+		for _, tc := range []struct {
+			name     string
+			cloud    *openLeftCloud
+			wantLeft string
+		}{
+			{"open", &openLeftCloud{rules: []*provision.SGRule{
+				{ID: "r-ssh", Direction: "ingress", IPProtocol: "tcp", PortRange: "22:22", RemoteIPPrefix: "0.0.0.0/0", State: "created"},
+			}}, "groups"},
+			{"none", &openLeftCloud{}, ""},
+			{"unread", &openLeftCloud{rulesErr: clerrors.New(clerrors.CodeAPIUnreachable, "unreachable", "")}, "unread"},
+		} {
+			t.Run(lang+"/destroy(vm_id)/"+tc.name, func(t *testing.T) {
+				r, _ := targetRegistry(t, tc.cloud)
+				m, text, _ := callNamed(t, r, "destroy", map[string]any{"vm_id": openLeftVM})
+				if tc.cloud.deletes != 0 {
+					t.Errorf("preview sent %d deletes, want 0", tc.cloud.deletes)
+				}
+				target, _ := m["target"].(map[string]any)
+				if m["status"] != "confirmation_required" || target["id"] != openLeftVM {
+					t.Fatalf("want confirmation_required for %s: %s", openLeftVM, text)
+				}
+				msg := checkMessage(t, lang, "destroy(vm_id)", text, m)
+				ask := strings.Index(msg, i18n.T("Get the user's approval", "Получите согласие"))
+				warn := strings.Index(msg, "open_to_internet_left")
+				left, _ := m["open_to_internet_left"].(map[string]any)
+				if ask < 0 {
+					t.Errorf("missing approval prompt: %q", msg)
+				}
+				if tc.wantLeft == "" {
+					if m["open_to_internet_left"] != nil || warn >= 0 {
+						t.Errorf("unexpected open_to_internet_left: %s", text)
+					}
+				} else if left[tc.wantLeft] == nil || warn < 0 || warn >= ask {
+					t.Errorf("want open_to_internet_left.%s and warning before approval: %s", tc.wantLeft, text)
+				}
+			})
 		}
 	}
 	for _, lang := range []string{i18n.EN, i18n.RU} {

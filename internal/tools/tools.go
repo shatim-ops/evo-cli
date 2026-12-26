@@ -70,18 +70,17 @@ func registerTools() []Tool {
 			}),
 		},
 		{
-			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP/no_public_ip; name/UUID; " +
-				"ssh/access_file for the owner, state_dir (key, state).",
+			Name:        "provision",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP/no_public_ip. name/UUID. access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
 				"flavor":     strProp("smallest lowcost, not free-tier"),
 				"region":     strProp("AZ"),
 				"project_id": uuidProp("Project ID"),
-				"image":      strProp("OS"),
+				"image":      strProp("Image"),
 				"image_id":   uuidProp("Image ID"),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
-					"description": "KV"},
+					"description": "Image metadata"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 					"description": "Ports"},
 				"cidr":         cidrProp("0.0.0.0/0"),
@@ -211,15 +210,14 @@ func registerTools() []Tool {
 			InputSchema: objSchema(nil),
 		},
 		{
-			Name: "image_create",
-			Description: "Create a VM image from a detached bootable disk (disk_detach; disk_list: 'available'). " +
-				"A Marketplace image needs user_data_template and image_metadata for every {{ var }}. Async: poll image_get until ready=true.",
+			Name:        "image_create",
+			Description: "Image from detached bootable disk. Marketplace needs user_data_template and image_metadata. Poll image_get for ready=true.",
 			InputSchema: objSchema(map[string]any{
 				"name":               strProp("Unique image name."),
 				"disk_id":            uuidProp("Disk UUID."),
 				"display_name":       strProp("Console name."),
 				"description":        strProp("At most 255 chars."),
-				"zone":               strProp("Zone name or UUID; must be the disk's."),
+				"zone":               strProp("Disk's zone name or UUID."),
 				"min_cpu":            atLeast(0, intProp("Minimum vCPUs.")),
 				"min_ram":            atLeast(0, intProp("Minimum RAM, GB.")),
 				"min_disk":           atLeast(0, intProp("Minimum boot disk, GB (>= image size).")),
@@ -458,10 +456,11 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "k8s_kubeconfig",
-			Description: "Get the kubeconfig of a Managed Kubernetes cluster. By default it embeds a static bearer token (TTL ~1h): the raw Cloud.ru kubeconfig needs the 'cloudlogin' exec plugin. The answer holds that token: a secret — do not print it or pass it on. embed_token=false gives the raw one.",
+			Description: "Get the kubeconfig of a Managed Kubernetes cluster. With confirmed=true after the user approves, it obtains and embeds a service account OIDC bearer token (TTL ~1h): the raw Cloud.ru kubeconfig needs the 'cloudlogin' exec plugin. The answer holds that token: a secret — do not print it or pass it on. embed_token=false gives the raw one.",
 			InputSchema: objSchema(map[string]any{
 				"cluster_id":  uuidProp("Cluster UUID."),
 				"network":     enumProp("NETWORK_TYPE_PUBLIC or NETWORK_TYPE_PRIVATE (default: cluster default).", "NETWORK_TYPE_PUBLIC", "NETWORK_TYPE_PRIVATE"),
+				"confirmed":   confirmedProp(),
 				"embed_token": boolPropTrue("Embed a static bearer token (default true)."),
 			}, "cluster_id"),
 		},
@@ -530,17 +529,17 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "k8s_add_nodepool",
-			Description: "Add a Kubernetes worker node pool. A fresh cluster has none. Async.",
+			Description: "Add a worker pool asynchronously. A fresh cluster has none.",
 			InputSchema: objSchema(map[string]any{
 				"cluster_id":        uuidProp("Cluster UUID."),
-				"name":              strProp("Pool name, 4-60 (default nodepool-1)."),
-				"count":             atLeast(1, intProp("Fixed node count (default 2).")),
+				"name":              strProp("4-60 chars, default nodepool-1."),
+				"count":             atLeast(1, intProp("Fixed, default 2.")),
 				"flavor":            strProp("Flavor (k8s_options) overrides cpu/ram_gb."),
 				"cpu":               atLeast(1, intProp("Node vCPUs (default 2).")),
 				"ram_gb":            atLeast(1, intProp("Node RAM GB (default 4).")),
 				"disk_gb":           atLeast(10, intProp("Node disk GB (default 20).")),
-				"zone":              strProp("Zone name (control plane's if known, else required)."),
-				"nodes_subnet_id":   strProp("Subnet UUID or name (default: in this zone)."),
+				"zone":              strProp("Control plane zone if known, else required."),
+				"nodes_subnet_id":   strProp("UUID or name, default in zone."),
 				"security_group_id": strProp("Security group UUID or name (default: the zone's SSH-access)."),
 				"confirmed":         confirmedProp(),
 			}, "cluster_id"),
@@ -642,7 +641,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "backup_restore",
-			Description: "Restore a disk's backup into a new disk (billable); the backup and the disk it was made of are not changed. The preview names the new disk's size, type and zone (from the backup unless disk_type is given) and its price; a backup that names no type gets the platform's, its price unknown (billable): pass disk_type for a price. The name must be free among the project's disks. A VM's backup is not restored by evo yet.",
+			Description: "Restore a disk backup to a new billable disk. Source unchanged. Preview shows size, zone, type and price. Without a saved type, the platform chooses one and the price is unknown. Set disk_type for a quote. Use a unique disk name. VM backups are unsupported.",
 			InputSchema: objSchema(map[string]any{
 				"backup_id":   uuidProp("Backup UUID (from backup_list); a disk's, created."),
 				"name":        strProp("Name of the new disk."),
@@ -664,7 +663,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "disk_create",
-			Description: "Create a block-storage disk. Pass attach_to=<VM name/uuid> to create it in that VM's zone and (with confirmed) attach it in one step — disks must be in the SAME zone as the VM. NB: attaching adds a NEW block device; it does NOT grow the VM's existing filesystem (you then partition/format/mount it on the VM). Resizing the boot disk in place is NOT available via this API (console-only).",
+			Description: "Create a disk. Pass attach_to=<VM name/uuid> to create it in that VM's zone and (with confirmed) attach it in one step — disks must be in the SAME zone as the VM. NB: attaching adds a NEW block device; it does NOT grow the VM's existing filesystem (you then partition/format/mount it on the VM). Resizing the boot disk in place is NOT available via this API (console-only).",
 			InputSchema: objSchema(map[string]any{
 				"name":      strProp("Disk name."),
 				"size_gb":   inRange(1, provision.MaxDiskGB, intProp("Disk size in GB (required; max 16384).")),
@@ -861,16 +860,16 @@ func registerTools() []Tool {
 			Name:        "pg_create",
 			Description: "Create a Managed PostgreSQL cluster. Refuses a taken name. Private. No subnet_id: prefer the main subnet of the profile's zone or, if unset, of an open zone with a project subnet (ru.AZ-2 first).",
 			InputSchema: objSchema(map[string]any{
-				"name":                  strProp("Name."),
-				"version":               strProp("PG version."),
+				"name":                  strProp("Name"),
+				"version":               strProp("Version"),
 				"specification_id":      uuidProp("Spec UUID (or cpu+ram)."),
-				"cpu":                   atLeast(1, intProp("vCPU.")),
+				"cpu":                   atLeast(1, intProp("CPU")),
 				"ram":                   atLeast(1, intProp("RAM GB.")),
 				"storage_gb":            atLeast(1, intProp("Disk GB.")),
 				"instances":             atLeast(1, intProp("Nodes: 1-2 std, 1-3 bus.")),
 				"subnet_id":             strProp("Subnet UUID or name."),
 				"initial_database":      strProp("DB (owned: pg_db_create)."),
-				"description":           strProp("Note."),
+				"description":           strProp("Description"),
 				"no_backup":             boolProp("No backups; CANNOT be changed after creation."),
 				"backup_schedule":       strProp("CRON (>=6h)."),
 				"backup_retention_days": inRange(1, 30, intProp("Days (14).")),
@@ -920,7 +919,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "kafka_create",
-			Description: "Create a Managed Kafka cluster. Refuses a taken name. Default subnet: the main subnet of the configured zone, else of the first zone with one (ru.AZ-2 first); its zone hosts the cluster. Default brokers: spec min_brokers, else 1 (no replication). Controllers: combined; dedicated (controller_spec): Cloud.ru console only.",
+			Description: "Managed Kafka. Unique name. Main subnet in configured zone or first available (ru.AZ-2 first). Default brokers: min_brokers or 1 (no replication). Combined controllers. Dedicated (controller_spec) only in console.",
 			InputSchema: objSchema(map[string]any{
 				"name":             strProp("Cluster name, 2-63 chars."),
 				"version_id":       uuidProp("Kafka version UUID. Default: latest."),
@@ -974,7 +973,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "redis_create",
-			Description: "Create Managed Redis cluster. Unique name; hosts in subnet's zone. MASTER_REPLICA: three billed hosts per shard. STANDALONE: 1. paid_unpriced: billable. Rates: " + engine.TariffURL(engine.ResourceRedis),
+			Description: "Redis. Unique name. Subnet's zone. MASTER_REPLICA: three billed hosts per shard. STANDALONE: 1. paid_unpriced: billable. Rates: " + engine.TariffURL(engine.ResourceRedis),
 			InputSchema: objSchema(map[string]any{
 				"name":             strProp("Name."),
 				"version_id":       uuidProp("Version UUID. Def: latest."),
@@ -1117,7 +1116,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "lb_create",
-			Description: "Create an L4 TCP load balancer in front of a target group, billable: it forwards TCP and terminates no TLS (HTTPS ends on the VM). A listener on port to target_port with a TCP health check. Zone: zone, else subnet_id's, else the target group's VMs', else the configured region; none is refused.",
+			Description: "Billable L4 TCP load balancer. TLS ends on the VM. TCP health check. Zone required via zone, subnet_id, target VMs or configured region, in that order.",
 			InputSchema: objSchema(map[string]any{
 				"name":            strProp("Name."),
 				"target_group_id": uuidProp("Target group UUID."),
@@ -1638,7 +1637,7 @@ func (s *Registry) registerHandlers() {
 		"k8s_options":          s.handleK8sOptions,
 		"k8s_plan":             s.handleK8sPlan,
 		"k8s_create":           s.gated("k8s_create", s.planK8sCreate),
-		"k8s_kubeconfig":       s.handleK8sKubeconfig,
+		"k8s_kubeconfig":       s.gated("k8s_kubeconfig", s.planK8sKubeconfig),
 		"k8s_delete":           s.gated("k8s_delete", s.planK8sDelete),
 		"k8s_upgrade":          s.gated("k8s_upgrade", s.planK8sUpgrade),
 		"k8s_operation":        s.handleK8sOperation,
@@ -1887,7 +1886,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 				NonInteractive:      true,
 				Yes:                 true, // confirmed above
 				Cidr:                stringArg(args, "cidr"),
-				OnVMAccepted:        recordAcceptedDeployVM,
+				OnVMAccepted:        s.recordAcceptedDeployVM,
 				MCP:                 callerOf(ctx) == nil,
 			}
 			// The budget of an MCP call (D69): what goes on past it is
@@ -1960,7 +1959,8 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 	if fields["deployment"] == nil && !hideOtherProject {
 		if sf, readErr := eng.ReadDeploymentView(); readErr == nil {
 			rec := sf.ActiveComposeDeployment()
-			if rec != nil && (!s.projectBound || (rec.ProjectID != "" && projectscope.Canonical(rec.ProjectID) == projectscope.Canonical(eng.Config.ProjectID))) {
+			if rec != nil && (!s.projectBound && !eng.OutsideDeployProject(rec) ||
+				s.projectBound && rec.ProjectID != "" && projectscope.Canonical(rec.ProjectID) == projectscope.Canonical(eng.Config.ProjectID)) {
 				shown := *rec
 				if s.projectBound {
 					shown.ComposePath = ""
@@ -2225,8 +2225,53 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 	if err != nil {
 		return "", nil, nil, err
 	}
+	pin := func(target engine.DeployTarget) error {
+		if shouldIssueToken() {
+			token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), target, requireToken)
+			if perr != nil {
+				return clierrors.Wrap(clierrors.CodeConfigInvalid,
+					i18n.T("could not save the deploy preview cache", "не удалось сохранить кэш превью deploy"),
+					i18n.T("Check permissions on the temporary directory and retry.", "Проверьте права на временный каталог и повторите."),
+					perr)
+			}
+			answer["preview_token"] = token
+		}
+		return nil
+	}
 	if u != nil {
 		rec := u.Deployment
+		target := engine.DeployTarget{
+			ProjectID:           projectscope.Canonical(u.ProjectID),
+			Action:              "update",
+			VMID:                rec.VMID,
+			Attempt:             u.AttemptDescription,
+			AttemptFloatingIPID: u.AttemptFloatingIPID,
+			AttemptFloatingIP:   u.AttemptFloatingIP,
+			ComposeHash:         previewComposeHash,
+			Cidr:                sgrules.Source(stringArg(args, "cidr")),
+			Force:               force,
+		}
+		// Keep the target pinned privately. Do not copy a foreign record
+		// into the response or look up its VM, floating IP or group.
+		if !s.projectBound && eng.OutsideDeployProject(&rec) {
+			ports, err := eng.UpdatePortPreview(ctx, u, stringArg(args, "cidr"), s.projectBound)
+			if err != nil {
+				return "", nil, nil, err
+			}
+			answer["update"] = true
+			answer["message"] = i18n.T("Select the deployment's project to preview the update.", "Для просмотра обновления выберите проект развёртывания.")
+			answer["vm_id"], answer["vm_ip"], answer["project_id"] = "", "", ""
+			if rec.VMName != "" {
+				answer["vm_name"] = ""
+			}
+			answer["creates"] = []string{}
+			answer["upload"] = engine.SSHUpload("")
+			answer["port_rules"] = ports
+			if err := pin(target); err != nil {
+				return "", nil, nil, err
+			}
+			return toJSON(answer), nil, &target, nil
+		}
 		if u.AttemptDescription != "" {
 			w, cerr := eng.ComposeCheckFor(&rec, true)
 			if cerr != nil {
@@ -2336,28 +2381,9 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 				"На ВМ %s уже работает тот же compose-файл: deploy делать нечего, повторное применение ничего не изменит. force=true — развернуть заново.",
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
-		target := engine.DeployTarget{
-			ProjectID:           projectscope.Canonical(u.ProjectID),
-			Action:              "update",
-			VMID:                rec.VMID,
-			Attempt:             u.AttemptDescription,
-			AttemptFloatingIPID: u.AttemptFloatingIPID,
-			AttemptFloatingIP:   u.AttemptFloatingIP,
-			ComposeHash:         previewComposeHash,
-			Cidr:                sgrules.Source(stringArg(args, "cidr")),
-			Force:               force,
-			FIPSig:              fipSig,
-			LostFIPAsk:          lostFIPAsk,
-		}
-		if shouldIssueToken() {
-			token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), target, requireToken)
-			if perr != nil {
-				return "", nil, nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
-					i18n.T("could not save the deploy preview cache", "не удалось сохранить кэш превью deploy"),
-					i18n.T("Check permissions on the temporary directory and retry.", "Проверьте права на временный каталог и повторите."),
-					perr)
-			}
-			answer["preview_token"] = token
+		target.FIPSig, target.LostFIPAsk = fipSig, lostFIPAsk
+		if err := pin(target); err != nil {
+			return "", nil, nil, err
 		}
 		if updateFIPAsk != nil {
 			return addressQuestionReadOnly(ctx, "deploy", updateFIPAsk, answer), shownChoice, &target, nil
@@ -2403,7 +2429,7 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 			answer[k] = v
 		}
 	} else {
-		answer["port_rules"] = sgrules.UncheckedPorts(stringArg(args, "cidr"))
+		answer["port_rules"] = sgrules.UncheckedPorts(stringArg(args, "cidr"), sgrules.PortMissingParameters)
 	}
 	createProject := firstNonEmptyStr(eng.Config.ProjectID, s.projectID(ctx))
 	plannedVMName := eng.PlannedVMName()
@@ -2446,15 +2472,8 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 		FIPSig:          fipSig,
 		LostFIPAsk:      engine.LostFIPAskSig(createAsk),
 	}
-	if shouldIssueToken() {
-		token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), target, requireToken)
-		if perr != nil {
-			return "", nil, nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
-				i18n.T("could not save the deploy preview cache", "не удалось сохранить кэш превью deploy"),
-				i18n.T("Check permissions on the temporary directory and retry.", "Проверьте права на временный каталог и повторите."),
-				perr)
-		}
-		answer["preview_token"] = token
+	if err := pin(target); err != nil {
+		return "", nil, nil, err
 	}
 	if createAsk != nil {
 		return addressQuestionReadOnly(ctx, "deploy", createAsk, answer), shownChoice, &target, nil
@@ -2809,7 +2828,7 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 		Cidr:                stringArg(args, "cidr"),
 		GateExpectedFIP:     &shownFIP,
 		GateExpectedTarget:  &shownTarget,
-		OnVMAccepted:        recordAcceptedDeployVM,
+		OnVMAccepted:        s.recordAcceptedDeployVM,
 		Gate: func(ctx context.Context, redeploy *confirm.Preview) (bool, error) {
 			answer, fipChoice, currentTarget, err := s.deployAnswerChoiceWithOptions(ctx, args, eng, false)
 			if err != nil {
@@ -3187,7 +3206,8 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		vmAction = "adopt"
 	}
 	previewSig := fmt.Sprintf("vm=%s|action=%s|adopt=%q|fip=%s|no_ip=%t", vmName, vmAction, expectedAdoptVMID, plannedFIP.Sig(), noPublicIP)
-	return &Plan{
+	return &Plan{createProject: project,
+		resumingVM:       vm != nil && rec != nil && rec.VMID != "",
 		Preview:          answer,
 		PreviewKey:       previewKey,
 		PreviewSig:       previewSig,
@@ -3195,7 +3215,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		PreviewChangedWarning: i18n.T("The chosen VM or floating IP name changed since the previous preview. Review the updated preview and confirm again.",
 			"Выбранное имя ВМ или floating IP изменилось после предыдущего превью. Проверьте обновлённое превью и подтвердите снова."),
 		Execute: func(ctx context.Context) (string, bool) {
-			return s.provisionVM(ctx, eng, args, vmName, expectedAdoptVMID, plannedFIP, metaValues, tcpPorts, udpPorts, mode)
+			return s.provisionVM(ctx, eng, args, preview, expectedAdoptVMID, plannedFIP, metaValues, tcpPorts, udpPorts, mode)
 		},
 	}, nil
 }
@@ -3253,15 +3273,31 @@ func defaultProvisionVMName(ctx context.Context, eng *engine.Engine, projectID s
 	}
 }
 
+// matchesProvisionPreview checks the resolved fields used by the VM API.
+// Some older catalogues omit a name or ID. Compare every value they supplied.
+func matchesProvisionPreview(p engine.CreatePreview, req provision.CreateVMRequest, flavorID, imageID string) bool {
+	vm := p.VM
+	if vm == nil || len(req.Interfaces) != 1 || len(req.Disks) != 1 {
+		return false
+	}
+	network := req.Interfaces[0]
+	if p.SecurityGroup != nil && (len(network.SecurityGroups) != 1 || !sameResourceID(p.SecurityGroup.ID, network.SecurityGroups[0])) {
+		return false
+	}
+	return (p.ProjectID == "" || sameResourceID(p.ProjectID, req.ProjectID)) &&
+		(p.SubnetID == "" || sameResourceID(p.SubnetID, network.SubnetID)) &&
+		(vm.Zone.ID == "" || sameResourceID(vm.Zone.ID, req.AvailabilityZoneID)) &&
+		(vm.Flavor.ID == "" || sameResourceID(vm.Flavor.ID, flavorID)) &&
+		(vm.Flavor.Name == "" || vm.Flavor.Name == req.FlavorName) &&
+		(vm.Image.ID == "" || sameResourceID(vm.Image.ID, imageID)) &&
+		(vm.Image.Name == "" || vm.Image.Name == req.ImageName) &&
+		vm.Disk.SizeGB == req.Disks[0].Size
+}
+
 // provisionVM is the execution of a provision planned by planProvision.
-func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map[string]any, vmName, expectedAdoptVMID string, plannedFIP engine.BootFIPPreview,
+func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map[string]any, approved engine.CreatePreview, expectedAdoptVMID string, plannedFIP engine.BootFIPPreview,
 	metaValues map[string]string, tcpPorts, udpPorts []int, mode VMAccessMode) (answer string, failed bool) {
-	if vmName == "" {
-		vmName = stringArg(args, "name")
-	}
-	if vmName == "" {
-		vmName = "evo-vm"
-	}
+	vmName := approved.Name
 	// The person at the CLI sees the stages as they go (Caller.Progress),
 	// the engine's own lines among them, on stderr: a VM takes minutes.
 	// MCP has the answer only, as before.
@@ -3493,6 +3529,12 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				SecurityGroups:           sgIDs,
 			},
 		},
+	}
+
+	// Execution repeats the catalog and network reads. Do not send a
+	// different request if a default changed after the gate compared previews.
+	if !matchesProvisionPreview(approved, req, flavorID, imgDetail.ID) {
+		return s.gated("provision", s.planProvision)(ctx, withoutConsent(args))
 	}
 
 	// The public IP goes on at creation, as in deploy: Cloud.ru images set
@@ -3851,7 +3893,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		// below (kill, OOM) must not leave the VM and its boot FIP billed with no
 		// record (QA r3 R5). The later saves update it.
 		vm = created
-		recordErr := recordAcceptedVM(ctx, vm.ID)
+		recordErr := s.recordAcceptedVM(ctx, vm.ID)
 		_ = saveState(vm.ID, "creating", "", true)
 		if recordErr != nil {
 			msg := i18n.Tf("VM %s was created, but its ID could not be saved for recovery. Check the VM by ID before retrying.",
@@ -4602,7 +4644,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 				}
 			}
 			if result.RuleCleanupPending {
-				appendCleanupHint(out, destroyRetry(ctx, result.VMID, nil, s.projectBound))
+				appendCleanupHint(out, result.SecurityGroupRules.CleanupHint(destroyRetry(ctx, result.VMID, nil, s.projectBound), result.OtherCleanupPending))
 			}
 			return toJSON(out), false
 		})
@@ -4681,7 +4723,7 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 		noteDeletedTarget(ctx, result.ProjectID, []string{result.VMName}, "")
 	}
 	if result.RuleCleanupPending {
-		appendCleanupHint(out, sgrules.RuleRetryHint())
+		appendCleanupHint(out, result.SecurityGroupRules.CleanupHint(sgrules.RuleRetryHint(), result.OtherCleanupPending))
 	}
 	return toJSON(out), false
 }
@@ -5360,17 +5402,25 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		return nil, err
 	}
+	// A destroyed VM with only rule receipts carries no authority to
+	// start a new floating-IP lookup by a generated name on a later retry.
+	onlyRuleReceipts := alreadyGone && matchedRecords == 1 && fipRec.Status == "destroyed" && (len(fipRec.OpenedRules) > 0 || fipRec.PendingRuleScan != nil) &&
+		!fipRec.LegacyFloatingIPPending && len(trackedRequests) == 0
 	// The rules labelled for the VM that no record here holds (P6): this
 	// delete closes them too, once the VM is gone. A VM still there has
 	// only its zone's groups read; a gone one, every group.
 	var labeled []sgrules.Planned
 	var uncheckedErr error
-	zoneID, zoneName := "", ""
-	if !alreadyGone && target.AvailabilityZone != nil {
-		zoneID, zoneName = target.AvailabilityZone.ID, target.AvailabilityZone.Name
+	// A completed search cannot repair a missing ID on a manual-only retry.
+	manualOnly := onlyRuleReceipts && fipRec.PendingRuleScan == nil && !sgrules.HasCompleteRule(fipRec.OpenedRules)
+	if !manualOnly {
+		zoneID, zoneName := "", ""
+		if !alreadyGone && target.AvailabilityZone != nil {
+			zoneID, zoneName = target.AvailabilityZone.ID, target.AvailabilityZone.Name
+		}
+		labeled, uncheckedErr = eng.LabeledRules(ctx, sf, projectID, target.ID, zoneID, zoneName)
+		rulesPlanned = append(rulesPlanned, labeled...)
 	}
-	labeled, uncheckedErr = eng.LabeledRules(ctx, sf, projectID, target.ID, zoneID, zoneName)
-	rulesPlanned = append(rulesPlanned, labeled...)
 	explicitRelease := releaseAsked && releaseIP
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
 	keptFIPUnconfirmed := false
@@ -5512,10 +5562,6 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		fipRec.VMIP = addr
 	}
 	var identifyErr error
-	// A destroyed VM with only rule receipts carries no authority to
-	// start a new floating-IP lookup by a generated name on a later retry.
-	onlyRuleReceipts := alreadyGone && matchedRecords == 1 && fipRec.Status == "destroyed" && (len(fipRec.OpenedRules) > 0 || fipRec.PendingRuleScan != nil) &&
-		!fipRec.LegacyFloatingIPPending && len(trackedRequests) == 0
 	// Keeping an IP can still contradict a recorded release. Read the
 	// binding before the VM detaches it, without authorizing an IP DELETE.
 	if (releaseIP || hasPriorIPDecision) && keptFIP == "" && !onlyRuleReceipts && !deployApplyWithoutFIP {
@@ -6543,9 +6589,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				return nil
 			}
 			for _, id := range ids {
-				d := sf.FindDeployment(id)
-				if uncheckedErr == nil && len(d.OpenedRules) == 0 {
-					d.PendingRuleScan = nil
+				if !manualOnly && uncheckedErr == nil {
+					sgrules.FinishRuleScan(sf.FindDeployment(id))
 				}
 				sgrules.Retire(sf, id)
 			}
@@ -6666,17 +6711,18 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			!priorLeft.Unknown &&
 			!finalRetained.Unknown
 		residualFIPPending := finalRetained.Retained && !deliberateKeepOnly
-		retryableCleanup := fipLeft || extraPending || receiptPending || fipListPending || (alreadyGone && finalRetained.Unknown) || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0
-		if retryableCleanup || keptFIPUnconfirmed || residualFIPPending {
+		otherPending := fipLeft || extraPending || receiptPending || fipListPending || (alreadyGone && finalRetained.Unknown) || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0
+		cleanupPending := otherPending || len(rules.Failed) > 0
+		if cleanupPending || keptFIPUnconfirmed || residualFIPPending {
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
-			if !retryableCleanup && finalRetained.Retained {
+			if !cleanupPending && finalRetained.Retained {
 				out[retainedFIPOnlyCleanupField] = true
 			}
 		} else {
 			out["cleanup_pending"] = false
 		}
-		if (fipLeft && (fipRec.FloatingIPConflict || fipDeleting)) || (extraPending && (extraDeleting || extraBlocked || extraUnapproved)) {
+		if rules.NeedsManualCheck() || (fipLeft && (fipRec.FloatingIPConflict || fipDeleting)) || (extraPending && (extraDeleting || extraBlocked || extraUnapproved)) {
 			out["status"] = "partial"
 		} else if alreadyGone {
 			out["status"] = "already_deleted"
@@ -6699,7 +6745,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if len(rules.Failed) > 0 || uncheckedErr != nil || fipLeft || extraPending || fipListPending {
 			retry := destroyRetry(ctx, target.ID, args, s.projectBound)
-			appendCleanupHint(out, retry)
+			appendCleanupHint(out, rules.CleanupHint(retry, otherPending))
 			appendSentence(i18n.T("See hint for the next step.", "Следующий шаг — в поле hint."))
 		}
 		if !rules.Empty() {
@@ -7251,6 +7297,10 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	}
 	var ports []string
 	for _, p := range rules {
+		if p.ManualCheck != "" {
+			ports = append(ports, sgrules.Label(p.Rule.Port)+": "+p.ManualCheck)
+			continue
+		}
 		if p.KeptFor != "" {
 			ports = append(ports, i18n.Tf("keep port %s in security group %s (still needed by deployment %s)",
 				"сохранить порт %s в группе безопасности %s (он ещё нужен развёртыванию %s)", sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID), quoteCloud(p.KeptFor)))

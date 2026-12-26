@@ -41,7 +41,7 @@ type MCPAnnotations struct {
 // not read-only, so the client asks the person before the call; it changes
 // nothing, so it is idempotent and says destructiveHint false (the default
 // of a tool that is not read-only is true). A read with side effects
-// (HasSideEffects: stack_status, k8s_kubeconfig) is neither
+// (HasSideEffects: stack_status) is neither
 // read-only nor idempotent, and destroys nothing.
 func (t Tool) MCPAnnotations() MCPAnnotations {
 	// A provider's claim of read-only behavior is no basis for automatic
@@ -58,8 +58,7 @@ func (t Tool) MCPAnnotations() MCPAnnotations {
 	case EffectSecret:
 		return MCPAnnotations{DestructiveHint: &no, IdempotentHint: true}
 	case EffectSideEffects:
-		// Not a read although it takes no consent: the stack advances, a
-		// token is minted; nothing is destroyed.
+		// Not a read although it takes no consent: the stack advances.
 		return MCPAnnotations{DestructiveHint: &no}
 	case EffectDestructive:
 		return MCPAnnotations{DestructiveHint: &yes}

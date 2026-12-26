@@ -155,10 +155,16 @@ func TestOpenReceiptPreservation_ConfirmationUsageAndFsyncEIO_CLIAndMCP(t *testi
 							agent = mcp.New(toolEngine, "fixture")
 							declareStateDir(agent)
 						}
-						reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+						params := map[string]any{
 							"name":      "k8s_add_nodepool",
 							"arguments": map[string]any{"cluster_id": clusterID, "name": "workers-1", "confirmed": true},
-						})
+						}
+						var reply roAnswer
+						if posts.Load() == 0 {
+							reply, _ = createWithApproval(t, agent, params)
+						} else {
+							reply, _ = (roServers{}).stdio(t, agent, "tools/call", params)
+						}
 						if reply.rpcErr != "" {
 							t.Fatalf("mcp rpcErr=%q", reply.rpcErr)
 						}
@@ -505,10 +511,16 @@ func TestDiskCreateUppercaseUUIDZoneAndDiskType_CLIAndMCP(t *testing.T) {
 					} else {
 						agent := mcp.New(toolEngine, "fixture")
 						declareStateDir(agent)
-						reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+						params := map[string]any{
 							"name":      "disk_create",
 							"arguments": map[string]any{"name": "demo", "size_gb": 10, "zone": zone, "disk_type": diskType, "confirmed": true},
-						})
+						}
+						var reply roAnswer
+						if !phase2.Load() {
+							reply, _ = createWithApproval(t, agent, params)
+						} else {
+							reply, _ = (roServers{}).stdio(t, agent, "tools/call", params)
+						}
 						if reply.isErr || reply.rpcErr != "" {
 							t.Fatalf("mcp disk_create failed: %+v", reply)
 						}
@@ -838,10 +850,16 @@ func checkGatewayRepeat(t *testing.T, postState, listState string) {
 				} else {
 					agent := mcp.New(toolEngine, "fixture")
 					declareStateDir(agent)
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					params := map[string]any{
 						"name":      "snat_create",
 						"arguments": map[string]any{"name": "gw-404", "zone": "ru.AZ-1", "confirmed": true},
-					})
+					}
+					var reply roAnswer
+					if !return404.Load() {
+						reply, _ = createWithApproval(t, agent, params)
+					} else {
+						reply, _ = (roServers{}).stdio(t, agent, "tools/call", params)
+					}
 					if reply.isErr || reply.rpcErr != "" {
 						t.Fatalf("mcp snat_create failed: %+v", reply)
 					}

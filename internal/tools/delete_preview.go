@@ -16,7 +16,61 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
+
+// On a bound server the planner may read a different card from the one
+// admitted by H9. Check both spellings before returning even a state-only
+// answer. Project-scoped requests also have to match the client's project.
+func deleteProjectMatches(ctx context.Context, card map[string]any, project string) bool {
+	if admitted := callProject(ctx); admitted != "" && !projectscope.SameExactID(admitted, project) {
+		return false
+	}
+	for _, key := range []string{"project_id", "projectId"} {
+		if _, ok := card[key]; ok && !projectscope.SameExactID(stringArg(card, key), project) {
+			return false
+		}
+	}
+	return projectField(card) != ""
+}
+
+func (d deleteTarget) unseen(state string) bool {
+	return d.creatingUnseen != "" && engine.PassingDeleteState(state) ||
+		d.failedUnseen != "" && inError(state)
+}
+
+func warnUnseenDelete(p *Plan, tool, status, id string) *Plan {
+	decl := decls[tool].Delete
+	p.Preview["warning"] = i18n.Tf("it is %s: whether Cloud.ru deletes a %s in this state no run has shown — the outcome of the delete is unknown; a refusal names the platform's answer",
+		"он в состоянии %s: удаляет ли Cloud.ru ресурс (%s) в этом состоянии, ни один прогон не показал — исход удаления неизвестен; отказ назовёт ответ платформы",
+		quoteCloud(status), i18n.T(decl.what, decl.whRU))
+	p.Execute = withStatus(p.Execute, tool, status, id)
+	return p
+}
+
+// Keep the service's own preview (force, versions, etc.) for a live target.
+// A deletion reported in either field takes precedence over a stale live
+// state. Match without the prefix but return the service's original spelling.
+func (s *Registry) deleteWithState(tool, ref string, p *Plan, statuses ...string) *Plan {
+	d := decls[tool].Delete
+	var unseen string
+	for _, status := range statuses {
+		state := trimStatePrefix(status, d.statePrefix)
+		if statusGone(state) {
+			return answered(s.alreadyDeletedStatus(tool, "", ref, status))
+		}
+		if deleting := alreadyDeleting(ref, state, map[string]any{d.arg: ref, "status": status}); deleting != nil {
+			return deleting
+		}
+		if d.unseen(state) && unseen == "" {
+			unseen = status
+		}
+	}
+	if unseen != "" {
+		return warnUnseenDelete(p, tool, unseen, ref)
+	}
+	return p
+}
 
 // deletePlan is the plan of a *_delete tool (gate.go): one GET of the
 // resource names what goes — its name and status next to the ID the
@@ -51,8 +105,7 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	// word in the answer's fields.
 	decl := decls[tool].Delete
 	state := trimStatePrefix(status, decl.statePrefix)
-	unseen := decl.creatingUnseen != "" && engine.PassingDeleteState(state) ||
-		decl.failedUnseen != "" && inError(state)
+	unseen := decl.unseen(state)
 	if unseen {
 		// No rule of this service for the state: no refusal and no way out
 		// of one — the preview says the outcome is unknown (FB19I-7, -23).
@@ -81,17 +134,13 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	}
 	if warning, _ := engine.DeleteWayOut(state, id); warning != "" {
 		out["warning"] = warning
-	} else if unseen {
-		out["warning"] = i18n.Tf("it is %s: whether Cloud.ru deletes a %s in this state no run has shown — the outcome of the delete is unknown; a refusal names the platform's answer",
-			"он в состоянии %s: удаляет ли Cloud.ru ресурс (%s) в этом состоянии, ни один прогон не показал — исход удаления неизвестен; отказ назовёт ответ платформы",
-			quoteCloud(status), i18n.T(decl.what, decl.whRU))
 	}
-	provenProject := firstNonEmptyStr(stringArg(m, "project_id"), stringArg(m, "projectId"))
-	provenNames := nonEmptyStrings(name)
+	p := &Plan{provenProject: projectField(m), provenNames: nonEmptyStrings(name), Preview: out, Execute: execute}
 	if unseen {
-		return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: out, Execute: withStatus(execute, tool, status, id)}
+		return warnUnseenDelete(p, tool, status, id)
 	}
-	return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: out, Execute: withWayOut(execute, state, status, id)}
+	p.Execute = withWayOut(execute, state, status, id)
+	return p
 }
 
 func trimStatePrefix(status, prefix string) string {

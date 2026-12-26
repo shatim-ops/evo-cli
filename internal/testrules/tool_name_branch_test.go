@@ -23,6 +23,9 @@ import (
 // belongs in declarations (internal/tools/decl.go), not in branches comparing
 // strings against registered tool names.
 var toolNameBranchFiles = []string{
+	gateFile,
+	"internal/tools/project_bound.go",
+	"internal/tools/tools_disk.go",
 	"internal/tools/intent.go",
 	"internal/tools/intent_targets.go",
 	"internal/tools/completion.go",
@@ -33,20 +36,8 @@ type toolNameBranchEntry struct {
 	why   string
 }
 
-// toolNameBranchesKnown lists the remaining comparisons and switch cases
-// against registered tool names in intent.go, intent_targets.go, and
-// completion.go ("file: function: kind: tool" → count and reason).
-// The list only shrinks. Closes by 1.11.
-var toolNameBranchesKnown = map[string]toolNameBranchEntry{
-	"internal/tools/intent.go: Registry.beginIntent: compare: deploy":    {1, "copies deploy answer region onto intent record zone"},
-	"internal/tools/intent.go: Registry.pendingNote: compare: ca_delete": {2, "ca_delete pending outcome wording and ca_get follow-up hint"},
-	"internal/tools/intent.go: Registry.listToolOf: case: provision":     {1, "maps VM lifecycle tool to vm_list"},
-	"internal/tools/intent.go: Registry.listToolOf: case: deploy":        {1, "maps VM lifecycle tool to vm_list"},
-	"internal/tools/intent.go: Registry.listToolOf: case: deploy_apply":  {1, "maps VM lifecycle tool to vm_list"},
-	"internal/tools/intent.go: Registry.listToolOf: case: destroy":       {1, "maps VM lifecycle tool to vm_list"},
-	"internal/tools/intent.go: Registry.listToolOf: case: stack_apply":   {1, "maps stack tool to stack_status"},
-	"internal/tools/intent.go: Registry.listToolOf: case: stack_destroy": {1, "maps stack tool to stack_status"},
-}
+// toolNameBranchesKnown is empty since 1.11. Keep tool-specific rules in Decl.
+var toolNameBranchesKnown = map[string]toolNameBranchEntry{}
 
 type toolNameBranchHit struct {
 	key  string
@@ -162,6 +153,30 @@ func findToolNameBranches(rel string, fset *token.FileSet, f *ast.File, toolName
 func collectToolNameBranches(rel, owner string, fset *token.FileSet, root ast.Node, toolNames map[string]bool, hits *[]toolNameBranchHit) {
 	ast.Inspect(root, func(n ast.Node) bool {
 		switch x := n.(type) {
+		case *ast.CompositeLit:
+			mt, ok := x.Type.(*ast.MapType)
+			if !ok {
+				return true
+			}
+			key, ok := ast.Unparen(mt.Key).(*ast.Ident)
+			if !ok || key.Name != "string" {
+				return true
+			}
+			if x == root && (owner == "decls" || owner == "cliSpecs" || owner == "toolsRU" || (owner == "vmPowerActions" && rel == "internal/tools/tools_vm.go")) {
+				return true
+			}
+			var names []string
+			for _, element := range x.Elts {
+				if kv, ok := element.(*ast.KeyValueExpr); ok {
+					if name, ok := stringLiteralValue(kv.Key); ok && toolNames[name] {
+						names = append(names, name)
+					}
+				}
+			}
+			if len(names) >= 2 {
+				sort.Strings(names)
+				*hits = append(*hits, toolNameBranchHit{key: rel + ": " + owner + ": map: " + strings.Join(names, ", "), pos: fset.Position(x.Pos()).String(), kind: "map", tool: names[0]})
+			}
 		case *ast.BinaryExpr:
 			if x.Op != token.EQL && x.Op != token.NEQ {
 				return true
@@ -251,11 +266,12 @@ func diffToolNameBranches(hits []toolNameBranchHit, known map[string]toolNameBra
 	return bad
 }
 
-// TestToolNameBranches_OnlyShrink enforces a one-way ratchet on tool-name
-// comparisons and switch cases in intent.go, intent_targets.go, and
-// completion.go: new branches fail, and removed branches must be deleted from
-// toolNameBranchesKnown.
+// TestToolNameBranches_OnlyShrink rejects new tool-name comparisons and
+// switch cases in the shared layers listed in toolNameBranchFiles.
 func TestToolNameBranches_OnlyShrink(t *testing.T) {
+	if len(toolNameBranchesKnown) != 0 {
+		t.Fatal("tool name branches must stay empty")
+	}
 	root := filepath.Join("..", "..")
 	toolNames := registeredToolNames(t)
 	var allHits []toolNameBranchHit
@@ -609,4 +625,16 @@ func gate(args map[string]any) bool {
 			t.Fatalf("expected 0 hits for neutral gate code, got %+v", hits)
 		}
 	})
+}
+
+func TestToolNameBranches_Map(t *testing.T) {
+	hits, err := findToolNameBranchesInSource("internal/tools/tools_disk.go", []byte(`package tools
+ var strict = map[string]bool{"vm_start":true, "vm_stop":true}
+ var decls = map[string]int{"vm_start":1, "vm_stop":2}
+ func f(){ _ = map[string]int{"vm_start":1, "state":2}
+ _ = map[string]int{"vm_start":1, "vm_stop":2} }
+`), registeredToolNames(t))
+	if err != nil || len(hits) != 2 || hits[0].kind != "map" || hits[1].kind != "map" {
+		t.Fatalf("hits=%+v err=%v", hits, err)
+	}
 }

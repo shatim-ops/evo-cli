@@ -25,7 +25,15 @@ import (
 
 func projectToolStream(t *testing.T, s *Server, transport, call string) []rpcMessage {
 	t.Helper()
+	return projectStream(t, s, transport, call, false)
+}
+
+func projectStream(t *testing.T, s *Server, transport, call string, approve bool) []rpcMessage {
+	t.Helper()
 	if transport == "stdio" {
+		if approve {
+			call = approveStdio(t, s, call)
+		}
 		var out bytes.Buffer
 		if err := s.Run(strings.NewReader(initLine+"\n"+call+"\n"), &out); err != nil {
 			t.Fatal(err)
@@ -36,7 +44,13 @@ func projectToolStream(t *testing.T, s *Server, transport, call string) []rpcMes
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 	defer h.Close()
-	resp := post(t, ts, call, map[string]string{"Accept": "text/event-stream"})
+	headers := map[string]string{"Accept": "text/event-stream"}
+	if approve {
+		sid := initSession(t, ts)
+		headers[headerSessionID] = sid
+		call = approveHTTP(t, ts, sid, call)
+	}
+	resp := post(t, ts, call, headers)
 	defer resp.Body.Close()
 	var msgs []rpcMessage
 	sc := bufio.NewScanner(resp.Body)
@@ -105,7 +119,7 @@ func TestProjectProvisionStream(t *testing.T) {
 				if scenario == "private access file" {
 					call = strings.Replace(call, `"confirmed":true`, `"confirmed":true,"no_public_ip":true`, 1)
 				}
-				msgs := projectToolStream(t, s, transport, call)
+				msgs := projectStream(t, s, transport, call, true)
 				checkProgress(t, msgs, `"run"`, cloud.password())
 				for _, m := range msgs[:len(msgs)-1] {
 					if bound && (strings.Contains(m.Params.Message, root) || strings.Contains(m.Params.Message, "id_ed25519") || strings.Contains(m.Params.Message, "known_hosts")) {

@@ -125,11 +125,13 @@ func diskStateCall(t *testing.T, s *Server, transport string) (map[string]any, b
 	const req = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"disk_create","arguments":{"name":"data","size_gb":10,"disk_type":"SSD","attach_to":"web","confirmed":true}}}`
 	var rpc map[string]any
 	if transport == "stdio" {
-		rpc = roundTrip(t, s, req)
+		rpc = roundTrip(t, s, approveStdio(t, s, req))
 	} else {
 		h := NewHTTPHandler(s, HTTPOptions{})
 		defer h.Close()
-		r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(req))
+		approved, sid := approveRecorder(t, h, req)
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(approved))
+		r.Header.Set(headerSessionID, sid)
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)

@@ -429,6 +429,9 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				}
 				if transport == "stdio" {
 					var out bytes.Buffer
+					if tool == "provision" {
+						rawReq = []byte(approveStdio(t, s, string(rawReq)))
+					}
 					if err := s.Run(strings.NewReader(initLine+"\n"+string(rawReq)+"\n"), &out); err != nil {
 						t.Fatal(err)
 					}
@@ -443,7 +446,15 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				} else {
 					h := NewHTTPHandler(s, HTTPOptions{})
 					defer h.Close()
-					req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(string(rawReq)))
+					sid := ""
+					body := string(rawReq)
+					if tool == "provision" {
+						body, sid = approveRecorder(t, h, body)
+					}
+					req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(body))
+					if sid != "" {
+						req.Header.Set(headerSessionID, sid)
+					}
 					req.Header.Set("Content-Type", "application/json")
 					req.Header.Set("Accept", "text/event-stream, application/json")
 					w := httptest.NewRecorder()

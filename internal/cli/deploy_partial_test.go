@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -31,6 +32,19 @@ func TestDeployFailureIdentity(t *testing.T) {
 		for _, surface := range []string{"cli", "mcp"} {
 			t.Run(tc.name+"/"+surface, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
+				if tc.vmID != "" {
+					// The first VM read reports running. Give it room under -race
+					// so both surfaces reach the second address request.
+					prevEngine := toolEngine
+					toolEngine = func(o map[string]any) (*engine.Engine, error) {
+						e, err := prevEngine(o)
+						if err == nil {
+							e.Timings.VMPollTimeout = 5 * time.Second
+						}
+						return e, err
+					}
+					t.Cleanup(func() { toolEngine = prevEngine })
+				}
 				// The receipt has the resolved zone UUID. The journal starts
 				// with the configured name and must take the UUID from deploy.
 				t.Setenv("CLOUDRU_REGION", "ru.AZ-1")

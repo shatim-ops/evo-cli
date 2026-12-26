@@ -99,12 +99,33 @@ func TestVMAccessHTTP(t *testing.T) {
 				if owner {
 					args["no_public_ip"] = true
 				}
+				sid := ""
+				if owner {
+					send := func(body []byte) *httptest.ResponseRecorder {
+						r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", bytes.NewReader(body))
+						r.Header.Set("Content-Type", "application/json")
+						if sid != "" {
+							r.Header.Set("Mcp-Session-Id", sid)
+						}
+						w := httptest.NewRecorder()
+						handler.ServeHTTP(w, r)
+						return w
+					}
+					sid = send([]byte(`{"jsonrpc":"2.0","id":8,"method":"initialize","params":{}}`)).Header().Get("Mcp-Session-Id")
+					delete(args, "confirmed")
+					raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": map[string]any{"name": "provision", "arguments": args}})
+					args["preview_id"] = vmApprovalID(t, send(raw).Body.Bytes())
+					args["confirmed"] = true
+				}
 				params := map[string]any{"name": "provision", "arguments": args, "_meta": map[string]string{"progressToken": "create"}}
 				rpc, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
 				if err != nil {
 					t.Fatal(err)
 				}
 				r := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", bytes.NewReader(rpc))
+				if sid != "" {
+					r.Header.Set("Mcp-Session-Id", sid)
+				}
 				r.Header.Set("Accept", "application/json, text/event-stream")
 				r.Header.Set("Content-Type", "application/json")
 				w := httptest.NewRecorder()
@@ -365,4 +386,20 @@ func TestVMAccessHTTP_DeployApply(t *testing.T) {
 			}
 		})
 	}
+}
+
+func vmApprovalID(t *testing.T, raw []byte) string {
+	t.Helper()
+	var rpc struct {
+		Result struct{ Content []struct{ Text string } }
+	}
+	var answer map[string]any
+	if json.Unmarshal(raw, &rpc) != nil || len(rpc.Result.Content) != 1 || json.Unmarshal([]byte(rpc.Result.Content[0].Text), &answer) != nil || answer["status"] != "confirmation_required" {
+		t.Fatal("invalid VM preview")
+	}
+	id, _ := answer["preview_id"].(string)
+	if id == "" {
+		t.Fatal("missing VM approval ID")
+	}
+	return id
 }

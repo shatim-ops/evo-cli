@@ -134,7 +134,16 @@ func TestKubeconfigUsesAdmittedCredentials(t *testing.T) {
 	if err != nil || !strings.Contains(cfg, "fault-kube-token") {
 		t.Fatalf("kubectl kubeconfig: %v, %s", err, cfg)
 	}
-	out, failed := r.handleK8sKubeconfig(ctx, map[string]any{"cluster_id": resOther})
+	handler := r.gated("k8s_kubeconfig", r.planK8sKubeconfig)
+	for _, args := range []map[string]any{{"cluster_id": resOther}, {"cluster_id": resOther, "embed_token": true}} {
+		if text, failed := handler(ctx, args); !failed || answerStatus(text) != "confirmation_required" || !strings.Contains(text, "OIDC") || exchanges != 1 {
+			t.Fatalf("preview: %s exchanges %d", text, exchanges)
+		}
+	}
+	if text, failed := handler(ctx, map[string]any{"cluster_id": resOther, "embed_token": false}); failed || !strings.Contains(text, "cloudlogin") || exchanges != 1 {
+		t.Fatalf("raw: %s exchanges %d", text, exchanges)
+	}
+	out, failed := handler(ctx, map[string]any{"cluster_id": resOther, "confirmed": true})
 	if failed || !strings.Contains(out, "fault-kube-token") || exchanges != 2 {
 		t.Fatalf("k8s_kubeconfig: %s, exchanges %d", out, exchanges)
 	}
