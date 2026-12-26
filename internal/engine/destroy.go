@@ -159,6 +159,16 @@ func (e *Engine) destroyGate(ctx context.Context, opts DestroyOptions, p confirm
 	return confirm.Ask(ctx, p, e.confirmOptions(opts.Force, opts.DryRun, false))
 }
 
+// CheckVMDelete prevents both targeted and recorded deletes during an image replacement.
+func CheckVMDelete(vm *provision.VM) error {
+	if vm == nil || !strings.EqualFold(vm.Status, "rebuilding") {
+		return nil
+	}
+	return clerrors.New(clerrors.CodeUsage,
+		i18n.T("The VM is rebuilding. It cannot be deleted while its image is being replaced.", "ВМ в состоянии rebuilding. Пока меняется образ, удалить ВМ нельзя."),
+		i18n.T("Check the state with evo vm list and retry when the rebuild finishes.", "Проверьте состояние в evo vm list и повторите после смены образа."))
+}
+
 // DestroyPreview is the preview destroy asks consent to, in the directory
 // as it is: the VM of the deployment (named after the cloud's lists), its
 // floating IP and port rules, or the port rules an earlier destroy left.
@@ -192,6 +202,9 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 	// A VM evo did not make is refused before the question (D73).
 	vm, vmGone, _, passed, err := e.checkedRecord(ctx, *active)
 	if err != nil {
+		return confirm.Preview{}, false, err
+	}
+	if err := CheckVMDelete(vm); err != nil {
 		return confirm.Preview{}, false, err
 	}
 	shown := e.withNames(ctx, *active, vm, false)
@@ -259,6 +272,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	// A VM evo did not make is refused before the question (D73).
 	vm, vmGone, listContradictedGet, passed, err := e.checkedRecord(ctx, *active)
 	if err != nil {
+		return err
+	}
+	if err := CheckVMDelete(vm); err != nil {
 		return err
 	}
 

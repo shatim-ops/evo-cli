@@ -3791,7 +3791,7 @@ evo disk list [flags]
   -h, --help                 Справка по list
       --ids stringArray      Только с одним из этих id (флаг повторяется или значения через запятую)
       --name string          Только с этой частью имени, регистр не важен
-      --state string         Только в этом состоянии: available, in_use, reserved, error, error_creating, error_deleting, creating, updating, deleting, attaching, detaching
+      --state string         Только в этом состоянии: available, in_use, reserved, error, error_creating, error_deleting, creating, updating, deleting, attaching, detaching, reimaging, backing_up, image_creating
       --states stringArray   Только в одном из этих состояний: значения — как у state (флаг повторяется или значения через запятую)
       --type string          Только этого типа диска: имя
       --zone string          Только в этой зоне: имя или UUID
@@ -11044,7 +11044,7 @@ evo vm list [flags]
       --images stringArray   Только из этих образов: id или имя. Читает каждую ВМ, оставшуюся после остальных фильтров, — сузьте ими (флаг повторяется или значения через запятую)
       --name string          Только с этой частью имени, регистр не важен
       --public-ip            true — только с публичным IP, false — только без него (false задаётся так: --public-ip=false)
-      --state string         Только в этом состоянии: running, stopped, error, error_creating, error_deleting, creating, starting, stopping, rebooting, deleting, updating
+      --state string         Только в этом состоянии: running, stopped, error, error_creating, error_deleting, creating, starting, stopping, rebooting, deleting, updating, rebuilding
       --states stringArray   Только в одном из этих состояний: значения — как у state (флаг повторяется или значения через запятую)
       --zone string          Только в этой зоне: имя или UUID
 ```

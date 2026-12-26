@@ -563,7 +563,7 @@ func vmToolTo(state string) string {
 // vmSettling are the states of a VM another change put it in and the
 // platform takes it out of on its own: a power tool waits for them to
 // settle before it decides (П4, as a disk's, D53).
-var vmSettling = map[string]bool{"starting": true, "stopping": true, "rebooting": true, "creating": true, "updating": true}
+var vmSettling = map[string]bool{"starting": true, "stopping": true, "rebooting": true, "rebuilding": true, "creating": true, "updating": true}
 
 // vmNothingToChange are the states of a VM there is nothing to power: it
 // is being deleted, or was never made.

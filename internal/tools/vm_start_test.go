@@ -540,6 +540,7 @@ func TestVMStart_UnsettledStateIsRefusedBeforeTheQuestion(t *testing.T) {
 func TestVMStart_SettledStateDecides(t *testing.T) {
 	for _, tc := range []struct{ from, to, status string }{
 		{"rebooting", "running", "already_running"},
+		{"rebuilding", "running", "already_running"},
 		{"creating", "running", "already_running"},
 		{"updating", "stopped", "confirmation_required"},
 		{"creating", "stopped", "confirmation_required"},

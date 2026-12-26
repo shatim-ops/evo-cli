@@ -4929,8 +4929,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	stopping := target != nil && strings.EqualFold(target.Status, "stopping")
 	if target != nil && !strings.EqualFold(target.Status, "deleting") {
 		card, err := vmForChange(ctx, eng, target.ID)
-		if err == nil && card != nil && strings.EqualFold(card.Status, "stopping") {
-			stopping = true
+		if err == nil {
+			if err := engine.CheckVMDelete(card); err != nil {
+				return nil, err
+			}
+			stopping = stopping || strings.EqualFold(card.Status, "stopping")
 		}
 		if err == nil && alreadyGone && (!statusGone(card.Status) || !card.MatchesProject(projectID)) {
 			return nil, clierrors.New(clierrors.CodeAPIError,
@@ -5179,6 +5182,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		return answered(s.deleteFailedAs("destroy", key, ref, clierrors.New(clierrors.CodeVMNotFound,
 			i18n.Tf("no VM %s in project %s; nothing was deleted", "ВМ %s в проекте %s нет; ничего не удалено", ref, projectID),
 			notFoundHint))), nil
+	}
+
+	if err := engine.CheckVMDelete(target); err != nil {
+		return nil, err
 	}
 
 	// The VM's floating IP, found before the VM goes: the record deploy or
