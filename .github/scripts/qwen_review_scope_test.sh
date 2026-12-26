@@ -46,6 +46,10 @@ run "продуктовый PR: объявления согласия" "Согл
 run "продуктовый PR: токен HTTP" "H1 (продукт, 1.6)" "internal/mcp/http.go" review
 run "продуктовый PR: журнал" "Журнал (продукт, 1.6)" "internal/journal/journal.go" review
 run "продуктовый PR: ключи" "Ключ (продукт, 1.6)" "internal/auth/iam.go" review
+run "продуктовый PR: шлюз модулей" "Шлюз (продукт, 1.11)" "internal/gateway/token.go" review
+run "продуктовый PR: секрет-файлы CLI" "CLI (продукт, 1.11)" "internal/cli/tools.go" review
+run "продуктовый PR: внешние инструменты" "Внешние (продукт, 1.11)" "internal/tools/external.go" review
+run "только тесты шлюза" "Тест шлюза (процесс)" "internal/gateway/token_test.go" skip
 run "только тесты кода согласия" "Инвариант (процесс)" "internal/tools/gate_test.go" skip
 run "процесс, только тесты и документы" "Инвариант (процесс)" "internal/tools/x_test.go docs/a.md README.md" skip
 run "процесс, правит .github/" "CI (процесс)" ".github/workflows/ci.yml" review

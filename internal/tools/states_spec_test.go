@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 )
@@ -138,6 +139,15 @@ func loadSpecStates(t *testing.T) map[string][]string {
 		t.Fatalf("scripts/api-contract-states.json: no states: %v", err)
 	}
 	return file.States
+}
+
+func TestStates_ComputeListFiltersMatchTheSpec(t *testing.T) {
+	states := loadSpecStates(t)
+	for key, values := range map[string][]string{"compute:VmState": vmStates, "compute:DiskState": diskStates} {
+		if !slices.Equal(values, states[key]) {
+			t.Errorf("%s filter: got %v, want %v", key, values, states[key])
+		}
+	}
 }
 
 func TestStates_EveryChangeHasAWorldForEveryStateOfTheSpec(t *testing.T) {

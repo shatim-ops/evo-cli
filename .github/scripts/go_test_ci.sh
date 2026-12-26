@@ -23,7 +23,8 @@ here=$(dirname "$0")
 cliHalf='^Test[A-OR]'
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
-tools=$(go list ./internal/tools)
+tools=$(go list ./internal/tools) || { echo "::error::go list ./internal/tools завершился с ошибкой"; exit 1; }
+[ -n "$tools" ] || { echo "::error::go list ./internal/tools вернул пустой список"; exit 1; }
 
 # windowsPRPackages — пакеты с кодом Windows (*_windows.go, runtime.GOOS):
 # на pull request Windows гоняет только их, всё — main, ночной прогон и
@@ -44,8 +45,11 @@ windowsPRAlways=(./internal/engine)
 if [ "${RUNNER_OS:-}" = Windows ] && [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
 	passes=("${windowsPRPackages[*]} ${windowsPRAlways[*]}" "$tools")
 elif [ "${RUNNER_OS:-}" = Windows ]; then
+	all_pkgs=$(go list ./...) || { echo "::error::go list ./... завершился с ошибкой"; exit 1; }
+	[ -n "$all_pkgs" ] || { echo "::error::go list ./... вернул пустой список"; exit 1; }
 	# shellcheck disable=SC2207 # import paths have no spaces
-	rest=($(go list ./... | grep -vxF "$tools"))
+	rest=($(printf '%s\n' "$all_pkgs" | grep -vxF "$tools" || true))
+	[ "${#rest[@]}" -gt 0 ] || { echo "::error::go list ./... не вернул пакетов кроме internal/tools"; exit 1; }
 	passes=("${rest[*]}" "$tools")
 else
 	# internal/cli — две половины по именам тестов, параллельно с остальными
@@ -55,9 +59,13 @@ else
 	# остальные ядра простаивали). Половина A — cliHalf, B — -skip того же
 	# выражения: ни один тест не выпадает (замер 17.11, Linux -race: A —
 	# 254 с, B — 319 с из 574). На Windows — проходы по очереди (#494).
-	cli=$(go list ./internal/cli)
+	cli=$(go list ./internal/cli) || { echo "::error::go list ./internal/cli завершился с ошибкой"; exit 1; }
+	[ -n "$cli" ] || { echo "::error::go list ./internal/cli вернул пустой список"; exit 1; }
+	all_pkgs=$(go list ./...) || { echo "::error::go list ./... завершился с ошибкой"; exit 1; }
+	[ -n "$all_pkgs" ] || { echo "::error::go list ./... вернул пустой список"; exit 1; }
 	# shellcheck disable=SC2207 # import paths have no spaces
-	rest=($(go list ./... | grep -vxF "$cli"))
+	rest=($(printf '%s\n' "$all_pkgs" | grep -vxF "$cli" || true))
+	[ "${#rest[@]}" -gt 0 ] || { echo "::error::go list ./... не вернул пакетов кроме internal/cli"; exit 1; }
 	passes=("${rest[*]}" "$cli -run $cliHalf" "$cli -skip $cliHalf")
 	if [ "${RUNNER_OS:-}" = macOS ]; then
 		# На 3-ядерном раннере macOS одновременный запуск rest (tools,

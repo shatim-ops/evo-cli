@@ -291,7 +291,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		// as it is, with the address it already has — a new floating IP on it
 		// would only be billed.
 		switch existing.Status {
-		case "", "running", "active", "creating", "building", "starting", "pending":
+		case "", "running", "active", "creating", "building", "rebuilding", "starting", "pending":
 			show.step(i18n.Tf("Adopting VM %s: it already exists…", "Беру ВМ %s: она уже есть…", plan.VM.Name))
 			res, err := finishApply(ctx, cloud, plan, existing, start, pollTimeout, opts, until, show, note)
 			if res != nil {
