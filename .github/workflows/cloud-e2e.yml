@@ -178,10 +178,10 @@ jobs:
   # группа безопасности, имена прогона свободны, квоты ресурсов прогона не
   # исчерпаны; остатки прошлых прогонов — списком в отчёт. Провал — один
   # отчёт со всеми причинами (.github/scripts/e2e-preflight.sh), и джобы с
-  # ресурсами не стартуют (needs: preflight). Для main и release/1.10-integration
+  # ресурсами не стартуют (needs: preflight). Для main и release/1.11-gateway-integration
   # используется ключ чтения, для остальных веток требуется одобрение cloud-e2e.
   preflight:
-    environment: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration') && 'cloud-readonly' || 'cloud-e2e' }}
+    environment: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.11-gateway-integration') && 'cloud-readonly' || 'cloud-e2e' }}
     if: ${{ github.event_name != 'schedule' && !inputs.cleanup_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -236,6 +236,16 @@ jobs:
         with:
           job: preflight
 
+  readonly-skipped:
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.cleanup_only && !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.11-gateway-integration') }}
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Explain skipped readonly job
+        run: |
+          echo "::notice::readonly skipped. Only main and release/1.11-gateway-integration can use cloud-readonly." | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Без платных ресурсов: чтения API через CLI, все инструменты только для
   # чтения без аргументов, MCP по stdio и HTTP (гейт подтверждения,
   # --allow-project, 401 без токена). Идёт параллельно с e2e; в лог — только
@@ -245,7 +255,7 @@ jobs:
     # cloud-readonly, без одобрения — job идёт и в автономной работе.
     # Релизная ветка допускается только при ручном запуске.
     environment: cloud-readonly
-    if: ${{ !inputs.cleanup_only && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration') && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
+    if: ${{ !inputs.cleanup_only && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.11-gateway-integration') && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

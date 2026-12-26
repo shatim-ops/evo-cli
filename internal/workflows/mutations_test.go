@@ -6,6 +6,7 @@ package workflows
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -19,6 +20,70 @@ func TestWorkflows_WeeklyMutation(t *testing.T) {
 	if !runsStep(w, ".github/scripts/mutate.sh .github/mutations.tsv") {
 		t.Error("weekly-mutation: no step runs .github/scripts/mutate.sh .github/mutations.tsv")
 	}
+	job := w.Jobs["mutate"]
+	dispatch, _ := w.On["workflow_dispatch"].(map[string]any)
+	inputs, _ := dispatch["inputs"].(map[string]any)
+	sha, _ := inputs["expected_sha"].(map[string]any)
+	if sha["type"] != "string" || sha["required"] != false || job.If != "github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'" {
+		t.Error("weekly-mutation: missing optional candidate SHA or dispatch gate")
+	}
+	if len(job.Steps) < 2 || !strings.HasPrefix(job.Steps[0].Uses, "actions/checkout@") || job.Steps[0].With["ref"] != "${{ inputs.expected_sha || github.ref }}" ||
+		job.Steps[1].Env["EVO_EXPECTED_COMMIT"] != "${{ inputs.expected_sha || github.sha }}" || !strings.Contains(job.Steps[1].Run, ".github/scripts/build_commit.sh") {
+		t.Error("weekly-mutation: verify checkout before running the candidate")
+	}
+	if readWorkflows(t)["weekly-issue.yml"].Jobs["issue"].If != "github.ref == 'refs/heads/main'" {
+		t.Error("weekly-issue: only main can publish failures")
+	}
+}
+
+// Windows installations may expose Python 3 as python.exe only.
+func python3Command() string {
+	if _, err := exec.LookPath("python3"); err != nil {
+		return "python"
+	}
+	return "python3"
+}
+
+// Use the script's actual list and its baseline check: -run alone also
+// succeeds when a nested subtest disappears.
+func TestWorkflows_GatewayNegativeControls(t *testing.T) {
+	ws := readWorkflows(t)
+	for _, name := range []string{"ci.yml", "weekly-mutation.yml"} {
+		found := false
+		for _, job := range ws[name].Jobs {
+			installed := false
+			for i, step := range job.Steps {
+				if strings.Contains(step.Run, "go install golang.org/x/tools/cmd/deadcode@v0.38.0") {
+					installed = true
+				}
+				if strings.TrimSpace(step.Run) != `PATH="$(go env GOPATH)/bin:$PATH" python3 scripts/check-gateway.py` || step.ContinueOnError || !installed {
+					continue
+				}
+				if name == "ci.yml" {
+					found = step.If == "runner.os == 'Linux'"
+				} else {
+					found = i > 0 && job.Steps[i-1].Run == ".github/scripts/mutate.sh .github/mutations.tsv" && step.If == ""
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s: missing gateway checks after setup", name)
+		}
+	}
+	cmd := exec.Command(python3Command(), "-I", "-c", `
+import runpy
+g = runpy.run_path("scripts/check-gateway.py")
+controls = g["CONTROLS"]
+if len(controls) < 6:
+    raise ValueError("missing controls")
+for package, test in sorted({(c[3], c[4]) for c in controls}):
+    g["check"](g["ROOT"], package, test)
+`)
+	cmd.Dir = "../.."
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("gateway targets: %v: %s", err, out)
+	}
+
 }
 
 // A mutation that no longer applies rots silently until the weekly run:

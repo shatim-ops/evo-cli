@@ -1204,7 +1204,7 @@ func TestWorkflows_ReleaseTagGate(t *testing.T) {
 // tested in ci.
 func TestWorkflows_CloudE2EStderrRedacted(t *testing.T) {
 	ws := readWorkflows(t)
-	for _, file := range []string{"cloud-e2e.yml", "api-probe.yml"} {
+	for _, file := range []string{"cloud-e2e.yml", "cloud-e2e-modules.yml", "api-probe.yml"} {
 		builds := 0
 		for name, j := range ws[file].Jobs {
 			for _, s := range j.Steps {
@@ -1285,7 +1285,7 @@ func TestWorkflows_ConfigurePublishedSafely(t *testing.T) {
 		}
 	}
 	for file, minCalls := range map[string]int{
-		"cloud-e2e.yml": 1, "cloud-readonly-os.yml": 1, "api-probe.yml": 1, "stand.yml": 2,
+		"cloud-e2e.yml": 1, "cloud-e2e-modules.yml": 1, "cloud-readonly-os.yml": 1, "api-probe.yml": 1, "stand.yml": 2,
 	} {
 		if configures[file] < minCalls {
 			t.Errorf("%s has %d safe configure calls, want at least %d", file, configures[file], minCalls)
@@ -1346,7 +1346,7 @@ func unquoteOps(run string) string {
 // real IDs of the catalogue in every e2e run (cloud-e2e, 23.10).
 func TestWorkflows_CloudLogsGetNoRawEvoOutput(t *testing.T) {
 	ws := readWorkflows(t)
-	for _, file := range []string{"cloud-e2e.yml", "cloud-e2e-weekly.yml", "api-probe.yml", "cloud-readonly-os.yml"} {
+	for _, file := range []string{"cloud-e2e.yml", "cloud-e2e-modules.yml", "cloud-e2e-weekly.yml", "api-probe.yml", "cloud-readonly-os.yml"} {
 		for name, j := range ws[file].Jobs {
 			for _, s := range j.Steps {
 				for _, cmd := range rawToLog(s.Run) {
