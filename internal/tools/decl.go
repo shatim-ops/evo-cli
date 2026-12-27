@@ -127,6 +127,10 @@ type Decl struct {
 	// ValidateArgs optionally checks tool-specific argument syntax inside
 	// checkArgs before project-ownership reads, locks or handlers run.
 	ValidateArgs func(args map[string]any) error
+	// NetworkCreate uses the network visibility window and scope checks
+	// when reconciling an interrupted create.
+	NetworkCreate bool
+
 	// RetryReview optionally intercepts a call before execution to inspect
 	// tool-owned receipts after an ambiguous or interrupted write and gate
 	// retries on a fresh preview + one-use retry_confirmation.
@@ -464,7 +468,7 @@ func builtinDecls() map[string]Decl {
 		"k8s_create":  {BindCreatePreview: true, Change: paidCreate("", k8sClusterNameArg), ValidateArgs: checkK8sMasterCount, Place: []string{"subnet_id"}, Choice: []string{"flavor"}, Project: true, Created: created{id: "cluster_id", list: "k8s_list", field: "clusters", op: "k8s_operation", delete: "k8s_delete"}, CreateName: createName{args: []string{"name"}, rule: "k8sNameRe: the mk8s specification"}, IDArgs: []idArg{{name: "subnet_id", why: whyListed}, {name: "cluster_sa_id", why: whyReference}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, Completes: map[string]completion{"cluster_sa_id": {list: "iam_service_accounts", field: "id"}}, NoCompletion: map[string]string{"flavor": "a control-plane flavor of k8s_options, not a VM flavor"}},
 		// The kubeconfig is the service's text as it gives it, comments and
 		// names included (Astra, #1803).
-		"k8s_kubeconfig": {Sensitive: true, PartialConsent: kubeconfigNeedsConsent, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}, Untrusted: untrustedAnswer{fields: []string{"kubeconfig"}}},
+		"k8s_kubeconfig": {Sensitive: true, PartialConsent: kubeconfigNeedsConsent, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}, Untrusted: untrustedAnswer{fields: []string{"kubeconfig", "target"}}},
 		// The status of the resource as its service writes it, in the refusal
 		// of a delete in a state no run has shown («Риск», 181, У2): a word
 		// of the cloud, not of a closed set.
@@ -548,7 +552,7 @@ func builtinDecls() map[string]Decl {
 		// The status of the app the question of ca_start and ca_stop names, as
 		// the API gives it («Риск», conclusion 142).
 		"ca_start":             {Project: true, Untrusted: untrustedAnswer{fields: []string{"app_status"}}},
-		"ca_stop":              {Project: true, Untrusted: untrustedAnswer{fields: []string{"app_status"}}},
+		"ca_stop":              {Destructive: true, Project: true, Untrusted: untrustedAnswer{fields: []string{"app_status"}}},
 		"iam_service_accounts": {Admission: projectByHandler, Group: "iam", Project: true, IDArgs: []idArg{{name: "project_id", why: whyProjectArg}}},
 		"org_projects":         {Group: "org"},
 		"org_quotas":           {Admission: projectByHandler, Group: "org", IDArgs: []idArg{{name: "project_id", why: whyProjectArg}}},
@@ -560,7 +564,7 @@ func builtinDecls() map[string]Decl {
 		"history":             {Group: "auth", AlwaysListed: "what evo changed is the inventory of every group: the cleanup of any group reads it, whichever groups the server serves", IDArgs: []idArg{{name: "project_id", why: whyProjectArg}}, Untrusted: untrustedAnswer{fields: []string{"lines", "live", "would_close"}, workload: true}},
 		"release_floating_ip": {Group: "vpc", RequiredOneOf: [][]string{{"id", "ip_address"}}, TrimSelectors: []string{"id", "ip_address"}, Destructive: true, Delete: deleteTarget{arg: "id", what: "floating IP", whRU: "floating IP"}, IDArgs: []idArg{{name: "id", kind: kindFIP, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "id", "ip_address", "released", "target", "message"}}},
 		"snat_list":           {Project: true, Untrusted: untrustedAnswer{fields: []string{"nat_gateways"}}},
-		"snat_create":         {BindCreatePreview: true, Change: changeRule{read: "snat_list", made: true, projectScopedObserve: true, target: snatTarget, observe: observedGateway}, Project: true, Created: created{id: "nat_gateway.id", lost: "nat_gateway_id", list: "snat_list", field: "nat_gateways", delete: "snat_delete"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "availability_zone_id", why: whyCatalogue}}, Untrusted: untrustedAnswer{fields: []string{"nat_gateway"}}},
+		"snat_create":         {NetworkCreate: true, BindCreatePreview: true, Change: changeRule{read: "snat_list", made: true, projectScopedObserve: true, target: snatTarget, observe: observedGateway}, Project: true, Created: created{id: "nat_gateway.id", lost: "nat_gateway_id", list: "snat_list", field: "nat_gateways", delete: "snat_delete"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "availability_zone_id", why: whyCatalogue}}, Untrusted: untrustedAnswer{fields: []string{"nat_gateway"}}},
 		"snat_delete":         {Delete: deleteTarget{arg: "id", what: "SNAT gateway", whRU: "SNAT-шлюз"}, IDArgs: []idArg{{name: "id", kind: kindNAT, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 		"pg_list":             {Project: true, Untrusted: untrustedAnswer{fields: []string{"clusters"}}},
 		// Managed PostgreSQL, Kafka, Redis.
@@ -611,7 +615,7 @@ func builtinDecls() map[string]Decl {
 		"vpc_delete":    {Delete: deleteTarget{arg: "id", what: "VPC", whRU: "VPC"}, IDArgs: []idArg{{name: "id", kind: kindVPC, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 		"vpc_operation": {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: opReadUntrusted},
 		"vpc_routes":    {IDArgs: []idArg{{name: "vpc_id", kind: kindVPC}}},
-		"vpc_route_create": {Admission: projectFromParent, Change: changeRule{read: "vpc_routes", made: true, target: vpcRouteTarget, observe: observedVPCRoute}, Place: []string{"vpc_id"}, Project: true, RequiredOneOf: [][]string{{"next_hop_vip_id", "next_hop_vm_id", "next_hop_magic_router_id"}}, Created: created{id: "route_id", list: "vpc_routes", field: "routes", listArgs: []string{"vpc_id"}, op: "vpc_operation", delete: "vpc_route_delete"}, Nameless: "a route is known by its destination, named by no argument", IDArgs: []idArg{{name: "vpc_id", kind: kindVPC, target: true}, {name: "next_hop_vm_id", kind: kindVM, vmSelector: vmUUID}, {name: "next_hop_interface_id", why: whyInParent},
+		"vpc_route_create": {NetworkCreate: true, Admission: projectFromParent, Change: changeRule{read: "vpc_routes", made: true, target: vpcRouteTarget, observe: observedVPCRoute}, Place: []string{"vpc_id"}, Project: true, RequiredOneOf: [][]string{{"next_hop_vip_id", "next_hop_vm_id", "next_hop_magic_router_id"}}, Created: created{id: "route_id", list: "vpc_routes", field: "routes", listArgs: []string{"vpc_id"}, op: "vpc_operation", delete: "vpc_route_delete"}, Nameless: "a route is known by its destination, named by no argument", IDArgs: []idArg{{name: "vpc_id", kind: kindVPC, target: true}, {name: "next_hop_vm_id", kind: kindVM, vmSelector: vmUUID}, {name: "next_hop_interface_id", why: whyInParent},
 			{name: "next_hop_vip_id", why: whyReference}, {name: "next_hop_magic_router_id", why: whyReference}}, NoCompletion: map[string]string{"next_hop_interface_id": "an interface of the selected next-hop VM (next_hop_vm_id), not any interface of the project", "next_hop_magic_router_id": noCompleteNoList, "next_hop_vip_id": noCompleteNoList}, EchoedArgs: []echoedArg{{name: "description"}}},
 		"vpc_route_delete": {RememberPendingOp: true, Place: []string{"vpc_id"}, Delete: deleteTarget{arg: "route_id", parent: "vpc_id", what: "route", whRU: "маршрут", statePrefix: "ROUTE_STATUS_"}, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC, target: true}, {name: "route_id", why: whyInParent}}, NoCompletion: map[string]string{"route_id": "vpc_routes requires vpc_id, which Tab has no value for"}},
 		"dns_zones":        {Project: true, Untrusted: untrustedAnswer{fields: []string{"zones"}}},
@@ -623,7 +627,7 @@ func builtinDecls() map[string]Decl {
 		"dns_operation":     {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: opReadUntrusted},
 		"dns_records":       {IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone}}, Untrusted: untrustedAnswer{fields: []string{"records"}}},
 		"dns_record_get":    {IDArgs: []idArg{{name: "record_id", kind: kindDNSRecord}}, NoCompletion: map[string]string{"record_id": noCompleteDNSRecord}, Untrusted: untrustedAnswer{whole: true}},
-		"dns_record_create": {Admission: projectFromParent, Change: changeRule{read: "dns_records", made: true, notBilled: true, target: dnsRecordTarget, nameSeparator: "\x00", observe: observedDNSRecord}, RequiredOneOf: [][]string{{"value", "values"}}, Created: created{id: "record_id", list: "dns_records", field: "records", listArgs: []string{"zone_id"}, op: "dns_operation", delete: "dns_record_delete"}, CreateName: createName{args: []string{"name"}, what: "DNS record", whRU: "DNS-запись"}, IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone, target: true}}},
+		"dns_record_create": {NetworkCreate: true, Admission: projectFromParent, Change: changeRule{read: "dns_records", made: true, notBilled: true, target: dnsRecordTarget, nameSeparator: "\x00", observe: observedDNSRecord}, RequiredOneOf: [][]string{{"value", "values"}}, Created: created{id: "record_id", list: "dns_records", field: "records", listArgs: []string{"zone_id"}, op: "dns_operation", delete: "dns_record_delete"}, CreateName: createName{args: []string{"name"}, what: "DNS record", whRU: "DNS-запись"}, IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone, target: true}}},
 		"dns_record_delete": {RememberPendingOp: true, Delete: deleteTarget{arg: "record_id", what: "DNS record", whRU: "DNS-запись"}, IDArgs: []idArg{{name: "record_id", kind: kindDNSRecord, target: true}}, NoCompletion: map[string]string{"record_id": noCompleteDNSRecord}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 		"secret_list":       {Project: true, Untrusted: untrustedAnswer{fields: []string{"secrets"}}},
 		"secret_get":        {Project: true, Untrusted: untrustedAnswer{whole: true}},

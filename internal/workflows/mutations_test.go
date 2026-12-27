@@ -25,7 +25,7 @@ import (
 // .github/mutations.tsv and wants its test red.
 func TestWorkflows_WeeklyMutation(t *testing.T) {
 	w := weeklyWorkflow(t, "weekly-mutation.yml")
-	if !runsStep(w, ".github/scripts/mutate.sh .github/mutations.tsv") {
+	if !runsStep(w, mutationCommand) {
 		t.Error("weekly-mutation: no step runs .github/scripts/mutate.sh .github/mutations.tsv")
 	}
 	job := w.Jobs["mutate"]
@@ -139,6 +139,11 @@ assert sys.stdin.read() == "проверка"`)
 	}
 }
 
+const (
+	gatewayCommand  = `PATH="$(go env GOPATH)/bin:$PATH" python3 scripts/check-gateway.py`
+	mutationCommand = ".github/scripts/mutate.sh .github/mutations.tsv"
+)
+
 // Use the script's actual list and its baseline check: -run alone also
 // succeeds when a nested subtest disappears.
 func TestWorkflows_GatewayNegativeControls(t *testing.T) {
@@ -151,13 +156,13 @@ func TestWorkflows_GatewayNegativeControls(t *testing.T) {
 				if strings.Contains(step.Run, "go install golang.org/x/tools/cmd/deadcode@v0.38.0") {
 					installed = true
 				}
-				if strings.TrimSpace(step.Run) != `PATH="$(go env GOPATH)/bin:$PATH" python3 scripts/check-gateway.py` || step.ContinueOnError || !installed {
+				if strings.TrimSpace(step.Run) != gatewayCommand || step.ContinueOnError || !installed {
 					continue
 				}
 				if name == "ci.yml" {
 					found = step.If == "runner.os == 'Linux'"
 				} else {
-					found = i > 0 && job.Steps[i-1].Run == ".github/scripts/mutate.sh .github/mutations.tsv" && step.If == ""
+					found = i > 0 && job.Steps[i-1].Run == mutationCommand && step.If == ""
 				}
 			}
 		}
@@ -177,6 +182,78 @@ for package, test in sorted({(c[3], c[4]) for c in controls}):
 	cmd.Dir = "../.."
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("gateway targets: %v: %s", err, out)
+	}
+}
+
+// The release must run both checks in order, with neither failure ignored.
+func releaseMutationStep(ci workflow) int {
+	job := ci.Jobs["test"]
+	if _, ok := ci.On["workflow_call"]; !ok || job.ContinueOnError {
+		return -1
+	}
+	for i, step := range job.Steps {
+		if i == 0 || step.ContinueOnError || !slices.ContainsFunc(strings.Split(step.Run, "\n"), func(line string) bool {
+			return strings.TrimSpace(line) == mutationCommand
+		}) {
+			continue
+		}
+		prev := job.Steps[i-1]
+		if strings.TrimSpace(prev.Run) == gatewayCommand && prev.If == "runner.os == 'Linux'" && !prev.ContinueOnError {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestWorkflows_ReleaseMutationGate(t *testing.T) {
+	ws := readWorkflows(t)
+	ci := ws["ci.yml"]
+	release := ws["release.yml"]
+	if release.Jobs["ci"].Uses != "./.github/workflows/ci.yml" {
+		t.Fatal("release.yml: ci must call ci.yml")
+	}
+	index := releaseMutationStep(ci)
+	if index < 0 {
+		t.Fatal("ci.yml: workflow_call must run gateway controls followed by the mutation gate")
+	}
+	job := ci.Jobs["test"]
+	// workflow_call keeps the caller's workflow and event. A direct CI
+	// dispatch on the same tag must not run the release-only step.
+	const tag = "refs/tags/v1.11.0"
+	for _, tc := range []struct {
+		caller, event, ref, os string
+		want                   bool
+	}{
+		{release.Name, "push", tag, "Linux", true},
+		{release.Name, "workflow_dispatch", tag, "Linux", true},
+		{release.Name, "workflow_dispatch", "refs/heads/main", "Linux", false},
+		{release.Name, "push", tag, "Windows", false},
+		{release.Name, "push", tag, "macOS", false},
+		{ci.Name, "workflow_dispatch", tag, "Linux", false},
+		{ci.Name, "pull_request", "refs/pull/1/merge", "Linux", false},
+		{ci.Name, "push", "refs/heads/main", "Linux", false},
+		{ci.Name, "schedule", "refs/heads/main", "Linux", false},
+	} {
+		expr := strings.NewReplacer(
+			"startsWith(github.ref, 'refs/tags/v')", strconv.FormatBool(strings.HasPrefix(tc.ref, "refs/tags/v")),
+			"github.workflow", strconv.Quote(tc.caller), "github.event_name", strconv.Quote(tc.event),
+			"runner.os", strconv.Quote(tc.os), "'", `"`,
+		).Replace(job.Steps[index].If)
+		result, err := types.Eval(token.NewFileSet(), nil, token.NoPos, expr)
+		if err != nil || result.Value == nil || result.Value.Kind() != constant.Bool || constant.BoolVal(result.Value) != tc.want {
+			t.Errorf("release mutations %+v: got %v (%v)", tc, result.Value, err)
+		}
+	}
+	for _, i := range []int{index - 1, index} {
+		step := job.Steps[i]
+		t.Run("without "+step.Name, func(t *testing.T) {
+			short := job
+			short.Steps = slices.Delete(slices.Clone(job.Steps), i, i+1)
+			ci.Jobs["test"] = short
+			if releaseMutationStep(ci) >= 0 {
+				t.Errorf("missing %q went unnoticed", step.Name)
+			}
+		})
 	}
 }
 

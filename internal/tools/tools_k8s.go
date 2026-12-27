@@ -482,12 +482,23 @@ func (s *Registry) planK8sKubeconfig(ctx context.Context, args map[string]any) (
 		return nil, err
 	}
 	embed := kubeconfigNeedsConsent(args)
-	return &Plan{Preview: map[string]any{
+	preview := map[string]any{
 		"cluster_id": id,
 		"reason":     clierrors.CodeConfirmationRequired,
 		"message": i18n.T("evo will request a service account OIDC token and embed it in the returned kubeconfig. The output contains a secret. Do not share it.",
 			"evo получит OIDC-токен сервисного аккаунта и встроит его в kubeconfig. В выводе будет секрет. Не передавайте его другим."),
-	}, Execute: func(ctx context.Context) (string, bool) {
+	}
+	var project string
+	if embed {
+		cluster, err := cli.GetCluster(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		project = firstNonEmptyStr(stringArg(cluster, "projectId"), stringArg(cluster, "project_id"))
+		preview["network"] = firstNonEmptyStr(network, "public")
+		preview["target"] = map[string]any{"id": id, "name": stringArg(cluster, "name")}
+	}
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		cfg, err := cli.GetKubeConfig(ctx, id, network)
 		if err != nil {
 			return errResult(err), true

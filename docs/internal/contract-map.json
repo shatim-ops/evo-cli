@@ -60,7 +60,7 @@
     "destructive": false
   },
   "ca_stop": {
-    "destructive": false
+    "destructive": true
   },
   "cert_delete": {
     "destructive": true,

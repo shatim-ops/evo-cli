@@ -748,7 +748,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "ca_start",
-			Description: "Start a stopped Container App (it is billed while running).",
+			Description: "Start a stopped Container App.",
 			InputSchema: objSchema(map[string]any{"name": strProp("Container app name."), "confirmed": confirmedProp()}, "name"),
 		},
 		{
@@ -1463,7 +1463,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "cert_delete",
-			Description: "Permanently delete a certificate. If it is bound to a load balancer, deleting it can break HTTPS (force=true deletes it anyway).",
+			Description: "Permanently delete a certificate. If a service uses it, deleting it can break HTTPS (force=true deletes it anyway).",
 			InputSchema: objSchema(map[string]any{
 				"id":        uuidProp("Certificate id. Required."),
 				"confirmed": confirmedProp(),
@@ -7832,6 +7832,7 @@ var consentWords = map[string]string{
 	"redis_create":        consentBillable,
 	"k8s_add_nodepool":    consentBillable,
 	"ca_deploy":           consentBillable,
+	"ca_start":            consentBillable,
 	"dns_zone_create":     consentBillable,
 	"k8s_add_addon":       consentBillable,
 	"pg_backup_create":    consentBillable,
@@ -7861,6 +7862,7 @@ var consentWords = map[string]string{
 	"cert_delete":          consentDeletes,
 	"dns_zone_delete":      consentDeletes,
 	"dns_zone_unlink":      consentInterrupts,
+	"ca_stop":              consentInterrupts,
 	"vm_stop":              consentInterrupts,
 	"vm_reboot":            consentInterrupts,
 	"k8s_upgrade":          consentInterrupts,

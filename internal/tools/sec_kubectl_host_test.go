@@ -5,8 +5,11 @@
 package tools
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // SEC-4: k8s_kubectl по stdio. Глагол чтения с -f/--filename, -k/--kustomize
@@ -123,4 +126,68 @@ func TestK8sKubectl_OutputFileNeedsConfirmed(t *testing.T) {
 		}
 	}
 	onlyClusterCard(t, f)
+}
+
+func TestKubectlReadOnly_Config(t *testing.T) {
+	for _, args := range []string{
+		"config view", "config current-context", "config get-contexts", "config get-clusters", "config get-users",
+		"config view --minify", "config view -o json", "config view -o yaml", "config view -o jsonpath={.clusters}",
+	} {
+		if !kubectlReadOnly(strings.Fields(args)) {
+			t.Errorf("expected read: %s", args)
+		}
+	}
+	for _, args := range []string{
+		"config", "config set", "config set-cluster", "config set-context", "config set-credentials",
+		"config delete-cluster", "config delete-context", "config delete-user", "config use-context",
+		"config unset", "config rename-context", "config unknown", "config -o yaml view",
+		"config view --raw", "config view --raw=true", "config view --flatten", "config view --flatten=1",
+		"get --raw /api/v1/secrets",
+	} {
+		if kubectlReadOnly(strings.Fields(args)) {
+			t.Errorf("expected consent: %s", args)
+		}
+	}
+}
+
+func TestK8sKubectl_MintedTokenNeverReturned(t *testing.T) {
+	const token = "fault-kube-token"
+	origKubectl, origHelm := runKubectl, runHelm
+	t.Cleanup(func() { runKubectl, runHelm = origKubectl, origHelm })
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"k8s_kubectl", map[string]any{"args": "config view --raw -v=9"}},
+		{"k8s_apply", map[string]any{"manifest": "kind: ConfigMap"}},
+		{"k8s_helm", map[string]any{"action": "install", "release": "test", "chart": "demo/app"}},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			r := faultAPIRegistry(t, &faultAPI{})
+			var calls int
+			var failure error
+			echo := func(kc string) (string, error) {
+				calls++
+				if !strings.Contains(kc, token) {
+					t.Fatal("missing embedded token")
+				}
+				return "output " + token, failure
+			}
+			runKubectl = func(_ context.Context, kc, _ string, _ time.Duration, _ ...string) (string, error) { return echo(kc) }
+			runHelm = func(_ context.Context, kc string, _ time.Duration, _ ...string) (string, error) { return echo(kc) }
+			tc.args["cluster_id"] = faultCluster
+			m, text, _ := callNamed(t, r, tc.tool, tc.args)
+			if m["status"] != "confirmation_required" || calls != 0 || strings.Contains(text, token) {
+				t.Fatal(text)
+			}
+			tc.args["confirmed"] = true
+			for i, err := range []error{nil, errors.New("failure " + token)} {
+				failure = err
+				_, text, failed := callNamed(t, r, tc.tool, tc.args)
+				if calls != i+1 || failed != (err != nil) || strings.Contains(text, token) || !strings.Contains(text, "output [redacted]") || (failed && !strings.Contains(text, "failure [redacted]")) {
+					t.Fatal(text)
+				}
+			}
+		})
+	}
 }

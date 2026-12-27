@@ -20,7 +20,11 @@ type MCPTool struct {
 // call. They are hints, not the gate: mutating tools still need
 // confirmed=true. Clients of older revisions ignore the field.
 //
-// destructiveHint means something only for a mutation and defaults to true,
+// External tools (D56 §6) explicitly set openWorldHint. Even for reads,
+// readOnlyHint and idempotentHint are omitted. Only destructive changes set
+// destructiveHint (true). Clients may assume true when it is absent.
+//
+// For built-ins, destructiveHint means something only for a mutation and defaults to true,
 // so a mutation always carries it (false for one that only adds or changes
 // in place) and a read leaves it out; readOnlyHint and idempotentHint
 // default to false and are written only when true; openWorldHint defaults

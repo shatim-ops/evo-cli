@@ -89,3 +89,13 @@ func TestExternalDeclToolsetsAndH18(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalMCPAnnotations(t *testing.T) {
+	for _, kind := range []string{"", "create", "delete"} {
+		tl := tools.Tool{Mutating: kind != "", Decl: tools.Decl{External: true, Op: &tools.ExternalOp{MutationKind: kind}}}
+		a := tl.MCPAnnotations()
+		if !a.OpenWorldHint || a.ReadOnlyHint || a.IdempotentHint || (a.DestructiveHint != nil) != (kind == "delete") || (a.DestructiveHint != nil && !*a.DestructiveHint) {
+			t.Errorf("mutation kind %q: %+v", kind, a)
+		}
+	}
+}

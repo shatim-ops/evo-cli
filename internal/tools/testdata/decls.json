@@ -148,6 +148,7 @@
   },
   "ca_stop": {
     "project": true,
+    "destructive": true,
     "untrusted": "{fields:[app_status] whole:false own:[] workload:false deep:false}"
   },
   "cert_delete": {
@@ -371,6 +372,7 @@
         "values"
       ]
     ],
+    "network_create": true,
     "created": "{id:record_id lost: arg: none: list:dns_records field:records listArgs:[zone_id] requireStatus:false read: op:dns_operation delete:dns_record_delete}",
     "create_name": "{args:[name] rule: what:DNS record whRU:DNS-запись}",
     "id_args": [
@@ -623,7 +625,7 @@
     "id_args": [
       "cluster_id why=\"\" target=true ids=false kind={what:\"Kubernetes cluster\" byName:false list:\"k8s_list\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[kubeconfig] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[kubeconfig target] whole:false own:[] workload:false deep:false}"
   },
   "k8s_kubectl": {
     "destructive": true,
@@ -1294,6 +1296,7 @@
     "bind_create_preview": true,
     "change": "read=snat_list made=true unbilled=false separator=\"\" scoped=true target=true settled=false observe=github.com/shatim-ops/evo-cli/internal/tools.observedGateway list=",
     "project": true,
+    "network_create": true,
     "created": "{id:nat_gateway.id lost:nat_gateway_id arg: none: list:snat_list field:nat_gateways listArgs:[] requireStatus:false read: op: delete:snat_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
@@ -1585,6 +1588,7 @@
         "next_hop_magic_router_id"
       ]
     ],
+    "network_create": true,
     "created": "{id:route_id lost: arg: none: list:vpc_routes field:routes listArgs:[vpc_id] requireStatus:false read: op:vpc_operation delete:vpc_route_delete}",
     "nameless": "a route is known by its destination, named by no argument",
     "id_args": [

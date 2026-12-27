@@ -145,9 +145,11 @@ PostgreSQL, Kafka, Redis, S3, секреты, сертификаты, Artifact R
 вызывать без присмотра; агенту, чьи вызовы никто не подтверждает, — сервер с
 [`--read-only`](#только-чтение---read-only). Поле `mutating` в `evo tools list --json` показывает,
 какие инструменты так устроены. В `tools/list` то же видно по стандартным
-аннотациям MCP: `readOnlyHint: true` у чтений, `destructiveHint: true` у
-удалений (`*_delete`, `destroy`, `stack_destroy`, `s3_rm`,
-`release_floating_ip`, `close_ports`), у `disk_detach` и у инструментов, которые могут удалить или
+аннотациям MCP встроенных инструментов. Для обычных чтений указан
+`readOnlyHint: true`. Аннотация `destructiveHint: true` есть у команд
+удаления (`*_delete`, `destroy`, `stack_destroy`, `s3_rm`,
+`release_floating_ip`, `close_ports`), у `disk_detach`, `vm_stop`, `ca_stop`
+и у инструментов, которые могут удалить или
 перезаписать данные (`k8s_kubectl`, `k8s_apply`, `k8s_helm`, `s3_put`,
 `k8s_add_addon` — с `resolve_mode=OVERWRITE` он заменяет объекты в кластере) —
 клиент может по ним одобрять чтения без вопроса и всегда спрашивать перед
@@ -166,8 +168,20 @@ PostgreSQL, Kafka, Redis, S3, секреты, сертификаты, Artifact R
 `confirmed=true` от них не зависит. CLI ведёт себя так же (`--yes`, `--dry-run`, код выхода `3`, см.
 [guide.md](guide.md#8-подтверждения)).
 
+У внешних инструментов всегда указан `openWorldHint: true`. Даже для чтений
+evo опускает `readOnlyHint` и `idempotentHint`, чтобы клиент не одобрял
+вызов автоматически по заявлению поставщика. Для разрушающих операций
+указан `destructiveHint: true`. Для чтений и неразрушающих изменений поле
+опущено, и клиент MCP может считать его равным `true` по умолчанию.
+
 `k8s_kubectl` без подтверждения выполняет только чтения (`get`, `describe`,
-`logs`, …). В любом транспорте он отклоняет (`USAGE`) флаги, которые
+`logs`, …). В CLI и по stdio у `config` это только `view`, `current-context`,
+`get-contexts`, `get-clusters` и `get-users` сразу после `config`.
+Остальные подкоманды, флаги перед подкомандой и любой вызов с `--raw`
+или `--flatten` требуют подтверждения. В выводе и ошибках kubectl и Helm
+evo маскирует полученный OIDC-токен даже после подтверждения.
+
+В любом транспорте `k8s_kubectl` отклоняет (`USAGE`) флаги, которые
 подменяют кластер или учётные данные kubeconfig, написанного evo:
 `--server`/`-s`, `--kubeconfig`, `--token`, `--username`, `--password`,
 `--client-certificate`, `--client-key`, `--certificate-authority`,
@@ -802,7 +816,7 @@ evo mcp --http 127.0.0.1:8080 --read-only    # HTTP
   HTTP-сервер не проверяет файлы хоста (H2) и не разрешает адрес `repo_url` (H4).
 - Секреты не уходят с сервера и по stdio — по тем же правилам, что по HTTP
   без `--allow-secret-export` (H3, H6, H7): `k8s_kubeconfig` — только с
-  `embed_token=false`; `k8s_kubectl config …`, `get --raw`, Secret не
+  `embed_token=false`; `k8s_kubectl config …`, флаги `--raw` и `--flatten`, Secret не
   таблицей и не `-o name`, `-v` отклоняются (`USAGE`, «… on this --read-only
   server …»); поля-учётные данные в ответах заменены на
   `[redacted on this --read-only server]`, а ответ получает поля `redacted` и
@@ -1685,8 +1699,8 @@ UUID целевой ВМ или планируемому имени новой �
   `cert_private_key` и `secret_value` отключены: секрет ушёл бы с хоста, где
   лежит ключ Cloud.ru. Вместо `k8s_kubeconfig` используйте `embed_token=false`
   — kubeconfig с exec-плагином `cloudlogin`, без кредов внутри.
-- `k8s_kubectl` не выполняет `config …` (`config view --raw` печатает токен),
-  `get --raw`, `create token` и `set env … --resolve` (печатает значения из
+- `k8s_kubectl` отклоняет `config …`, любые команды с `--raw` или `--flatten`
+  (включая `config view --flatten` и `get --raw`), `create token` и `set env … --resolve` (печатает значения из
   Secret). Если команда называет Secret (`secret`, `secrets`, `secret/x`,
   `secrets/x`, список вроде `secret,configmap`), то при любом verb — `get`,
   `label`, `annotate`, `patch`, `set`, `apply`, `create`, `wait`, … —

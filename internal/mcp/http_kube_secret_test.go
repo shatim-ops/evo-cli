@@ -935,3 +935,29 @@ func TestK8sKubectl_HelpAndKubercPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestKubectlFlattenRequiresSecretExport(t *testing.T) {
+	orig := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = orig })
+	for _, ro := range []bool{false, true} {
+		s := newTestServer(t)
+		w := httpWording
+		if ro {
+			s.SetReadOnly()
+			w = readOnlyWording
+		} else {
+			s.restrictForHTTP(false)
+		}
+		for _, flag := range []string{"--flatten", "--flatten=1"} {
+			args := "config view " + flag
+			if err := kubectlCheck(strings.Fields(args), false, w); err == nil || !strings.Contains(err.Error(), "--flatten is disabled") {
+				t.Errorf("%s: %v", args, err)
+			}
+			text, failed := s.handlers["k8s_kubectl"](t.Context(), map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "args": args, "confirmed": true})
+			if !failed || !strings.Contains(text, "USAGE") || !strings.Contains(text, map[bool]string{true: "--read-only", false: "--allow-secret-export"}[ro]) {
+				t.Errorf("%s: %s", args, text)
+			}
+		}
+	}
+}

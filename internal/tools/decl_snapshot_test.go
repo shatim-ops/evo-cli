@@ -66,6 +66,7 @@ type declSnap struct {
 	Irreversible              bool             `json:"irreversible,omitempty"`
 	PartialConsent            string           `json:"partial_consent,omitempty"`
 	ValidateArgs              string           `json:"validate_args,omitempty"`
+	NetworkCreate             bool             `json:"network_create,omitempty"`
 	RetryReview               string           `json:"retry_review,omitempty"`
 	ReserveTarget             string           `json:"reserve_target,omitempty"`
 	Created                   string           `json:"created,omitempty"`
@@ -155,6 +156,7 @@ func declsSnapshot() map[string]declSnap {
 		}
 		s.PartialConsent = funcName(tl.Decl.PartialConsent)
 		s.ValidateArgs = funcName(tl.Decl.ValidateArgs)
+		s.NetworkCreate = tl.Decl.NetworkCreate
 		s.RetryReview = funcName(tl.Decl.RetryReview)
 		s.ReserveTarget = funcName(tl.Decl.ReserveTarget)
 		if c := tl.Decl.Created; c.declared() {
@@ -391,7 +393,7 @@ func sampleReceipt(t *testing.T, r *Registry, tool Tool) string {
 		args = contractArgs(tool)
 		args["confirmed"] = true
 	}
-	if networkCreate(tool.Name) {
+	if tool.Decl.NetworkCreate {
 		for _, c := range faultMatrixCases {
 			if c.tool == tool.Name {
 				_, r, _ = c.world(t, func() {})

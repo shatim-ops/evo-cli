@@ -107,7 +107,7 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 		if az, ok := d["availability_zone"].(map[string]any); ok {
 			row["zone"] = az["name"]
 		}
-		vms, servers, vmsKnown, serversKnown := parseDiskAttachments(d)
+		vms, servers, vmsKnown, serversKnown := diskAttachmentInventory(d)
 		// Filter only on confirmed attachment data. A server with a
 		// missing display name still establishes an attachment by ID.
 		if vmsKnown && serversKnown {
@@ -656,10 +656,7 @@ func anotherVMsDisk(attaching bool, diskID, vmID string, vms []map[string]any) (
 
 // Only VM attachments may enter VM-specific hints or repeat handling.
 func diskVMsForChange(disk map[string]any) ([]map[string]any, error) {
-	list, servers, vmsKnown, serversKnown := parseDiskAttachments(disk)
-	if !serversKnown {
-		return nil, incompleteAttachments()
-	}
+	list, servers, err := diskAttachments(disk)
 	if len(servers) > 0 {
 		var names []string
 		for _, server := range servers {
@@ -670,13 +667,8 @@ func diskVMsForChange(disk map[string]any) ([]map[string]any, error) {
 			i18n.T("Detach the disk from Bare Metal before deleting it or changing VM attachments.",
 				"Отключите диск от Bare Metal перед удалением или изменением подключения к ВМ."))
 	}
-	if !vmsKnown {
-		// Older cards of free disks omit vms. Never give a malformed
-		// list the same treatment, or infer absence for reads or pricing.
-		if _, reported := disk["vms"]; !reported && diskState(disk) == "available" {
-			return nil, nil
-		}
-		return nil, incompleteAttachments()
+	if err != nil {
+		return nil, err
 	}
 	var vms []map[string]any
 	for _, vm := range list {
@@ -782,15 +774,26 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
 		}
 	}
-	note := resizedNote(d)
+	vms, servers, vmsKnown, serversKnown := parseDiskAttachments(d)
+	_, reported := d["vms"]
+	if !serversKnown || (reported && !vmsKnown) {
+		return nil, incompleteAttachments()
+	}
+	host := i18n.T("the host", "хосте")
+	if len(vms) > 0 {
+		host = i18n.T("the VM", "ВМ")
+	} else if len(servers) > 0 {
+		host = i18n.T("the Bare Metal server", "сервере Bare Metal")
+	}
+	note := resizedNote(d, host, len(vms) > 0)
 	preview, err := s.completePreview(ctx, nil, engine.CreatePreview{Resource: engine.ResourceDiskResize, Name: diskID,
 		Disk: &deployplan.DiskSpec{SizeGB: sizeGB}})
 	if err != nil {
 		return nil, err
 	}
 	return &Plan{Preview: map[string]any{
-		"message": i18n.Tf("disk_resize grows disk %s to %d GB (grow only; billable). NB: after resize you must grow the partition+filesystem on the VM (e.g. growpart + resize2fs). Free-tier disks are rejected by the API.",
-			"disk_resize увеличит диск %s до %d ГБ (только увеличение; платно). После этого раздел и файловую систему на ВМ нужно расширить (например, growpart и resize2fs). Диски бесплатного тарифа API не увеличивает.", diskID, sizeGB),
+		"message": i18n.Tf("disk_resize grows disk %s to %d GB (grow only; billable). NB: after resize you must grow the partition+filesystem on %s (e.g. growpart + resize2fs). Free-tier disks are rejected by the API.",
+			"disk_resize увеличит диск %s до %d ГБ (только увеличение; платно). После этого раздел и файловую систему на %s нужно расширить (например, growpart и resize2fs). Диски бесплатного тарифа API не увеличивает.", diskID, sizeGB, host),
 		"preview": preview,
 	}, Execute: func(ctx context.Context) (string, bool) {
 		d, err := eng.Cloud.ResizeDisk(ctx, diskID, sizeGB, eng.Config.ProjectID)
@@ -805,7 +808,11 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 // it): the boot disk's device and partition are the image's; a data disk
 // is another device, often with no partition (agent run of 1.7.0, c0, m1:
 // the note named /dev/vda for a data disk).
-func resizedNote(disk map[string]any) string {
+func resizedNote(disk map[string]any, host string, onVM bool) string {
+	if !onVM {
+		return i18n.Tf("Disk grown. On %s, identify the disk and extend its partition (if present) and filesystem.",
+			"Диск увеличен. На %s найдите этот диск и расширьте раздел, если он есть, и файловую систему.", host)
+	}
 	if boot, _ := disk["bootable"].(bool); boot {
 		return i18n.T("Disk grown. On the VM grow the partition + filesystem to use it: e.g. `growpart /dev/vda 2 && resize2fs /dev/vda2`.",
 			"Диск увеличен. Чтобы место стало доступно, на ВМ расширьте раздел и файловую систему: например, `growpart /dev/vda 2 && resize2fs /dev/vda2`.")

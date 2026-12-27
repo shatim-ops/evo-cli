@@ -169,9 +169,9 @@ func kubectlCheck(fields []string, allowSecrets bool, w wording) error {
 				template = true // without -o it means -o go-template
 			case "list":
 				list = true
-			case "raw":
+			case "raw", "flatten":
 				if !allowSecrets {
-					return fmt.Errorf("k8s_kubectl %s: --raw is disabled (word %d, it can read Secret objects); %s to enable it", w.where, i+1, w.restart)
+					return fmt.Errorf("k8s_kubectl %s: --%s is disabled (word %d, it can expose credentials); %s to enable it", w.where, name, i+1, w.restart)
 				}
 			case "resolve":
 				if !allowSecrets {

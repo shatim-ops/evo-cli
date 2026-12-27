@@ -337,7 +337,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 			}
 			for _, id := range ids {
 				c.verified = ""
-				if networkCreate(t.Name) && a.target {
+				if t.Decl.NetworkCreate && a.target {
 					id = projectscope.Canonical(id)
 				}
 				if a.target && a.kind.byName && !looksUUID(id) {

@@ -22,6 +22,7 @@ import (
 )
 
 type workflow struct {
+	Name string `yaml:"name"`
 	// RunName: the name of a run (run-name), an expression.
 	RunName     string         `yaml:"run-name"`
 	On          map[string]any `yaml:"on"`

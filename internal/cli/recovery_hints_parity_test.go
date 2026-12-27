@@ -561,6 +561,8 @@ func TestK8sKubeconfig_OIDCErrorBodyCanaryNotLeaked_CLIAndMCP(t *testing.T) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/auth/token"):
 			return jsonResp(http.StatusOK, `{"access_token":"fixture-iam-token-kubeconfig","expires_in":3600}`), nil
+		case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+clusterID:
+			return jsonResp(http.StatusOK, `{"id":"`+clusterID+`","name":"demo","projectId":"`+pvProject+`"}`), nil
 		case strings.Contains(r.URL.Path, ":getKubeConfig"):
 			return jsonResp(http.StatusOK, `{"config":"`+encodedKC+`"}`), nil
 		case strings.HasSuffix(r.URL.Path, "/openid/token"):

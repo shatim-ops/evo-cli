@@ -328,8 +328,8 @@ func (s *Registry) planCertDelete(ctx context.Context, args map[string]any) (*Pl
 		"cert_delete безвозвратно удаляет сертификат %q, если его не использует ни один сервис (force=false: если использует, сервис откажет в удалении — по его спецификации).", id),
 	}
 	if force {
-		preview["message"] = i18n.Tf("cert_delete permanently deletes certificate %q even if a service uses it (force=true): a load balancer or listener bound to it loses HTTPS.",
-			"cert_delete безвозвратно удаляет сертификат %q, даже если его использует сервис (force=true): привязанный балансировщик или обработчик теряет HTTPS.", id)
+		preview["message"] = i18n.Tf("cert_delete permanently deletes certificate %q even if a service uses it (force=true): the service may lose HTTPS.",
+			"cert_delete безвозвратно удаляет сертификат %q, даже если его использует сервис (force=true): у привязанного сервиса может перестать работать HTTPS.", id)
 	}
 	p := &Plan{
 		provenProject: projectField(cert),

@@ -111,7 +111,7 @@ func projectDiskCard(raw map[string]any, id string) map[string]any {
 	for _, k := range []string{"bootable", "encrypted", "readonly", "shared"} {
 		putFlag(out, raw, k, "")
 	}
-	vms, servers, vmsKnown, serversKnown := parseDiskAttachments(raw)
+	vms, servers, vmsKnown, serversKnown := diskAttachmentInventory(raw)
 	if vmsKnown {
 		rows := make([]map[string]any, 0, len(vms))
 		for i, vm := range vms {
@@ -153,16 +153,39 @@ func parseDiskAttachments(disk map[string]any) (vms, servers []map[string]any, v
 		}
 		return rows, true
 	}
-	state := strings.TrimSpace(diskState(disk))
 	serversKnown = true
 	if value, ok := disk["servers"]; ok {
 		servers, serversKnown = parse(value)
 	}
 	vms, vmsKnown = parse(disk["vms"])
-	if state == "in_use" && len(vms) == 0 && len(servers) == 0 {
+	return
+}
+
+// A structurally valid pair of empty lists cannot account for an in-use
+// disk. Reads, VM changes and backup pricing need a complete inventory.
+// Growing the disk does not require identifying its host.
+func diskAttachmentInventory(disk map[string]any) (vms, servers []map[string]any, vmsKnown, serversKnown bool) {
+	vms, servers, vmsKnown, serversKnown = parseDiskAttachments(disk)
+	if strings.TrimSpace(diskState(disk)) == "in_use" && len(vms) == 0 && len(servers) == 0 {
 		vmsKnown = false
 	}
 	return
+}
+
+// diskAttachments verifies the inventory for both changes and backup pricing.
+// Legacy free disks may omit vms. Keep proven server attachments even when
+// the VM list is unknown so VM-only operations can explain the refusal.
+func diskAttachments(disk map[string]any) (vms, servers []map[string]any, err error) {
+	vms, servers, vmsKnown, serversKnown := diskAttachmentInventory(disk)
+	if !serversKnown {
+		return nil, nil, incompleteAttachments()
+	}
+	if !vmsKnown {
+		if _, reported := disk["vms"]; reported || strings.TrimSpace(diskState(disk)) != "available" || len(servers) != 0 {
+			return nil, servers, incompleteAttachments()
+		}
+	}
+	return vms, servers, nil
 }
 
 func projectDiskServers(out map[string]any, servers []map[string]any, known bool, missing *[]map[string]any) {
