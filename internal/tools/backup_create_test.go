@@ -38,14 +38,14 @@ const (
 // up, the backups already kept, and the backup a POST makes — created after
 // readyAfter reads of its card.
 type createWorld struct {
-	badVMs     bool
-	mu         sync.Mutex
-	kept       []string // backups of the disk already kept: their JSON
-	posts      []string
-	readyAfter int
-	reads      int
-	finalState string // "" for created
-	postFails  bool   // the POST is answered 502: a lost answer
+	incompleteDisk map[string]any
+	mu             sync.Mutex
+	kept           []string // backups of the disk already kept: their JSON
+	posts          []string
+	readyAfter     int
+	reads          int
+	finalState     string // "" for created
+	postFails      bool   // the POST is answered 502: a lost answer
 	// unlisted: the backup of a lost answer is not in the list yet.
 	unlisted bool
 	// failReads: the first reads of the new backup are answered 503.
@@ -67,8 +67,8 @@ func (w *createWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+bcVM:
 		_, _ = rec.WriteString(`{"id":"` + bcVM + `","name":"web","state":"running"}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks":
-		if w.badVMs {
-			_ = json.NewEncoder(rec).Encode(map[string]any{"items": []any{map[string]any{"id": bcDisk, "vms": "bad"}}, "total": 1})
+		if w.incompleteDisk != nil {
+			_ = json.NewEncoder(rec).Encode(map[string]any{"items": []any{w.incompleteDisk}, "total": 1})
 			break
 		}
 		_, _ = rec.WriteString(`{"items":[{"id":"x1","name":"boot","size":20,"availability_zone":{"name":"ru.AZ-1"},"vms":[{"id":"` + bcVM + `"}]},` +
@@ -450,9 +450,17 @@ func TestBackupCreate_AtTheLimitSaysTheReadsThatFailed(t *testing.T) {
 }
 
 func TestBackupCreateRejectsUnreadableDiskVMs(t *testing.T) {
-	w := &createWorld{badVMs: true}
-	m, text, failed := callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"name": "copy", "vm_id": bcVM})
-	if !failed || m["reason"] != "API_ERROR" || m["preview"] != nil || len(w.posts) != 0 {
-		t.Fatal(text)
+	for name, disk := range map[string]map[string]any{
+		"invalid":               {"id": bcDisk, "vms": "bad"},
+		"omitted on Bare Metal": {"id": bcDisk, "state": "in_use", "servers": []any{map[string]any{"id": "bm-1"}}},
+		"omitted on available":  {"id": bcDisk, "state": "available"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := &createWorld{incompleteDisk: disk}
+			m, text, failed := callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"name": "copy", "vm_id": bcVM})
+			if !failed || m["reason"] != "API_ERROR" || m["preview"] != nil || len(w.posts) != 0 {
+				t.Fatal(text)
+			}
+		})
 	}
 }

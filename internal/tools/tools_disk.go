@@ -108,6 +108,13 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 			row["zone"] = az["name"]
 		}
 		vms, servers, vmsKnown, serversKnown := parseDiskAttachments(d)
+		// Filter only on confirmed attachment data. A server with a
+		// missing display name still establishes an attachment by ID.
+		if vmsKnown && serversKnown {
+			row["attached"] = len(vms) > 0 || len(servers) > 0
+		} else {
+			row["attached"] = "unknown"
+		}
 		var missing []map[string]any
 		if !vmsKnown {
 			missing = append(missing, fieldNotReported("vms"))
@@ -650,7 +657,7 @@ func anotherVMsDisk(attaching bool, diskID, vmID string, vms []map[string]any) (
 // Only VM attachments may enter VM-specific hints or repeat handling.
 func diskVMsForChange(disk map[string]any) ([]map[string]any, error) {
 	list, servers, vmsKnown, serversKnown := parseDiskAttachments(disk)
-	if !vmsKnown || !serversKnown {
+	if !serversKnown {
 		return nil, incompleteAttachments()
 	}
 	if len(servers) > 0 {
@@ -662,6 +669,14 @@ func diskVMsForChange(disk map[string]any) ([]map[string]any, error) {
 			i18n.Tf("Disk attached to Bare Metal: %s.", "Диск подключён к Bare Metal: %s.", strings.Join(names, ", ")),
 			i18n.T("Detach the disk from Bare Metal before deleting it or changing VM attachments.",
 				"Отключите диск от Bare Metal перед удалением или изменением подключения к ВМ."))
+	}
+	if !vmsKnown {
+		// Older cards of free disks omit vms. Never give a malformed
+		// list the same treatment, or infer absence for reads or pricing.
+		if _, reported := disk["vms"]; !reported && diskState(disk) == "available" {
+			return nil, nil
+		}
+		return nil, incompleteAttachments()
 	}
 	var vms []map[string]any
 	for _, vm := range list {

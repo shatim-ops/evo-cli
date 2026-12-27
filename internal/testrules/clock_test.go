@@ -29,7 +29,7 @@ const (
 )
 
 // wallClockReads are the functions of production code that measure the
-// wall clock — time.Since, time.Until or time.Now() —
+// wall clock — time.Since, time.Until or time.Now —
 // "path<TAB>function" → how
 // many times and why. A new one, or one more in a function, fails the
 // test, and so does a line whose count is no longer there: a duration in
@@ -56,6 +56,7 @@ var wallClockReads = map[string]struct {
 	"internal/engine/deploy.go\tEngine.waitVMGone":                 {2, wallWait},
 	"internal/engine/deploy_preview.go\tEngine.fipPreviewContext":  {1, wallWait},
 	"internal/engine/destroy.go\tEngine.waitAndDeleteVM":           {4, wallWait},
+	"internal/engine/stage.go\tEngine.past":                        {1, wallWait},
 	"internal/engine/stage.go\tEngine.runStage":                    {3, wallWait},
 	"internal/engine/timings.go\tnewPollTicker":                    {1, wallWait},
 	"internal/history/prune.go\tPrune":                             {3, wallWait},
@@ -87,13 +88,14 @@ var wallClockReads = map[string]struct {
 	"internal/tools/tools_deploy.go\tRegistry.applyWithPlanLock":   {1, wallWait},
 	"internal/tools/tools_deploy.go\tRegistry.applyDeployPlan":     {1, wallWait},
 	"internal/tools/tools_stack.go\tRegistry.handleStackStatus":    {2, wallWait},
+	"internal/updatecheck/updatecheck.go\tpackage initialization":  {1, wallWait},
 }
 
 // A value of the time that goes into an answer goes through internal/clock
 // (CLAUDE.md §5); internal/clock covered the names (of a VM, a plan, a
 // floating IP), not the durations, and TestNoUnguardedWallClockBounds reads
 // only the tests. In production code of internal and cmd, every
-// time.Since, time.Until and time.Now() is declared in wallClockReads.
+// time.Since, time.Until and time.Now is declared in wallClockReads.
 func TestWallClockReadsDeclared(t *testing.T) {
 	root := filepath.Join("..", "..")
 	got := map[string]int{}
@@ -111,6 +113,7 @@ func TestWallClockReadsDeclared(t *testing.T) {
 			if filepath.ToSlash(filepath.Dir(rel)) == "internal/clock" {
 				return nil
 			}
+			imports := importNames(f)
 			for _, decl := range f.Decls {
 				name := "package initialization"
 				if fd, ok := decl.(*ast.FuncDecl); ok {
@@ -118,11 +121,11 @@ func TestWallClockReadsDeclared(t *testing.T) {
 				}
 				key := filepath.ToSlash(rel) + "\t" + name
 				ast.Inspect(decl, func(n ast.Node) bool {
-					if call, ok := n.(*ast.CallExpr); ok && readsWallClock(call) {
+					if sel, ok := n.(*ast.SelectorExpr); ok && readsWallClock(sel, imports) {
 						got[key]++
 						if wallClockReads[key].n == 0 {
 							t.Errorf("%s:%d: %s measures the wall clock — a duration in the output through internal/clock; a wait or a log declared in wallClockReads (wallWait, wallLog)",
-								filepath.ToSlash(rel), fset.Position(call.Pos()).Line, name)
+								filepath.ToSlash(rel), fset.Position(sel.Pos()).Line, name)
 						}
 					}
 					return true
@@ -141,30 +144,51 @@ func TestWallClockReadsDeclared(t *testing.T) {
 	}
 }
 
-// readsWallClock: time.Since(…), time.Until(…) or time.Now().
-func readsWallClock(call *ast.CallExpr) bool {
-	return isSel(call.Fun, "time", "Now") || isSel(call.Fun, "time", "Since") || isSel(call.Fun, "time", "Until")
+// Count each reference once, whether called directly or saved for later.
+func readsWallClock(sel *ast.SelectorExpr, imports map[string]string) bool {
+	id, ok := ast.Unparen(sel.X).(*ast.Ident)
+	if !ok || imports[id.Name] != "time" {
+		return false
+	}
+	switch sel.Sel.Name {
+	case "Now", "Since", "Until":
+		return true
+	}
+	return false
 }
 
 func TestWallClockReadsDeclared_DetectsAllForms(t *testing.T) {
-	for _, expr := range []string{"time.Since(t)", "time.Until(t)", "time.Now().Sub(t)", "t.Before(time.Now().Add(d))", "x := time.Now()", "clock.Now()"} {
-		f, err := parser.ParseFile(token.NewFileSet(), "probe.go", "package probe\nfunc f(){"+expr+"}", 0)
+	for _, tc := range []struct {
+		imp, decl string
+		want      int
+	}{
+		{`"time"`, "func f(){ time.Since(t) }", 1},
+		{`"time"`, "func f(){ time.Until(t) }", 1},
+		{`"time"`, "func f(){ time.Now().Sub(t) }", 1},
+		{`"time"`, "func f(){ t.Before(time.Now().Add(d)) }", 1},
+		{`"time"`, "func f(){ x := time.Now() }", 1},
+		{`"time"`, "func f(){ fn := time.Now }", 1},
+		{`"time"`, "var x = time.Now", 1},
+		{`tm "time"`, "var x = tm.Now", 1},
+		{`tm "time"`, "func f(){ fn := tm.Since; tm.Until(tm.Now()) }", 3},
+		{`"time"`, "func f(){ time.Sleep(time.Second) }", 0},
+		{`"example/clock"`, "func f(){ clock.Now() }", 0},
+		{`time "example/clock"`, "var x = time.Now", 0},
+	} {
+		f, err := parser.ParseFile(token.NewFileSet(), "probe.go", "package probe\nimport "+tc.imp+"\n"+tc.decl, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
+		imports := importNames(f)
 		reads := 0
 		ast.Inspect(f, func(n ast.Node) bool {
-			if c, ok := n.(*ast.CallExpr); ok && readsWallClock(c) {
+			if sel, ok := n.(*ast.SelectorExpr); ok && readsWallClock(sel, imports) {
 				reads++
 			}
 			return true
 		})
-		want := 1
-		if expr == "clock.Now()" {
-			want = 0
-		}
-		if reads != want {
-			t.Errorf("%s: got %d reads, want %d", expr, reads, want)
+		if reads != tc.want {
+			t.Errorf("%s: got %d reads, want %d", tc.decl, reads, tc.want)
 		}
 	}
 }

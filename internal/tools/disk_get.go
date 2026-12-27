@@ -134,8 +134,8 @@ func projectDiskCard(raw map[string]any, id string) map[string]any {
 	return out
 }
 
-// The legacy response omits servers (default []). A missing VM list
-// alone is not evidence of a free disk unless its state says so.
+// Legacy responses omit servers (default []). An omitted VM list stays
+// unknown even if the disk state permits a change.
 func parseDiskAttachments(disk map[string]any) (vms, servers []map[string]any, vmsKnown, serversKnown bool) {
 	parse := func(value any) ([]map[string]any, bool) {
 		items, ok := value.([]any)
@@ -158,11 +158,7 @@ func parseDiskAttachments(disk map[string]any) (vms, servers []map[string]any, v
 	if value, ok := disk["servers"]; ok {
 		servers, serversKnown = parse(value)
 	}
-	if value, ok := disk["vms"]; ok {
-		vms, vmsKnown = parse(value)
-	} else {
-		vmsKnown = state == "available" || len(servers) > 0
-	}
+	vms, vmsKnown = parse(disk["vms"])
 	if state == "in_use" && len(vms) == 0 && len(servers) == 0 {
 		vmsKnown = false
 	}

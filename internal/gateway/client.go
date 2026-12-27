@@ -54,16 +54,12 @@ func publicDestination(_ context.Context, _ string, address string, _ syscall.Ra
 
 func moduleHTTP() *http.Client {
 	dialer := &net.Dialer{ControlContext: publicDestination, Timeout: 5 * time.Second}
-	tr := httpretry.NewBaseTransport()
-	// Dial the module directly so the socket guard checks the destination.
-	tr.Proxy = nil
-	tr.DialContext = dialer.DialContext
-	tr.DialTLSContext = nil
+	// Module traffic must go directly through the guarded dialer, independent
+	// of the cloud transport's proxy and HTTP/2 connection policy.
+	tr := &http.Transport{Proxy: nil, DialContext: dialer.DialContext}
 	tr.TLSClientConfig = &tls.Config{MinVersion: httpretry.MinTLS}
 	tr.TLSHandshakeTimeout = 5 * time.Second
 	tr.MaxResponseHeaderBytes = 32 << 10
-	// Preserve one HTTP/1.1 connection per request, without HTTP/2 retries.
-	tr.ForceAttemptHTTP2 = false
 	tr.DisableKeepAlives = true
 	return &http.Client{
 		Transport:     tr,

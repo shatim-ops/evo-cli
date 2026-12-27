@@ -653,7 +653,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "disk_list",
-			Description: "List block-storage disks (id, name, size_gb, state, disk_type, zone, attached VMs and Bare Metal servers). Read-only.",
+			Description: "List block-storage disks (id, name, size_gb, state, disk_type, zone, attached VMs and Bare Metal servers). attached is true, false or \"unknown\" (see not_checked). Read-only.",
 			InputSchema: objSchema(map[string]any{}),
 		},
 		{

@@ -548,6 +548,9 @@ func TestModuleHTTPPolicy(t *testing.T) {
 	if tr.Proxy != nil || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
 		t.Fatal("unsafe module transport")
 	}
+	if !tr.DisableKeepAlives || tr.ForceAttemptHTTP2 || tr.HTTP2 != nil {
+		t.Fatal("module requests must not inherit connection pooling or cloud HTTP/2 settings")
+	}
 	for _, ip := range []string{"8.8.8.8", "2606:4700:4700::1111", "127.0.0.1", "::1", "10.0.0.1", "169.254.169.254", "::ffff:127.0.0.1", "100.64.0.1"} {
 		want := errNetwork
 		if ip == "8.8.8.8" || ip == "2606:4700:4700::1111" {

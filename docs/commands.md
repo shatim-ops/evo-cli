@@ -3764,7 +3764,7 @@ evo disk get <disk-id> [flags]
 ```text
 Диски: id, имя, размер, состояние, тип, зона, подключения к ВМ и Bare Metal.
 
-Диски проекта: id, имя, размер (ГБ), состояние, тип, зона, ВМ и серверы Bare Metal, к которым диск подключён. Только чтение.
+Диски проекта: id, имя, размер (ГБ), состояние, тип, зона, ВМ и серверы Bare Metal, к которым диск подключён. Поле attached принимает значения true, false или unknown (см. not_checked). Только чтение.
 
 Вызывает инструмент disk_list (подробнее: 'evo tools describe disk_list').
 
@@ -3786,7 +3786,7 @@ evo disk list [flags]
 ### Options
 
 ```
-      --attached             true — только подключённые к ВМ, false — только свободные (false задаётся так: --attached=false)
+      --attached             true — подключённые к ВМ или серверу Bare Metal, false — свободные. Оба значения исключают диски с неизвестными подключениями (false задаётся так: --attached=false)
       --bootable             true — только загрузочные, false — только остальные (false задаётся так: --bootable=false)
   -h, --help                 Справка по list
       --ids stringArray      Только с одним из этих id (флаг повторяется или значения через запятую)

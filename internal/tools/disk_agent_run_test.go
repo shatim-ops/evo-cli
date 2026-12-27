@@ -187,6 +187,7 @@ func TestDiskAttachmentsBeforeConsent(t *testing.T) {
 		reason string
 	}{
 		{"server", map[string]any{"servers": bm}, "USAGE"},
+		{"server and bad vms", map[string]any{"servers": bm, "vms": "bad"}, "USAGE"},
 		{"empty", map[string]any{"vms": []any{}, "servers": []any{}}, "API_ERROR"},
 		{"bad", map[string]any{"servers": "bad", "state": "available"}, "API_ERROR"},
 		{"blank", map[string]any{"servers": []any{map[string]any{"id": " "}}, "vms": []any{}}, "API_ERROR"},
@@ -207,7 +208,7 @@ func TestDiskAttachmentsBeforeConsent(t *testing.T) {
 						args["vm"] = "web"
 					}
 					m, text, failed := callNamed(t, r, tool, args)
-					if !failed || m["reason"] != tc.reason || len(c.writes) != 0 || m["preview"] != nil || strings.Contains(text, "disk_detach") || tc.name == "server" && (!strings.Contains(text, "Bare Metal") || !strings.Contains(text, "bm-1")) {
+					if !failed || m["reason"] != tc.reason || len(c.writes) != 0 || m["preview"] != nil || strings.Contains(text, "disk_detach") || tc.reason == "USAGE" && (!strings.Contains(text, "Bare Metal") || !strings.Contains(text, "bm-1")) {
 						t.Errorf("%s: %s", tool, text)
 					}
 				}
@@ -227,5 +228,49 @@ func TestDiskAttachmentsBeforeConsent(t *testing.T) {
 	r, c := agentDiskWorld(t, map[string]any{"id": faultDisk, "state": "available"})
 	if _, text, failed := callNamed(t, r, "disk_delete", map[string]any{"disk_id": faultDisk, "confirmed": true}); failed || len(c.writes) != 1 {
 		t.Fatal(text)
+	}
+}
+
+func TestDiskListFiltersKnownAttachments(t *testing.T) {
+	vm := []any{map[string]any{"id": agentDiskVM, "name": "web"}}
+	bm := []any{map[string]any{"id": faultID(77), "name": "bm-1"}}
+	for _, tc := range []struct {
+		name     string
+		disk     map[string]any
+		attached any
+	}{
+		{"legacy free", map[string]any{"state": "available", "vms": []any{}}, false},
+		{"free", map[string]any{"state": "available", "vms": []any{}, "servers": []any{}}, false},
+		{"VM", map[string]any{"state": "in_use", "vms": vm}, true},
+		{"Bare Metal", map[string]any{"state": "in_use", "vms": []any{}, "servers": bm}, true},
+		{"server ID only", map[string]any{"vms": []any{}, "servers": []any{map[string]any{"id": "bm"}}}, true},
+		{"unreported VMs", map[string]any{"state": "available"}, "unknown"},
+		{"unreported VMs with server", map[string]any{"state": "in_use", "servers": bm}, "unknown"},
+		{"invalid VMs", map[string]any{"vms": "bad", "servers": bm}, "unknown"},
+		{"invalid servers", map[string]any{"vms": []any{}, "servers": "bad"}, "unknown"},
+		{"unknown servers with VM", map[string]any{"vms": vm, "servers": nil}, "unknown"},
+		{"in use without target", map[string]any{"state": "in_use", "vms": []any{}, "servers": []any{}}, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.disk["id"] = faultDisk
+			r, _ := agentDiskWorld(t, tc.disk)
+			for _, args := range []map[string]any{{}, {"attached": true}, {"attached": false}} {
+				m, text, failed := callNamed(t, r, "disk_list", args)
+				rows, ok := m["disks"].([]any)
+				want := 0
+				if len(args) == 0 || args["attached"] == tc.attached {
+					want = 1
+				}
+				if failed || !ok || len(rows) != want {
+					t.Fatalf("filter %v: want %d rows, got %s", args, want, text)
+				}
+				if want == 1 {
+					row := rows[0].(map[string]any)
+					if row["attached"] != tc.attached || tc.attached == "unknown" && row["not_checked"] == nil {
+						t.Fatalf("incorrect attachment projection: %s", text)
+					}
+				}
+			}
+		})
 	}
 }
