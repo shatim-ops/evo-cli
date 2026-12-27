@@ -1,5 +1,5 @@
 """Offline controls for the live module workflow. No keys or network."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
 import io
@@ -99,6 +99,151 @@ class Controls(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     m.exercise(ops, fixture, "crud_e2e", False)
                 invoke.assert_called_once_with(ops["list"], {})
+
+    def test_refusal_is_strict(self):
+        ops, _ = self.crud_fixture()
+        project = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        for verb in ("list", "get", "update", "create", "delete"):
+            for code, reason, stdout in [(0, "NOT_FOUND", b""), (5, "API_ERROR", b""),
+                                         (2, "USAGE", b""), (4, "AUTH_FAILED", b""),
+                                         (4, "NOT_FOUND", b"body"), (3, "CONFIRMATION_REQUIRED", b"")]:
+                result = subprocess.CompletedProcess([], code, stdout, json.dumps({"error": {"reason": reason}}))
+                with self.subTest(verb=verb, code=code), patch.object(
+                        subprocess, "run", return_value=result) as run, redirect_stdout(io.StringIO()):
+                    guard = ops["get"] if verb in ("update", "delete") else None
+                    with self.assertRaises(ValueError):
+                        m.confirm_refused(ops[verb], {"id": "other"}, project, guard=guard)
+                    self.assertEqual(run.call_count, 1)
+                    self.assertNotIn("--yes", run.call_args.args[0])
+        with patch.object(subprocess, "run") as run:
+            for fn in (m.call, m.confirm_refused):
+                with self.assertRaises(ValueError):
+                    fn(ops["get"], {"project_id": project})
+            run.assert_not_called()
+
+    def test_isolation(self):
+        ops, fixture = self.crud_fixture()
+        a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        local, foreign = "private-local", "private-foreign"
+        fixture.update(local_id=local, foreign_id=foreign, foreign_project_id=b,
+                       foreign_token="private-canary-token")
+        m.source = "env"
+        os.environ.update(MODULE="wf", STAGE="isolation_neg", CLOUDRU_PROJECT_ID=a)
+        ref = "EVO_MODULE_WF_TOKEN"
+        receipts = m.work / ".evo/intents"
+        receipts.mkdir(parents=True)
+
+        def run(cmd, **kw):
+            verb = cmd[cmd.index("call") + 1]
+            args = json.loads(kw["input"])
+            target = args.get("id")
+            override = cmd[cmd.index("--project-id") + 1] if "--project-id" in cmd else None
+            yes = "--yes" in cmd
+            self.assertTrue(kw["capture_output"])
+            self.assertNotIn("project_id", args)
+            self.assertNotIn("confirmed", args)
+            self.assertNotIn("private-canary-token", cmd)
+            self.assertNotIn("FIXTURES", os.environ)
+            self.assertFalse(any(p.exists() for p in homes))
+
+            def answer(obj):
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"module_answer": obj}), b"private-body")
+
+            def denied(code=4, reason="NOT_FOUND"):
+                return subprocess.CompletedProcess(cmd, code, b"", json.dumps({"error": {"reason": reason}}))
+
+            if cmd[cmd.index("--module-token-source") + 1] == "file":
+                self.assertEqual((verb, target, override, yes), ("get", foreign, b, False))
+                self.assertNotIn(ref, kw["env"])
+                self.assertNotIn("FIXTURES", kw["env"])
+                self.assertNotIn("TOKEN", kw["env"])
+                self.assertNotIn("private-canary-token", kw["env"].values())
+                home = Path(kw["env"]["XDG_CONFIG_HOME"])
+                homes.append(home)
+                path = home / "evo/module-tokens" / ref
+                self.assertEqual(path.read_text(), "private-canary-token")
+                if os.name == "posix":
+                    self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                if mode == "missing" or (mode == "removed" and len(homes) == 2):
+                    return denied()
+                return answer({"id": foreign, "active": mode == "changed" and len(homes) > 1})
+
+            self.assertEqual(os.environ[ref], "private-primary-token")
+            self.assertNotIn("private-canary-token", os.environ.values())
+            self.assertEqual(cmd[cmd.index("--module-token-source") + 1], "env")
+            calls.append((verb, target, override, yes))
+            if not override and verb == "list":
+                return answer({"items": []})
+            if not override and verb == "get" and target == local:
+                return answer({"id": local})
+            if mode == "receipt" and verb == "update":
+                (receipts / "pending.json").write_text("{}")
+            if mode == "accepted" and verb == "delete" and yes:
+                return answer({"id": foreign})
+            return denied(2, "AUTH_FAILED") if override else denied()
+
+        expected = [("list", None, None, False), ("get", local, None, False),
+                    ("get", foreign, None, False), ("list", None, b, False),
+                    ("get", local, b, False), ("get", foreign, b, False)]
+        for mode in ("success", "missing", "changed", "removed", "accepted", "receipt", "no token", "unguarded"):
+            calls, homes = [], []
+            log = io.StringIO()
+            probe = fixture.copy()
+            if mode == "no token":
+                del probe["foreign_token"]
+            if mode == "unguarded":
+                for verb in ("update", "delete"):
+                    del ops[verb]["mutation"]["preflight_get"]
+            os.environ.update(TOKEN="private-primary-token", FIXTURES=json.dumps({"wf": probe}))
+            with self.subTest(mode=mode), patch.object(m, "manifest", return_value=ops), patch.object(
+                    subprocess, "run", run), redirect_stdout(log), redirect_stderr(log):
+                if mode in ("success", "no token", "unguarded"):
+                    m.main("probe")
+                    self.assertEqual(calls[:6], expected)
+                    mutations = [(verb, foreign, project, yes) for verb in ("update", "delete")
+                                 for project in (None, b) for yes in ([False, True] if mode == "success" else [False])]
+                    self.assertCountEqual(calls[6:], mutations + [("create", None, b, False)])
+                else:
+                    with self.assertRaises(ValueError):
+                        m.main("probe")
+                    if mode == "missing":
+                        self.assertFalse(calls)
+                    if mode == "receipt":
+                        self.assertEqual(calls[-1], ("update", foreign, None, False))
+                        (receipts / "pending.json").unlink()
+                self.assertEqual(len(homes), {"missing": 1, "no token": 0}.get(mode, 2))
+                self.assertFalse(any(p.exists() for p in homes))
+                for value in ("private-", a, b):
+                    self.assertNotIn(value, log.getvalue())
+
+    def test_isolation_without_update_or_project_override(self):
+        ops, fixture = self.crud_fixture()
+        del fixture["update"], fixture["update_args"]
+        ops["update"]["object_kind"] = "different"
+        fixture.update(local_id="local", foreign_id="foreign")
+        absent = subprocess.CompletedProcess([], 4, b"", b'{"error":{"reason":"NOT_FOUND"}}')
+        page = subprocess.CompletedProcess([], 0, b'{"module_answer":{"items":[]}}', b"")
+        local = subprocess.CompletedProcess([], 0, b'{"module_answer":{"id":"local"}}', b"")
+        with patch.object(subprocess, "run", side_effect=[page, local, absent, absent]) as run:
+            m.exercise(ops, fixture, "isolation_neg", False)
+        commands = [c.args[0] for c in run.call_args_list]
+        self.assertEqual([cmd[cmd.index("call") + 1] for cmd in commands], ["list", "get", "get", "delete"])
+        for cmd in commands:
+            self.assertNotIn("--yes", cmd)
+            self.assertNotIn("--project-id", cmd)
+
+    def test_foreign_project_must_be_distinct(self):
+        ops, fixture = self.crud_fixture()
+        project = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        os.environ["CLOUDRU_PROJECT_ID"] = project
+        fixture.update(local_id="local", foreign_id="foreign")
+        for extra in ({"foreign_project_id": project.upper()}, {"foreign_project_id": "invalid"},
+                      {"foreign_token": "token"}):
+            with patch.object(subprocess, "run") as run, self.assertRaises(ValueError):
+                m.exercise(ops, {**fixture, **extra}, "isolation_neg", False)
+            run.assert_not_called()
 
     def test_crud(self):
         self.run_crud(with_update=True)

@@ -3,11 +3,15 @@
 MODULE_PROBES_JSON is a protected map keyed by group. Example entry:
 {"list":"sample_item_list","list_args":{},"get":"sample_item_get",
  "local_id":"<known ID>","foreign_id":"<known object outside this project>",
+ "foreign_project_id":"<other project UUID>","foreign_token":"<read-only canary token>",
  "create":"sample_item_create","create_args":{},"update":"sample_item_update",
  "update_args":{"active":false},"cleanup":{"id":"<verified ID>","name":"evo-ci-123-1-0123456789abcdef"}}
 
 Only the list is needed for readonly. Isolation requires a positive get in
-the same project (local_id) and a known foreign_id. CRUD needs an object
+the same project (local_id) and a known foreign_id. Optional foreign_project_id
+adds explicit project overrides. With foreign_token too, an independent GET
+must see the same object before and after the probes. Only then can guarded
+update/delete refusals also be checked with --yes. CRUD needs an object
 with a readable name and uses its signed delete operation. Supply update
 and update_args only if this object kind supports updates. Manual cleanup
 requires an independently confirmed ID and run name in the environment.
@@ -20,8 +24,10 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
+from uuid import UUID
 
 GROUPS = ("cnapp", "wf", "repo")
 
@@ -97,11 +103,19 @@ class NotFound(Exception):
     """A verified CLI absence response."""
 
 
-def evo(*args, data=None, timeout=90):
-    cmd = ["evo", "--modules", str(catalog), "--module-token-source", source, "--json", *args]
+def invoke(*args, data=None, timeout=90, project=None, token_source=None, env=None):
+    cmd = ["evo", "--modules", str(catalog), "--module-token-source", token_source or source, "--json"]
+    if project is not None:
+        cmd.extend(["--project-id", project])
+    cmd.extend(args)
     result = subprocess.run(cmd, cwd=work, input=json.dumps(data).encode() if data is not None else b"",
-                            capture_output=True, timeout=timeout)
+                            capture_output=True, timeout=timeout, env=env)
     print("exit=%d" % result.returncode)
+    return result
+
+
+def evo(*args, data=None, timeout=90):
+    result = invoke(*args, data=data, timeout=timeout)
     if result.returncode == 4:
         require(not result.stdout and json.loads(result.stderr)["error"]["reason"] == "NOT_FOUND")
         print("reason=NOT_FOUND")
@@ -139,6 +153,115 @@ def mutation(op, kind):
     return op["mutation"]
 
 
+def project_uuid(value):
+    require(isinstance(value, str))
+    uid = UUID(value)
+    require(uid.int and str(uid) == value.lower())
+    return uid
+
+
+def canary_snapshot(get, foreign, project, token):
+    # A separate config home and a minimal child environment keep both
+    # credentials isolated, including when the regular source is file.
+    group = os.environ["MODULE"]
+    require(group in GROUPS and get["profile"] == "object-get/1")
+    with tempfile.TemporaryDirectory(dir=work) as home:
+        directory = Path(home) / "evo/module-tokens"
+        directory.mkdir(mode=0o700, parents=True)
+        path = directory / ("EVO_MODULE_" + group.upper() + "_TOKEN")
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
+                       encoding="utf-8") as out:
+            out.write(token)
+        env = {"PATH": os.environ["PATH"], "HOME": home, "XDG_CONFIG_HOME": home}
+        result = invoke("tools", "call", get["name"], "--args-file", "-", data={"id": foreign},
+                        project=project, token_source="file", env=env)
+    require(result.returncode == 0)
+    obj = json.loads(result.stdout)["module_answer"]
+    require(obj["id"] == foreign)
+    return json.dumps(obj, sort_keys=True, allow_nan=False)
+
+
+def confirm_refused(op, args, project=None, *, guard=None):
+    require({"project_id", "confirmed", "preview_id", "retry_confirmation"}.isdisjoint(args))
+
+    def probe(*flags):
+        result = invoke("tools", "call", op["name"], "--args-file", "-", *flags,
+                        data=args, project=project)
+        require(open_receipts() == 0)
+        require(not result.stdout and result.returncode in (2, 4))
+        reason = json.loads(result.stderr)["error"]["reason"]
+        require((result.returncode, reason) in ((4, "NOT_FOUND"), (2, "AUTH_FAILED")))
+        print("reason=" + reason)
+
+    # Never approve a create. Even for a monitored target, require a
+    # refusal before consent and bind the second call to the signed GET.
+    probe()
+    if guard is not None:
+        require(op["profile"] == "mutation/1" and op["mutation"]["kind"] in ("update", "delete")
+                and op["mutation"]["preflight_get"] == guard["name"]
+                and op["object_kind"] == guard["object_kind"])
+        probe("--yes")
+
+
+def isolation_mutations(ops, fixture, get, project, monitored):
+    for kind in ("update", "create", "delete"):
+        candidates = [op for op in ops.values() if op["profile"] == "mutation/1"
+                      and op["object_kind"] == get["object_kind"] and op["mutation"]["kind"] == kind]
+        if not candidates:
+            require(kind not in fixture)
+            continue
+        if kind in fixture:
+            op = ops[fixture[kind]]
+            require(op in candidates)
+        else:
+            op, = candidates
+        if kind == "create":
+            if project:
+                args = dict(fixture.get("create_args", {}))
+                args.setdefault("name", "evo-ci-" + secrets.token_hex(8))
+                confirm_refused(op, args, project)
+            continue
+        route = mutation(op, kind)
+        args = dict(fixture["update_args"]) if kind == "update" else {}
+        require((kind != "update" or args) and route["target_arg"] not in args)
+        args[route["target_arg"]] = fixture["foreign_id"]
+        guard = get if monitored and route.get("preflight_get") == get["name"] else None
+        confirm_refused(op, args, guard=guard)
+        if project:
+            confirm_refused(op, args, project, guard=guard)
+
+
+def isolation(ops, fixture, listing):
+    get = ops[fixture["get"]]
+    require(get["profile"] == "object-get/1" and listing["object_kind"] == get["object_kind"])
+    local, foreign = fixture["local_id"], fixture["foreign_id"]
+    require(all(isinstance(v, str) and v.strip() for v in (local, foreign)) and local != foreign)
+    project = fixture.get("foreign_project_id")
+    if "foreign_project_id" in fixture:
+        require(project_uuid(project) != project_uuid(os.environ["CLOUDRU_PROJECT_ID"]))
+    token = fixture.get("foreign_token")
+    if "foreign_token" in fixture:
+        require(project and isinstance(token, str) and token.strip())
+    require(open_receipts() == 0)
+    before = canary_snapshot(get, foreign, project, token) if token else None
+    try:
+        filters = fixture.get("list_args", {})
+        check_list(listing, filters)
+        require(call(get, {"id": local})["module_answer"]["id"] == local)
+        confirm_absent(get, foreign)
+        require(open_receipts() == 0)
+        if project:
+            confirm_refused(listing, filters, project)
+            for identifier in (local, foreign):
+                confirm_refused(get, {"id": identifier}, project)
+
+        isolation_mutations(ops, fixture, get, project, monitored=before is not None)
+    finally:
+        if before is not None:
+            require(canary_snapshot(get, foreign, project, token) == before)
+        receipts()
+
+
 def recover_id(listing, filters, name):
     # If the create response was lost, search all pages for our random
     # marker. Ambiguity, truncation or no match must fail closed.
@@ -161,6 +284,12 @@ def check_owner(get, record):
     require(obj["id"] == record["id"] and obj["name"] == record["name"])
 
 
+def check_list(listing, filters):
+    page = call(listing, filters)["module_answer"]
+    require(isinstance(page["items"], list))
+    print("items=%d" % len(page["items"]))
+
+
 def exercise(ops, fixture, stage, cleanup):
     saved = work / "created.json"
     manual = os.environ["CLEANUP_ONLY"] == "true"
@@ -169,19 +298,14 @@ def exercise(ops, fixture, stage, cleanup):
     if not cleanup:
         listing = ops[fixture["list"]]
         require(listing["profile"] == "object-list/1")
-        page = call(listing, fixture.get("list_args", {}))["module_answer"]
-        require(isinstance(page["items"], list))
-        print("items=%d" % len(page["items"]))
+        if stage == "isolation_neg":
+            isolation(ops, fixture, listing)
+            return
+        check_list(listing, fixture.get("list_args", {}))
         if stage == "readonly":
             return
     get = ops[fixture["get"]]
     require(get["profile"] == "object-get/1")
-    if not cleanup and stage == "isolation_neg":
-        local, foreign = fixture["local_id"], fixture["foreign_id"]
-        require(local and foreign and local != foreign)
-        require(call(get, {"id": local})["module_answer"]["id"] == local)
-        confirm_absent(get, foreign)
-        return
     require(stage == "crud_e2e" or manual)
     create = ops[fixture["create"]]
     delete = ops[mutation(create, "create")["delete_operation"]]
@@ -226,9 +350,13 @@ def exercise(ops, fixture, stage, cleanup):
         check_owner(get, record)
 
 
-def receipts():
+def open_receipts():
     directory = work / ".evo/intents"
-    count = sum(p.suffix == ".json" for p in directory.iterdir()) if directory.exists() else 0
+    return sum(p.suffix == ".json" for p in directory.iterdir()) if directory.exists() else 0
+
+
+def receipts():
+    count = open_receipts()
     summary = "open_receipts=%d" % count
     print(summary)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:

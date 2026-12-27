@@ -27,7 +27,7 @@ jobs:
   tag:
     # Только из main: workflow с другой ветки мог бы быть изменён.
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       # Запушить тег.
       contents: write
@@ -48,6 +48,7 @@ jobs:
         with:
           # История и теги: проверить, что коммит в main и тега ещё нет.
           fetch-depth: 0
+          persist-credentials: false
 
       # Фрагмент, оставшийся в changelog.d, не попадёт в CHANGELOG.md
       # архива релиза (#277 слит после свёртки, 1.3.0-rc.1): до тега, чтобы
@@ -59,8 +60,11 @@ jobs:
             echo "::error::в changelog.d на $SHA есть несвёрнутые фрагменты: $(printf '%s' "$left" | tr '\n' ' ') — python3 scripts/changelog.py fold в PR версии"
             exit 1
           }
+          .github/scripts/check_release_notes.sh "$TAG" "$SHA"
 
       - name: Тег
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git merge-base --is-ancestor "$SHA" origin/main ||
             { echo "::error::$SHA не входит в main"; exit 1; }
@@ -70,7 +74,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "$TAG" "$SHA"
-          git push origin "refs/tags/$TAG"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin "refs/tags/$TAG"
 
       - name: Запуск release.yml на теге
         env:

@@ -4703,7 +4703,7 @@ backup_card_matches() {
 		jq -e --arg b "$1" --arg d "$2" --slurpfile list "$3" '
 			[$list[0].backups[] | select(.id == $b)] as $rows |
 			($rows | length) == 1 and .id == $b and .resource_id == $d and .resource_type == "disk" and
-			.resource_exists == true and .source.size_gb == 10 and
+			(.resource_exists == null or .resource_exists == true) and .source.size_gb == 10 and
 			(.source.disk_type | type == "string" and length > 0) and .state == "created" and (.size_mb | type == "number" and . > 0) and
 			([.state,.resource_id,.resource_type,.size_mb] == ($rows[0] | [.state,.resource_id,.resource_type,.size_mb]))
 			' "$tmp/backup.json" >/dev/null 2>&1

@@ -195,6 +195,10 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/release_export_test.sh
 
+      - name: заголовок и заметки стабильного выпуска
+        if: runner.os == 'Linux'
+        run: .github/scripts/check_release_notes_test.sh
+
       # Проба фильтров списков 1.8.2 в api-probe (list_filter_probe.sh):
       # вердикты same / ignored / diff и ни одного id в выводе, на заглушке curl.
       - name: проба фильтров списков в api-probe

@@ -110,6 +110,7 @@ jobs:
         if: ${{ !inputs.cleanup_only }}
         timeout-minutes: 10
         env:
+          CLOUDRU_PROJECT_ID: ${{ secrets.CLOUDRU_PROJECT_ID }}
           FIXTURES: ${{ secrets.MODULE_PROBES_JSON }}
           TOKEN: ${{ inputs.module_token_source != 'profile' && secrets[format('EVO_MODULE_{0}_TOKEN', inputs.modules)] || '' }}
         run: python3 -I .github/scripts/cloud-modules.py probe
