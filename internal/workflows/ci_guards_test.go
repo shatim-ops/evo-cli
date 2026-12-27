@@ -33,8 +33,34 @@ func TestWorkflows_BuildRejectsWrongCheckout(t *testing.T) {
 	const other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	guardFixture(t, dir, "git", "#!/bin/sh\n[ \"$*\" = 'rev-parse HEAD' ] || exit 1\necho "+head+"\n")
 	guardFixture(t, dir, "go", "#!/bin/sh\nexit 77\n")
+	// Exercise the dispatch steps themselves. Only the mutation workflow
+	// can explicitly select a revision other than the event's SHA.
+	ws := readWorkflows(t)
+	for _, tc := range []struct {
+		workflow, job, event, sha, pin, index string
+		success                               bool
+	}{
+		{"weekly-mutation.yml", "mutate", "workflow_dispatch", other, head, "", true},
+		{"weekly-mutation.yml", "mutate", "workflow_dispatch", head, other, "", false},
+		{"weekly-mutation.yml", "mutate", "schedule", other, head, "", false},
+		{"cloud-e2e-modules.yml", "modules", "workflow_dispatch", head, head, strings.Repeat("a", 64), true},
+		{"cloud-e2e-modules.yml", "modules", "workflow_dispatch", head, other, strings.Repeat("a", 64), false},
+		{"cloud-e2e-modules.yml", "modules", "workflow_dispatch", other, head, strings.Repeat("a", 64), false},
+		{"cloud-e2e-modules.yml", "modules", "workflow_dispatch", head, head, strings.Repeat("g", 64), false},
+	} {
+		steps := ws[tc.workflow].Jobs[tc.job].Steps
+		if len(steps) < 2 {
+			t.Fatalf("missing verification step in %s", tc.workflow)
+		}
+		cmd := exec.Command("bash", "-eo", "pipefail", "-c", steps[1].Run)
+		cmd.Dir = "../.."
+		cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "GITHUB_EVENT_NAME=" + tc.event, "GITHUB_SHA=" + tc.sha, "EVO_EXPECTED_COMMIT=" + tc.pin, "EXPECTED_INDEX_SHA256=" + tc.index}
+		if out, err := cmd.CombinedOutput(); (err == nil) != tc.success {
+			t.Errorf("dispatch pin %+v: %v %s", tc, err, out)
+		}
+	}
 	var readonly string
-	for _, step := range readWorkflows(t)["cloud-readonly-os.yml"].Jobs["readonly"].Steps {
+	for _, step := range ws["cloud-readonly-os.yml"].Jobs["readonly"].Steps {
 		if strings.Contains(step.Run, "go build ") {
 			readonly = step.Run
 		}

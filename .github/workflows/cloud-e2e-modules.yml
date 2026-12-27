@@ -1,0 +1,125 @@
+name: cloud-e2e-modules
+
+# The environment supplies MODULE_TRUST_ROOT (public keys, independent
+# of the bundle) and MODULE_PROBES_JSON (see cloud-modules.py).
+# Use a relative directory in the selected checkout, or set the environment
+# variable MODULE_CATALOG_REPOSITORY to a public owner/repo for a separate
+# catalog checkout. The index pin is mandatory in either case.
+on:
+  workflow_dispatch:
+    inputs:
+      expected_cli_sha:
+        description: Exact commit of the selected ref (40 hex digits)
+        required: true
+        type: string
+      catalog_bundle_path:
+        description: Relative directory containing index.json, index.sig and manifests
+        required: true
+        type: string
+      expected_index_sha256:
+        description: SHA-256 of the exact index.json bytes
+        required: true
+        type: string
+      modules:
+        description: Module group
+        required: true
+        type: choice
+        options: [cnapp, wf, repo]
+      probe_stage:
+        description: Live gate
+        required: true
+        type: choice
+        options: [readonly, isolation_neg, crud_e2e]
+      module_token_source:
+        description: Credential source
+        type: choice
+        options: [profile, file, env]
+        default: profile
+      cleanup_only:
+        description: Remove only the resource pinned in the protected cleanup fixture
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  modules:
+    runs-on: ubuntu-24.04
+    environment: cloud-e2e
+    permissions: { contents: read }
+    timeout-minutes: 30
+    concurrency:
+      group: module-probe-${{ inputs.modules }}
+      cancel-in-progress: false
+    env:
+      MODULE: ${{ inputs.modules }}
+      STAGE: ${{ inputs.probe_stage }}
+      SOURCE: ${{ inputs.module_token_source }}
+      CLEANUP_ONLY: ${{ inputs.cleanup_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify CLI revision and pin format
+        env:
+          EVO_EXPECTED_COMMIT: ${{ inputs.expected_cli_sha }}
+          EXPECTED_INDEX_SHA256: ${{ inputs.expected_index_sha256 }}
+        run: |
+          [[ "$EVO_EXPECTED_COMMIT" =~ ^[a-fA-F0-9]{40}$ && "$EXPECTED_INDEX_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] || exit 1
+          EVO_EXPECTED_COMMIT="$(printf '%s' "$EVO_EXPECTED_COMMIT" | tr A-F a-f)"
+          .github/scripts/build_commit.sh >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: vars.MODULE_CATALOG_REPOSITORY != ''
+        with:
+          repository: ${{ vars.MODULE_CATALOG_REPOSITORY }}
+          path: .module-catalog
+          persist-credentials: false
+      - name: Verify signed bundle inputs before credentials
+        env:
+          CATALOG_ROOT: ${{ vars.MODULE_CATALOG_REPOSITORY && '.module-catalog' || '.' }}
+          BUNDLE: ${{ inputs.catalog_bundle_path }}
+          EXPECTED_INDEX_SHA256: ${{ inputs.expected_index_sha256 }}
+        run: python3 -I .github/scripts/cloud-modules.py verify
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - name: Build with redacted stderr
+        env:
+          EVO_BUILD_VERSION: 1.11.0-ci
+        run: .github/scripts/build_evo.sh
+      - name: Verify admission against the environment trust root
+        env:
+          TRUST_ROOT: ${{ vars.MODULE_TRUST_ROOT }}
+        run: |
+          test -n "$TRUST_ROOT"
+          echo "CLOUDRU_CONFIG_DIR=$RUNNER_TEMP/profile" >> "$GITHUB_ENV"
+          echo "XDG_CONFIG_HOME=$RUNNER_TEMP/config" >> "$GITHUB_ENV"
+          printf '%s' "$TRUST_ROOT" | sudo install -o root -m 0644 /dev/stdin /etc/evo-gateway-trust.json
+          python3 -I .github/scripts/cloud-modules.py admit
+      - id: configure
+        env:
+          KEY_ID: ${{ secrets.CLOUDRU_KEY_ID }}
+          SECRET: ${{ secrets.CLOUDRU_SECRET }}
+          PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
+        run: |
+          test -n "$KEY_ID" && test -n "$SECRET" && test -n "$PROJECT" || exit 1
+          .github/scripts/configure_safe.sh
+      - name: Live probe
+        if: ${{ !inputs.cleanup_only }}
+        timeout-minutes: 10
+        env:
+          FIXTURES: ${{ secrets.MODULE_PROBES_JSON }}
+          TOKEN: ${{ inputs.module_token_source != 'profile' && secrets[format('EVO_MODULE_{0}_TOKEN', inputs.modules)] || '' }}
+        run: python3 -I .github/scripts/cloud-modules.py probe
+      - name: Remove owned resources and require zero open receipts
+        if: always()
+        env:
+          READY: ${{ steps.configure.outcome }}
+          FIXTURES: ${{ steps.configure.outcome == 'success' && secrets.MODULE_PROBES_JSON || '' }}
+          TOKEN: ${{ steps.configure.outcome == 'success' && inputs.module_token_source != 'profile' && secrets[format('EVO_MODULE_{0}_TOKEN', inputs.modules)] || '' }}
+        run: |
+          if [ "$READY" = success ]; then
+            python3 -I .github/scripts/cloud-modules.py cleanup
+          fi
