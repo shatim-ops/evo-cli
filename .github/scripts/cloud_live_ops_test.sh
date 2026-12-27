@@ -2283,13 +2283,18 @@ grep -q 'остатков evo-e2e-opsevo-r7a1\* нет' "$tmp/out" || { echo "FA
 world
 opsevo_cards
 jq -nc --argjson n "$vm_iface" '{id:"vmid1",interfaces:[$n]}' >"$FAKE_DIR/vm.json"
-answers backup_get "$(jq -c '. + {resource_exists:true,source:{size_gb:10,disk_type:"SSD"}}' <<<"$backup_row")"
+backup_card=$(jq -c '. + {source:{size_gb:10,disk_type:"SSD"}}' <<<"$backup_row")
+answers backup_get "$(jq -c '.resource_exists=true' <<<"$backup_card")" "$backup_card" \
+	"$(jq -c '.resource_exists=null' <<<"$backup_card")" "$(jq -c '.resource_exists=false' <<<"$backup_card")" "$backup_card"
 jq -nc --argjson row "$backup_row" '{backups:[$row]}' >"$FAKE_DIR/backup-list"
 if bash -c 'source /dev/stdin' "$here/cloud-live.sh" opsevo <<'CARD_TEST'
 set -eu
 source <(sed '/^case "\$area" in$/,$d' "$0")
 trap 'rm -rf "$tmp"' EXIT
-backup_card_matches bkid1 diskid1 "$FAKE_DIR/backup-list"
+backup_card_matches bkid1 diskid1 "$FAKE_DIR/backup-list" # true
+backup_card_matches bkid1 diskid1 "$FAKE_DIR/backup-list" # поле отсутствует
+backup_card_matches bkid1 diskid1 "$FAKE_DIR/backup-list" # null
+if backup_card_matches bkid1 diskid1 "$FAKE_DIR/backup-list"; then exit 1; fi # false
 if backup_card_matches bkid1 other "$FAKE_DIR/backup-list"; then exit 1; fi
 journal_before_vm
 if journal_after_vm vmid1; then exit 1; fi

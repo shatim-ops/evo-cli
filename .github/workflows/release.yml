@@ -55,6 +55,7 @@ jobs:
             echo "::error::на теге $GITHUB_REF_NAME ($sha) остались несвёрнутые фрагменты changelog.d"
             exit 1
           fi
+          .github/scripts/check_release_notes.sh "$GITHUB_REF_NAME" "$sha"
           echo "tag verified: $GITHUB_REF_NAME sha=$sha"
 
   # Тот же workflow, что на каждом push/PR: build, vet, gofmt, test -race на
