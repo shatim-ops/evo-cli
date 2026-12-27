@@ -13,12 +13,15 @@ import (
 
 // pgSnapshotRate is the rate with VAT of the snapshot's row whose name ends
 // with suffix; every row of it (the two deployment modes) has that rate.
-func pgSnapshotRate(t *testing.T, s tariffSnapshot, suffix string) float64 {
+func pgSnapshotRate(t *testing.T, s tariffSnapshot, suffix, unit string) float64 {
 	t.Helper()
 	rate := -1.0
 	for _, r := range s.Rates {
 		if !strings.HasSuffix(r.Name, suffix) {
 			continue
+		}
+		if r.Period != "час" || r.Unit != unit {
+			t.Fatalf("%s: unexpected billing unit %s / %s", r.Name, r.Unit, r.Period)
 		}
 		v, err := strconv.ParseFloat(strings.ReplaceAll(r.WithVAT, ",", "."), 64)
 		if err != nil {
@@ -42,14 +45,15 @@ func pgSnapshotRate(t *testing.T, s tariffSnapshot, suffix string) float64 {
 // test until the card follows.
 func TestEstimatePG_ByTheTariffSnapshot(t *testing.T) {
 	s := loadTariffSnapshot(t, pgTariffSnapshot)
-	if s.Version != PGTariffVersion || s.InForce != "28 сентября 2026 г." || PGTariffDate != "28.09.2026" {
+	if s.Version != PGTariffVersion || s.InForce != "7 декабря 2026 г." || PGTariffDate != "07.12.2026" {
 		t.Errorf("snapshot %s of %q, card %s of %s: the card is not of the snapshot's tariff", s.Version, s.InForce, PGTariffVersion, PGTariffDate)
 	}
-	vcpu := pgSnapshotRate(t, s, "1 vCPU")
-	ram := pgSnapshotRate(t, s, "1 ГБ RAM")
-	ssd := pgSnapshotRate(t, s, "SSD дисках Evolution Managed PostgreSQL")
-	if pgVCPUHourly != vcpu || pgRAMGBHourly != ram || pgSSDGBHourly != ssd {
-		t.Errorf("card vCPU %v, RAM %v, SSD %v; the snapshot %v, %v, %v", pgVCPUHourly, pgRAMGBHourly, pgSSDGBHourly, vcpu, ram, ssd)
+	vcpu := pgSnapshotRate(t, s, "1 vCPU", "шт.")
+	ram := pgSnapshotRate(t, s, "1 ГБ RAM", "шт.")
+	ssd := pgSnapshotRate(t, s, "SSD дисках Evolution Managed PostgreSQL", "ГБ")
+	hdd := pgSnapshotRate(t, s, "HDD дисках Evolution Managed PostgreSQL", "ГБ")
+	if pgVCPUHourly != vcpu || pgRAMGBHourly != ram || pgSSDGBHourly != ssd || pgHDDGBHourly != hdd {
+		t.Errorf("card vCPU %v, RAM %v, SSD %v, HDD %v; the snapshot %v, %v, %v, %v", pgVCPUHourly, pgRAMGBHourly, pgSSDGBHourly, pgHDDGBHourly, vcpu, ram, ssd, hdd)
 	}
 
 	// Two nodes of 2 vCPU and 8 GB with 50 GB each: per node and hour

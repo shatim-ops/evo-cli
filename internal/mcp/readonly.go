@@ -45,12 +45,11 @@ func (s *Server) SetReadOnly() {
 	s.readOnly = true
 	s.reg.SetReadOnly()
 	s.restrictKubectl(false, readOnlyWording)
-	s.restrictSecrets(readOnlyWording)
-	s.gated = map[string]*tools.Handler{}
+	gated := map[string]*tools.Handler{}
 	for _, t := range s.reg.Tools() {
 		s.restrict("H11", t.Name, func(next tools.Handler) tools.Handler {
 			inner := &next
-			s.gated[t.Name] = inner
+			gated[t.Name] = inner
 			return func(ctx context.Context, args map[string]any) (string, bool) {
 				if tools.NeedsConsent(t, args) {
 					return readOnlyRefusal(t.Name), true
@@ -59,6 +58,10 @@ func (s *Server) SetReadOnly() {
 			}
 		})
 	}
+	// Keep the specific export refusal (including the token-free alternative)
+	// outside the general consent gate. Later HTTP wraps still go under H11.
+	s.restrictSecrets(readOnlyWording)
+	s.gated = gated
 	s.relist()
 }
 

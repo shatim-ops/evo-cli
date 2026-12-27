@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 )
@@ -62,9 +63,6 @@ func rub(v float64) string {
 func withAndWithoutVAT(withVAT, withoutVAT float64) string {
 	return i18n.Tf("%s with VAT · %s without VAT", "%s с НДС · %s без НДС", rub(withVAT), rub(withoutVAT))
 }
-
-// billingNow is the clock of the period's year; a test sets it.
-var billingNow = time.Now
 
 const billingDay = "2006-01-02"
 
@@ -227,7 +225,7 @@ func renderBillingFinops(p *output.Printer, w io.Writer, text string) error {
 		fmt.Fprintln(w, text)
 		return nil
 	}
-	now := billingNow()
+	now := clock.Now().UTC()
 	fmt.Fprintln(w, output.SanitizeCell(i18n.T("FinOps report: ", "Отчёт FinOps: ")+
 		billingScopeOf(a.Scope, a.Project, a.Agreement)+" · "+billingPeriod(a.Period.Start, a.Period.End, now)))
 
@@ -321,7 +319,7 @@ func renderBillingConsumption(p *output.Printer, w io.Writer, text string) error
 		return nil
 	}
 	fmt.Fprintln(w, output.SanitizeCell(i18n.T("Consumption: ", "Потребление: ")+
-		billingScopeOf(a.Scope, a.Project, a.Agreement)+" · "+billingPeriod(a.Period.Start, a.Period.End, billingNow())))
+		billingScopeOf(a.Scope, a.Project, a.Agreement)+" · "+billingPeriod(a.Period.Start, a.Period.End, clock.Now().UTC())))
 	printCard(w, []cardLine{
 		{i18n.T("Total", "Итого"), withAndWithoutVAT(a.TotalVAT, a.Total)},
 		{i18n.T("Consumption rows", "Строк потребления"), strconv.Itoa(a.Records)},

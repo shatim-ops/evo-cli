@@ -129,7 +129,7 @@ func TestHTTP_InterleavingClientsPreviewSigIsolated(t *testing.T) {
 	}
 
 	// 4. Client A confirms with stale approval for baseName -> MUST get updated preview, 0 POSTs!
-	driftA, rawDriftA := callTool(sessA, 3, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true})
+	driftA, rawDriftA := callTool(sessA, 3, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true, "preview_id": prevA["preview_id"]})
 	if driftA["status"] != "confirmation_required" || !strings.Contains(rawDriftA, nextName) {
 		t.Fatalf("client A stale confirm = %s, want confirmation_required with %q", rawDriftA, nextName)
 	}
@@ -141,7 +141,7 @@ func TestHTTP_InterleavingClientsPreviewSigIsolated(t *testing.T) {
 	}
 
 	// 5. Client B confirms -> matches Client B's preview (nextName) and succeeds!
-	doneB, rawDoneB := callTool(sessB, 4, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true})
+	doneB, rawDoneB := callTool(sessB, 4, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true, "preview_id": prevB["preview_id"]})
 	if doneB["status"] == "confirmation_required" || doneB["status"] == "error" {
 		t.Fatalf("client B confirm failed: %s", rawDoneB)
 	}
@@ -281,7 +281,7 @@ func TestHTTP_StatelessClientsIsolatedAndExpiredPreviewReconfirms(t *testing.T) 
 		cloud.fipMu.Unlock()
 
 		// Expired confirmation must NOT pass silently; 0 writes and updated preview returned.
-		expiredAns, rawExpired := callTool(t, ts, hdr, 2, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true})
+		expiredAns, rawExpired := callTool(t, ts, hdr, 2, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true, "preview_id": prev["preview_id"]})
 		if expiredAns["status"] != "confirmation_required" || !strings.Contains(rawExpired, nextName) {
 			t.Fatalf("expired confirm = %s, want confirmation_required with %q", rawExpired, nextName)
 		}
@@ -293,7 +293,7 @@ func TestHTTP_StatelessClientsIsolatedAndExpiredPreviewReconfirms(t *testing.T) 
 		}
 
 		// Confirming the refreshed preview succeeds with nextName.
-		done, rawDone := callTool(t, ts, hdr, 3, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true})
+		done, rawDone := callTool(t, ts, hdr, 3, map[string]any{"name": "web", "image_metadata": ownerMeta, "confirmed": true, "preview_id": expiredAns["preview_id"]})
 		if done["status"] == "confirmation_required" || done["status"] == "error" {
 			t.Fatalf("confirm after refreshed preview failed: %s", rawDone)
 		}

@@ -42,7 +42,7 @@ const dnsTariffSnapshot = "testdata/tariff-evolution-dns.json"
 
 func TestDNSZoneRateMatchesSnapshot(t *testing.T) {
 	s := loadTariffSnapshot(t, dnsTariffSnapshot)
-	if s.Version != dnsTariffVersion || s.InForce != "28 сентября 2026 г." || dnsTariffDate != "28.09.2026" {
+	if s.Version != dnsTariffVersion || s.InForce != "7 декабря 2026 г." || dnsTariffDate != "07.12.2026" {
 		t.Fatalf("DNS tariff snapshot version %s (%s), card %s (%s)", s.Version, s.InForce, dnsTariffVersion, dnsTariffDate)
 	}
 	for _, zone := range []struct {

@@ -43,6 +43,10 @@ func TestDNSAndSubnetPricePreviews(t *testing.T) {
 			// Machine responses are English under both input locales (D6).
 			i18n.SetLang(i18n.EN)
 			machine := stdioDetails(t, mcp.stdio, tc.tool, tc.args)
+			if tc.tool == "dns_zone_create" && machine["preview_id"] == nil {
+				t.Fatal("missing DNS preview ID")
+			}
+			delete(machine, "preview_id")
 			if machine["status"] != "confirmation_required" || !reflect.DeepEqual(httpDetails(t, mcp.http, tc.tool, tc.args), machine) {
 				t.Fatalf("MCP transports must return the same preview: %v", machine)
 			}
@@ -75,6 +79,7 @@ func TestDNSAndSubnetPricePreviews(t *testing.T) {
 				i18n.SetLang(lang)
 				code, out, errOut := runCLI(t, "", append([]string{"--dry-run", "--json"}, tc.line...)...)
 				p, ok := dryRunDetails(out)
+				delete(p, "preview_id")
 				if code != 0 || !ok || !reflect.DeepEqual(p, machine) {
 					t.Errorf("%s --dry-run --json: exit %d: %s%s; MCP: %v", lang, code, out, errOut, machine)
 				}

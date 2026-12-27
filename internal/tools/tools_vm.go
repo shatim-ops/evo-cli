@@ -1504,7 +1504,7 @@ func (s *Registry) followFlavor(eng *engine.Engine, id string, target *provision
 	_ = state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(sf *state.File) error {
 		for _, d := range sf.ActiveDeployments() {
 			if d.VMID == id && (d.VMFlavor != target.ID || d.FlavorName != target.Name) {
-				d.VMFlavor, d.FlavorName, d.UpdatedAt = target.ID, target.Name, time.Now()
+				d.VMFlavor, d.FlavorName, d.UpdatedAt = target.ID, target.Name, clock.Now()
 			}
 		}
 		return nil

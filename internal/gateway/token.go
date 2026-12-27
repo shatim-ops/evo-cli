@@ -6,14 +6,20 @@ package gateway
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 const maxTokenBytes = 8192
@@ -29,29 +35,88 @@ type TokenSource interface {
 var errProfileHost = i18n.Err("profile token is restricted to *.cloud.ru module hosts", "токен профиля передаётся только на хосты модулей *.cloud.ru")
 
 // ProfileResolver reads local settings and checks that credentials are
-// available. Only the returned source may contact IAM. Never retain it
+// available. The fingerprint and token provider must describe the same
+// snapshot. Only the returned source may contact IAM. Never retain it
 // across preview, confirmation and dispatch.
-type ProfileResolver func() (ProfileTokenSource, error)
+type ProfileResolver func() (ProfileTokenSource, string, error)
+
+var callerKey = sync.OnceValue(func() []byte {
+	key := make([]byte, 32)
+	rand.Read(key)
+	return key
+})
+
+func callerMAC(kind, ref, value string) string {
+	h := hmac.New(sha256.New, callerKey())
+	h.Write([]byte(kind + "\x00" + ref + "\x00"))
+	h.Write([]byte(value))
+	return string(h.Sum(nil))
+}
+
+// ProfileFingerprint binds the local credentials, independent of IAM refresh.
+func ProfileFingerprint(sa, keyID, secret string) string {
+	return callerMAC("profile", sa, intent.KeyAuthDigest(keyID, secret))
+}
+
+func (m *mount) sourceKind() string {
+	switch m.tokens.(type) {
+	case profileSource:
+		return "profile"
+	case FileTokenSource, *FileTokenSource:
+		return "file"
+	default:
+		return "env"
+	}
+}
+
+// Resolve only the local credential. No IAM request or reusable bearer
+// escapes into the planner, including for a create without a preflight.
+func (m *mount) fingerprint(ctx context.Context, mod Module) (string, error) {
+	if source, ok := m.tokens.(profileSource); ok {
+		if !isPlatformHost(mod.Endpoint) {
+			return "", failureError(mod, "", errProfileHost)
+		}
+		_, fp, err := source.localProfile()
+		if err != nil {
+			return "", failureError(mod, "", err)
+		}
+		if fp == "" {
+			return "", failureError(mod, "", errToken)
+		}
+		return fp, nil
+	}
+	token, err := m.tokens.Token(ctx, mod.Auth)
+	if _, invalid := checkToken(token); err != nil || invalid != nil {
+		return "", failureError(mod, "", errToken)
+	}
+	return callerMAC(m.sourceKind(), mod.Auth, token), nil
+}
 
 type profileSource interface {
 	TokenSource
-	localProfile() (ProfileTokenSource, error)
+	localProfile() (ProfileTokenSource, string, error)
 }
 
-func (s ProfileResolver) localProfile() (ProfileTokenSource, error) {
+func (s ProfileResolver) localProfile() (ProfileTokenSource, string, error) {
 	if s == nil {
-		return nil, errToken
+		return nil, "", errToken
 	}
-	source, err := s()
+	source, fp, err := s()
 	if err != nil {
-		return nil, profileTokenError(err)
+		return nil, "", profileTokenError(err)
 	}
-	return source.localProfile()
+	if source == nil || fp == "" {
+		return nil, "", errToken
+	}
+	return source, fp, nil
 }
 
 func (s ProfileResolver) Token(ctx context.Context, ref string) (string, error) {
-	source, err := s.localProfile()
+	source, fp, err := s.localProfile()
 	if err != nil {
+		return "", err
+	}
+	if err := tools.CheckExternalCaller(ctx, fp); err != nil {
 		return "", err
 	}
 	return source.Token(ctx, ref)
@@ -61,11 +126,12 @@ func (s ProfileResolver) Token(ctx context.Context, ref string) (string, error) 
 // a profile, credential or environment variable for this source.
 type ProfileTokenSource func(context.Context) (auth.Token, error)
 
-func (s ProfileTokenSource) localProfile() (ProfileTokenSource, error) {
+// A bare provider supports reads only. Mutation consent requires a resolver.
+func (s ProfileTokenSource) localProfile() (ProfileTokenSource, string, error) {
 	if s == nil {
-		return nil, errToken
+		return nil, "", errToken
 	}
-	return s, nil
+	return s, "", nil
 }
 
 func (s ProfileTokenSource) Token(ctx context.Context, _ string) (string, error) {

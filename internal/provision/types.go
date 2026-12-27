@@ -853,6 +853,7 @@ type ImageDetail struct {
 	CreatedTime string `json:"created_time,omitempty"`
 	OS          string `json:"os"`
 	Status      string `json:"status"`
+	State       string `json:"state,omitempty"`
 	MinCPU      int    `json:"min_cpu"`
 	MinRAM      int    `json:"min_ram"`
 	MinDisk     int    `json:"min_disk"`

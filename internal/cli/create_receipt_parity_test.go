@@ -131,6 +131,14 @@ func (f *createReceiptWorld) call(t *testing.T, wantErr bool, tool string, args 
 	} else {
 		agent := mcp.New(toolEngine, "fixture")
 		declareStateDir(agent)
+		if tool == "disk_create" {
+			delete(args, "confirmed")
+			preview := stdioDetails(t, agent, tool, args)
+			if id := preview["preview_id"]; id != nil {
+				args["preview_id"] = id
+			}
+			args["confirmed"] = true
+		}
 		m, raw, failed = callStdioMCPTool(t, agent, tool, args)
 	}
 	if failed != wantErr {
@@ -370,7 +378,7 @@ func TestDiskCreate_LostPostAndEmptyListRequiresNewDecision(t *testing.T) {
 				s := mcp.New(toolEngine, "fixture")
 				declareStateDir(s)
 				args := map[string]any{"name": "data", "size_gb": 10, "zone": receiptZoneID, "disk_type": receiptTypeID, "confirmed": true}
-				ask := func() string {
+				ask := func() (string, any) {
 					t.Helper()
 					m, raw, failed := callStdioMCPTool(t, s, "disk_create", args)
 					cut, _ := m["interrupted"].(map[string]any)
@@ -378,16 +386,17 @@ func TestDiskCreate_LostPostAndEmptyListRequiresNewDecision(t *testing.T) {
 					if !failed || m["status"] != "confirmation_required" || m["reason"] != "CONFIRMATION_REQUIRED" || cut["read_tool"] != "disk_list" || token == "" || f.posts.Load() != 1 {
 						t.Fatalf("blind retry: POSTs=%d %s", f.posts.Load(), raw)
 					}
-					return token
+					return token, m["preview_id"]
 				}
-				token := ask()
-				ask()
+				token, _ := ask()
+				_, pid := ask()
 				args["retry_confirmation"] = token
 				args["size_gb"] = 11
-				if next := ask(); next == token {
+				if next, _ := ask(); next == token {
 					t.Fatal("decision was not bound to the displayed disk size")
 				}
 				args["size_gb"] = 10
+				args["preview_id"] = pid
 				if m, raw, failed := callStdioMCPTool(t, s, "disk_create", args); failed || m["status"] != "created" {
 					t.Fatalf("approved retry: %s", raw)
 				}

@@ -26,8 +26,6 @@ import (
 // and closes the record; the next consented call is sent as any other.
 func TestIntent_ConsentedCallAsksAgainAfterItsCutCall(t *testing.T) {
 	const tool = "cert_renew" // stands for a tool of the list: any tool that takes consent
-	everySendIsAChange[tool] = changeRule{read: "cert_get"}
-	t.Cleanup(func() { delete(everySendIsAChange, tool) })
 	args := func() map[string]any { return map[string]any{"certificate_id": resMine, "confirmed": true} }
 	this := &state.Maker{KeyID: config.MaskKeyID("k")}
 	for _, c := range []struct {
@@ -45,6 +43,7 @@ func TestIntent_ConsentedCallAsksAgainAfterItsCutCall(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+			r.tools[r.byName[tool]].Decl.Change = changeRule{read: "cert_get"}
 			eng, _ := r.newEngine(nil)
 			t.Chdir(eng.StateDir) // evo runs in the directory of its state
 			dir := intent.Dir(eng.StateDir)
@@ -116,6 +115,7 @@ func TestIntent_ConsentedCallAsksAgainAfterItsCutCall(t *testing.T) {
 	// The words of the record send to the read, not to the same call.
 	t.Run("the words of the record", func(t *testing.T) {
 		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		r.tools[r.byName[tool]].Decl.Change = changeRule{read: "cert_get"}
 		eng, _ := r.newEngine(nil)
 		if _, err := intent.Open(intent.Dir(eng.StateDir), intent.Intent{Tool: tool, Target: "certificate_id=" + resMine, Key: this}); err != nil {
 			t.Fatal(err)
@@ -134,8 +134,6 @@ func TestIntent_ConsentedCallAsksAgainAfterItsCutCall(t *testing.T) {
 // An answer that is no question leaves the record.
 func TestIntent_QuestionWithoutConsentNamesTheCutCall(t *testing.T) {
 	const tool = "cert_renew"
-	everySendIsAChange[tool] = changeRule{read: "cert_get"}
-	t.Cleanup(func() { delete(everySendIsAChange, tool) })
 	this := &state.Maker{KeyID: config.MaskKeyID("k")}
 	for _, c := range []struct {
 		name, preview string
@@ -146,6 +144,7 @@ func TestIntent_QuestionWithoutConsentNamesTheCutCall(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+			r.tools[r.byName[tool]].Decl.Change = changeRule{read: "cert_get"}
 			eng, _ := r.newEngine(nil)
 			t.Chdir(eng.StateDir)
 			dir := intent.Dir(eng.StateDir)

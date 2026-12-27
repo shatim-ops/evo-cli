@@ -584,7 +584,7 @@ func (s *Registry) historyFoundScope(l history.Line) (resourceListScope, bool) {
 		return resourceListScope{}, false
 	}
 	listTool := c.list
-	if listTool == "" && listsCreatedVM(l.Tool) {
+	if listTool == "" && s.listsCreatedVM(l.Tool) {
 		listTool = s.listToolOf(l.Tool)
 	}
 	if listTool == "" {
@@ -765,7 +765,7 @@ func (s *Registry) createListKey(in intent.Intent, recordedID string) (scope res
 		return resourceListScope{}, "", false
 	}
 	listTool := c.list
-	if listTool == "" && listsCreatedVM(in.Tool) {
+	if listTool == "" && s.listsCreatedVM(in.Tool) {
 		listTool = s.listToolOf(in.Tool)
 	}
 	if listTool == "" {
@@ -980,7 +980,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			if nameOnly {
 				group := doctorNameGroup{scope: scope, name: in.Name}
 				if count := nameGroupCounts[group]; count > 1 {
-					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					shownName := quoteCloud(s.displayIntentName(in.Tool, in.Name))
 					var reason string
 					if id != "" {
 						reason = i18n.Tf("multiple open create records (%d) share the name %s (listed ID: %s). The record remains open.",
@@ -1002,7 +1002,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				}
 				idKey := canonicalResourceIDKey(id)
 				if idKey != "" && claimedIDs[scope][idKey] {
-					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					shownName := quoteCloud(s.displayIntentName(in.Tool, in.Name))
 					reason := i18n.Tf("the listed resource %s (id %s) is already matched by another open record. The record remains open.",
 						"ресурс %s в списке (id %s) уже сопоставлен с другой открытой записью. Запись остаётся открытой.",
 						shownName, quoteCloud(id))
@@ -1010,7 +1010,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 					continue
 				}
 				if idKey != "" && journalFound.claimed(in, scope, idKey, activeProj, s.projectBound) {
-					shownName := quoteCloud(displayIntentName(in.Tool, in.Name))
+					shownName := quoteCloud(s.displayIntentName(in.Tool, in.Name))
 					reason := i18n.Tf("the listed resource %s (id %s) is already matched in the journal by another operation. The record remains open.",
 						"ресурс %s в списке (id %s) уже сопоставлен в журнале с другой операцией. Запись остаётся открытой.",
 						shownName, quoteCloud(id))
@@ -1161,7 +1161,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 func (s *Registry) doctorVMIDs(pending []intent.Intent) map[pendingRecordID]string {
 	byDir := make(map[string]map[string]intent.Intent)
 	for _, in := range pending {
-		if !listsCreatedVM(in.Tool) {
+		if !s.listsCreatedVM(in.Tool) {
 			continue
 		}
 		if id, ok := strings.CutPrefix(in.Target, continuedVMArg+"="); ok && id != "" {

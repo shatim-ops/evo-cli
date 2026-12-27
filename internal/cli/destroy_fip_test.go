@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -681,7 +683,11 @@ func destroyOver(t *testing.T, surface string, servers parityMCP) destroyWireAns
 		if surface != "CLI text" {
 			args = append(args, "--json")
 		}
-		exit, out, stderr := runCLI(t, "", args...)
+		var exit int
+		var out, stderr string
+		synctest.Test(t, func(t *testing.T) {
+			exit, out, stderr = runDestroyCLI(t, args...)
+		})
 		a.failed = exit != 0
 		a.text = out + stderr
 		if exit != 0 && exit != 5 {
@@ -711,7 +717,9 @@ func destroyOver(t *testing.T, surface string, servers parityMCP) destroyWireAns
 	wires := roServers{roHTTP: servers.http}
 	var answer roAnswer
 	if surface == "stdio" {
-		answer, _ = wires.stdio(t, servers.stdio, "tools/call", args)
+		synctest.Test(t, func(t *testing.T) {
+			answer, _ = wires.stdio(t, servers.stdio, "tools/call", args)
+		})
 	} else {
 		answer, _ = wires.http(t, "tools/call", args)
 	}
@@ -789,6 +797,95 @@ func TestDestroy_ExpectedVMIPAcrossClients(t *testing.T) {
 	}
 }
 
+// Only polling should consume DestroyPollTimeout or the MCP call budget.
+// In particular, writing receipts and scheduling the immediate first poll
+// must not advance the clock, even on a busy runner under -race.
+func runDestroyPollCase(t *testing.T, name string, check func(*testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		synctest.Test(t, check)
+	})
+}
+
+// Use the CLI entry point below signal.NotifyContext: a process-wide
+// signal listener cannot participate in synctest's virtual clock.
+func runDestroyCLI(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	return runCLIWith(t, func(args []string) int {
+		return runContext(t.Context(), args)
+	}, "", args...)
+}
+
+// Keep the real loopback transport outside the virtual clock. Reading the
+// body to EOF starts a background socket read that would stall virtual time.
+// Each stateless POST gets its own handler and cancellation scope.
+func destroyPollHTTPServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		synctest.Test(t, func(t *testing.T) {
+			h := mcp.NewHTTPHandler(newParityServer(), mcp.HTTPOptions{BearerToken: "parity-token"})
+			defer h.Close()
+			req := r.WithContext(t.Context())
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			h.ServeHTTP(w, req)
+		})
+	}))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+// A provider that accepts DELETE but keeps returning the VM must exhaust
+// DestroyPollTimeout. The later caller deadline makes a lost timer fail too.
+func TestDestroyPollTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		_, done := recordDeployment(t, w)
+		t.Cleanup(done)
+		eng, err := toolEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Timings.DestroyPollInterval = 10 * time.Millisecond
+		eng.Timings.DestroyPollTimeout = 50 * time.Millisecond
+		var accepted time.Time
+		polls := 0
+		original := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodDelete {
+				if r.URL.Path != "/api/v1/vms/"+parityVM || !accepted.IsZero() {
+					t.Fatalf("unexpected DELETE %s", r.URL.Path)
+				}
+				accepted = time.Now()
+				return contractRT{http.StatusAccepted, "{}"}.RoundTrip(r)
+			}
+			if !accepted.IsZero() && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+parityVM {
+				polls++
+				return contractRT{http.StatusOK, `{"id":"` + parityVM + `","state":"deleting"}`}.RoundTrip(r)
+			}
+			return original(r)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*eng.Timings.DestroyPollTimeout)
+		defer cancel()
+		err = eng.Destroy(ctx, engine.DestroyOptions{Force: true})
+		if !errors.Is(err, engine.ErrDeletionUnconfirmed) || clerrors.Reason(err) != clerrors.CodeAPIError ||
+			ctx.Err() != nil || polls < 2 || !time.Now().Equal(accepted.Add(eng.Timings.DestroyPollTimeout)) {
+			t.Fatalf("want DestroyPollTimeout after repeated GETs, got polls=%d elapsed=%v caller=%v err=%v", polls, time.Since(accepted), ctx.Err(), err)
+		}
+		sf, err := state.Read(state.DefaultPath(w.dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec := sf.ActiveDeployment(); rec == nil || rec.Status != "destroying" || rec.FloatingIPID != parityRecordedFIP {
+			t.Fatalf("lost pending deployment or floating IP: %+v", rec)
+		}
+	})
+}
+
 // The resource state is independent of the response: accepting DELETE does
 // not prove the VM or its open rule disappeared. An unrestricted MCP client
 // can retry its own tool; evidence about an old IP request is human work.
@@ -856,7 +953,10 @@ func TestDestroyContinuationAcrossClients(t *testing.T) {
 					}
 					return old(r)
 				}
-				servers := parityServers(t)
+				servers := parityMCP{stdio: newParityServer()}
+				if surface == "HTTP" {
+					servers.http = destroyPollHTTPServer(t)
+				}
 				a := destroyOver(t, surface, servers)
 				wantFailed := scenario == "vm_still_visible"
 				if a.failed != wantFailed {
@@ -2878,10 +2978,10 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 				return w, cloud
 			}
 
-			t.Run("cli_two_runs", func(t *testing.T) {
+			runDestroyPollCase(t, "cli_two_runs", func(t *testing.T) {
 				w, cloud := setup(t)
 				for run := 1; run <= 2; run++ {
-					code, out, errOut := runCLI(t, "", "destroy", "--yes", "--json")
+					code, out, errOut := runDestroyCLI(t, "destroy", "--yes", "--json")
 					if code != 0 {
 						t.Fatalf("run %d: CLI destroy exit=%d: %s %s", run, code, out, errOut)
 					}
@@ -2905,7 +3005,7 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 				}
 			})
 
-			t.Run("mcp_two_runs", func(t *testing.T) {
+			runDestroyPollCase(t, "mcp_two_runs", func(t *testing.T) {
 				w, cloud := setup(t)
 				reg := newRegistry()
 				tool, _ := reg.Lookup("destroy")
@@ -2937,14 +3037,14 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 			// If DELETE VM transitions the previously unbound in_use/active FIP
 			// card to available, FloatingIPConflict=true must already have been
 			// persisted before DELETE VM so both runs stay partial with 0 DELETE FIP.
-			t.Run("cli_two_runs_transitions_to_available_on_delete_vm", func(t *testing.T) {
+			runDestroyPollCase(t, "cli_two_runs_transitions_to_available_on_delete_vm", func(t *testing.T) {
 				w, cloud := setup(t)
 				cloud.onDeleteVM = func() {
 					cloud.fips[0].State = "available"
 					cloud.fips[0].Status = "available"
 				}
 				for run := 1; run <= 2; run++ {
-					code, out, errOut := runCLI(t, "", "destroy", "--yes", "--json")
+					code, out, errOut := runDestroyCLI(t, "destroy", "--yes", "--json")
 					if code != 0 {
 						t.Fatalf("run %d: CLI destroy exit=%d: %s %s", run, code, out, errOut)
 					}
@@ -2971,7 +3071,7 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 				}
 			})
 
-			t.Run("mcp_two_runs_transitions_to_available_on_delete_vm", func(t *testing.T) {
+			runDestroyPollCase(t, "mcp_two_runs_transitions_to_available_on_delete_vm", func(t *testing.T) {
 				w, cloud := setup(t)
 				cloud.onDeleteVM = func() {
 					cloud.fips[0].State = "available"
@@ -3077,7 +3177,7 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 			c.fips[0].Status = "in_use"
 			c.fips[0].VM = json.RawMessage(`{"id":"` + transOtherVMID + `"}`)
 		}
-		t.Run("cli", func(t *testing.T) {
+		runDestroyPollCase(t, "cli", func(t *testing.T) {
 			w, cloud := setupBoundTransition(t, mutateToOther)
 			for run := 1; run <= 2; run++ {
 				if run == 2 {
@@ -3086,7 +3186,7 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 					cloud.fips[0].Status = "available"
 					cloud.fips[0].VM = nil
 				}
-				code, out, errOut := runCLI(t, "", "destroy", "--yes", "--json")
+				code, out, errOut := runDestroyCLI(t, "destroy", "--yes", "--json")
 				if code != 0 {
 					t.Fatalf("run %d: CLI destroy exit=%d: %s %s", run, code, out, errOut)
 				}
@@ -3112,7 +3212,7 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 				t.Fatalf("after 2 CLI runs: deletes = (VM:%d, FIP:%d), want (1, 0)", cloud.vmDel, cloud.fipDel)
 			}
 		})
-		t.Run("mcp", func(t *testing.T) {
+		runDestroyPollCase(t, "mcp", func(t *testing.T) {
 			w, cloud := setupBoundTransition(t, mutateToOther)
 			reg := newRegistry()
 			tool, _ := reg.Lookup("destroy")
@@ -3156,9 +3256,9 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 			c.fips[0].Status = "deleting"
 			c.fips[0].VM = nil
 		}
-		t.Run("cli", func(t *testing.T) {
+		runDestroyPollCase(t, "cli", func(t *testing.T) {
 			w, cloud := setupBoundTransition(t, mutateToDeleting)
-			code, out, errOut := runCLI(t, "", "destroy", "--yes", "--json")
+			code, out, errOut := runDestroyCLI(t, "destroy", "--yes", "--json")
 			if code != 0 {
 				t.Fatalf("CLI destroy exit=%d: %s %s", code, out, errOut)
 			}
@@ -3180,7 +3280,7 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 				t.Fatalf("active record = %+v, want preserved FloatingIPID=%q", active, transFIPID)
 			}
 		})
-		t.Run("mcp", func(t *testing.T) {
+		runDestroyPollCase(t, "mcp", func(t *testing.T) {
 			w, cloud := setupBoundTransition(t, mutateToDeleting)
 			reg := newRegistry()
 			tool, _ := reg.Lookup("destroy")
@@ -3214,9 +3314,9 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 			c.fips[0].Status = "available"
 			c.fips[0].VM = nil
 		}
-		t.Run("cli", func(t *testing.T) {
+		runDestroyPollCase(t, "cli", func(t *testing.T) {
 			w, cloud := setupBoundTransition(t, mutateToAvailable)
-			code, out, errOut := runCLI(t, "", "destroy", "--yes", "--json")
+			code, out, errOut := runDestroyCLI(t, "destroy", "--yes", "--json")
 			if code != 0 {
 				t.Fatalf("CLI destroy exit=%d: %s %s", code, out, errOut)
 			}
@@ -3238,7 +3338,7 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 				t.Fatalf("active record = %+v, want retired", active)
 			}
 		})
-		t.Run("mcp", func(t *testing.T) {
+		runDestroyPollCase(t, "mcp", func(t *testing.T) {
 			w, cloud := setupBoundTransition(t, mutateToAvailable)
 			reg := newRegistry()
 			tool, _ := reg.Lookup("destroy")

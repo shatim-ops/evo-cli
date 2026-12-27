@@ -102,7 +102,7 @@ func TestDeployApply_TamperedPlanAfterPreviewRejectedAcrossSurfaces(t *testing.T
 				i18n.SetLang(i18n.EN)
 
 				const planID = "plan-1234567890ab"
-				orig := saveTestDeployPlan(t, w.dir, planID, time.Now().Add(time.Hour))
+				orig := saveTestDeployPlan(t, w.dir, planID, time.Hour)
 
 				var postVMs, postFIPs atomic.Int32
 				world := w.rt.extra
@@ -907,7 +907,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 				i18n.SetLang(i18n.EN)
 
 				const planID = "plan-234567890abc"
-				saveTestDeployPlan(t, w.dir, planID, time.Now().Add(time.Hour))
+				saveTestDeployPlan(t, w.dir, planID, time.Hour)
 
 				var postVMs, postFIPs atomic.Int32
 				world := w.rt.extra
@@ -1088,7 +1088,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 		for i := 0; i < planCount; i++ {
 			id := "plan-00000000000" + strconv.Itoa(i+1)
 			planIDs[i] = id
-			p := saveTestDeployPlan(t, w.dir, id, time.Now().Add(time.Hour))
+			p := saveTestDeployPlan(t, w.dir, id, time.Hour)
 			p.VM.Name = "web-par-" + strconv.Itoa(i+1)
 			p.VM.Disk.SizeGB = 20 + i*10
 			if err := deployplan.Save(w.dir, p); err != nil {

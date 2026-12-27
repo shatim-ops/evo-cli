@@ -8,13 +8,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
+
 	"net/http"
-	"path/filepath"
+
 	"sort"
-	"strconv"
+
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // The question about a call that was cut with its outcome unknown is
@@ -235,32 +234,14 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 // miss a tool the world does not reach.
 func everySendDeclared(t *testing.T) []string {
 	t.Helper()
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, filepath.Join("..", "tools", "intent.go"), nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var names []string
-	ast.Inspect(f, func(n ast.Node) bool {
-		vs, ok := n.(*ast.ValueSpec)
-		if !ok || len(vs.Names) != 1 || vs.Names[0].Name != "everySendIsAChange" || len(vs.Values) != 1 {
-			return true
+	for _, tl := range tools.New(nil).Tools() {
+		if tl.Decl.RecordsChange() {
+			names = append(names, tl.Name)
 		}
-		if lit, ok := vs.Values[0].(*ast.CompositeLit); ok {
-			for _, e := range lit.Elts {
-				if kv, ok := e.(*ast.KeyValueExpr); ok {
-					if key, ok := kv.Key.(*ast.BasicLit); ok {
-						if name, err := strconv.Unquote(key.Value); err == nil {
-							names = append(names, name)
-						}
-					}
-				}
-			}
-		}
-		return false
-	})
+	}
 	if len(names) < 3 {
-		t.Fatalf("%d tools read from everySendIsAChange in internal/tools/intent.go: the list moved, update everySendDeclared", len(names))
+		t.Fatal("missing change declarations")
 	}
 	sort.Strings(names)
 	return names

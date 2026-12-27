@@ -230,7 +230,7 @@ var listSpecs = withSets(map[string]listSpec{
 	}},
 	"disk_list": {rows: "disks", filters: []listFilter{
 		zoneFilter().inCloud("/api/v1/disks", "availability_zone_id"), enumFilter("state", diskStates...), nameFilter(),
-		boolFilter("attached", "true: only attached to a VM; false: only free.", "true — только подключённые к ВМ, false — только свободные", "attached_to"),
+		{arg: "attached", kind: filterBool, knownBool: true, en: "true: attached to a VM or Bare Metal server. false: free. Both exclude unknown attachments.", ru: "true — подключённые к ВМ или серверу Bare Metal, false — свободные. Оба значения исключают диски с неизвестными подключениями"},
 		{arg: "type", kind: filterRef, ref: "list_disk_types", fields: []string{"disk_type"}, en: "Only of this disk type: name.", ru: "Только этого типа диска: имя"},
 		boolFilter("bootable", "true: only bootable; false: only the others.", "true — только загрузочные, false — только остальные"),
 	}},

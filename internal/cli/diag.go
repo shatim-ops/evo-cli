@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -138,7 +138,7 @@ and sizes, no values.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if out == "" {
-				out = "evo-journal-" + time.Now().UTC().Format("20060102-150405") + ".jsonl"
+				out = "evo-journal-" + clock.Now().UTC().Format("20060102-150405") + ".jsonl"
 			}
 			if _, err := os.Lstat(out); err == nil {
 				return clerrors.New(clerrors.CodeUsage,

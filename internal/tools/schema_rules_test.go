@@ -7,6 +7,7 @@ package tools
 import (
 	"errors"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -522,6 +523,42 @@ func TestOneOf_ConflictingAndBlankIDRefusedWithoutHTTP(t *testing.T) {
 					t.Errorf("%s %s %v: made %d HTTP calls, want 0", mode, tc.tool, tc.args, n)
 				}
 			})
+		}
+	}
+}
+
+func TestToolDescriptions_ReferencedToolsExist(t *testing.T) {
+	r := New(nil)
+	ref := regexp.MustCompile(`(?:^|[ (])(?i:from|call|use|with)\s+([a-z][a-z0-9]*_[a-z0-9_]+)\b`)
+	missing := func(desc string) []string {
+		var bad []string
+		for _, m := range ref.FindAllStringSubmatch(desc, -1) {
+			// These are fields of requests or replies, not tool names.
+			switch m[1] {
+			case "cloud_error", "next_tool", "tariff_url", "available_in_project", "filled_by", "preview_token", "next_args", "subnet_id", "upgrade_versions", "operation_id", "no_public_ip":
+				continue
+			}
+			if _, ok := r.Lookup(m[1]); !ok {
+				bad = append(bad, m[1])
+			}
+		}
+		return bad
+	}
+	for _, tl := range r.Tools() {
+		check := func(desc string) {
+			if bad := missing(desc); len(bad) > 0 {
+				t.Errorf("%s: unknown %v in %q", tl.Name, bad, desc)
+			}
+		}
+		check(tl.Description)
+		for _, v := range tl.InputSchema["properties"].(map[string]any) {
+			prop, _ := v.(map[string]any)
+			check(stringArg(prop, "description"))
+		}
+	}
+	for _, word := range []string{"from", "call", "use", "with"} {
+		if bad := missing(word + " disk_types"); len(bad) != 1 || bad[0] != "disk_types" {
+			t.Errorf("%s missed invalid reference", word)
 		}
 	}
 }

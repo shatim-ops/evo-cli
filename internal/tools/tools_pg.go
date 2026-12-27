@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -557,7 +558,7 @@ func (s *Registry) planPgCreate(ctx context.Context, args map[string]any) (*Plan
 		preview["preview"] = p
 		return preview, nil
 	}
-	return &Plan{Preview: preview, PreviewOf: previewOf, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), Preview: preview, PreviewOf: previewOf, Execute: func(ctx context.Context) (string, bool) {
 		body := map[string]any{
 			"name":             name,
 			"project_id":       cli.ProjectID(),
@@ -724,6 +725,27 @@ func (s *Registry) planPgDbCreate(ctx context.Context, args map[string]any) (*Pl
 	}}, nil
 }
 
+// A missing parent is NOT_FOUND, but a readable ERASED cluster proves the
+// child is gone (D26). Decide on the parent before listing any children.
+func (s *Registry) pgChildDeleteCheck(ctx context.Context, cli *postgresql.Client, tool, cid, name string) (string, *Plan, error) {
+	cluster, err := cli.GetCluster(ctx, cid)
+	if err != nil {
+		return "", nil, err
+	}
+	if s.projectBound && (!projectscope.SameExactID(stringArg(cluster, "id"), cid) || !deleteProjectMatches(ctx, cluster, cli.ProjectID())) {
+		return "", nil, notInProject(kindPG, cid)
+	}
+	status := stringArg(cluster, "status")
+	if statusGone(status) {
+		return "", answered(s.alreadyDeletedStatus(tool, "", name, status)), nil
+	}
+	target := map[string]any{"id": cid, "name": stringArg(cluster, "name"), "status": status}
+	if refused := passingRefusal(cid, cid, status, target); refused != nil {
+		return "", refused, nil
+	}
+	return projectField(cluster), alreadyDeleting(cid, status, target), nil
+}
+
 func (s *Registry) planPgDbDelete(ctx context.Context, args map[string]any) (*Plan, error) {
 	cid := stringArg(args, "cluster_id")
 	name := stringArg(args, "name")
@@ -734,10 +756,9 @@ func (s *Registry) planPgDbDelete(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
-	// The cluster first: one that is not there is the call's error
-	// (NOT_FOUND), not a repeat; the database that is not there is (D26).
-	if _, err := cli.GetCluster(ctx, cid); err != nil {
-		return nil, err
+	project, early, err := s.pgChildDeleteCheck(ctx, cli, "pg_db_delete", cid, name)
+	if err != nil || early != nil {
+		return early, err
 	}
 	items, err := cli.ListDatabases(ctx, cid)
 	if err != nil {
@@ -749,7 +770,7 @@ func (s *Registry) planPgDbDelete(ctx context.Context, args map[string]any) (*Pl
 	}
 	preview := map[string]any{"message": i18n.Tf("pg_db_delete PERMANENTLY drops database %q in cluster %s.",
 		"pg_db_delete БЕЗВОЗВРАТНО удаляет базу данных %q в кластере %s.", name, cid)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := cli.DeleteDatabase(ctx, cid, name); err != nil {
 			return s.deleteFailed("pg_db_delete", name, fmt.Errorf(i18n.T("delete database: %w", "удаление базы: %w"), err))
 		}
@@ -808,6 +829,14 @@ func (s *Registry) planPgUserCreate(ctx context.Context, args map[string]any) (*
 			err = noReceipt(err, i18n.Tf("The user may have been made: pg_users cluster_id=%s shows it — read it before any repeat.",
 				"Пользователь мог быть создан: его покажет evo pg users %s — прочитайте до любого повтора.", cid))
 			err = fmt.Errorf(i18n.T("create user: %w", "создание пользователя: %w"), err)
+			// A user confirmed by the list below takes precedence over this hint.
+			var refusal *clierrors.CloudError
+			if errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest {
+				hint := i18n.T(
+					"Do not repeat the same call unchanged. Check the username and make sure the cluster is READY. Verify that the password is encoded in UTF-8 and meets the platform requirements.",
+					"Не повторяйте тот же вызов без изменений. Проверьте имя пользователя и убедитесь, что кластер в статусе READY. Проверьте, что пароль в кодировке UTF-8 и соответствует требованиям платформы.")
+				err = clierrors.Wrap(clierrors.CodeAPIError, err.Error(), hint, err)
+			}
 			return errResult(pgCreateOfExisting(ctx, pgUser, name, users, err)), true
 		}
 		// Never echo the password back.
@@ -948,10 +977,14 @@ func pgNameTaken(ctx context.Context, k pgNamed, name, cluster string, list func
 // platform's 400, API_ERROR, as before.
 const pgPasswordSpecials = `!$%&()*+-,./:;<>=?@[\]^_{|}#`
 
-// pgPasswordRule refuses, before the preview and the question, a password
-// without a character of pgPasswordSpecials: USAGE with the rule and its
-// source, never the password itself (У-4).
+// pgPasswordRule checks the encoding and special character before the
+// preview and the question, without echoing the password.
 func pgPasswordRule(password string) error {
+	if !utf8.ValidString(password) || strings.IndexByte(password, 0) >= 0 {
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("password must be UTF-8 without NUL bytes", "Пароль должен быть в кодировке UTF-8 без нулевых байтов"),
+			i18n.T("Check the password encoding and remove any NUL bytes.", "Проверьте кодировку пароля и удалите нулевые байты."))
+	}
 	if strings.ContainsAny(password, pgPasswordSpecials) {
 		return nil
 	}
@@ -972,10 +1005,9 @@ func (s *Registry) planPgUserDelete(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	// The cluster first: one that is not there is the call's error
-	// (NOT_FOUND), not a repeat; the user that is not there is (D26).
-	if _, err := cli.GetCluster(ctx, cid); err != nil {
-		return nil, err
+	project, early, err := s.pgChildDeleteCheck(ctx, cli, "pg_user_delete", cid, name)
+	if err != nil || early != nil {
+		return early, err
 	}
 	items, err := cli.ListUsers(ctx, cid)
 	if err != nil {
@@ -987,7 +1019,7 @@ func (s *Registry) planPgUserDelete(ctx context.Context, args map[string]any) (*
 	}
 	preview := map[string]any{"message": i18n.Tf("pg_user_delete PERMANENTLY deletes user %q in cluster %s.",
 		"pg_user_delete БЕЗВОЗВРАТНО удаляет пользователя %q в кластере %s.", name, cid)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := cli.DeleteUser(ctx, cid, name); err != nil {
 			return s.deleteFailed("pg_user_delete", name, fmt.Errorf(i18n.T("delete user: %w", "удаление пользователя: %w"), err))
 		}

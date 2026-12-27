@@ -1945,7 +1945,10 @@ func TestProvision_LocalDSAKeyRefusedBeforeWrites(t *testing.T) {
 				if surface == "allow_project" {
 					s.SetProjectPolicy(projectscope.New([]string{pvProject}))
 				}
-				answer, raw, failed := callStdioMCPTool(t, s, "provision", map[string]any{"name": "local-key", "confirmed": true})
+				args := map[string]any{"name": "local-key"}
+				args["preview_id"] = stdioDetails(t, s, "provision", args)["preview_id"]
+				args["confirmed"] = true
+				answer, raw, failed := callStdioMCPTool(t, s, "provision", args)
 				response = raw
 				if !failed || answer["reason"] != clerrors.CodeConfigInvalid {
 					t.Errorf("MCP error %t, reason %v", failed, answer["reason"])

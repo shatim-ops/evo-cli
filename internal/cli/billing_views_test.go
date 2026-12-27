@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 )
@@ -92,9 +93,15 @@ const finopsAnswer = `{
  "budget":{"monthly":10000,"projected_monthly":12498.3,"over":true,"pct":124.98}
 }`
 
+func setBillingViewClock(t *testing.T) {
+	t.Helper()
+	prev := clock.Now
+	clock.Now = func() time.Time { return time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { clock.Now = prev })
+}
+
 func TestRenderBillingFinops(t *testing.T) {
-	billingNow = func() time.Time { return time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC) }
-	t.Cleanup(func() { billingNow = time.Now })
+	setBillingViewClock(t)
 	got := renderRU(t, renderBillingFinops, finopsAnswer)
 	for _, want := range []string{
 		"Отчёт FinOps: договор agr-1 · 22.09–21.10 (30 дн.)",
@@ -127,6 +134,7 @@ func TestRenderBillingFinops(t *testing.T) {
 // view says why, in Russian words of the answer's state, not its English
 // text.
 func TestRenderBillingFinops_ProjectScope(t *testing.T) {
+	setBillingViewClock(t)
 	got := renderRU(t, renderBillingFinops, `{
  "period":{"start":"2026-10-01","end":"2026-10-02","days":2},
  "prev_period":{"start":"2026-09-29","end":"2026-09-30"},
@@ -148,8 +156,7 @@ func TestRenderBillingFinops_ProjectScope(t *testing.T) {
 }
 
 func TestRenderBillingConsumption(t *testing.T) {
-	billingNow = func() time.Time { return time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC) }
-	t.Cleanup(func() { billingNow = time.Now })
+	setBillingViewClock(t)
 	got := renderRU(t, renderBillingConsumption, `{
  "period":{"start":"2026-10-01","end":"2026-10-21"},"currency":"RUB",
  "total":12498.33,"total_with_nds":14998,"records":485,
@@ -251,6 +258,28 @@ func TestBillingHelp_ExplainsLimitTruncationTotalAndFullBreakdown(t *testing.T) 
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("truncated consumption render missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestBillingViewsUseUTCYear(t *testing.T) {
+	prev := clock.Now
+	t.Cleanup(func() { clock.Now = prev })
+	const answer = `{"period":{"start":"2025-12-31","end":"2025-12-31"}}`
+	for _, tc := range []struct {
+		hour int
+		want string
+	}{
+		{2, "31.12 (1 дн.)"},
+		{3, "31.12.2025 (1 дн.)"},
+	} {
+		clock.Now = func() time.Time {
+			return time.Date(2026, 1, 1, tc.hour, 0, 0, 0, time.FixedZone("UTC+03", 3*60*60))
+		}
+		for _, render := range []renderFunc{renderBillingFinops, renderBillingConsumption} {
+			if got := renderRU(t, render, answer); !strings.Contains(got, tc.want) {
+				t.Errorf("at %v: missing %q in %s", clock.Now(), tc.want, got)
+			}
 		}
 	}
 }

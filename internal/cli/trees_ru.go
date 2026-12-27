@@ -176,7 +176,9 @@ var columnHeaderRU = map[string]string{
 	"free_tier":       "Бесплатный уровень",
 	"size_gb":         "Размер, ГБ",
 	"disk_type":       "Тип",
-	"attached_to":     "Подключён к",
+	"attached":        "Подключён",
+	"attached_to":     "ВМ",
+	"servers":         "Серверы Bare Metal",
 	"enabled":         "Открыта",
 }
 

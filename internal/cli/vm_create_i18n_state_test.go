@@ -83,9 +83,9 @@ func TestVMCreate_PostCreateLanguage_PortsAndWarnings(t *testing.T) {
 				}
 				var reply map[string]any
 				if mode == "stdio" {
-					reply = stdioDetails(t, servers.stdio, "provision", args)
+					reply = toolTextDetails(t, "provision", approvedStdioRaw(t, servers.stdio, "provision", args))
 				} else {
-					reply = httpDetails(t, servers.http, "provision", args)
+					reply = toolTextDetails(t, "provision", approvedHTTPRaw(t, servers.http, "provision", args))
 				}
 				msg, _ := reply["message"].(string)
 				if reply["status"] != "ok" || !strings.Contains(msg, "Ports: opened ports 80.") {

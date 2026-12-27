@@ -11,7 +11,7 @@
 | `k8s_options` | `evo k8s options` | reads |  |
 | `k8s_plan` | `evo k8s plan` | reads |  |
 | `k8s_create` | `evo k8s create` | creates: id in `cluster_id`; found with `k8s_list`; deleted with `k8s_delete` |  |
-| `k8s_kubeconfig` | `evo k8s kubeconfig` | returns a kubeconfig; mints a token of the cluster | `cluster_id` ← `k8s_list` |
+| `k8s_kubeconfig` | `evo k8s kubeconfig` | reveals a secret | `cluster_id` ← `k8s_list` |
 | `k8s_delete` | `evo k8s delete` | deletes; a repeat answers `already_deleted` | `cluster_id` ← `k8s_list` |
 | `k8s_upgrade` | `evo k8s upgrade` | changes (irreversible) | `cluster_id` ← `k8s_list` |
 | `k8s_operation` | `evo k8s operation` | reads |  |

@@ -804,6 +804,7 @@
   "compute GET /api/v1/disks": [
    "items[]",
    "items[].availability_zone",
+   "items[].availability_zone.enabled",
    "items[].availability_zone.id",
    "items[].availability_zone.name",
    "items[].bootable",
@@ -815,6 +816,13 @@
    "items[].disk_type.name",
    "items[].encrypted",
    "items[].id",
+   "items[].image",
+   "items[].image.display_name",
+   "items[].image.free_tier_enabled",
+   "items[].image.icon",
+   "items[].image.id",
+   "items[].image.name",
+   "items[].image.type",
    "items[].modified_time",
    "items[].name",
    "items[].project",
@@ -822,6 +830,9 @@
    "items[].project.product_instance_id",
    "items[].readonly",
    "items[].serial_id",
+   "items[].servers[]",
+   "items[].servers[].id",
+   "items[].servers[].name",
    "items[].shared",
    "items[].size",
    "items[].state",
@@ -840,6 +851,7 @@
   ],
   "compute GET /api/v1/disks/{disk_id}": [
    "availability_zone",
+   "availability_zone.enabled",
    "availability_zone.id",
    "availability_zone.name",
    "bootable",
@@ -851,6 +863,13 @@
    "disk_type.name",
    "encrypted",
    "id",
+   "image",
+   "image.display_name",
+   "image.free_tier_enabled",
+   "image.icon",
+   "image.id",
+   "image.name",
+   "image.type",
    "modified_time",
    "name",
    "project",
@@ -858,6 +877,9 @@
    "project.product_instance_id",
    "readonly",
    "serial_id",
+   "servers[]",
+   "servers[].id",
+   "servers[].name",
    "shared",
    "size",
    "state",
@@ -1470,10 +1492,12 @@
   "compute POST /api/v1/disks": [
    "availability_zone_id",
    "availability_zone_name",
+   "bootable",
    "description",
    "disk_type_id",
    "disk_type_name",
    "encrypted",
+   "image_id",
    "name",
    "project_id",
    "readonly",
@@ -1483,9 +1507,12 @@
    "tag_names[]"
   ],
   "compute POST /api/v1/disks/{disk_id}/attach": [
+   "primary",
+   "server_id",
    "vm_id"
   ],
   "compute POST /api/v1/disks/{disk_id}/detach": [
+   "server_id",
    "vm_id"
   ],
   "compute POST /api/v1/floating-ips": [
@@ -1581,14 +1608,15 @@
    "state"
   ],
   "compute PUT /api/v1/disks/{disk_id}": [
+   "bootable",
    "description",
    "encrypted",
    "name",
    "readonly",
    "shared",
    "size",
-   "tag_ids[]",
-   "tag_names[]"
+   "tag_ids",
+   "tag_names"
   ],
   "compute PUT /api/v1/floating-ips/{floating_ip_id}": [
    "description",

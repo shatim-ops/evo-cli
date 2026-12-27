@@ -207,8 +207,8 @@ func newIntentCmd() *cobra.Command {
 		Use:   "close <id>",
 		Short: i18n.T("Close the local review of one receipt in a terminal", "Закрыть разбор одной локальной квитанции в терминале"),
 		Long: i18n.T(
-			"Close the local diagnostic review of one unchanged receipt in an interactive terminal on Unix (macOS, Linux). On Windows this command returns CONFIG_INVALID without modifying files; Windows support is planned for 1.11.",
-			"Закрывает локальный диагностический разбор одной неизменённой квитанции в интерактивном терминале на Unix (macOS, Linux). На Windows команда возвращает CONFIG_INVALID без изменения файлов; поддержка Windows запланирована на 1.11.",
+			"Close the local diagnostic review of one unchanged receipt in an interactive terminal on Unix (macOS, Linux). On Windows this command returns CONFIG_INVALID without modifying files.",
+			"Закрывает локальный диагностический разбор одной неизменённой квитанции в интерактивном терминале на Unix (macOS, Linux). На Windows команда возвращает CONFIG_INVALID без изменения файлов.",
 		),
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

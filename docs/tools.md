@@ -54,7 +54,7 @@
 | `backup_get` | `evo backup get` | нет | `backup_id` | A backup by id (from backup_list): the fields of its row, its description and plan, whether its source still exists, and the source as the backup holds it (a … | Резервная копия по id: исходный ресурс, существует ли он, план копирования |
 | `backup_create` | `evo backup create` | да | `name`, `vm_id` или `disk_id` | Back up a VM or a disk (vm_id or disk_id). | Резервная копия ВМ или диска (платно) |
 | `backup_delete` | `evo backup delete` | удаляет | `backup_id` | Permanently delete a backup: what it holds cannot be restored after; resources restored from it stay. | Удалить резервную копию |
-| `backup_restore` | `evo backup restore` | да | `backup_id`, `name` | Restore a disk's backup into a new disk (billable); the backup and the disk it was made of are not changed. | Восстановить копию диска в новый диск (платно) |
+| `backup_restore` | `evo backup restore` | да | `backup_id`, `name` | Restore a disk backup to a new billable disk. | Восстановить копию диска в новый диск (платно) |
 
 ## billing
 
@@ -73,8 +73,8 @@
 | `ca_deploy` | `evo ca deploy` | да | `name`, `image` | Deploy a serverless Container App from an image. | Развернуть приложение Container Apps из образа контейнера (асинхронно) |
 | `ca_delete` | `evo ca delete` | удаляет | `name` | Delete a Container App by name. | Удалить приложение Container Apps (асинхронно) |
 | `ca_logs` | `evo ca logs` | нет | `name` | Get recent logs of a Container App: the last 100 lines by time, oldest first (app logs are the container's stdout/stderr). | Последние журналы приложения Container Apps |
-| `ca_start` | `evo ca start` | да | `name` | Start a stopped Container App (it is billed while running). | Запустить остановленное приложение Container Apps |
-| `ca_stop` | `evo ca stop` | да | `name` | Stop a running Container App (it stops serving requests). | Остановить приложение Container Apps |
+| `ca_start` | `evo ca start` | да | `name` | Start a stopped Container App. | Запустить остановленное приложение Container Apps |
+| `ca_stop` | `evo ca stop` | удаляет | `name` | Stop a running Container App (it stops serving requests). | Остановить приложение Container Apps |
 
 ## cert
 
@@ -103,18 +103,18 @@
 | `deploy_plan` | `evo deploy plan` | нет | — | Read-only VM plan: size, image, zone, disk, cost (no license), plan_id. | Шаг 1 мастера развёртывания: рассчитать ВМ и её цену, ничего не создавая |
 | `deploy_apply` | `evo deploy apply` | да | `plan_id` | Creates only the VM from a deploy_plan plan_id (STEP 2): a compose project goes through deploy. | Создать только ВМ по плану, без приложения (шаг 2 мастера; compose запускает evo deploy) |
 | `open_ports` | `evo vpc open-ports` | да | `security_group`, `ports` | Open inbound ports on a Cloud.ru security group (add ingress rules, tcp, from 0.0.0.0/0 by default). | Открыть входящие порты в группе безопасности |
-| `close_ports` | `evo vpc close-ports` | да | `security_group`, `ports` | Delete ingress rules for the given ports in a Cloud.ru security group (defaults: tcp, 0.0.0.0/0). | Закрыть входящие порты в группе безопасности |
+| `close_ports` | `evo vpc close-ports` | удаляет | `security_group`, `ports` | Delete ingress rules for the given ports in a Cloud.ru security group (defaults: tcp, 0.0.0.0/0). | Закрыть входящие порты в группе безопасности |
 
 ## disk
 
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
 |---|---|---|---|---|---|
 | `list_disk_types` | `evo disk types` | нет | — | List available Cloud.ru disk types (UUID + name, e.g. | Типы дисков (UUID и имя, например SSD или HDD) |
-| `disk_list` | `evo disk list` | нет | — | List block-storage disks (id, name, size_gb, state, disk_type, zone, attached VMs). | Диски: id, имя, размер, состояние, тип, зона, к каким ВМ подключены |
+| `disk_list` | `evo disk list` | нет | — | List block-storage disks (id, name, size_gb, state, disk_type, zone, attached VMs and Bare Metal servers). | Диски: id, имя, размер, состояние, тип, зона, подключения к ВМ и Bare Metal |
 | `disk_get` | `evo disk get` | нет | `disk_id` | Read a block-storage disk by UUID in one disk GET. | Карточка диска по UUID, включая шифрование и подключённые ВМ |
-| `disk_create` | `evo disk create` | да | `name`, `size_gb` | Create a block-storage disk. | Создать диск (с --attach-to — в зоне ВМ и сразу подключить) |
+| `disk_create` | `evo disk create` | да | `name`, `size_gb` | Create a disk. | Создать диск (с --attach-to — в зоне ВМ и сразу подключить) |
 | `disk_attach` | `evo disk attach` | да | `disk_id`, `vm` | Attach an existing disk to a VM (POST /disks/{id}/attach). | Подключить диск к ВМ (диск и ВМ должны быть в одной зоне) |
-| `disk_detach` | `evo disk detach` | да | `disk_id`, `vm` | Detach a disk from a VM (POST /disks/{id}/detach). | Отключить диск от ВМ |
+| `disk_detach` | `evo disk detach` | удаляет | `disk_id`, `vm` | Detach a disk from a VM (POST /disks/{id}/detach). | Отключить диск от ВМ |
 | `disk_resize` | `evo disk resize` | да | `disk_id`, `size_gb` | Grow a disk in place (up to 16384 GB). | Увеличить диск (только рост; затем расширьте раздел и файловую систему на ВМ) |
 | `disk_delete` | `evo disk delete` | удаляет | `disk_id` | Permanently delete a disk and all its data (irreversible). | Удалить диск и все данные на нём (безвозвратно) |
 
@@ -146,7 +146,7 @@
 | `image_list` | `evo image list` | нет | — | Search the VM image catalogue: OS images (type public), Marketplace products (marketplace), the project's own images (private). | Поиск образов: ОС (public), маркетплейс (marketplace), образы проекта (private) |
 | `marketplace_list` | `evo marketplace list` | нет | — | Read-only: what Cloud.ru offers to deploy, in one list: shared-catalogue VM images and Managed Kubernetes addons. | Витрина: ОС, продукты маркетплейса и плагины Kubernetes одним списком, с командой развёртывания |
 | `list_images` | `evo list-images` | нет | — | List available Cloud.ru VM boot images (UUID + name). | Загрузочные образы ВМ (UUID и имя) |
-| `image_create` | `evo image create` | да | `name`, `disk_id` | Create a VM image from a detached bootable disk (disk_detach; disk_list: 'available'). | Создать образ ВМ из загрузочного диска (платно, асинхронно) |
+| `image_create` | `evo image create` | да | `name`, `disk_id` | Image from detached bootable disk. | Создать образ ВМ из загрузочного диска (платно, асинхронно) |
 | `image_get` | `evo image get` | нет | `image` или `image_id` | Get one VM image by name, display name or UUID (exact name, exact display_name, then a unique substring; several matches: USAGE with candidates[]). | Образ по имени или UUID: минимум ресурсов, зоны, поля и кто их заполнит, команда создания ВМ |
 | `image_delete` | `evo image delete` | удаляет | `image_id` | Delete a VM image. | Удалить образ ВМ |
 
@@ -159,7 +159,7 @@
 | `k8s_options` | `evo k8s options` | нет | — | List available Kubernetes versions (by release channel), node flavors and zones for mk8s; a flavor's purpose (CONTROLPLANE/DATAPLANE) when named. | Версии Kubernetes, flavor узлов и зоны для кластеров |
 | `k8s_plan` | `evo k8s plan` | нет | — | Preview Managed Kubernetes version, control-plane flavor, master count, subnet and service account. | Шаг 1: рассчитать конфигурацию кластера, ничего не создавая |
 | `k8s_create` | `evo k8s create` | да | — | STEP 2 for Managed Kubernetes: create the cluster resolved by k8s_plan, with the same args. | Шаг 2: создать кластер по расчёту k8s plan (платно, асинхронно, около 10 минут) |
-| `k8s_kubeconfig` | `evo k8s kubeconfig` | побочно | `cluster_id` | Get the kubeconfig of a Managed Kubernetes cluster. | kubeconfig кластера (по умолчанию со встроенным токеном примерно на час) |
+| `k8s_kubeconfig` | `evo k8s kubeconfig` | нет, секрет | `cluster_id` | Get the kubeconfig of a Managed Kubernetes cluster. | kubeconfig кластера (по умолчанию со встроенным токеном примерно на час) |
 | `k8s_delete` | `evo k8s delete` | удаляет | `cluster_id` | Permanently delete a Managed Kubernetes cluster. | Удалить кластер Managed Kubernetes (асинхронно) |
 | `k8s_upgrade` | `evo k8s upgrade` | да (необратимо) | `cluster_id`, `version` | Irreversibly upgrade a billable Managed Kubernetes cluster control plane to an explicit version from versionUpgrade.availableVersions ('latest' is refused). | Обновить версию плоскости управления кластера Managed Kubernetes (необратимо) |
 | `k8s_operation` | `evo k8s operation` | нет | `operation_id` | Poll a Managed Kubernetes async operation by id (from k8s_create, k8s_delete and the node pool changes). | Состояние асинхронной операции Managed Kubernetes |
@@ -168,7 +168,7 @@
 | `k8s_nodepool_scale` | `evo k8s nodepool-scale` | удаляет | `nodepool_id`, `count` | Set the number of nodes of a Managed Kubernetes node pool with a fixed count. | Изменить число узлов группы узлов Managed Kubernetes |
 | `k8s_nodepool_upgrade` | `evo k8s nodepool-upgrade` | да (необратимо) | `nodepool_id`, `version` | Irreversibly upgrade a billable Managed Kubernetes node pool to an explicit version from upgrade_versions ('latest' is refused). | Обновить версию группы узлов Managed Kubernetes (необратимо) |
 | `k8s_nodepool_delete` | `evo k8s nodepool-delete` | удаляет | `nodepool_id` | Permanently delete a node pool of a Managed Kubernetes cluster: its nodes are deleted with the data on their disks, and their pods are evicted. | Удалить группу узлов кластера Managed Kubernetes (асинхронно) |
-| `k8s_add_nodepool` | `evo k8s add-nodepool` | да | `cluster_id` | Add a Kubernetes worker node pool. | Добавить группу рабочих узлов (платно, асинхронно) |
+| `k8s_add_nodepool` | `evo k8s add-nodepool` | да | `cluster_id` | Add a worker pool asynchronously. | Добавить группу рабочих узлов (платно, асинхронно) |
 | `k8s_addons` | `evo k8s addons` | нет | — | Search the Managed Kubernetes addon catalogue (ingress, cert-manager, monitoring, CSI drivers, …). | Каталог плагинов Kubernetes: поиск по имени и описанию, категория, платность |
 | `k8s_addon_versions` | `evo k8s addon-versions` | нет | `name` | Releases of one Managed Kubernetes addon, newest first: version (appVersion, what k8s_add_addon takes), addon_version, mode (ACTIVE, EXPERIMENTAL … | Версии плагина: режим поддержки, требования к кластеру, схема настроек |
 | `k8s_add_addon` | `evo k8s add-addon` | удаляет | `cluster_id`, `name` | Install a Managed Kubernetes addon. | Установить плагин в кластер (асинхронно; версия по умолчанию — последняя активная) |
@@ -184,7 +184,7 @@
 | `kafka_get` | `evo kafka get` | нет | `cluster_id` | Get a Managed Kafka cluster by id (status, kafka_hosts, brokers, version). | Кластер Kafka по ID: состояние, адреса, брокеры, версия |
 | `kafka_versions` | `evo kafka versions` | нет | — | List available Managed Kafka versions (id + name). | Доступные версии Managed Kafka |
 | `kafka_specs` | `evo kafka specs` | нет | — | List Managed Kafka flavor specifications (id, cpu, memory_gb, min_storage_gb, min/max_brokers) for a version. | Конфигурации кластера Kafka для версии: CPU, память, хранилище, брокеры |
-| `kafka_create` | `evo kafka create` | да | `name` | Create a Managed Kafka cluster. | Создать кластер Managed Kafka (платно, асинхронно) |
+| `kafka_create` | `evo kafka create` | да | `name` | Managed Kafka. | Создать кластер Managed Kafka (платно, асинхронно) |
 | `kafka_delete` | `evo kafka delete` | удаляет | `cluster_id` | Delete a Managed Kafka cluster by id AND its data. | Удалить кластер Kafka вместе с данными (асинхронно) |
 | `kafka_operation` | `evo kafka operation` | нет | `operation_id` | Poll a Managed Kafka async operation by id (from kafka_create/kafka_delete). | Состояние асинхронной операции Kafka |
 
@@ -206,7 +206,7 @@
 | `tg_get` | `evo tg get` | нет | `id` | Get details of one target group by id (from tg_list): member VMs, vpc, status. | Группа целей по ID: ВМ, VPC, состояние |
 | `tg_create` | `evo tg create` | да | `name`, `vm_id` или `targets` | Create a target group (the set of VMs a load balancer distributes traffic to). | Создать группу целей балансировщика (асинхронно) |
 | `tg_delete` | `evo tg delete` | удаляет | `id` | Delete a target group by id (from tg_list). | Удалить группу целей (асинхронно) |
-| `lb_create` | `evo lb create` | да | `name`, `target_group_id`, `port` | Create an L4 TCP load balancer in front of a target group, billable: it forwards TCP and terminates no TLS (HTTPS ends on the VM). | Создать балансировщик L4 перед группой целей (платно, асинхронно) |
+| `lb_create` | `evo lb create` | да | `name`, `target_group_id`, `port` | Billable L4 TCP load balancer. | Создать балансировщик L4 перед группой целей (платно, асинхронно) |
 | `lb_delete` | `evo lb delete` | удаляет | `id` | Delete a load balancer by id (from lb_list). | Удалить балансировщик (асинхронно) |
 
 ## org
@@ -244,7 +244,7 @@
 | `redis_get` | `evo redis get` | нет | `cluster_id` | Get a Managed Redis cluster by id (status, redis_hosts, type, shards, replicas). | Кластер Redis по ID: состояние, адреса, тип, шарды, реплики |
 | `redis_versions` | `evo redis versions` | нет | — | List available Managed Redis versions (id + name). | Доступные версии Managed Redis |
 | `redis_specs` | `evo redis specs` | нет | — | List Managed Redis flavor specifications (id, cpu, memory_gb, deployment_mode, min_storage_gb) for a version. | Конфигурации кластера Redis для версии: CPU, память, режим, хранилище |
-| `redis_create` | `evo redis create` | да | `name` | Create Managed Redis cluster. | Создать кластер Managed Redis (платно, асинхронно) |
+| `redis_create` | `evo redis create` | да | `name` | Redis. | Создать кластер Managed Redis (платно, асинхронно) |
 | `redis_delete` | `evo redis delete` | удаляет | `cluster_id` | Delete a Managed Redis cluster by id AND its data. | Удалить кластер Redis вместе с данными (асинхронно) |
 | `redis_operation` | `evo redis operation` | нет | `operation_id` | Poll a Managed Redis async operation by id (from redis_create/redis_delete). | Состояние асинхронной операции Redis |
 

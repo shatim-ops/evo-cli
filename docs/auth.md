@@ -512,11 +512,14 @@ SYSTEM и Administrators. В файле до 8192 байт печатного AS
 Браузер получает настройки рабочего стола, в том числе `BROWSER`,
 `KDE_SESSION_VERSION`, `DISPLAY`, `XAUTHORITY` и `DBUS_SESSION_BUS_ADDRESS`.
 Только `kubectl` и `helm` получают `HELM_REGISTRY_CONFIG`,
-`HELM_REPOSITORY_CONFIG`, `HELM_CACHE_HOME`, `HELM_PLUGINS` и `DOCKER_CONFIG`.
+`HELM_REPOSITORY_CONFIG`, `HELM_CACHE_HOME`, `HELM_CONFIG_HOME`, `HELM_DATA_HOME`,
+`HELM_PLUGINS` и `DOCKER_CONFIG`.
 В обоих случаях evo исключает `CLOUDRU_*`, `EVO_MODULE_*` и `MCP_BEARER_TOKEN`
 независимо от регистра. Переменные `ALL_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`
 и `NO_PROXY` со знаком `@` не передаются дочерним процессам, чтобы имя и
-пароль из адреса прокси не попали в сообщения об ошибках.
+пароль из адреса прокси не попали в сообщения об ошибках. С 1.11 evo
+предупреждает об этом в stderr один раз за процесс для каждого имени
+переменной. Значение не выводится. Укажите адрес прокси без учётных данных.
 
 Переменные установщика (`CLOUDRU_VM_VERSION`, `INSTALL_DIR`,
 `CLOUDRU_VM_BASE_URL`) — в [install.md](install.md#linux-и-macos-installsh).
@@ -525,7 +528,7 @@ SYSTEM и Administrators. В файле до 8192 байт печатного AS
 терминала на Unix (macOS, Linux). Любое непустое значение `CI`,
 `GITHUB_ACTIONS`, `GITLAB_CI`, `JENKINS_URL`, `TF_BUILD`, `BUILDKITE`,
 `CIRCLECI` или `TEAMCITY_VERSION` блокирует эту команду. На Windows команда
-возвращает `CONFIG_INVALID` без изменения файлов (поддержка запланирована на 1.11).
+возвращает `CONFIG_INVALID` без изменения файлов.
 
 ## Что хранится на машине
 

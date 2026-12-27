@@ -138,14 +138,14 @@ func TestCreateWithoutParentRechecksAtDispatch(t *testing.T) {
 			case "iam":
 				want = "AUTH_FAILED"
 				refused := false
-				x.tokens = ProfileResolver(func() (ProfileTokenSource, error) {
+				x.tokens = ProfileResolver(func() (ProfileTokenSource, string, error) {
 					if refused {
-						return nil, clerrors.New(clerrors.CodeAuthFailed, privateText, profileSecret)
+						return nil, "", clerrors.New(clerrors.CodeAuthFailed, privateText, profileSecret)
 					}
 					return func(context.Context) (auth.Token, error) {
 						t.Fatal("unexpected IAM call")
 						return auth.Token{}, nil
-					}, nil
+					}, "fixture", nil
 				})
 				revoke = func() { refused = true }
 			case "busy":

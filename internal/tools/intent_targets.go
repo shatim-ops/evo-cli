@@ -42,7 +42,7 @@ func vmTarget(tool string) func(ctx context.Context, r *Registry, args map[strin
 		if err != nil {
 			return "", "", err
 		}
-		_, target := intentResource(tool, map[string]any{"vm_id": vm.ID})
+		_, target := r.intentResource(tool, map[string]any{"vm_id": vm.ID})
 		return "", target, nil
 	}
 }
@@ -104,7 +104,7 @@ func groupTarget(tool, arg string, valid func(args map[string]any) error) func(c
 		if err != nil {
 			return "", "", err
 		}
-		_, target := intentResource(tool, map[string]any{arg: group.ID})
+		_, target := r.intentResource(tool, map[string]any{arg: group.ID})
 		return "", target, nil
 	}
 }
@@ -225,7 +225,7 @@ func validManualIntentTarget(in intent.Intent) bool {
 			return false
 		}
 	} else {
-		wantName, wantTarget = intentResource(in.Tool, args)
+		wantName, wantTarget = decls[in.Tool].intentResource(args)
 	}
 	if wantName != in.Name || wantTarget != in.Target {
 		return false

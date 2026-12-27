@@ -168,6 +168,15 @@ func pgSurfaces(t *testing.T, world, verb string, arguments map[string]any, args
 		t.Fatal(err)
 	}
 	delete(details, "approval")
+	if verb == "create" {
+		cliID, _ := env.Preview.Details["preview_id"].(string)
+		mcpID, _ := details["preview_id"].(string)
+		if cliID == "" || mcpID == "" || cliID == mcpID {
+			t.Fatal("create previews must have distinct, session-bound IDs")
+		}
+		delete(details, "preview_id")
+		delete(env.Preview.Details, "preview_id")
+	}
 	if !reflect.DeepEqual(env.Preview.Details, details) {
 		t.Fatalf("CLI %v differs from MCP %v", env.Preview.Details, details)
 	}

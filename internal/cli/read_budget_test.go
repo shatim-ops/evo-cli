@@ -50,7 +50,7 @@ var answerBudget = map[string]listBudget{
 	"disk_list disks":                       {1, 140}, // 112
 	"dns_records records":                   {1, 130}, // 103
 	"dns_zones zones":                       {2, 220}, // 172
-	"doctor checks":                         {7, 120}, // 94
+	"doctor checks":                         {8, 120}, // 102, including the journal of changes
 	"history lines":                         {3, 330}, // 264
 	"history live":                          {1, 360}, // 284
 	"iam_service_accounts service_accounts": {1, 170}, // 130

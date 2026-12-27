@@ -389,9 +389,8 @@ func TestPaidCreate_TheQuestionOfAConsentedRepeatCarriesThePreview(t *testing.T)
 // the preview is neither a refusal nor a send.
 func TestIntent_TheQuestionStaysWhenThePreviewCannotBeMade(t *testing.T) {
 	const tool = "cert_renew"
-	everySendIsAChange[tool] = changeRule{read: "cert_get"}
-	t.Cleanup(func() { delete(everySendIsAChange, tool) })
 	r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+	r.tools[r.byName[tool]].Decl.Change = changeRule{read: "cert_get"}
 	eng, _ := r.newEngine(nil)
 	if _, err := intent.Open(intent.Dir(eng.StateDir), intent.Intent{Tool: tool, Target: "certificate_id=" + resMine, Key: eng.Maker()}); err != nil {
 		t.Fatal(err)

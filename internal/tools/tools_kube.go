@@ -28,15 +28,16 @@ var (
 )
 
 // kubeconfigForCluster fetches a cluster's kubeconfig with an embedded bearer
-// token (no cloudlogin needed), ready to hand to kubectl/helm.
-func (s *Registry) kubeconfigForCluster(ctx context.Context, clusterID string) (string, error) {
+// token (no cloudlogin needed), ready to hand to kubectl/helm. The caller must
+// redact the returned token from all subprocess output and errors.
+func (s *Registry) kubeconfigForCluster(ctx context.Context, clusterID string) (string, string, error) {
 	cli, _, _, err := s.k8sClient(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	cfg, err := cli.GetKubeConfig(ctx, clusterID, "")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	plain := cfg
 	if b, e := base64.StdEncoding.DecodeString(cfg); e == nil && len(b) > 0 {
@@ -44,14 +45,18 @@ func (s *Registry) kubeconfigForCluster(ctx context.Context, clusterID string) (
 	}
 	keyID, secret := s.accessKey(ctx)
 	if keyID == "" || secret == "" {
-		return "", errors.New(i18n.T("no Cloud.ru access key configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — cannot mint a kube token",
+		return "", "", errors.New(i18n.T("no Cloud.ru access key configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — cannot mint a kube token",
 			"не задан ключ доступа Cloud.ru (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET): токен для кластера не получить"))
 	}
 	tok, err := mk8s.FetchOIDCToken(ctx, mk8s.OIDCURLFromKubeconfig(plain), keyID, secret)
 	if err != nil {
-		return "", fmt.Errorf(i18n.T("kube token exchange: %w", "получение токена кластера: %w"), err)
+		return "", "", fmt.Errorf(i18n.T("kube token exchange: %w", "получение токена кластера: %w"), err)
 	}
-	return mk8s.EmbedToken(plain, tok)
+	embedded, err := mk8s.EmbedToken(mk8s.SanitizeKubeconfig(plain), tok)
+	if err != nil {
+		return "", "", err
+	}
+	return embedded, tok, nil
 }
 
 // readOnlyKubectl is the allowlist of verbs that run freely; anything else
@@ -70,6 +75,7 @@ var readOnlyKubectl = map[string]bool{
 var readOnlySubcommands = map[string]map[string]bool{
 	"rollout": {"status": true, "history": true},
 	"auth":    {"can-i": true, "whoami": true},
+	"config":  {"view": true, "current-context": true, "get-contexts": true, "get-clusters": true, "get-users": true},
 }
 
 // kubectlHostFlags make even a read verb reach beyond the cluster, so a
@@ -88,7 +94,7 @@ var readOnlySubcommands = map[string]map[string]bool{
 // form: -o x, -ox, -o=x, --output=x, --output x) (release audit, REL-4).
 var kubectlHostFlags = map[string]bool{
 	"f": true, "filename": true, "k": true, "kustomize": true, "output-directory": true,
-	"cache-dir": true,
+	"cache-dir": true, "raw": true, "flatten": true, // can expose local credentials
 }
 
 // kubectlReadOnly reports whether kubectl args (verb first) only read.
@@ -181,14 +187,17 @@ func (s *Registry) planK8sKubectl(_ context.Context, args map[string]any) (*Plan
 		}
 		return answered(usageResult(kubetools.UnknownVerbError(w)), true), nil
 	}
-	msg := i18n.Tf("kubectl %q changes the cluster. (Read-only verbs run without confirmation.)",
-		"kubectl %q меняет кластер. (Команды чтения выполняются без подтверждения.)", verb)
+	msg := i18n.Tf("Check the arguments of kubectl %q before confirming. The command may change the cluster or its configuration, access local files or expose sensitive data.",
+		"Перед подтверждением проверьте аргументы kubectl %q. Команда может изменить кластер или его конфигурацию, обратиться к локальным файлам или раскрыть конфиденциальные данные.", verb)
 	preview := map[string]any{"message": msg}
-	masked := secretsent.KubectlValues(fields)
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		kc, err := s.kubeconfigForCluster(ctx, clusterID)
+		kc, tok, err := s.kubeconfigForCluster(ctx, clusterID)
 		if err != nil {
 			return errResult(err), true
+		}
+		masked := secretsent.KubectlValues(fields)
+		if tok != "" {
+			masked = append(masked, tok)
 		}
 		timeout, capped := callBound(ctx, 90*time.Second)
 		out, err := runKubectl(ctx, kc, "", timeout, fields...)
@@ -260,17 +269,22 @@ func (s *Registry) planK8sApply(_ context.Context, args map[string]any) (*Plan, 
 			"k8s_apply меняет кластер."),
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		kc, err := s.kubeconfigForCluster(ctx, clusterID)
+		kc, tok, err := s.kubeconfigForCluster(ctx, clusterID)
 		if err != nil {
 			return errResult(err), true
+		}
+		var masked []string
+		if tok != "" {
+			masked = append(masked, tok)
 		}
 		kargs := []string{"apply", "-f", "-"}
 		if ns := stringArg(args, "namespace"); ns != "" {
 			kargs = append(kargs, "-n", ns)
 		}
-		out, err := kubetools.Kubectl(ctx, kc, manifest, 120*time.Second, kargs...)
+		out, err := runKubectl(ctx, kc, manifest, 120*time.Second, kargs...)
+		out = secretsent.MaskText(out, masked)
 		if err != nil {
-			return errAnswer(err, map[string]any{"output": out}), true
+			return errAnswer(maskKubeErr(err, masked), map[string]any{"output": out}), true
 		}
 		return toJSON(map[string]any{"status": "applied", "output": out}), false
 	}}, nil
@@ -344,11 +358,14 @@ func (s *Registry) planK8sHelm(_ context.Context, args map[string]any) (*Plan, e
 			"helm %s меняет кластер (платные нагрузки).", action),
 	}
 	sets := helmSetArgs(args["set"])
-	masked := secretsent.HelmValues(values, sets, stringArg(args, "repo_url"), chart)
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		kc, err := s.kubeconfigForCluster(ctx, clusterID)
+		kc, tok, err := s.kubeconfigForCluster(ctx, clusterID)
 		if err != nil {
 			return errResult(err), true
+		}
+		masked := secretsent.HelmValues(values, sets, stringArg(args, "repo_url"), chart)
+		if tok != "" {
+			masked = append(masked, tok)
 		}
 		ns := stringArg(args, "namespace")
 

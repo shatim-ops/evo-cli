@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -46,7 +47,7 @@ func TestClientPolicy(t *testing.T) {
 	t.Setenv("no_proxy", "")
 	c := moduleHTTP()
 	tr := c.Transport.(*http.Transport)
-	if tr.Proxy != nil || tr.DialTLSContext != nil || tr.TLSClientConfig != nil || c.CheckRedirect(nil, nil) != http.ErrUseLastResponse || c.Timeout <= 0 {
+	if tr.Proxy != nil || tr.DialTLSContext != nil || tr.TLSClientConfig == nil || tr.TLSClientConfig.InsecureSkipVerify || c.CheckRedirect(nil, nil) != http.ErrUseLastResponse || c.Timeout <= 0 {
 		t.Fatal("transport policy")
 	}
 	for _, addr := range []string{"127.0.0.1:443", "[::1]:443", "[::ffff:10.0.0.1]:443", "169.254.169.254:443", "[64:ff9b::a00:1]:443", "unresolved.invalid:443"} {
@@ -538,5 +539,41 @@ func TestProviderBusyDoesNotQueue(t *testing.T) {
 	}
 	if x.limits.total != 0 {
 		t.Fatal("leaked slots")
+	}
+}
+
+func TestModuleHTTPPolicy(t *testing.T) {
+	c := moduleHTTP()
+	tr := c.Transport.(*http.Transport)
+	if tr.Proxy != nil || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatal("unsafe module transport")
+	}
+	if !tr.DisableKeepAlives || tr.ForceAttemptHTTP2 || tr.HTTP2 != nil {
+		t.Fatal("module requests must not inherit connection pooling or cloud HTTP/2 settings")
+	}
+	for _, ip := range []string{"8.8.8.8", "2606:4700:4700::1111", "127.0.0.1", "::1", "10.0.0.1", "169.254.169.254", "::ffff:127.0.0.1", "100.64.0.1"} {
+		want := errNetwork
+		if ip == "8.8.8.8" || ip == "2606:4700:4700::1111" {
+			want = nil
+		}
+		if err := publicDestination(t.Context(), "tcp", net.JoinHostPort(ip, "443"), nil); err != want {
+			t.Errorf("%s: %v", ip, err)
+		}
+	}
+	if conn, err := tr.DialContext(t.Context(), "tcp", "127.0.0.1:443"); !errors.Is(err, errNetwork) {
+		if conn != nil {
+			conn.Close()
+		}
+		t.Fatal("dialer bypassed destination check")
+	}
+	for _, code := range []int{301, 302, 307} {
+		req, err := http.NewRequestWithContext(t.Context(), "GET", "https://other.invalid", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Response = &http.Response{StatusCode: code}
+		if c.CheckRedirect(req, []*http.Request{{}}) != http.ErrUseLastResponse {
+			t.Errorf("followed %d", code)
+		}
 	}
 }

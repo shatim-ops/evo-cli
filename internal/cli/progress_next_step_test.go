@@ -1173,7 +1173,11 @@ func TestNextStep_InvalidIDsAcrossCLIAndMCP(t *testing.T) {
 
 	callMCPJSON := func(t *testing.T, srv parityMCP, tool string, args map[string]any) (map[string]any, bool, string) {
 		t.Helper()
-		raw := string(stdioRaw(t, srv.stdio, tool, args))
+		invoke := stdioRaw
+		if tool == "image_create" && args["confirmed"] == true {
+			invoke = approvedStdioRaw
+		}
+		raw := string(invoke(t, srv.stdio, tool, args))
 		var env struct {
 			Result struct {
 				IsError bool `json:"isError"`

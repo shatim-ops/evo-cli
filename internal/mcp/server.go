@@ -30,6 +30,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/jsoncheck"
 	"github.com/shatim-ops/evo-cli/internal/product"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -255,10 +256,11 @@ func (s *Server) selectToolsets(want []string) {
 // --- JSON-RPC 2.0 wire types ---
 
 type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
+	JSONRPC   string          `json:"jsonrpc"`
+	ID        json.RawMessage `json:"id,omitempty"`
+	Method    string          `json:"method"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	paramsErr error
 
 	// Result and Error mark a response from the client. The server sends
 	// no requests, so there is nothing to match it to: it is ignored.
@@ -565,6 +567,15 @@ func decodeMessage(raw json.RawMessage) incoming {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return incoming{answer: errorResponse(nullID, codeInvalidReq, "invalid request: not a JSON-RPC message object")}
 	}
+	// Params is still raw. Reject invalid escapes before decoding any tool
+	// arguments. Only a tool call with a usable ID can get a tool error.
+	if jsoncheck.LoneSurrogate(raw) {
+		if req.Method != "tools/call" || jsoncheck.LoneSurrogate(req.ID) || !jsoncheck.LoneSurrogate(req.Params) {
+			return incoming{answer: errorResponse(nullID, codeParseError, "parse error")}
+		}
+		req.Params = nil
+		req.paramsErr = tools.JSONEncodingError()
+	}
 	if req.Method == "" {
 		if len(req.Result) > 0 || len(req.Error) > 0 {
 			return incoming{} // the client's response; the server sends no requests
@@ -740,6 +751,9 @@ func withProgress(ctx context.Context, token json.RawMessage) context.Context {
 
 // handleToolCall dispatches a tools/call request to the matching handler.
 func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcResponse {
+	if req.paramsErr != nil {
+		return s.toolResult(req, tools.ErrResult(req.paramsErr), true)
+	}
 	var p struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
@@ -909,12 +923,12 @@ func withApprovalNoteFor(tool string, args map[string]any, text string, requires
 		note = waitApprovalNote
 	case obj["preview_id"] != nil:
 		note = approvalNote + " Include the returned one-use preview_id in the same session."
+	case hasPreviewToken(obj):
+		note = approvalNoteDeployPreview
 	case len(requiresPreview) > 0 && requiresPreview[0]:
 		note = "Stop here. Establish an MCP session and request a new preview to obtain a one-use preview_id. Ask for explicit approval only after showing that preview."
 	case tool == "subnet_delete" && hasPreviewTargetID(obj):
 		note = approvalNote + " Use subnet_id=target.id from this preview and omit name."
-	case tool == "deploy" && hasPreviewToken(obj):
-		note = approvalNoteDeployPreview
 	case isUntargetedDestroy(tool, args) && hasPreviewVMTarget(obj):
 		note = approvalNoteDestroyTarget
 	case isNamedDestroy(tool, args) && hasPreviewTargetID(obj):

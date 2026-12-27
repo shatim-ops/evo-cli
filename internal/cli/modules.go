@@ -151,19 +151,19 @@ func (o moduleOptions) load(root *cobra.Command) (gateway.Result, []tools.Extern
 	var tokens gateway.TokenSource
 	switch o.source {
 	case "profile":
-		tokens = gateway.ProfileResolver(func() (gateway.ProfileTokenSource, error) {
+		tokens = gateway.ProfileResolver(func() (gateway.ProfileTokenSource, string, error) {
 			// Cobra has parsed --profile by now. Project selection (including
 			// the MCP session pin) belongs exclusively to call admission.
 			cfg, err := configOf(scopeOverrides())
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			if cfg.KeyID == "" || cfg.Secret == "" {
-				return nil, auth.ErrNoCredentials()
+				return nil, "", auth.ErrNoCredentials()
 			}
 			return func(ctx context.Context) (auth.Token, error) {
 				return tokenProvider(cfg).Token(ctx)
-			}, nil
+			}, gateway.ProfileFingerprint(cfg.ServiceAccountID, cfg.KeyID, cfg.Secret), nil
 		})
 	case "file":
 		var path string

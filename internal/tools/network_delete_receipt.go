@@ -452,7 +452,7 @@ func (d *networkDeletion) senderActive(ctx context.Context, r *Registry, tool st
 		return true
 	}
 	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
-	_, target := intentResource(tool, args)
+	_, target := r.intentResource(tool, args)
 	canon := r.canonArgs(tool, args)
 	for _, in := range inFlight {
 		if in.Tool != tool || in.Target != target || in.StartedAt.After(time.Unix(0, mc.DeleteStartedAt)) || own != nil && in.ID == own.open.ID {

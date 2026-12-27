@@ -243,7 +243,7 @@ func (r *Registry) legacyMadeKeys(tool string, args map[string]any, name, target
 		if waitArgs[k] || t.CLI.SecretFiles[k] {
 			continue
 		}
-		if sv, ok := v.(string); ok && isToolIDArg(t.Decl, k) && projectscope.IsUUID(normalizeDeleteSelector(tool, k, sv)) {
+		if sv, ok := v.(string); ok && isToolIDArg(t.Decl, k) && projectscope.IsUUID(t.Decl.normalizeDeleteSelector(k, sv)) {
 			uuidArgNames = append(uuidArgNames, k)
 		}
 	}
@@ -261,7 +261,7 @@ func (r *Registry) legacyMadeKeys(tool string, args map[string]any, name, target
 		for mask := 0; mask < limit; mask++ {
 			variantArgs := maps.Clone(cleanArgs)
 			for i, k := range uuidArgNames {
-				sv := normalizeDeleteSelector(tool, k, cleanArgs[k].(string))
+				sv := t.Decl.normalizeDeleteSelector(k, cleanArgs[k].(string))
 				if (mask & (1 << i)) != 0 {
 					variantArgs[k] = strings.ToUpper(sv)
 				} else {
@@ -915,7 +915,7 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 	listErrSlot := &networkListErrSlot{}
 	projectCtx := context.WithValue(pager.WithStrictEmpty(withCallProject(ctx, mc.ProjectID)), networkListErrKey{}, listErrSlot)
 	readStarted := clock.Now()
-	row, complete := everySendIsAChange[mc.Tool].observe(projectCtx, r, in)
+	row, complete := r.declOf(mc.Tool).changeRule().observe(projectCtx, r, in)
 	id := stringArg(row, "id")
 	if mc.DeleteOperation != "" || mc.DeleteStartedAt != 0 || len(mc.DeleteMAC) != 0 {
 		if receipt == nil {

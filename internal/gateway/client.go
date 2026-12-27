@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"mime"
@@ -53,10 +54,15 @@ func publicDestination(_ context.Context, _ string, address string, _ syscall.Ra
 
 func moduleHTTP() *http.Client {
 	dialer := &net.Dialer{ControlContext: publicDestination, Timeout: 5 * time.Second}
+	// Module traffic must go directly through the guarded dialer, independent
+	// of the cloud transport's proxy and HTTP/2 connection policy.
+	tr := &http.Transport{Proxy: nil, DialContext: dialer.DialContext}
+	tr.TLSClientConfig = &tls.Config{MinVersion: httpretry.MinTLS}
+	tr.TLSHandshakeTimeout = 5 * time.Second
+	tr.MaxResponseHeaderBytes = 32 << 10
+	tr.DisableKeepAlives = true
 	return &http.Client{
-		Transport: &http.Transport{Proxy: nil, DialContext: dialer.DialContext,
-			TLSHandshakeTimeout: 5 * time.Second, MaxResponseHeaderBytes: 32 << 10,
-			DisableKeepAlives: true},
+		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Timeout:       callTimeout,
 	}
