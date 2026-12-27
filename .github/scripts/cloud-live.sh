@@ -2486,7 +2486,7 @@ follow() {
 }
 
 # Один запрос в открытом сеансе. Уведомления о ходе не продлевают срок ответа.
-deploy_call() {
+session_call() {
 	local start=${first:-$SECONDS} left line
 	first=
 	mcp_id=$((mcp_id + 1))
@@ -2505,22 +2505,27 @@ deploy_call() {
 	MCP_TOOK=$((SECONDS - start))
 }
 
-# Одноразовые токены deploy живут в памяти сервера. Только в этой подоболочке
+# Одноразовое согласие привязано к сеансу. Только в этой подоболочке
 # stdio и mcp_follow используют один процесс для превью, согласия и next_args.
-mcp_deploy() (
-	local failed=0 args confirmed init first=$SECONDS recv MCP_ISERR MCP_TOOK
+mcp_session() (
+	local init first=$SECONDS recv MCP_ISERR MCP_TOOK
 	: >"$tmp/r.json"
-	coproc DEPLOY { exec evo mcp 2>/dev/null; }
-	local pid=$! send=${DEPLOY[1]}
+	coproc SESSION { exec evo mcp 2>/dev/null; }
+	local pid=$! send=${SESSION[1]}
 	trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
 	# Bash закрывает дескриптор coproc при выходе сервера, даже если
 	# последний ответ ещё в канале. Дочитаем его через свою копию.
-	exec {recv}<&"${DEPLOY[0]}" || return 1
+	exec {recv}<&"${SESSION[0]}" || return 1
 	printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cloud-e2e","version":"1"}}}' >&"$send" &&
 		IFS= read -r -t "$MCP_SESSION_LIMIT" -u "$recv" init && mcp_result 1 <<<"$init" >/dev/null &&
 		printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&"$send" ||
-		{ bad "stdio deploy" "не удалось открыть сеанс"; return 1; }
-	mcp_call() { deploy_call "$@"; }
+		{ bad "stdio $1" "не удалось открыть сеанс"; return 1; }
+	mcp_call() { session_call "$@"; }
+	"$@"
+)
+
+mcp_deploy() {
+	local failed=0 args confirmed
 	args=$(jq -cn --arg r "$2" --arg i "$IMAGE" --arg f "$FLAVOR" '{region:$r, image:$i, flavor:$f}') || return 1
 	stdio deploy "$args"
 	# Согласие только на обновление именно той ВМ, которую создал deploy_apply.
@@ -2535,11 +2540,21 @@ mcp_deploy() (
 	ok "stdio deploy без confirmed" "confirmation_required, ВМ из deploy_apply"
 	follow deploy "$confirmed"
 	[ "$failed" = 0 ] && [ "$iserr" = false ]
-)
+}
+
+# Берём из единственного превью только данные согласия. По HTTP без сеанса
+# provision может вернуть один токен, а в сеансе — ещё и preview_id.
+confirm_create() {
+	jq -cse --arg tool "$1" --argjson args "$2" '
+		select(length == 1) | .[0] | select(.status == "confirmation_required") |
+		(if $tool == "provision" then {preview_id, preview_token} else {preview_id} end) |
+		with_entries(select(.value | type == "string" and test("\\S"))) |
+		select(length > 0) | $args + {confirmed:true} + .' "$tmp/r.json" 2>/dev/null
+}
 
 # image_get классифицирует поля тем же правилом, что provision (images.Fields).
 mcp_http_vm() {
-	local args vid
+	local args confirmed vid
 	ssh-keygen -q -t ed25519 -N '' -C evo-e2e -f "$tmp/http_id_ed25519" >/dev/null 2>&1 ||
 		{ bad "http provision" "не удалось создать ключ владельца"; return 1; }
 	args=$(evo tools call image_get --arg image="$IMAGE" --json 2>/dev/null |
@@ -2550,10 +2565,11 @@ mcp_http_vm() {
 			{name:$n, region:$r, image:$i, flavor:$f, image_metadata:from_entries}' 2>/dev/null) ||
 		{ bad "http provision" "не удалось определить поле ключа по image_get"; return 1; }
 	hcall provision "$args"
-	[ "$iserr" = true ] && [ "$(j -r .status)" = confirmation_required ] && gone vm "$1" &&
-		ok "http provision без confirmed" "confirmation_required, ВМ нет" ||
-		{ bad "http provision без confirmed" "status $(j -r .status), отсутствие ВМ не подтверждено"; return 1; }
-	hfollow provision "$(jq -c '.confirmed=true' <<<"$args")"
+	[ "$iserr" = true ] && confirmed=$(confirm_create provision "$args") ||
+		{ bad "http provision без confirmed" "нет превью с данными согласия"; return 1; }
+	gone vm "$1" || { bad "http provision без confirmed" "отсутствие ВМ не подтверждено"; return 1; }
+	ok "http provision без confirmed" "confirmation_required, ВМ нет"
+	hfollow provision "$confirmed"
 	vid=$(j -r '.vm_id // empty')
 	mask "$vid" "$(j -r '.vm_ip // empty')"
 	[ "$iserr" = false ] && [ "$(j -r .status)" = ok ] && safe_id "$vid" &&
@@ -2598,7 +2614,7 @@ area_mcp() {
 	ip=$(j -r '.public_ip // empty')
 	mask "$vid" "$ip"
 	[ "$iserr" = false ] && safe_id "$vid" && [ "$(j -r .status)" != creating ] && ok "stdio deploy_apply" "status $(j -r .status), вызовов $MCP_CALLS" && cov deploy_apply || { bad "stdio deploy_apply" "isError $iserr, $(j -r '.reason // .error // empty' | redact | cut -c1-200)"; return 1; }
-	if mcp_deploy "$vid" "$zid" && [ "$(j -r .status)" = ok ]; then
+	if mcp_session mcp_deploy "$vid" "$zid" && [ "$(j -r .status)" = ok ]; then
 		cov deploy
 		ip=${ip:-$(evo tools call vm_get --arg vm_id="$vid" --json | jq -r '.public_ip // empty')}
 		public_ip "$ip" || { bad "stdio deploy" "недопустимый адрес ВМ"; return 1; }
@@ -4345,7 +4361,19 @@ evo_cmd() {
 	*) return 1 ;;
 	esac
 }
-# mc ИНСТРУМЕНТ АРГУМЕНТЫ_JSON — вызов по MCP с confirmed: true и повторы
+# Восстановление создаёт платный диск. Между превью и согласием проверяем
+# срок области ещё раз: сам запрос превью может занять до 45 с (D69).
+mcp_restore() {
+	local failed=0 confirmed
+	stdio backup_restore "$1"
+	[ "$failed" = 0 ] && [ "$iserr" = true ] && confirmed=$(confirm_create backup_restore "$1") ||
+		{ bad "stdio backup_restore" "нет превью восстановления с preview_id"; return 1; }
+	ev_can "backup_restore (mcp)" || return 1
+	stdio backup_restore "$confirmed"
+	[ "$failed" = 0 ] && [ "$iserr" = false ]
+}
+
+# mc ИНСТРУМЕНТ АРГУМЕНТЫ_JSON — вызов по MCP и повторы
 # по next_tool с next_args, пока ответ — ход операции (…ing, и waiting), не
 # больше MCP_FOLLOW_MAX: так поступает агент (D69, H14), и не после срока
 # области (ev_deadline): иначе 60 повторов после срока — до 51 мин сверх
@@ -4354,12 +4382,16 @@ evo_cmd() {
 # false; $reason и $why — как у tc.
 mc() {
 	local name=$1 args n=0 st nt late=0
-	args=$(jq -c '. + {confirmed: true}' <<<"$2")
 	mc_first=''
+	case "$name" in
+	# Только проверка повтора после CLI: согласия на вторую копию нет.
+	backup_create) stdio "$name" "$2" ;;
+	backup_restore)
+		if mcp_session mcp_restore "$2"; then MCP_ISERR=false; else MCP_ISERR=true; fi ;;
+	*) stdio "$name" "$(jq -c '. + {confirmed: true}' <<<"$2")" ;;
+	esac
 	while :; do
-		mcp_call "$name" "$args"
 		n=$((n + 1))
-		[ "$MCP_TOOK" -le "$MCP_LIMIT" ] || bad "MCP $name: предел вызова" "сеанс $MCP_TOOK с — дольше $MCP_LIMIT с (D69)"
 		st=$(j -r '.status? // empty')
 		[ -n "$mc_first" ] || mc_first=${st:--}
 		[ "$MCP_ISERR" = false ] || break
@@ -4370,6 +4402,7 @@ mc() {
 		name=$nt
 		args=$(j -c '.next_args? // {}')
 		sleep "${MCP_FOLLOW_SLEEP:-5}"
+		stdio "$name" "$args"
 	done
 	rc=0
 	[ "$MCP_ISERR" = false ] || rc=1
