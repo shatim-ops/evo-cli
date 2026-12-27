@@ -670,6 +670,10 @@ jobs:
           dead="$(printf '%s\n' "$raw" | grep -Ev "$fake" || true)"
           if [ -n "$dead" ]; then echo "недостижимый код:"; echo "$dead"; exit 1; fi
 
+      - name: Gateway negative controls
+        if: runner.os == 'Linux'
+        run: PATH="$(go env GOPATH)/bin:$PATH" python3 scripts/check-gateway.py
+
   # Сторож «тест не открывает соединений вне loopback» (строка плана 1.9 о
   # TestDeployApply_DeployKeySSHUnchanged: тест ждал «порт не ответил» от
   # 203.0.113.12:22 и падал в сети, где этот адрес принимает TCP; в CI был

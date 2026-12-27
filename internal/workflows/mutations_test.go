@@ -5,10 +5,19 @@
 package workflows
 
 import (
+	"errors"
+	"go/constant"
+	"go/token"
+	"go/types"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -18,6 +27,156 @@ func TestWorkflows_WeeklyMutation(t *testing.T) {
 	w := weeklyWorkflow(t, "weekly-mutation.yml")
 	if !runsStep(w, ".github/scripts/mutate.sh .github/mutations.tsv") {
 		t.Error("weekly-mutation: no step runs .github/scripts/mutate.sh .github/mutations.tsv")
+	}
+	job := w.Jobs["mutate"]
+	dispatch, _ := w.On["workflow_dispatch"].(map[string]any)
+	inputs, _ := dispatch["inputs"].(map[string]any)
+	sha, _ := inputs["expected_sha"].(map[string]any)
+	if sha["type"] != "string" || sha["required"] != false || job.If != "github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'" {
+		t.Error("weekly-mutation: missing optional candidate SHA or dispatch gate")
+	}
+	if len(job.Steps) < 2 || !strings.HasPrefix(job.Steps[0].Uses, "actions/checkout@") || job.Steps[0].With["ref"] != "${{ inputs.expected_sha || github.ref }}" ||
+		job.Steps[1].Env["EVO_EXPECTED_COMMIT"] != "${{ inputs.expected_sha || github.sha }}" || !strings.Contains(job.Steps[1].Run, ".github/scripts/build_commit.sh") {
+		t.Error("weekly-mutation: verify checkout before running the candidate")
+	}
+	report := w.Jobs["report"]
+	if report.Uses != "./.github/workflows/weekly-issue.yml" || report.With["expected_sha"] != "${{ inputs.expected_sha }}" {
+		t.Error("weekly-mutation: forward the candidate SHA to the issue workflow")
+	}
+	issue := readWorkflows(t)["weekly-issue.yml"]
+	call, _ := issue.On["workflow_call"].(map[string]any)
+	params, _ := call["inputs"].(map[string]any)
+	pin, _ := params["expected_sha"].(map[string]any)
+	if pin["type"] != "string" || pin["required"] != false || pin["default"] != "" {
+		t.Error("weekly-issue: other weekly workflows omit the SHA")
+	}
+	gate := issue.Jobs["issue"].If
+	const onlyMain = "github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.expected_sha == '' || inputs.expected_sha == github.sha)"
+	if gate != onlyMain {
+		t.Errorf("weekly-issue: unexpected ref or SHA gate %q", gate)
+	}
+	// An explicit candidate does not change the event ref. Evaluate the
+	// reusable workflow's actual condition with the caller's event context.
+	const main = "refs/heads/main"
+	const branch = "refs/heads/candidate"
+	head, other := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	for _, tc := range []struct {
+		ref, event, pin string
+		want            bool
+	}{
+		{main, "schedule", "", true},
+		{main, "workflow_dispatch", "", true},
+		{main, "workflow_dispatch", head, true},
+		{main, "workflow_dispatch", other, false},
+		{branch, "workflow_dispatch", "", false},
+		{branch, "workflow_dispatch", head, false},
+		{branch, "schedule", "", false},
+	} {
+		expr := strings.NewReplacer("github.ref", strconv.Quote(tc.ref), "github.event_name", strconv.Quote(tc.event),
+			"github.sha", strconv.Quote(head), "inputs.expected_sha", strconv.Quote(tc.pin), "'", `"`).Replace(gate)
+		result, err := types.Eval(token.NewFileSet(), nil, token.NoPos, expr)
+		if err != nil || result.Value == nil || result.Value.Kind() != constant.Bool || constant.BoolVal(result.Value) != tc.want {
+			t.Errorf("weekly-issue %+v: got %v (%v)", tc, result.Value, err)
+		}
+	}
+}
+
+// WindowsApps may resolve python3 to a Store stub. Probe the interpreter
+// in the same isolated UTF-8 mode used by both offline checks.
+func findPython3(goos string, probe func(string) bool) (string, error) {
+	candidates := []string{"python3", "python"}
+	if goos == "windows" {
+		slices.Reverse(candidates)
+	}
+	for _, cand := range candidates {
+		if probe(cand) {
+			return cand, nil
+		}
+	}
+	return "", errors.New("no working Python 3 interpreter with isolated UTF-8 mode")
+}
+
+var python3Command = sync.OnceValues(func() (string, error) {
+	return findPython3(runtime.GOOS, func(cand string) bool {
+		const check = "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)"
+		return exec.Command(cand, "-I", "-X", "utf8", "-c", check).Run() == nil
+	})
+})
+
+func isolatedPython(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+	python, err := python3Command()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exec.Command(python, append([]string{"-I", "-X", "utf8"}, args...)...)
+}
+
+func TestWorkflows_Python3Interpreter(t *testing.T) {
+	for _, tc := range []struct {
+		os, working, probes string
+	}{
+		{"windows", "python", "python"},
+		{"windows", "python3", "python python3"},
+		{"linux", "python", "python3 python"},
+		{"windows", "", "python python3"},
+	} {
+		var probes []string
+		got, err := findPython3(tc.os, func(cand string) bool {
+			probes = append(probes, cand)
+			return cand == tc.working
+		})
+		if got != tc.working || (err != nil) != (tc.working == "") || strings.Join(probes, " ") != tc.probes {
+			t.Errorf("Python selection %+v: tried %v, got %q (%v)", tc, probes, got, err)
+		}
+	}
+	cmd := isolatedPython(t, "-c", `import sys
+assert sys.flags.isolated and sys.flags.utf8_mode
+assert sys.stdin.read() == "проверка"`)
+	cmd.Stdin = strings.NewReader("проверка")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated UTF-8 Python: %v: %s", err, out)
+	}
+}
+
+// Use the script's actual list and its baseline check: -run alone also
+// succeeds when a nested subtest disappears.
+func TestWorkflows_GatewayNegativeControls(t *testing.T) {
+	ws := readWorkflows(t)
+	for _, name := range []string{"ci.yml", "weekly-mutation.yml"} {
+		found := false
+		for _, job := range ws[name].Jobs {
+			installed := false
+			for i, step := range job.Steps {
+				if strings.Contains(step.Run, "go install golang.org/x/tools/cmd/deadcode@v0.38.0") {
+					installed = true
+				}
+				if strings.TrimSpace(step.Run) != `PATH="$(go env GOPATH)/bin:$PATH" python3 scripts/check-gateway.py` || step.ContinueOnError || !installed {
+					continue
+				}
+				if name == "ci.yml" {
+					found = step.If == "runner.os == 'Linux'"
+				} else {
+					found = i > 0 && job.Steps[i-1].Run == ".github/scripts/mutate.sh .github/mutations.tsv" && step.If == ""
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s: missing gateway checks after setup", name)
+		}
+	}
+	cmd := isolatedPython(t, "-c", `
+import runpy
+g = runpy.run_path("scripts/check-gateway.py")
+controls = g["CONTROLS"]
+if len(controls) < 6:
+    raise ValueError("missing controls")
+for package, test in sorted({(c[3], c[4]) for c in controls}):
+    g["check"](g["ROOT"], package, test)
+`)
+	cmd.Dir = "../.."
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("gateway targets: %v: %s", err, out)
 	}
 }
 

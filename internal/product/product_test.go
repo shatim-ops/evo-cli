@@ -95,7 +95,7 @@ func TestNoBareCMCP(t *testing.T) {
 	}
 	// changelog.d: the fragments become CHANGELOG at the fold, checked
 	// before it.
-	for _, dir := range []string{"internal", "cmd", "docs", "changelog.d", filepath.Join(".github", "ISSUE_TEMPLATE")} {
+	for _, dir := range []string{"internal", "cmd", "docs", "changelog.d", "plugins", ".cursor-plugin", filepath.Join(".github", "ISSUE_TEMPLATE")} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -109,7 +109,7 @@ func TestNoBareCMCP(t *testing.T) {
 			if strings.HasSuffix(path, "_test.go") || filepath.Base(path) == "rename.md" {
 				return nil
 			}
-			if ext := filepath.Ext(path); ext == ".go" || ext == ".md" || ext == ".yml" || ext == ".yaml" {
+			if ext := filepath.Ext(path); ext == ".go" || ext == ".md" || ext == ".yml" || ext == ".yaml" || ext == ".json" {
 				check(path)
 			}
 			return nil

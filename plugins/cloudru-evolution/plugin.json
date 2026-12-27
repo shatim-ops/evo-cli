@@ -10,11 +10,11 @@
   "homepage": "https://github.com/cloud-ru/evo-cmcp",
   "repository": "https://github.com/cloud-ru/evo-cmcp",
   "license": "Apache-2.0",
-  "keywords": ["cloud.ru", "evolution", "evo", "cmcp", "mcp"],
+  "keywords": ["cloud.ru", "evolution", "evo", "evo-cmcp", "mcp"],
   "extensions": {
     "com.openai": {
       "interface": {
-        "displayName": "Cloud.ru Evolution cMCP",
+        "displayName": "Cloud.ru Evolution CMCP",
         "shortDescription": "Управляйте инфраструктурой Cloud.ru Evolution в чате",
         "longDescription": "Узнайте, почему выросли расходы, проверьте доступность виртуальной машины или подготовьте запуск приложения с базой данных. Агент подберёт инструменты подключённого сервера evo и покажет, что изменится, прежде чем запросить подтверждение.",
         "developerName": "Cloud.ru",
