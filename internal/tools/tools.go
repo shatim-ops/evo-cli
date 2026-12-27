@@ -71,7 +71,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP/no_public_ip. name/UUID. access_file for the owner, state_dir (key, state).",
+			Description: "Provision a bare VM. Public floating IP/no_public_ip. name/UUID. access_file for the owner.",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
 				"flavor":     strProp("smallest lowcost, not free-tier"),
@@ -448,7 +448,7 @@ func registerTools() []Tool {
 				"product": strProp("What the cluster is for."), "name": strProp("Cluster name."),
 				"version": strProp("Kubernetes version."), "flavor": strProp("Control-plane flavor name."),
 				"cpu": atLeast(1, intProp("Control-plane vCPUs.")), "ram_gb": atLeast(1, intProp("Control-plane RAM GB.")),
-				"master_count": intProp("1, 3 or 5 (default 1)."), "zone": strProp("Zone name or UUID (as in k8s_plan)."),
+				"master_count": intProp("1, 3 or 5 (default 1)."), "zone": strProp("Zone name or UUID."),
 				"subnet_id": strProp("Control-plane VIP subnet UUID or name, of the cluster's zone."), "cluster_sa_id": uuidProp("Cluster service-account UUID."),
 				"kube_api_internet": boolPropTrue("Public kube-apiserver (default true)."),
 				"confirmed":         confirmedProp(),
@@ -535,12 +535,12 @@ func registerTools() []Tool {
 				"name":              strProp("4-60 chars, default nodepool-1."),
 				"count":             atLeast(1, intProp("Fixed, default 2.")),
 				"flavor":            strProp("Flavor (k8s_options) overrides cpu/ram_gb."),
-				"cpu":               atLeast(1, intProp("Node vCPUs (default 2).")),
-				"ram_gb":            atLeast(1, intProp("Node RAM GB (default 4).")),
-				"disk_gb":           atLeast(10, intProp("Node disk GB (default 20).")),
-				"zone":              strProp("Control plane zone if known, else required."),
+				"cpu":               atLeast(1, intProp("vCPUs (default 2).")),
+				"ram_gb":            atLeast(1, intProp("RAM GB (default 4).")),
+				"disk_gb":           atLeast(10, intProp("Disk GB (default 20).")),
+				"zone":              strProp("Control plane zone, else required."),
 				"nodes_subnet_id":   strProp("UUID or name, default in zone."),
-				"security_group_id": strProp("Security group UUID or name (default: the zone's SSH-access)."),
+				"security_group_id": strProp("UUID or name (default: zone's SSH-access)."),
 				"confirmed":         confirmedProp(),
 			}, "cluster_id"),
 		},
@@ -668,7 +668,7 @@ func registerTools() []Tool {
 				"name":      strProp("Disk name."),
 				"size_gb":   inRange(1, provision.MaxDiskGB, intProp("Disk size in GB (required; max 16384).")),
 				"disk_type": strProp("Disk type name (e.g. from list_disk_types) or UUID. Default: an SSD type."),
-				"attach_to": strProp("VM name or UUID to create-in-zone and auto-attach to (e.g. 'vm-712c44')."),
+				"attach_to": strProp("VM name or UUID for placement and attachment."),
 				"zone":      strProp("Availability zone name or UUID (alternative to attach_to; default: configured region)."),
 				"confirmed": confirmedProp(),
 			}, "name", "size_gb"),
@@ -748,7 +748,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "ca_start",
-			Description: "Start a stopped Container App.",
+			Description: "Start a stopped Container App (billed while running).",
 			InputSchema: objSchema(map[string]any{"name": strProp("Container app name."), "confirmed": confirmedProp()}, "name"),
 		},
 		{
@@ -977,7 +977,7 @@ func registerTools() []Tool {
 			InputSchema: objSchema(map[string]any{
 				"name":             strProp("Name."),
 				"version_id":       uuidProp("Version UUID. Def: latest."),
-				"specification_id": uuidProp("Spec UUID or cpu+ram."),
+				"specification_id": uuidProp("UUID or cpu+ram."),
 				"cpu":              atLeast(1, intProp("vCPU (with ram).")),
 				"ram":              atLeast(1, intProp("RAM GB.")),
 				"storage_gb":       atLeast(1, intProp("Disk GB (def spec min).")),
@@ -1482,7 +1482,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "cert_private_key",
-			Description: "Return the SECRET private key of a certificate version: privateKey is PEM text, decoded from the API's Base64 (key_format: pem; base64 if the API's value is not a Base64 PEM). cert_import takes the key Base64-encoded.",
+			Description: "Return the SECRET private key of a certificate version: privateKey is PEM text, decoded from the API's Base64 (key_format: pem; base64 if the API's value is not a Base64 PEM). cert_import takes PEM or Base64.",
 			InputSchema: objSchema(map[string]any{
 				"certificate_id": uuidProp("Certificate id. Required."),
 				"version_id":     intProp("Version number; 0 or omitted = latest version."),

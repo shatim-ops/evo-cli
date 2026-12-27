@@ -1123,11 +1123,7 @@ func newPreviewID() string {
 
 func declarePreviewID(t Tool) {
 	props := t.InputSchema["properties"].(map[string]any)
-	if t.Decl.BindCreatePreview {
-		props["preview_id"] = uuidProp("Preview ID")
-		return
-	}
-	if t.Decl.External {
+	if t.Decl.BindCreatePreview || t.Decl.External {
 		props["preview_id"] = uuidProp("From the approved preview")
 		return
 	}

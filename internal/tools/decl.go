@@ -289,12 +289,15 @@ func init() {
 func declareTexts() {
 	for name, c := range cliSpecs {
 		d := decls[name]
-		// CLI approvals are local to one invocation. The CLI forwards the
-		// preview ID itself, so there is no reusable flag.
+		// Consent fields are handled by the CLI, not generated flags.
+		token := supportsPreviewToken(name)
+		if (d.BindCreatePreview || token) && c.Omit == nil {
+			c.Omit = map[string]bool{}
+		}
+		if token {
+			c.Omit["preview_token"] = true
+		}
 		if d.BindCreatePreview {
-			if c.Omit == nil {
-				c.Omit = map[string]bool{}
-			}
 			c.Omit["preview_id"] = true
 			const why = "one-use consent token returned by confirmation_required, not a listable cloud resource"
 			d.IDArgs = append(d.IDArgs, idArg{name: "preview_id", why: why})

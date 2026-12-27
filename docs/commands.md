@@ -1455,7 +1455,7 @@ evo ca [flags]
 * [evo ca get](#evo-ca-get)	 - Приложение Container Apps по имени: состояние, публичный URL
 * [evo ca list](#evo-ca-list)	 - Приложения Container Apps проекта
 * [evo ca logs](#evo-ca-logs)	 - Последние журналы приложения Container Apps
-* [evo ca start](#evo-ca-start)	 - Запустить остановленное приложение Container Apps
+* [evo ca start](#evo-ca-start)	 - Запустить остановленное приложение Container Apps (платно)
 * [evo ca stop](#evo-ca-stop)	 - Остановить приложение Container Apps
 
 ## evo ca delete
@@ -1733,12 +1733,12 @@ evo ca logs <name> [flags]
 
 ## evo ca start
 
-Запустить остановленное приложение Container Apps
+Запустить остановленное приложение Container Apps (платно)
 
 ### Synopsis
 
 ```text
-Запустить остановленное приложение Container Apps.
+Запустить остановленное приложение Container Apps (платно).
 
 Запустить остановленное приложение Container Apps; пока оно работает, оно оплачивается.
 
@@ -2207,7 +2207,7 @@ evo cert operation <operation-id> [flags]
 ```text
 Закрытый ключ версии сертификата — открытым текстом.
 
-СЕКРЕТНЫЙ закрытый ключ версии сертификата. privateKey (в живом API — private_key) — текст PEM (-----BEGIN …), раскодированный из Base64 ответа API (key_format: pem; base64 — если значение API не PEM в Base64). 'evo cert import' принимает ключ в Base64.
+СЕКРЕТНЫЙ закрытый ключ версии сертификата. privateKey (в живом API — private_key) — текст PEM (-----BEGIN …), раскодированный из Base64 ответа API (key_format: pem; base64 — если значение API не PEM в Base64). 'evo cert import' принимает PEM как есть или в Base64.
 
 Вызывает инструмент cert_private_key (подробнее: 'evo tools describe cert_private_key').
 

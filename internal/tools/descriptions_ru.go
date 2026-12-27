@@ -51,6 +51,9 @@ func argDescriptionsRU(t Tool, ru map[string]string) map[string]string {
 	if props["retry_confirmation"] != nil {
 		out["retry_confirmation"] = "Одноразовое подтверждение ещё одной отправки после обрыва. Требует отдельного явного согласия человека."
 	}
+	if props["preview_token"] != nil && out["preview_token"] == "" {
+		out["preview_token"] = "Одноразовый токен превью из ответа с запросом подтверждения; передаётся при подтверждении превью"
+	}
 	if props["preview_id"] != nil {
 		out["preview_id"] = "Одноразовый идентификатор превью из ответа confirmation_required. Передаётся при подтверждении только после явного согласия человека с этим превью."
 	}
@@ -1239,7 +1242,7 @@ var toolsRU = map[string]toolRU{
 		Short: "Закрытый ключ версии сертификата — открытым текстом",
 		Long: "СЕКРЕТНЫЙ закрытый ключ версии сертификата. privateKey (в живом API — private_key) — текст PEM " +
 			"(-----BEGIN …), раскодированный из Base64 ответа API (key_format: pem; base64 — если значение API " +
-			"не PEM в Base64). 'evo cert import' принимает ключ в Base64.",
+			"не PEM в Base64). 'evo cert import' принимает PEM как есть или в Base64.",
 		Args: map[string]string{
 			"certificate_id": "id сертификата (обязательный)",
 			"confirmed": "Ответ содержит закрытый ключ открытым текстом. Должно быть true; ставится только после согласия " +
@@ -1631,7 +1634,7 @@ var toolsRU = map[string]toolRU{
 		},
 	},
 	"ca_start": {
-		Short: "Запустить остановленное приложение Container Apps",
+		Short: "Запустить остановленное приложение Container Apps (платно)",
 		Long:  "Запустить остановленное приложение Container Apps; пока оно работает, оно оплачивается.",
 		Args: map[string]string{
 			"name": "Имя приложения",
@@ -2032,17 +2035,16 @@ var toolsRU = map[string]toolRU{
 			"общей группе безопасности зоны. Проект — каталог, где запущен evo (у сервера MCP — каталог его запуска); " +
 			"compose-файл другого развёртывания отклоняется. Подтверждение нужно и для обновления (в превью — compose_changed); в CLI выполняется интерактивно или через --yes, а при повторном вызове по превью передаётся preview_token.",
 		Args: map[string]string{
-			"compose_file":  "Файл compose (по умолчанию docker-compose.yml)",
-			"compose_hash":  "Хеш compose-файла, на который дано согласие (next_args незаконченного deploy); файл другой — снова превью",
-			"preview_token": "Одноразовый токен превью из ответа с запросом подтверждения; передаётся при подтверждении превью",
-			"cidr":          "CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются",
-			"disk_size":     "Загрузочный диск, ГБ (по умолчанию 10, или минимум образа)",
-			"flavor":        "Flavor ВМ или auto (по умолчанию)",
-			"force":         "Развернуть заново неизменный compose",
-			"image":         "Загрузочный образ, Ubuntu или Debian (не Astra Linux, Альт, РЕД ОС)",
-			"image_id":      "UUID загрузочного образа",
-			"project_id":    "UUID проекта",
-			"region":        "UUID зоны",
+			"compose_file": "Файл compose (по умолчанию docker-compose.yml)",
+			"compose_hash": "Хеш compose-файла, на который дано согласие (next_args незаконченного deploy); файл другой — снова превью",
+			"cidr":         "CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются",
+			"disk_size":    "Загрузочный диск, ГБ (по умолчанию 10, или минимум образа)",
+			"flavor":       "Flavor ВМ или auto (по умолчанию)",
+			"force":        "Развернуть заново неизменный compose",
+			"image":        "Загрузочный образ, Ubuntu или Debian (не Astra Linux, Альт, РЕД ОС)",
+			"image_id":     "UUID загрузочного образа",
+			"project_id":   "UUID проекта",
+			"region":       "UUID зоны",
 		},
 	},
 	"status": {

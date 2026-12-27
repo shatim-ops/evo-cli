@@ -255,7 +255,7 @@
 | `evo cert renew` | `cert_renew` | certificate_id | — | — | confirmed | — |
 | `evo cert usage` | `cert_usage` | id | — | — | — | — |
 | `evo cert versions` | `cert_versions` | certificate_id | — | — | — | — |
-| `evo deploy apply` | `deploy_apply` | plan_id | — | — | confirmed | — |
+| `evo deploy apply` | `deploy_apply` | plan_id | — | preview_token | confirmed | — |
 | `evo deploy list` | `list` | — | — | — | — | — |
 | `evo deploy plan` | `deploy_plan` | — | image_metadata→--meta, ports→--port | — | — | pairs:image_metadata |
 | `evo disk attach` | `disk_attach` | disk_id | — | — | confirmed | — |
@@ -366,7 +366,7 @@
 | `evo tg get` | `tg_get` | id | — | — | — | — |
 | `evo tg list` | `tg_list` | — | — | — | — | — |
 | `evo vm console` | `vm_console` | vm_id\|name | — | — | — | — |
-| `evo vm create` | `provision` | name | image_metadata→--meta, ports→--port | preview_id, retry_confirmation | confirmed, project_id, region | pairs:image_metadata, render |
+| `evo vm create` | `provision` | name | image_metadata→--meta, ports→--port | preview_id, preview_token, retry_confirmation | confirmed, project_id, region | pairs:image_metadata, render |
 | `evo vm delete` | `destroy` | vm_id\|name | — | — | confirmed | — |
 | `evo vm flavors` | `list_flavors` | — | — | — | — | — |
 | `evo vm get` | `vm_get` | vm_id\|name | — | — | — | render |

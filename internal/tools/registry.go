@@ -1195,14 +1195,9 @@ func supportsPreviewToken(name string) bool {
 }
 
 func declarePreviewToken(t Tool) {
-	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
-	if patterns == nil {
-		patterns = map[string]any{}
-		t.InputSchema["patternProperties"] = patterns
-	}
-	patterns["^preview_token$"] = map[string]any{
-		"type":      "string",
-		"minLength": 1,
+	props := t.InputSchema["properties"].(map[string]any)
+	props["preview_token"] = map[string]any{
+		"type": "string", "minLength": 1, "description": "Pass with confirmed=true",
 	}
 }
 
