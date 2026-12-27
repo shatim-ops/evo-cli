@@ -405,9 +405,9 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 		return nil, err
 	}
 	for _, d := range disks {
-		vms, _, known, _ := parseDiskAttachments(d)
-		if !known {
-			return nil, incompleteAttachments()
+		vms, _, err := diskAttachments(d)
+		if err != nil {
+			return nil, err
 		}
 		for _, v := range vms {
 			if v["id"] == id {

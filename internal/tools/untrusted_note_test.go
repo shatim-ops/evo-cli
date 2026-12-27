@@ -109,7 +109,7 @@ var untrustedMarkerOnly = map[string]string{
 	"status":               "id, vm_ip, vm_name, zone_name, vm_flavor, region, ssh_user, cloud_state, cloud_error and the rest: the VM, its address, group and rules as the cloud gave them and the record keeps them (#2463), not the output of a workload",
 	"stack_destroy":        "resources: the ids of the stack's resources its steps and reads got (#2463), not the output of a workload",
 	"stack_status":         "error, details: what the steps' tools and operations answered, the service's text (#1762); outputs: the ids and the address the steps got (#2463) — not the output of a workload",
-	"k8s_kubeconfig":       "kubeconfig: the configuration as Managed Kubernetes gives it (#1803), not the output of a workload",
+	"k8s_kubeconfig":       "kubeconfig, target: the configuration and cluster name as Managed Kubernetes gives them (#1803), not the output of a workload",
 	"s3_ls":                "objects: the keys of a bucket as whoever wrote the objects named them (#1804), not the output of a workload",
 	"deploy_plan":          "vm: the resolved image, flavor, zone and disk type from the cloud catalogue, not the output of a workload",
 	"deploy_apply":         "vm_status, public_ip, floating_ip_id, ssh, note, existing_id: the state, the addresses and the VM the cloud gave the apply (#2463), not the output of a workload",

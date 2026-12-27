@@ -73,8 +73,8 @@
 | `ca_deploy` | `evo ca deploy` | да | `name`, `image` | Deploy a serverless Container App from an image. | Развернуть приложение Container Apps из образа контейнера (асинхронно) |
 | `ca_delete` | `evo ca delete` | удаляет | `name` | Delete a Container App by name. | Удалить приложение Container Apps (асинхронно) |
 | `ca_logs` | `evo ca logs` | нет | `name` | Get recent logs of a Container App: the last 100 lines by time, oldest first (app logs are the container's stdout/stderr). | Последние журналы приложения Container Apps |
-| `ca_start` | `evo ca start` | да | `name` | Start a stopped Container App (it is billed while running). | Запустить остановленное приложение Container Apps |
-| `ca_stop` | `evo ca stop` | да | `name` | Stop a running Container App (it stops serving requests). | Остановить приложение Container Apps |
+| `ca_start` | `evo ca start` | да | `name` | Start a stopped Container App. | Запустить остановленное приложение Container Apps |
+| `ca_stop` | `evo ca stop` | удаляет | `name` | Stop a running Container App (it stops serving requests). | Остановить приложение Container Apps |
 
 ## cert
 

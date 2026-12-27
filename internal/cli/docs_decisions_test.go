@@ -428,6 +428,37 @@ func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
 	}
 }
 
+func TestDocs_BreakingDecisions111ExplainAllConditions(t *testing.T) {
+	data, err := os.ReadFile("../../docs/internal/standalone/DECISIONS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for row := range strings.SplitSeq(string(data), "\n") {
+		cells := strings.SplitN(row, " | ", 4)
+		if len(cells) != 4 || !decisionRow.MatchString(row) || !strings.Contains(cells[1], "ломающее изменение в 1.11") {
+			continue
+		}
+		id := strings.TrimPrefix(cells[0], "| ")
+		seen[id] = true
+		why := cells[3]
+		for n := 1; n <= 5; n++ {
+			marker := fmt.Sprintf("**%d.**", n)
+			_, rest, ok := strings.Cut(why, marker)
+			if !ok {
+				t.Errorf("%s: missing or out of order %s in rationale", id, marker)
+				break
+			}
+			why = rest
+		}
+	}
+	for n := 139; n <= 145; n++ {
+		if !seen[fmt.Sprintf("D%d", n)] {
+			t.Errorf("missing breaking decision D%d for 1.11", n)
+		}
+	}
+}
+
 // A row must describe one change in full. An unrelated occurrence of the
 // same decision in another row does not document the affected command.
 func TestBreakingChangesAreInReleasing(t *testing.T) {

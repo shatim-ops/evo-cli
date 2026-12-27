@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -203,11 +204,20 @@ func collectToolNameBranches(rel, owner string, fset *token.FileSet, root ast.No
 				}
 			}
 		case *ast.CallExpr:
-			if !isEqualFoldCall(x) {
-				return true
+			fold := isEqualFoldCall(x)
+			args := x.Args
+			if !fold {
+				if !isSel(x.Fun, "slices", "Contains") || len(args) != 2 {
+					return true
+				}
+				// Either the needle or a literal list can encode the branch.
+				args = x.Args[1:]
+				if list, ok := ast.Unparen(x.Args[0]).(*ast.CompositeLit); ok {
+					args = slices.Concat(list.Elts, args)
+				}
 			}
-			for _, arg := range x.Args {
-				if lit, ok := matchToolNameLiteral(arg, toolNames, true); ok {
+			for _, arg := range args {
+				if lit, ok := matchToolNameLiteral(arg, toolNames, fold); ok {
 					*hits = append(*hits, toolNameBranchHit{
 						key:  rel + ": " + owner + ": compare: " + lit,
 						pos:  fset.Position(x.Pos()).String(),
@@ -636,5 +646,17 @@ func TestToolNameBranches_Map(t *testing.T) {
 `), registeredToolNames(t))
 	if err != nil || len(hits) != 2 || hits[0].kind != "map" || hits[1].kind != "map" {
 		t.Fatalf("hits=%+v err=%v", hits, err)
+	}
+}
+
+func TestToolNameBranches_SlicesContains(t *testing.T) {
+	src := []byte(`package tools
+import "slices"
+func check(names []string, name string) bool {
+	return slices.Contains(names,"vm_reboot") || slices.Contains([]string{"vm_stop","other"},name) || slices.Contains(names,"confirmed")
+}`)
+	hits, err := findToolNameBranchesInSource("internal/tools/intent.go", src, registeredToolNames(t))
+	if err != nil || len(hits) != 2 || hits[0].tool != "vm_reboot" || hits[1].tool != "vm_stop" || len(diffToolNameBranches(hits, toolNameBranchesKnown)) != 2 {
+		t.Fatalf("unexpected hits: %+v, %v", hits, err)
 	}
 }

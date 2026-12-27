@@ -72,7 +72,7 @@ func (w *createWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 			break
 		}
 		_, _ = rec.WriteString(`{"items":[{"id":"x1","name":"boot","size":20,"availability_zone":{"name":"ru.AZ-1"},"vms":[{"id":"` + bcVM + `"}]},` +
-			`{"id":"x2","name":"data","size":30,"vms":[{"id":"` + bcVM + `"}]},{"id":"x3","name":"other","size":99,"vms":[]},` +
+			`{"id":"x2","name":"data","size":30,"vms":[{"id":"` + bcVM + `"}]},{"id":"x3","name":"other","size":99,"state":"available"},` +
 			`{"id":"` + bcDisk + `","name":"data","size":10,"vms":[]}],"total":4}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
 		_, _ = rec.WriteString(`{"items":[{"id":"` + bcVM + `","name":"web","state":"running"}],"total":1}`)
@@ -191,7 +191,7 @@ func TestBackupCreate_Preview(t *testing.T) {
 		t.Errorf("the preview sent %v", w.posts)
 	}
 
-	// A VM: its size is the sum of its disks.
+	// Only the VM’s two disks count. The unrelated available disk omits vms.
 	m, text, _ = callNamed(t, createRegistry(t, &createWorld{}), "backup_create", map[string]any{"vm_id": bcVM, "name": "vm-copy"})
 	will, _ = m["will_create"].(map[string]any)
 	if will["resource_type"] != "virtual_machine" || will["resource_size_gb"] != float64(50) || will["resource_disks"] != float64(2) {
@@ -453,7 +453,10 @@ func TestBackupCreateRejectsUnreadableDiskVMs(t *testing.T) {
 	for name, disk := range map[string]map[string]any{
 		"invalid":               {"id": bcDisk, "vms": "bad"},
 		"omitted on Bare Metal": {"id": bcDisk, "state": "in_use", "servers": []any{map[string]any{"id": "bm-1"}}},
-		"omitted on available":  {"id": bcDisk, "state": "available"},
+		"omitted in use":        {"id": bcDisk, "state": "in_use"},
+		"null":                  {"id": bcDisk, "state": "available", "vms": nil},
+		"invalid servers":       {"id": bcDisk, "vms": []any{}, "servers": "bad"},
+		"available with server": {"id": bcDisk, "state": "available", "servers": []any{map[string]any{"id": "bm-1"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := &createWorld{incompleteDisk: disk}

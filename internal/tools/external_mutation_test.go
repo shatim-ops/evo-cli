@@ -329,6 +329,9 @@ func TestExternalDeleteAfterCut(t *testing.T) {
 
 func TestExternalPreviewBinding(t *testing.T) {
 	for name, change := range map[string]func(*sampleCall){
+		"caller": func(f *sampleCall) {
+			f.tl.Decl.Op.CallerFingerprint = func(context.Context) (string, error) { return "other-caller", nil }
+		},
 		"source":    func(f *sampleCall) { f.tl.Decl.Op.TokenSource = "file" },
 		"session":   func(f *sampleCall) { f.ctx = WithConsentSession(f.ctx, "mcp:other") },
 		"module":    func(f *sampleCall) { f.tl.Decl.Op.Module = "ledger" },
@@ -361,6 +364,12 @@ func TestExternalPreviewBinding(t *testing.T) {
 			out := f.call(id)
 			if out["status"] != "confirmation_required" || stringArg(out, "preview_id") == "" || out["preview_id"] == id || f.sent != 0 {
 				t.Fatalf("binding accepted: %v", out)
+			}
+			if name == "caller" {
+				records, err := intent.ReadRecords(intent.Dir(f.root), nil)
+				if err != nil || len(records) != 0 || strings.Contains(toJSON(out), "other-caller") {
+					t.Fatalf("caller change: %d receipts, read error %v, or leaked fingerprint", len(records), err)
+				}
 			}
 		})
 	}

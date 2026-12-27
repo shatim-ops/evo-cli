@@ -785,7 +785,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// outer stack_destroy intent receipt.
 		depth, _ := ctx.Value(journalDepthKey{}).(int)
 		if depth > 1 {
-			if !networkCreate(t.Name) {
+			if !t.Decl.NetworkCreate {
 				if t.Decl.IsolateNestedRecords {
 					ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
 				}
@@ -814,7 +814,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			ctx = withConfirmAttempted(ctx)
 		}
 		dryRun := !confirmed && isDryRun(ctx)
-		readOnlyPreview := networkCreate(t.Name) && createReceiptReadOnly(ctx, t, args, confirmed)
+		readOnlyPreview := t.Decl.NetworkCreate && createReceiptReadOnly(ctx, t, args, confirmed)
 		if readOnlyPreview {
 			if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
 				own.readOnlyPreview = true
@@ -835,7 +835,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				ctx = resCtx
 			}
 		}
-		if networkCreate(t.Name) && r.newEngine != nil {
+		if t.Decl.NetworkCreate && r.newEngine != nil {
 			if readOnlyPreview {
 				ro, err := r.reserveNetworkReadOnly(ctx, t.Name, args, dryRun)
 				if err != nil {

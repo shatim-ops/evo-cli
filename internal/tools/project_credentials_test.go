@@ -130,8 +130,8 @@ func TestKubeconfigUsesAdmittedCredentials(t *testing.T) {
 		return world.RoundTrip(req)
 	})
 	ctx := withCallProject(t.Context(), ownOther)
-	cfg, err := r.kubeconfigForCluster(ctx, resOther)
-	if err != nil || !strings.Contains(cfg, "fault-kube-token") {
+	cfg, tok, err := r.kubeconfigForCluster(ctx, resOther)
+	if err != nil || tok != "fault-kube-token" || !strings.Contains(cfg, tok) {
 		t.Fatalf("kubectl kubeconfig: %v, %s", err, cfg)
 	}
 	handler := r.gated("k8s_kubeconfig", r.planK8sKubeconfig)

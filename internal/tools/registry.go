@@ -2120,7 +2120,7 @@ func prepareTemplate(t *Tool) {
 		// it outside properties, which declares actual consent gates.
 		t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
 	}
-	if networkCreate(t.Name) || (t.Decl.RetryReview != nil && !t.Decl.Irreversible) {
+	if t.Decl.NetworkCreate || (t.Decl.RetryReview != nil && !t.Decl.Irreversible) {
 		declareRetryConfirmation(*t)
 	}
 	if supportsPreviewToken(t.Name) {
