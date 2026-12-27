@@ -1910,7 +1910,7 @@ for PREVIEW in pass foreign missing wrong_status closed; do
 	export PREVIEW
 	: >"$FAKE_DIR/steps"
 	rc=0
-	mcp_deploy own z2 >"$tmp/out" 2>&1 || rc=$?
+	mcp_session mcp_deploy own z2 >"$tmp/out" 2>&1 || rc=$?
 	if [[ $PREVIEW == pass ]]; then
 		[[ $rc == 0 && $(j -r .status) == ok && $(grep -c call "$FAKE_DIR/steps") == 3 ]]
 	else
@@ -1927,7 +1927,7 @@ hcall() {
 	provision)
 		jq -e '. == {name:"web",region:"z2",image:"fixture",flavor:"small",image_metadata:{owner:"ssh-ed25519 AAAA evo-probe"}}' <<<"$2" >/dev/null || exit 1
 		printf '%s\n' "$2" >"$tmp/before"
-		echo '{"status":"confirmation_required"}' >"$tmp/r.json" ;;
+		jq -nc --argjson proof "$proof" '{status:"confirmation_required"} + $proof' >"$tmp/r.json" ;;
 	destroy)
 		[[ $2 == '{"name":"web"}' ]] || exit 1
 		jq -nc --arg id "$target" '{status:"confirmation_required",target:{name:"web",id:$id}}' >"$tmp/r.json" ;;
@@ -1939,7 +1939,7 @@ hfollow() {
 	echo "$1" >>"$tmp/confirmed"
 	case $1 in
 	provision)
-		jq -e --slurpfile prev "$tmp/before" '. == ($prev[0] + {confirmed:true})' <<<"$2" >/dev/null || exit 1
+		jq -e --slurpfile prev "$tmp/before" --argjson proof "$proof" '. == ($prev[0] + {confirmed:true} + $proof)' <<<"$2" >/dev/null || exit 1
 		if [[ $target == failure ]]; then iserr=true; fi
 		echo '{"status":"ok","vm_id":"own"}' >"$tmp/r.json" ;;
 	destroy)
@@ -1949,25 +1949,57 @@ hfollow() {
 	esac
 }
 for target in own other failure; do
+	proof='{"preview_id":"HTTP_ID","preview_token":"HTTP_TOKEN"}'
 	: >"$tmp/confirmed"
 	rc=0
-	mcp_http_vm web z2 >"$tmp/out" || rc=$?
+	mcp_http_vm web z2 >"$tmp/out" 2>&1 || rc=$?
+	if grep -Eq 'HTTP_ID|HTTP_TOKEN' "$tmp/out"; then exit 1; fi
 	if [[ $target == own ]]; then
 		[[ $rc == 0 && $(cat "$tmp/confirmed") == $'provision\ndestroy' ]]
 	else
 		[[ $rc != 0 && $(cat "$tmp/confirmed") == provision ]]
 	fi
 done
+target=own
+for proof in '{"preview_token":"HTTP_TOKEN"}' '{"preview_id":"HTTP_ID"}'; do
+	: >"$tmp/confirmed"
+	mcp_http_vm web z2 >"$tmp/out" 2>&1
+	[[ $(cat "$tmp/confirmed") == $'provision\ndestroy' ]]
+done
+for proof in '{}' '{"preview_token":"  ","preview_id":null}' '{"preview_id":1}' '{"preview_token":"HTTP_TOKEN","status":"ok"}'; do
+	: >"$tmp/confirmed"
+	if mcp_http_vm web z2 >"$tmp/out" 2>&1; then exit 1; fi
+	[[ ! -s $tmp/confirmed ]]
+done
 # Без ключевого поля даже превью provision отправлять нельзя.
 fake_evo_answer image_get 0 0 '{"fields":[{"name":"login","role":"login","filled_by":"evo"}]}'
 hcall() { exit 1; }
 if mcp_http_vm web z2 >"$tmp/out"; then exit 1; fi
+
+# Для восстановления токен HTTP не заменяет одноразовый ID сеанса.
+# Ни при плохом превью, ни после срока не должно быть второго вызова.
+mcp_call() {
+	[[ $1 == backup_restore && $2 == "$restore" && $calls == 0 ]] || exit 1
+	calls=1
+	MCP_ISERR=true MCP_TOOK=0
+	printf '%s\n' "$preview" >"$tmp/r.json"
+}
+restore='{"backup_id":"own","name":"restored"}'
+ev_deadline='' EV_BUDGET=1
+for preview in '{"status":"confirmation_required","preview_token":"TOKEN_ONLY"}' \
+	'{"status":"confirmation_required","preview_id":" "}' '{"status":"ok","preview_id":"WRONG_STATUS"}' \
+	'{"status":"confirmation_required","preview_id":"TOO_LATE"}'; do
+	calls=0
+	if [[ $preview == *TOO_LATE* ]]; then ev_deadline=1; fi
+	if mcp_restore "$restore" >"$tmp/out" 2>&1; then exit 1; fi
+	[[ $calls == 1 ]]
+done
 MCP_TEST
-then echo "FAIL: согласие stdio deploy или ключ http provision"; fail=1; fi
+then echo "FAIL: согласие MCP для deploy, provision или backup_restore"; fail=1; fi
 
 # Область opsevo (гейт rc.1, п. 7): операции второго дня кодом evo — каждая
-# через CLI (команда evo по CLISpec) и через MCP (evo mcp по stdio, сеанс на
-# вызов), повтор — через другую поверхность и безопасен, после каждого шага
+# через CLI (команда evo по CLISpec) и через MCP (evo mcp по stdio),
+# повтор — через другую поверхность и безопасен, после каждого шага
 # — чтение через evo. Поддельные команды CLI (vm, vpc, backup, k8s) и evo mcp
 # отвечают ответами инструмента из того же каталога, что evo tools call, и
 # пишут «поверхность инструмент» в $FAKE_DIR/surface, аргументы — в
@@ -2009,6 +2041,19 @@ jq -e '.method == "notifications/initialized"' <<<"$initialized" >/dev/null || e
 IFS= read -r req || exit 1
 id=$(jq -r .id <<<"$req")
 tool=$(jq -r .params.name <<<"$req")
+if [[ $tool == backup_create || $tool == backup_restore ]]; then
+	jq -e '.params.arguments | (has("confirmed") or has("preview_id") or has("preview_token")) | not' <<<"$req" >/dev/null || exit 1
+	# Повтор создания уже на первом запросе возвращает already_exists.
+	# Восстановление требует второго запроса в этом же процессе.
+	if [[ $tool == backup_restore ]]; then
+		preview='{"status":"confirmation_required","preview_id":"RESTORE_ID"}'
+		jq -nc --argjson id "$id" --arg t "$preview" '{jsonrpc:"2.0",id:$id,result:{content:[{type:"text",text:$t}],isError:true}}'
+		IFS= read -r next || exit 1
+		jq -e --argjson prev "$req" '.params == ($prev.params | .arguments += {confirmed:true,preview_id:"RESTORE_ID"})' <<<"$next" >/dev/null || exit 1
+		req=$next
+		id=$(jq -r .id <<<"$req")
+	fi
+fi
 echo "mcp $tool" >>"$FAKE_DIR/surface"
 echo "mcp $tool $(jq -c .params.arguments <<<"$req")" >>"$FAKE_DIR/surface.args"
 if out=$(evo tools call "$tool" --json 2>"$FAKE_DIR/mcp.err"); then e=false; else e=true out=$(cat "$FAKE_DIR/mcp.err"); fi
@@ -2115,9 +2160,10 @@ for s in 'provision без публичного адреса *ok' 'vm_stop (cli)
 	'остатков evo-e2e-opsevo-r7a1\* нет'; do
 	grep -q "$s" "$tmp/out" || { echo "FAIL: opsevo: нет строки «$s»"; sed 's/^/  | /' "$tmp/out"; fail=1; }
 done
-# MCP — всегда с согласием (confirmed: true); число узлов и flavor — в
-# аргументах; CLI — флаги команды, не --arg.
-if grep '^mcp ' "$FAKE_DIR/surface.args" | grep -vq '"confirmed":true'; then echo "FAIL: opsevo: вызов MCP без confirmed"; fail=1; fi
+# Повтор backup_create читает существующую копию без согласия на новую.
+grep -qx 'mcp backup_create {"name":"evo-e2e-opsevo-r7a1-bk","disk_id":"diskid1"}' "$FAKE_DIR/surface.args" || { echo "FAIL: opsevo: повтор backup_create"; fail=1; }
+if grep '^mcp ' "$FAKE_DIR/surface.args" | grep -v '^mcp backup_create ' | grep -vq '"confirmed":true'; then echo "FAIL: opsevo: вызов MCP без confirmed"; fail=1; fi
+if grep -q RESTORE_ID "$tmp/out"; then echo "FAIL: opsevo: preview_id в логе"; fail=1; fi
 grep -qx 'cli vm_resize vmid1 --flavor lowcost10-4-8' "$FAKE_DIR/surface.args" || { echo "FAIL: opsevo: vm resize не той командой"; grep resize "$FAKE_DIR/surface.args"; fail=1; }
 grep -qx 'cli sg_rule_delete sgid1 --rule-id ruleid1' "$FAKE_DIR/surface.args" || { echo "FAIL: opsevo: sg-rule-delete не той командой"; fail=1; }
 grep -qx 'cli backup_create evo-e2e-opsevo-r7a1-bk --disk-id diskid1' "$FAKE_DIR/surface.args" || { echo "FAIL: opsevo: backup create не той командой"; fail=1; }
