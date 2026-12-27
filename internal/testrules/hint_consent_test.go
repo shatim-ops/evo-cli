@@ -11,7 +11,6 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -28,26 +27,25 @@ var hintConsentScope = []string{
 	"internal/confirm",
 }
 
-// findReadyConsentHints scans a parsed Go file and returns positions and texts
-// of any hint assignment ("hint": ..., m["hint"] = ..., Hint: ..., or the hint
-// argument of clierrors.New / clierrors.Wrap) that contains confirmed=true.
+// findReadyConsentHints checks both human-facing hints and the arguments
+// of a suggested next call. Neither may supply the user's approval.
 func findReadyConsentHints(fset *token.FileSet, f *ast.File) []string {
 	var bad []string
 	checkExpr := func(pos token.Pos, e ast.Expr, where string) {
 		ast.Inspect(e, func(n ast.Node) bool {
 			switch x := n.(type) {
-			case *ast.BinaryExpr:
-				if s, ok := concat(x); ok {
+			case *ast.KeyValueExpr:
+				key, _ := concat(x.Key)
+				value, ok := ast.Unparen(x.Value).(*ast.Ident)
+				if strings.EqualFold(key, "confirmed") && ok && value.Name == "true" {
+					bad = append(bad, fset.Position(x.Pos()).String()+" ("+where+"): confirmed=true")
+				}
+			case *ast.BinaryExpr, *ast.BasicLit:
+				if s, ok := concat(n.(ast.Expr)); ok {
 					if readyConsentHintRE.MatchString(s) {
 						bad = append(bad, fset.Position(pos).String()+" ("+where+"): "+s)
 					}
 					return false
-				}
-			case *ast.BasicLit:
-				if x.Kind == token.STRING {
-					if s, err := strconv.Unquote(x.Value); err == nil && readyConsentHintRE.MatchString(s) {
-						bad = append(bad, fset.Position(pos).String()+" ("+where+"): "+s)
-					}
 				}
 			}
 			return true
@@ -56,17 +54,10 @@ func findReadyConsentHints(fset *token.FileSet, f *ast.File) []string {
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.KeyValueExpr:
-			switch k := x.Key.(type) {
-			case *ast.BasicLit:
-				if k.Kind == token.STRING {
-					if s, _ := strconv.Unquote(k.Value); s == "hint" {
-						checkExpr(x.Pos(), x.Value, `"hint"`)
-					}
-				}
-			case *ast.Ident:
-				if k.Name == "Hint" {
-					checkExpr(x.Pos(), x.Value, "Hint:")
-				}
+			if key, _ := concat(x.Key); key == "hint" || key == "next_args" {
+				checkExpr(x.Pos(), x.Value, key)
+			} else if id, ok := x.Key.(*ast.Ident); ok && (id.Name == "Hint" || id.Name == "NextArgs") {
+				checkExpr(x.Pos(), x.Value, id.Name)
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range x.Lhs {
@@ -75,14 +66,12 @@ func findReadyConsentHints(fset *token.FileSet, f *ast.File) []string {
 				}
 				switch l := lhs.(type) {
 				case *ast.IndexExpr:
-					if lit, ok := l.Index.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-						if s, _ := strconv.Unquote(lit.Value); s == "hint" {
-							checkExpr(x.Pos(), x.Rhs[i], `["hint"]`)
-						}
+					if key, _ := concat(l.Index); key == "hint" || key == "next_args" {
+						checkExpr(l.Pos(), x.Rhs[i], key)
 					}
 				case *ast.SelectorExpr:
-					if l.Sel.Name == "Hint" {
-						checkExpr(x.Pos(), x.Rhs[i], ".Hint")
+					if l.Sel.Name == "Hint" || l.Sel.Name == "NextArgs" {
+						checkExpr(l.Pos(), x.Rhs[i], l.Sel.Name)
 					}
 				}
 			}
@@ -120,7 +109,7 @@ func TestHints_NoConfirmedTrue(t *testing.T) {
 			}
 			filesChecked++
 			for _, hit := range findReadyConsentHints(fset, f) {
-				t.Errorf("hint carries ready consent: %s", hit)
+				t.Errorf("hint or next arguments carry ready consent: %s", hit)
 			}
 			return nil
 		})
@@ -134,7 +123,7 @@ func TestHints_NoConfirmedTrue(t *testing.T) {
 }
 
 // TestHints_NoConfirmedTrue_CatchesMutant proves the AST invariant detects
-// synthetic mutants introducing confirmed=true into hints.
+// synthetic mutants introducing confirmed=true into hints or next_args.
 func TestHints_NoConfirmedTrue_CatchesMutant(t *testing.T) {
 	mutant := `package p
 func f(m map[string]any) {
@@ -142,6 +131,10 @@ func f(m map[string]any) {
 	m["hint"] = "Pass " + "\"confirmed\": true"
 	_ = CLIError{Hint: "Call again with confirmed=true"}
 	_ = clierrors.New("USAGE", "bad", "Repeat with confirmed=true")
+	_ = map[string]any{"next_args": map[string]any{"confirmed": true}}
+	_ = Reply{NextArgs: map[string]any{"CONFIRMED": true}}
+	m["next_args"] = "confirmed=" + "true"
+	reply.NextArgs = "confirmed: true"
 }`
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "mutant.go", mutant, 0)
@@ -149,8 +142,8 @@ func f(m map[string]any) {
 		t.Fatal(err)
 	}
 	hits := findReadyConsentHints(fset, f)
-	if len(hits) != 4 {
-		t.Fatalf("expected 4 mutant hits, got %d: %v", len(hits), hits)
+	if len(hits) != 8 {
+		t.Fatalf("expected 8 mutant hits, got %d: %v", len(hits), hits)
 	}
 
 	clean := `package p
@@ -159,6 +152,11 @@ func g(m map[string]any) {
 	m["hint"] = "Read vm_list first."
 	_ = CLIError{Hint: "Check project_id."}
 	_ = clierrors.New("USAGE", "bad", "Pass a valid UUID.")
+	_ = map[string]any{"next_args": map[string]any{"vm_id": "v-1"}}
+	_ = Reply{NextArgs: map[string]any{"confirmed": false}}
+	m["next_args"] = "confirmed=false"
+	reply.NextArgs = map[string]any{"wait": true}
+	_ = map[string]any{"confirmed": true}
 }`
 	fset2 := token.NewFileSet()
 	f2, err := parser.ParseFile(fset2, "clean.go", clean, 0)

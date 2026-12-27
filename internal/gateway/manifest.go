@@ -42,8 +42,8 @@ var (
 	errManifest  = i18n.Err("invalid module metadata", "некорректные данные модуля")
 	errAuth      = i18n.Err("invalid module token reference", "недопустимая ссылка на токен модуля")
 	errEndpoint  = i18n.Err("invalid module endpoint", "недопустимый адрес модуля")
-	errOperation = i18n.Err("invalid object-get/1 operation", "некорректная операция object-get/1")
-	errField     = i18n.Err("invalid object-get/1 field", "некорректное поле object-get/1")
+	errOperation = i18n.Err("invalid module operation", "некорректная операция модуля")
+	errField     = i18n.Err("invalid module field", "некорректное поле модуля")
 	errCollision = i18n.Err("gateway name collision", "совпадение имён в шлюзе")
 )
 

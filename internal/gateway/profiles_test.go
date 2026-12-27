@@ -7,11 +7,14 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 )
 
@@ -234,6 +237,50 @@ func TestExternalToolExactSize(t *testing.T) {
 		got, err := g.verify(g.sign(t, "first"))
 		if err != nil || len(got.Rejected) != 1 || len(got.Modules) != 0 || !strings.Contains(got.Rejected[0].Cause.Error(), "1500") {
 			t.Errorf("size not enforced: %s %v", desc, got.Rejected)
+		}
+	}
+}
+
+func TestProfileValidationErrors(t *testing.T) {
+	mod := newFixture(t, ledger(t)).valid(t).Modules[0]
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+	const canary = "invalid-input-canary"
+	for _, lang := range []struct{ code, operation, field, data string }{
+		{i18n.EN, "invalid module operation", "invalid module field", "invalid operation data (field %s)"},
+		{i18n.RU, "некорректная операция модуля", "некорректное поле модуля", "некорректные данные операции (поле %s)"},
+	} {
+		i18n.SetLang(lang.code)
+		if errOperation.Error() != lang.operation || errField.Error() != lang.field {
+			t.Errorf("%s: unexpected manifest errors: %v, %v", lang.code, errOperation, errField)
+		}
+		for _, tc := range []struct {
+			op, field string
+			good, bad map[string]any
+		}{
+			{"ledger_entry_list", "state", map[string]any{"state": "open"}, map[string]any{"state": canary}},
+			{"ledger_entry_create", "name", map[string]any{"name": "entry"}, map[string]any{"name": []string{canary}}},
+		} {
+			op := mod.operation(tc.op)
+			t.Run(lang.code+"/"+op.Profile, func(t *testing.T) {
+				schema, validate := op.UserInputSchema(), mod.Declaration(op).ValidateArgs
+				if schema.Validate(tc.good) != nil || validate(tc.good) != nil {
+					t.Fatal("valid arguments rejected")
+				}
+				want := fmt.Sprintf(lang.data, tc.field)
+				_, decoded := schema.Decode(encode(t, tc.bad))
+				for _, err := range []error{schema.Validate(tc.bad), decoded} {
+					if !errors.Is(err, errObject) || err.Error() != want {
+						t.Errorf("schema error = %v, want errObject with %q", err, want)
+					}
+				}
+				var usage *clerrors.CLIError
+				err := validate(tc.bad)
+				if !errors.As(err, &usage) || usage.Code != clerrors.CodeUsage || usage.Message != want ||
+					strings.Contains(err.Error(), "object-get/1") || strings.Contains(err.Error(), canary) {
+					t.Errorf("ValidateArgs = %v, want USAGE with %q", err, want)
+				}
+			})
 		}
 	}
 }
