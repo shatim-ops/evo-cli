@@ -575,9 +575,6 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, files ...
 	for _, p := range schemaParams(t) {
 		params[p.Name] = p
 	}
-	if hasPreviewTokenPattern(t) {
-		params["preview_token"] = param{Name: "preview_token", Type: "string"}
-	}
 	paramOf := func(name string) (param, bool) {
 		if p, ok := params[name]; ok {
 			return p, true
@@ -931,7 +928,7 @@ func applyWait(t tools.Tool, wait bool, args map[string]any) error {
 // hints word a refusal for the caller (toolError).
 func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[string]any, human bool, hints toolHints) (string, error) {
 	if flagConfirmPreview != "" && args["preview_token"] == nil {
-		if !hasPreviewTokenPattern(t) {
+		if !hasPreviewToken(t) {
 			return "", clerrors.New(clerrors.CodeUsage,
 				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))

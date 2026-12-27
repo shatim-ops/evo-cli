@@ -150,6 +150,8 @@ var cardNotes = map[string][]string{
 	},
 	"snat": {"After an interrupted `snat_create`, check the gateway name, Public sNAT type and zone ID with `snat_list`. " + networkRetryCard},
 	"vm": {
+		"`provision` creates a bare VM. For docker-compose: use 'deploy'.",
+		"Keep the same working directory across calls. Preserve state_dir (key, state) for this VM.",
 		"Give the owner the relative `access_file` path when present and do not read the password file. Over HTTP, supply the owner’s public SSH key in the image’s key field.",
 		"`provision` fills SSH key, VM name, login and password, refuses missing image/region or undeclared `image_metadata`, and opens `ports` in the zone's shared security group (omitted `cidr` opens to the whole internet; `destroy` deletes evo's rules).",
 		"`provision` `wait`: omitted returns `creating` after ~45 s over MCP and waits in CLI; `wait=false` returns `creating` at once; `wait=true` waits for VM start (may exceed the client's tool timeout).",
@@ -165,6 +167,7 @@ var cardNotes = map[string][]string{
 		"`history` with `check` writes nothing. `would_close`: a read by id with the call's key answers «not found» — removed, or this key no longer sees it. For PostgreSQL and Redis, a matching cluster in ERASED or DELETED is omitted from `live`; `checked.gone` counts the reads that found that state. `check_result: cleanup_unconfirmed` keeps a partial destroy in `live`: a floating IP may still be billed or a port rule may still be open. Check the floating IP and rules listed in the destroy result for that VM. Follow its cleanup hint with the person's approval. If a local receipt is required, ask the person to check it in the original state directory. Other values: `there`, `read_failed` (403, 429, 5xx: not checked), `other_key` (check with that key), `no_key`, `no_read_by_id` (read it with the tool of `check`), `not_by_id` (an outcome not known: read by the name), `no_project`, `in_parent`, `too_new` (made under 10 minutes ago), `later_line`, `over_budget` (call again).",
 	},
 	"ca": {
+		"`ca_start` resumes billing while the app runs.",
 		"A Container App's `name` is an RFC 1123 label: lowercase letters, digits and '-', 1-63 characters.",
 	},
 	"deploy": {

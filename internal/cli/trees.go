@@ -876,7 +876,7 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		out[p.Name] = v
 	}
 	if flagConfirmPreview != "" {
-		if !hasPreviewTokenPattern(t) {
+		if !hasPreviewToken(t) {
 			return nil, clerrors.New(clerrors.CodeUsage,
 				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))
@@ -978,14 +978,9 @@ func externalFlag(cmd *cobra.Command, p param, name string, secret bool) (any, b
 	return v, true, err
 }
 
-// hasPreviewTokenPattern reports whether the tool schema accepts preview_token
-// via patternProperties (without exposing it in the main properties list).
-func hasPreviewTokenPattern(t tools.Tool) bool {
-	if props, _ := t.InputSchema["properties"].(map[string]any); props != nil && props["preview_token"] != nil {
-		return true
-	}
-	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
-	return patterns != nil && patterns["^preview_token$"] != nil
+func hasPreviewToken(t tools.Tool) bool {
+	props, _ := t.InputSchema["properties"].(map[string]any)
+	return props["preview_token"] != nil
 }
 
 // pairsArg turns repeated key=value flags into an object. The value is

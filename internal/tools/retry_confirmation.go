@@ -256,7 +256,7 @@ func (r *Registry) retryDecision(project, fingerprint, tool, name, target string
 
 func declareRetryConfirmation(t Tool) {
 	props := t.InputSchema["properties"].(map[string]any)
-	props["retry_confirmation"] = map[string]any{"type": "string", "minLength": 1, "description": "One-use; explicit person approval."}
+	props["retry_confirmation"] = map[string]any{"type": "string", "minLength": 1, "description": "One use. Explicit user consent."}
 }
 
 // Install the hook after initialization. Reading the list of a cut call

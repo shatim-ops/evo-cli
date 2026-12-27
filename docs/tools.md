@@ -73,7 +73,7 @@
 | `ca_deploy` | `evo ca deploy` | да | `name`, `image` | Deploy a serverless Container App from an image. | Развернуть приложение Container Apps из образа контейнера (асинхронно) |
 | `ca_delete` | `evo ca delete` | удаляет | `name` | Delete a Container App by name. | Удалить приложение Container Apps (асинхронно) |
 | `ca_logs` | `evo ca logs` | нет | `name` | Get recent logs of a Container App: the last 100 lines by time, oldest first (app logs are the container's stdout/stderr). | Последние журналы приложения Container Apps |
-| `ca_start` | `evo ca start` | да | `name` | Start a stopped Container App. | Запустить остановленное приложение Container Apps |
+| `ca_start` | `evo ca start` | да | `name` | Start a stopped Container App (billed while running). | Запустить остановленное приложение Container Apps (платно) |
 | `ca_stop` | `evo ca stop` | удаляет | `name` | Stop a running Container App (it stops serving requests). | Остановить приложение Container Apps |
 
 ## cert
@@ -292,7 +292,7 @@
 
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
 |---|---|---|---|---|---|
-| `provision` | `evo vm create` | да | — | Provision a bare VM (docker-compose: use 'deploy'). | Создать ВМ (по умолчанию с floating IP; без внешнего адреса — --no-public-ip) |
+| `provision` | `evo vm create` | да | — | Provision a bare VM. | Создать ВМ (по умолчанию с floating IP; без внешнего адреса — --no-public-ip) |
 | `vm_get` | `evo vm get` | нет | `vm_id` или `name` | Read a live VM by UUID or name: state, private and public IPs, interfaces, flavor_id and flavor_name. | ВМ по ID или имени: внутренний и внешний IP, состояние, интерфейсы |
 | `vm_history` | `evo vm history` | нет | `vm_id` | Read the platform's Compute Tasks history for one VM UUID in the current project, including after deletion. | История задач Compute по UUID ВМ |
 | `vm_console` | `evo vm console` | нет | `vm_id` или `name` | Where a human opens the console of one VM, by vm_id or name: state, serial_ready and console_available (true only while the VM is running; a condition, not a … | Где человек открывает консоль ВМ и доступна ли она сейчас |

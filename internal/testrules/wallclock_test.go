@@ -180,7 +180,12 @@ func elapsedComparison(cmp *ast.BinaryExpr) (token.Token, ast.Expr) {
 func elapsedValue(e ast.Expr) bool {
 	switch x := ast.Unparen(e).(type) {
 	case *ast.CallExpr:
-		return isSel(x.Fun, "time", "Since") || isSel(x.Fun, "time", "Now")
+		if isSel(x.Fun, "time", "Since") || isSel(x.Fun, "time", "Now") {
+			return true
+		}
+		if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "Sub" && len(x.Args) == 1 {
+			return elapsedValue(sel.X)
+		}
 	case *ast.Ident:
 		if x.Obj != nil {
 			switch decl := x.Obj.Decl.(type) {
@@ -235,13 +240,20 @@ func TestWallClockBound_RejectsChangedNumber(t *testing.T) {
 		{"reviewed fraction", reason, "statusRefreshTimeout/2", ""},
 		{"too long", reason, "1000*time.Hour", "want statusRefreshTimeout/2"},
 		{"wrong fraction", reason, "statusRefreshTimeout/8", "want statusRefreshTimeout/2"},
+		{"wrong timeout", reason, "otherTimeout/2", "want statusRefreshTimeout/2"},
 		{"no real-clock comment", "", "statusRefreshTimeout/2", "without a wall-clock:"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			src := "package engine\nfunc TestStatus_RefreshIsBounded() {\nd := time.Since(start)\n" +
-				tc.comment + "\nif d > " + tc.bound + " {}\n}"
-			checkFindings(t, "internal/engine/status_test.go", []byte(src), tc.finding)
-		})
+		for _, measurement := range []string{
+			"d := time.Since(start)",
+			"d := time.Now().Sub(start)",
+			"end := time.Now()\nd := end.Sub(start)",
+		} {
+			t.Run(tc.name+"/"+measurement, func(t *testing.T) {
+				src := "package engine\nfunc TestStatus_RefreshIsBounded() {\n" + measurement + "\n" +
+					tc.comment + "\nif d > " + tc.bound + " {}\n}"
+				checkFindings(t, "internal/engine/status_test.go", []byte(src), tc.finding)
+			})
+		}
 	}
 }
 

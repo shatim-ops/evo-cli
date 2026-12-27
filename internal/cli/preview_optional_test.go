@@ -184,16 +184,20 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 				t.Fatalf("%s: seed interrupted intent: %v", c.tool.Name, err)
 			}
 		}
-		call := func(confirmed, keepRun bool) (string, []string) {
-			args := copyArgs(full)
-			end := func() {}
-			if c.setup != nil {
-				extra, d := c.setup(t, w)
-				for k, v := range extra {
-					args[k] = v
-				}
-				end = d
+		// Approval must refer to the same plan as the preview. Set up the
+		// fixture once and use only the token issued for this call.
+		needsPreviewToken := slices.Contains(set, "preview_token")
+		delete(full, "preview_token")
+		end := func() {}
+		if c.setup != nil {
+			extra, done := c.setup(t, w)
+			for k, v := range extra {
+				full[k] = v
 			}
+			end = done
+		}
+		call := func(confirmed bool) (string, []string) {
+			args := copyArgs(full)
 			if confirmed {
 				args["confirmed"] = true
 			}
@@ -201,14 +205,19 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			newProcess()
 			flagJSON, flagDryRun, flagYes = false, false, false
 			text, _ := tl.Handler(context.Background(), args)
-			writes := fake.takeWrites()
-			end()
-			if !keepRun {
-				forgetRun(w)
-			}
-			return text, writes
+			return text, fake.takeWrites()
 		}
-		preview, _ := call(false, needsRetryToken)
+		preview, before := call(false)
+		if len(before) != 0 {
+			t.Fatalf("%s: preview sent %d writes", c.tool.Name, len(before))
+		}
+		if needsPreviewToken {
+			tok, _ := parseObject(preview)["preview_token"].(string)
+			if tok == "" {
+				t.Fatalf("%s: missing preview token", c.tool.Name)
+			}
+			full["preview_token"] = tok
+		}
 		if slices.Contains(set, "preview_id") {
 			if pid, _ := parseObject(preview)["preview_id"].(string); pid != "" {
 				full["preview_id"] = pid
@@ -222,7 +231,9 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			}
 			full["retry_confirmation"] = tok
 		}
-		answer, writes := call(true, false)
+		answer, writes := call(true)
+		end()
+		forgetRun(w)
 		if len(writes) == 0 {
 			bad = append(bad, fmt.Sprintf("%s: the call with every optional argument writes nothing — a value of optionalArgs, or a line of optionalLeftOut: %s", c.tool.Name, clipLine(answer)))
 			continue

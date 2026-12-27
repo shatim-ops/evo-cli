@@ -792,3 +792,15 @@ func TestDiskListBareMetalTable(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewTokenFlags(t *testing.T) {
+	for _, path := range [][]string{{"vm", "create"}, {"deploy", "apply"}} {
+		cmd, _, err := newRootCmd().Find(path)
+		if err != nil || cmd.Name() != path[1] {
+			t.Fatalf("find %v: %v", path, err)
+		}
+		if cmd.Flag("preview-token") != nil {
+			t.Errorf("%v exposes a generated --preview-token flag", path)
+		}
+	}
+}

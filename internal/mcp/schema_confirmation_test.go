@@ -9,6 +9,7 @@ import (
 	"math"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -508,5 +509,72 @@ func TestPublishedSchemaEvaluatorEnforcesNestedConstraints(t *testing.T) {
 	}
 	if rootObjectValid(t, schema, map[string]any{"bucket": "bk-compat", "region": "ru-central-1"}) {
 		t.Fatal("evaluator ignored nested allOf minLength restriction on patternProperties")
+	}
+}
+
+func TestPublishedConfirmationDescriptions(t *testing.T) {
+	forEachListMode(t, func(t *testing.T, s *Server) {
+		for _, tool := range s.ListTools() {
+			props, _ := tool.InputSchema["properties"].(map[string]any)
+			for _, key := range []string{"preview_id", "preview_token", "retry_confirmation"} {
+				raw, published := props[key]
+				if !published {
+					continue
+				}
+				prop, _ := raw.(map[string]any)
+				desc, _ := prop["description"].(string)
+				label := strings.ReplaceAll(strings.TrimSpace(desc), " ", "_")
+				if label == "" || strings.EqualFold(label, key) {
+					t.Errorf("%s.%s needs a meaningful description, got %q", tool.Name, key, desc)
+				}
+			}
+		}
+	})
+}
+
+func TestPublishedPreviewToken(t *testing.T) {
+	s := newTestServer(t)
+	// Decode the wire representation so the schema evaluator sees JSON numbers.
+	raw, err := json.Marshal(s.ListTools())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []Tool
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"provision", "deploy_apply"} {
+		t.Run(name, func(t *testing.T) {
+			tool, ok := s.reg.Lookup(name)
+			var schema map[string]any
+			for _, row := range listed {
+				if row.Name == name {
+					schema = row.InputSchema
+				}
+			}
+			if !ok || schema == nil {
+				t.Fatal("missing tool in registry or tools/list")
+			}
+			props, _ := schema["properties"].(map[string]any)
+			patterns, _ := schema["patternProperties"].(map[string]any)
+			if _, found := patterns["^preview_token$"]; found || props["preview_token"] == nil {
+				t.Error("preview_token must appear only in properties")
+			}
+			for _, tc := range []struct {
+				token any
+				want  bool
+			}{{"pt-0123456789abcdef01234567", true}, {"", false}, {true, false}} {
+				args := map[string]any{"preview_token": tc.token}
+				if name == "deploy_apply" {
+					args["plan_id"] = "plan-0123456789ab"
+				}
+				if rootObjectValid(t, schema, args) != tc.want {
+					t.Errorf("schema: unexpected result for token type %T, want accepted=%t", tc.token, tc.want)
+				}
+				if err := tools.CheckArgs(tool, args); (err == nil) != tc.want {
+					t.Errorf("CheckArgs: %v for token type %T, want accepted=%t", err, tc.token, tc.want)
+				}
+			}
+		})
 	}
 }
