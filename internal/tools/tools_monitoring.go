@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/monitoring"
@@ -74,7 +75,7 @@ func (s *Registry) handleMetricsHistory(ctx context.Context, args map[string]any
 	if err != nil {
 		return errResult(err), true
 	}
-	end := time.Now()
+	end := clock.Now()
 	start := end.Add(-since)
 	series, err := cli.ExportMetrics(ctx, match, start.UnixMilli(), end.UnixMilli())
 	if err != nil {

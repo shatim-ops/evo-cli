@@ -45,9 +45,9 @@ func TestSecretArgs_NotEchoedInTheCloudsError(t *testing.T) {
 			t.Errorf("%s: the secret of the template is in the answer: %s", where, text)
 		}
 	}
-	check("mcp stdio", string(stdioRaw(t, srv.stdio, "image_create", args)))
+	check("mcp stdio", string(approvedStdioRaw(t, srv.stdio, "image_create", args)))
 	forgetRun(w)
-	h, _ := json.Marshal(httpDetails(t, srv.http, "image_create", args))
+	h, _ := json.Marshal(toolTextDetails(t, "image_create", approvedHTTPRaw(t, srv.http, "image_create", args)))
 	check("mcp http", string(h))
 	forgetRun(w)
 	delete(args, "confirmed")
@@ -73,7 +73,7 @@ func TestSecretArgs_NotEchoedInTheCloudsError(t *testing.T) {
 	}
 	forgetRun(w)
 	args["confirmed"] = true
-	check("mcp stdio, a success", string(stdioRaw(t, srv.stdio, "image_create", args)))
+	check("mcp stdio, a success", string(approvedStdioRaw(t, srv.stdio, "image_create", args)))
 	if echoes < 4 {
 		t.Fatalf("the service echoed %d requests, want one per surface (4): the world did not reach the write", echoes)
 	}
@@ -140,7 +140,11 @@ func TestSecretValues_NotEchoedInTheCloudsError(t *testing.T) {
 			for k, v := range c.args {
 				args[k] = v
 			}
-			check("mcp stdio", string(stdioRaw(t, srv.stdio, c.tool, args)), c.secret)
+			stdio, httpCall := stdioRaw, httpRaw
+			if c.tool == "image_create" || c.tool == "provision" {
+				stdio, httpCall = approvedStdioRaw, approvedHTTPRaw
+			}
+			check("mcp stdio", string(stdio(t, srv.stdio, c.tool, args)), c.secret)
 			forgetRun(w)
 			if c.tool == "provision" && !c.secret {
 				before := echoes
@@ -149,11 +153,11 @@ func TestSecretValues_NotEchoedInTheCloudsError(t *testing.T) {
 					t.Fatal("server-only SSH access reached the VM request")
 				}
 				args["image_metadata"] = map[string]any{"public_key": vmCreateOwnerKey}
-				h, _ := json.Marshal(httpDetails(t, srv.http, c.tool, args))
+				h, _ := json.Marshal(toolTextDetails(t, c.tool, httpCall(t, srv.http, c.tool, args)))
 				check("mcp http with supplied key", string(h), true)
 				delete(args, "image_metadata")
 			} else {
-				h, _ := json.Marshal(httpDetails(t, srv.http, c.tool, args))
+				h, _ := json.Marshal(toolTextDetails(t, c.tool, httpCall(t, srv.http, c.tool, args)))
 				check("mcp http", string(h), c.secret)
 			}
 			delete(args, "confirmed")

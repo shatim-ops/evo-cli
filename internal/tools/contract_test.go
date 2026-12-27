@@ -134,6 +134,9 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodGet && r.URL.Host == "dns.api.cloud.ru" && r.URL.Path == "/v1/privateZones/"+contractID {
 				body = `{"id":"` + contractID + `","projectId":"` + contractID + `","state":"ok","linkedVpcIds":["` + contractID + `"]}`
 			}
+			if r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks/"+contractID {
+				body = `{"id":"` + contractID + `","name":"web","state":"available"}`
+			}
 			if override != "" {
 				body = override
 			}
@@ -390,6 +393,8 @@ func contractArgs(tl Tool) map[string]any {
 	// Keep the default call eligible for an actual request. The conflict
 	// cases are exercised separately before any HTTP request.
 	switch tl.Name {
+	case "k8s_kubeconfig":
+		delete(args, "embed_token") // Exercise the default, consented export.
 	case "s3_put":
 		delete(args, "content_base64")
 	case "subnet_create":
@@ -528,7 +533,7 @@ func TestContract_GatePreviewDoesNotWrite(t *testing.T) {
 
 // required ⊂ properties; every property has a type the checker understands;
 // confirmed is on every mutating tool. The only non-mutating tools with
-// confirmed are Decl.Sensitive (cert_private_key, secret_value): they reveal
+// confirmed are Decl.Sensitive (cert_private_key, secret_value, k8s_kubeconfig): they reveal
 // a secret (internal/tools/registry.go). Annotations are TestToolsList_Annotations.
 func TestContract_Schema(t *testing.T) {
 	reg := New(func(map[string]any) (*engine.Engine, error) { return nil, nil })
@@ -583,7 +588,7 @@ func TestContract_APIStatusReason(t *testing.T) {
 			continue
 		}
 		args := contractArgs(tl)
-		if tl.Mutating {
+		if takesConsent(tl) {
 			args["confirmed"] = true
 		}
 		for _, kind := range kinds {

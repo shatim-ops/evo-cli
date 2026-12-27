@@ -986,11 +986,11 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 				after, failed, writes = call(tl, withToken, true)
 				emptyIn(key+" (after consent)", after)
 			}
-			// Preview-bound upgrade tools refuse a first confirmed=true without
+			// Preview-bound tools refuse a first confirmed=true without
 			// a prior preview_id (returning confirmation_required with 0 writes);
 			// now that before above showed the preview, repeat confirmed=true
 			// with its preview_id to verify no late non-write refusal follows.
-			if (tl.Name == "k8s_upgrade" || tl.Name == "k8s_nodepool_upgrade") && failed && writes == 0 && after["status"] == "confirmation_required" {
+			if before["preview_id"] != nil && failed && writes == 0 && after["status"] == "confirmation_required" {
 				cWithPreview := c
 				cWithPreview.args = copyArgs(c.args)
 				if pid, _ := before["preview_id"].(string); pid != "" {

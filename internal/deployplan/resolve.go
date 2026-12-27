@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -236,7 +235,7 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 		Disk:   DiskSpec{SizeGB: diskGB, Type: diskName, TypeID: diskID},
 	}
 
-	now := time.Now()
+	now := clock.Now()
 	plan := &Plan{
 		PlanID:    newPlanID(),
 		CreatedAt: now,

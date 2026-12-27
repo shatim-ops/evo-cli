@@ -223,7 +223,7 @@ func TestAcceptedVMKeepsItsIDWhenTheJournalIsUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	const id = "cccccccc-3333-4333-8333-333333333333"
-	if err := recordAcceptedVM(ctx, id); err != nil {
+	if err := New(nil).recordAcceptedVM(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	checkTarget := func() {

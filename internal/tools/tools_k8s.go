@@ -427,8 +427,7 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	// The preview is built for the question only: its price is a request
-	// a consented call does not make.
+	// Resolve the price for the initial preview and its consent check.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, nil, k8sPreview(engine.ResourceK8sCluster, name, args, plan.resolved()))
 		if err != nil {
@@ -440,7 +439,7 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: plan.req.ProjectID, createRequest: plan.req, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		req := plan.req
 		op, err := cli.CreateCluster(ctx, req)
 		if err != nil || op.ID == "" {
@@ -470,60 +469,76 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 	}}, nil
 }
 
-// handleK8sKubeconfig returns the kubeconfig for a cluster.
-func (s *Registry) handleK8sKubeconfig(ctx context.Context, args map[string]any) (string, bool) {
+func kubeconfigNeedsConsent(args map[string]any) bool { return BoolArg(args, "embed_token", true) }
+
+func (s *Registry) planK8sKubeconfig(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "cluster_id")
 	if id == "" {
-		return usageT("cluster_id is required", "нужен cluster_id"), true
+		return nil, usageErr("cluster_id is required", "нужен cluster_id")
 	}
-	network := stringArg(args, "network") // NETWORK_TYPE_PUBLIC | NETWORK_TYPE_PRIVATE
+	network := stringArg(args, "network")
 	cli, _, _, err := s.k8sClient(ctx)
 	if err != nil {
-		return errResult(err), true
+		return nil, err
 	}
-	cfg, err := cli.GetKubeConfig(ctx, id, network)
-	if err != nil {
-		return errResult(err), true
+	embed := kubeconfigNeedsConsent(args)
+	preview := map[string]any{
+		"cluster_id": id,
+		"reason":     clierrors.CodeConfirmationRequired,
+		"message": i18n.T("evo will request a service account OIDC token and embed it in the returned kubeconfig. The output contains a secret. Do not share it.",
+			"evo получит OIDC-токен сервисного аккаунта и встроит его в kubeconfig. В выводе будет секрет. Не передавайте его другим."),
 	}
-	// The API returns base64; decode for convenience.
-	plain := cfg
-	if b, e := base64.StdEncoding.DecodeString(cfg); e == nil && len(b) > 0 {
-		plain = string(b)
+	var project string
+	if embed {
+		cluster, err := cli.GetCluster(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		project = firstNonEmptyStr(stringArg(cluster, "projectId"), stringArg(cluster, "project_id"))
+		preview["network"] = firstNonEmptyStr(network, "public")
+		preview["target"] = map[string]any{"id": id, "name": stringArg(cluster, "name")}
 	}
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+		cfg, err := cli.GetKubeConfig(ctx, id, network)
+		if err != nil {
+			return errResult(err), true
+		}
+		// The API returns base64; decode for convenience.
+		plain := cfg
+		if b, e := base64.StdEncoding.DecodeString(cfg); e == nil && len(b) > 0 {
+			plain = string(b)
+		}
 
-	// By default embed a static bearer token so the kubeconfig works with a
-	// plain kubectl/helm. The raw Cloud.ru kubeconfig authenticates via a
-	// `cloudlogin` exec-plugin that is NOT installed by default → kubectl fails
-	// "executable cloudlogin not found". embed_token=false returns the raw one.
-	embed := true
-	if v, ok := args["embed_token"].(bool); ok {
-		embed = v
-	}
-	if !embed {
-		return toJSON(map[string]any{"kubeconfig": mk8s.SanitizeKubeconfig(plain), "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
-	}
-	keyID, secret := s.accessKey(ctx)
-	if keyID == "" || secret == "" {
+		// By default embed a static bearer token so the kubeconfig works with a
+		// plain kubectl/helm. The raw Cloud.ru kubeconfig authenticates via a
+		// `cloudlogin` exec-plugin that is NOT installed by default → kubectl fails
+		// "executable cloudlogin not found". embed_token=false returns the raw one.
+		if !embed {
+			return toJSON(map[string]any{"kubeconfig": mk8s.SanitizeKubeconfig(plain), "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
+		}
+		keyID, secret := s.accessKey(ctx)
+		if keyID == "" || secret == "" {
+			return toJSON(map[string]any{
+				"kubeconfig": mk8s.SanitizeKubeconfig(plain),
+				"warning": i18n.T("embed_token requested but no Cloud.ru access key is configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — returned the raw kubeconfig, which needs the 'cloudlogin' exec plugin.",
+					"embed_token запрошен, но ключ доступа Cloud.ru не настроен (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET) — возвращён исходный kubeconfig, которому нужен плагин cloudlogin."),
+			}), false
+		}
+		tok, e := mk8s.FetchOIDCToken(ctx, mk8s.OIDCURLFromKubeconfig(plain), keyID, secret)
+		if e != nil {
+			return errResult(fmt.Errorf(i18n.T("embed_token: OIDC token exchange failed: %w", "embed_token: не удалось получить токен OIDC: %w"), e)), true
+		}
+		embedded, e := mk8s.EmbedToken(mk8s.SanitizeKubeconfig(plain), tok)
+		if e != nil {
+			return errResult(fmt.Errorf(i18n.T("embed_token: %w", "embed_token: %w"), e)), true
+		}
 		return toJSON(map[string]any{
-			"kubeconfig": mk8s.SanitizeKubeconfig(plain),
-			"warning": i18n.T("embed_token requested but no Cloud.ru access key is configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — returned the raw kubeconfig, which needs the 'cloudlogin' exec plugin.",
-				"embed_token запрошен, но ключ доступа Cloud.ru не настроен (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET) — возвращён исходный kubeconfig, которому нужен плагин cloudlogin."),
+			"kubeconfig": embedded,
+			"auth":       i18n.T("embedded bearer token (no cloudlogin needed)", "встроенный bearer-токен (cloudlogin не нужен)"),
+			"note": i18n.T("Token TTL ~1h — re-fetch the kubeconfig if kubectl starts returning 401.",
+				"Токен действует около часа — получите kubeconfig заново, если kubectl начнёт отвечать 401."),
 		}), false
-	}
-	tok, e := mk8s.FetchOIDCToken(ctx, mk8s.OIDCURLFromKubeconfig(plain), keyID, secret)
-	if e != nil {
-		return errResult(fmt.Errorf(i18n.T("embed_token: OIDC token exchange failed: %w", "embed_token: не удалось получить токен OIDC: %w"), e)), true
-	}
-	embedded, e := mk8s.EmbedToken(mk8s.SanitizeKubeconfig(plain), tok)
-	if e != nil {
-		return errResult(fmt.Errorf(i18n.T("embed_token: %w", "embed_token: %w"), e)), true
-	}
-	return toJSON(map[string]any{
-		"kubeconfig": embedded,
-		"auth":       i18n.T("embedded bearer token (no cloudlogin needed)", "встроенный bearer-токен (cloudlogin не нужен)"),
-		"note": i18n.T("Token TTL ~1h — re-fetch the kubeconfig if kubectl starts returning 401.",
-			"Токен действует около часа — получите kubeconfig заново, если kubectl начнёт отвечать 401."),
-	}), false
+	}}, nil
 }
 
 // planK8sDelete plans the delete of a cluster (gate.go). Async.
@@ -1250,8 +1265,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	// preview names them, defaults included (FB15-41).
 	count := intArg(args, "count", 2)
 	diskSize := intArg(args, "disk_gb", 20)
-	// The preview is built for the question only: its price is a request
-	// a consented call does not make.
+	// Resolve the price for the initial preview and its consent check.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, nil, k8sPreview(engine.ResourceK8sNodePool, name, args,
 			map[string]any{"flavor": flavor.Name, "flavor_id": flavor.FlavorID, "cpu": flavor.CPU, "ram_gb": flavor.RAM, "count": count, "disk_gb": diskSize,
@@ -1268,7 +1282,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{provenProject: clusterProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: firstNonEmptyStr(clusterProject, pid), provenProject: clusterProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		req := mk8s.CreateNodePoolReq{
 			ClusterID:            clusterID,
 			Name:                 name,

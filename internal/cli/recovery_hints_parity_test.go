@@ -5,6 +5,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -13,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -353,38 +355,16 @@ func TestCreatingInvalidVMID_CLIAndMCP_NoCarriedConsent(t *testing.T) {
 		t.Setenv("EVO_LANG", i18n.RU)
 		i18n.SetLang(i18n.RU)
 		newProcess()
-		reqBytes, _ := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      1,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "provision",
-				"arguments": map[string]any{
-					"name":           "web-mcp",
-					"no_public_ip":   true,
-					"wait":           false,
-					"confirmed":      true,
-					"image":          "Ubuntu 22.04",
-					"region":         pvZone,
-					"flavor":         "lowcost10-2-4",
-					"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
-				},
-			},
-		})
-		code, stdout, stderr := runCLI(t, stdioInit+string(reqBytes)+"\n", "mcp")
-		if code != 0 {
-			t.Fatalf("evo mcp exit=%d stderr=%q", code, stderr)
-		}
-		var raw string
-		for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
-			if strings.Contains(line, `"id":1`) {
-				raw = line
-				break
-			}
-		}
-		if raw == "" {
-			t.Fatalf("missing id:1 in stdout=%q stderr=%q", stdout, stderr)
-		}
+		args := map[string]any{
+			"name":           "web-mcp",
+			"no_public_ip":   true,
+			"wait":           false,
+			"confirmed":      true,
+			"image":          "Ubuntu 22.04",
+			"region":         pvZone,
+			"flavor":         "lowcost10-2-4",
+			"image_metadata": map[string]any{"public_key": vmCreateOwnerKey}}
+		raw := runApprovedProvision(t, args)
 		ans, _ := roDecode(t, []byte(raw))
 		if ans.isErr {
 			t.Fatalf("unexpected error: %s", raw)
@@ -566,6 +546,8 @@ func TestK8sKubeconfig_OIDCErrorBodyCanaryNotLeaked_CLIAndMCP(t *testing.T) {
 	t.Setenv("CLOUDRU_SECRET", fakeSecret)
 	t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
 
+	exchanges := 0
+	allowExchange := false
 	prevBase := httpretry.DefaultBase
 	httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		jsonResp := func(status int, body string) *http.Response {
@@ -579,9 +561,15 @@ func TestK8sKubeconfig_OIDCErrorBodyCanaryNotLeaked_CLIAndMCP(t *testing.T) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/auth/token"):
 			return jsonResp(http.StatusOK, `{"access_token":"fixture-iam-token-kubeconfig","expires_in":3600}`), nil
+		case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+clusterID:
+			return jsonResp(http.StatusOK, `{"id":"`+clusterID+`","name":"demo","projectId":"`+pvProject+`"}`), nil
 		case strings.Contains(r.URL.Path, ":getKubeConfig"):
 			return jsonResp(http.StatusOK, `{"config":"`+encodedKC+`"}`), nil
 		case strings.HasSuffix(r.URL.Path, "/openid/token"):
+			exchanges++
+			if allowExchange {
+				return jsonResp(http.StatusOK, `{"id_token":"fixture-cli-oidc"}`), nil
+			}
 			return jsonResp(http.StatusUnauthorized, `{"error":"invalid_client","echo":"`+canary+`"}`), nil
 		default:
 			return jsonResp(http.StatusNotFound, `{"message":"unexpected `+r.URL.Path+`"}`), nil
@@ -589,11 +577,35 @@ func TestK8sKubeconfig_OIDCErrorBodyCanaryNotLeaked_CLIAndMCP(t *testing.T) {
 	})
 	t.Cleanup(func() { httpretry.DefaultBase = prevBase })
 
+	t.Run("CLI_consent", func(t *testing.T) {
+		for _, test := range []struct {
+			flag           string
+			code, requests int
+			want           string
+		}{
+			{"--embed-token=false", 0, 0, "cloudlogin"},
+			{"--embed-token=true", 3, 0, "OIDC"},
+			{"", 3, 0, "CONFIRMATION_REQUIRED"},
+			{"--yes", 0, 1, "fixture-cli-oidc"},
+		} {
+			newProcess()
+			args := []string{"k8s", "kubeconfig", clusterID, "--json"}
+			if test.flag != "" {
+				args = append(args, test.flag)
+			}
+			allowExchange = true
+			code, stdout, stderr := runCLI(t, "", args...)
+			allowExchange = false
+			if code != test.code || exchanges != test.requests || !strings.Contains(stdout+stderr, test.want) {
+				t.Errorf("%s exit=%d OIDC exchanges=%d stdout=%s stderr=%s", test.flag, code, exchanges, stdout, stderr)
+			}
+		}
+	})
 	t.Run("CLI_RU", func(t *testing.T) {
 		t.Setenv("EVO_LANG", i18n.RU)
 		i18n.SetLang(i18n.RU)
 		newProcess()
-		code, stdout, stderr := runCLI(t, "", "k8s", "kubeconfig", clusterID)
+		code, stdout, stderr := runCLI(t, "", "k8s", "kubeconfig", clusterID, "--yes")
 		if code == 0 {
 			t.Fatalf("expected non-zero exit, got 0 (stdout=%q stderr=%q)", stdout, stderr)
 		}
@@ -609,7 +621,7 @@ func TestK8sKubeconfig_OIDCErrorBodyCanaryNotLeaked_CLIAndMCP(t *testing.T) {
 		t.Setenv("EVO_LANG", i18n.RU)
 		i18n.SetLang(i18n.RU)
 		newProcess()
-		code, stdout, stderr := runCLI(t, "", "k8s", "kubeconfig", clusterID, "--json")
+		code, stdout, stderr := runCLI(t, "", "k8s", "kubeconfig", clusterID, "--yes", "--json")
 		if code == 0 || stdout != "" {
 			t.Fatalf("CLI --json: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
@@ -633,7 +645,7 @@ func TestK8sKubeconfig_OIDCErrorBodyCanaryNotLeaked_CLIAndMCP(t *testing.T) {
 				"name": "k8s_kubeconfig",
 				"arguments": map[string]any{
 					"cluster_id":  clusterID,
-					"embed_token": true,
+					"embed_token": true, "confirmed": true,
 				},
 			},
 		})
@@ -960,4 +972,69 @@ func TestDeployApplyAndProvision_LostCancelGone_RealCLI_RUEN(t *testing.T) {
 			}
 		}
 	})
+}
+
+// runApprovedProvision talks to the real stdio command. Both calls share
+// its process, state directory and consent session.
+func runApprovedProvision(t *testing.T, args map[string]any) string {
+	t.Helper()
+	delete(args, "confirmed")
+	code, out, stderr := runCLIWith(t, func(argv []string) int {
+		in, client, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer in.Close()
+		reader, server, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		oldIn, oldOut := os.Stdin, os.Stdout
+		os.Stdin, os.Stdout = in, server
+		defer func() { os.Stdin, os.Stdout = oldIn, oldOut }()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer client.Close()
+			fmt.Fprint(client, stdioInit)
+			send := func(id int) error {
+				return json.NewEncoder(client).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": "provision", "arguments": args}})
+			}
+			if send(2) != nil {
+				return
+			}
+			sc := bufio.NewScanner(reader)
+			sc.Buffer(make([]byte, 4096), 1<<20)
+			for sc.Scan() {
+				var envelope struct{ ID any }
+				if json.Unmarshal(sc.Bytes(), &envelope) != nil {
+					return
+				}
+				switch envelope.ID {
+				case float64(2):
+					preview, err := toolTextObject(sc.Bytes())
+					if err != nil || preview["preview_id"] == nil || preview["status"] != "confirmation_required" {
+						t.Error("missing VM approval ID")
+						return
+					}
+					args["preview_id"], args["confirmed"] = preview["preview_id"], true
+					if send(1) != nil {
+						return
+					}
+				case float64(1):
+					fmt.Fprintln(oldOut, sc.Text())
+					return
+				}
+			}
+		}()
+		code := run(argv)
+		server.Close()
+		<-done
+		return code
+	}, "", "mcp")
+	if code != 0 || out == "" {
+		t.Fatalf("evo mcp exit=%d stderr=%q", code, stderr)
+	}
+	return out
 }

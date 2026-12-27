@@ -94,12 +94,13 @@ func ConfigureLedgerCommand(t *testing.T) {
 		var refused atomic.Bool
 		refused.Store(mode == "iam")
 		if resolve, ok := tokens.(ProfileResolver); ok {
-			tokens = ProfileResolver(func() (ProfileTokenSource, error) {
-				if _, err := resolve(); err != nil {
-					return nil, err
+			tokens = ProfileResolver(func() (ProfileTokenSource, string, error) {
+				_, fp, err := resolve()
+				if err != nil {
+					return nil, "", err
 				}
 				if refused.Load() {
-					return nil, clerrors.New(clerrors.CodeAuthFailed, privateText, profileSecret)
+					return nil, "", clerrors.New(clerrors.CodeAuthFailed, privateText, profileSecret)
 				}
 				return func(context.Context) (auth.Token, error) {
 					mustWrite(t, "iam-request", []byte("yes"))
@@ -107,7 +108,7 @@ func ConfigureLedgerCommand(t *testing.T) {
 						return auth.Token{}, clerrors.New(clerrors.CodeAuthFailed, privateText, profileSecret)
 					}
 					return auth.Token{Value: os.Getenv("EVO_MODULE_LEDGER_TOKEN")}, nil
-				}, nil
+				}, fp, nil
 			})
 		}
 		var tokenFile string

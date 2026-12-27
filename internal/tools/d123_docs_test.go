@@ -41,39 +41,12 @@ func TestD123_MCPDocsPlacementReResolutionAndVisibilityWindow(t *testing.T) {
 	}
 	mcpConfirmSection, _, _ := strings.Cut(afterMCPConfirm, "\n## ")
 
-	mcpLBCaveat := findParagraph(mcpConfirmSection, func(p string) bool {
+	mcpLBPolicy := findParagraph(mcpConfirmSection, func(p string) bool {
 		return strings.Contains(p, "`lb_create`") && strings.Contains(p, "`target_group_id`")
 	})
-	if mcpLBCaveat == "" {
-		t.Fatalf("D123: docs/mcp.md section \"## Подтверждения\" must contain the lb_create placement re-resolution caveat paragraph")
-	}
-
-	if strings.Contains(mcpLBCaveat, "не разрешаются повторно") {
-		t.Errorf("D123: lb_create caveat in docs/mcp.md negates re-resolution; paragraph=%q", mcpLBCaveat)
-	}
-	for _, check := range []struct {
-		name     string
-		sentence string
-	}{
-		{
-			"saved_plan_contrast",
-			"Для платных созданий без сохранённого плана — в частности, для `lb_create` (в отличие от `deploy_apply(plan_id)`, где зона и подсеть зафиксированы в плане) —",
-		},
-		{
-			"cli_and_mcp_confirmation_equivalence",
-			"при повторном вызове с `confirmed=true` (как и при `--yes` в CLI)",
-		},
-		{
-			"re_resolution_at_send_and_target_group_id_source",
-			"параметры ресурса, вычисляемые по текущему состоянию облака (зона, подсеть и VPC, в том числе взятая из текущей карточки целевой группы), разрешаются повторно на момент отправки, тогда как `target_group_id` берётся из аргумента.",
-		},
-		{
-			"stale_preview_recheck",
-			"Если окружение изменилось между показом превью и подтверждением, нужно заново проверить превью перед отправкой.",
-		},
-	} {
-		if !strings.Contains(mcpLBCaveat, check.sentence) {
-			t.Errorf("D123: lb_create caveat in docs/mcp.md missing %s clause %q; paragraph=%q", check.name, check.sentence, mcpLBCaveat)
+	for _, want := range []string{"`preview_id`", "зон", "подсеть", "VPC", "`confirmation_required`", "без запроса на создание", "`--yes`"} {
+		if !strings.Contains(mcpLBPolicy, want) {
+			t.Errorf("D123: docs/mcp.md missing %q in the placement guarantee", want)
 		}
 	}
 
@@ -91,7 +64,7 @@ func TestD123_MCPDocsPlacementReResolutionAndVisibilityWindow(t *testing.T) {
 	}
 
 	// 2. Verify docs/guide.md section "## 8. Подтверждения": both the lb_create
-	// placement re-resolution caveat and the visibility window + incomplete list
+	// placement guarantee and the visibility window + incomplete list
 	// read behavior paragraph.
 	guideText := readDoc("guide.md")
 	_, afterGuideConfirm, ok := strings.Cut(guideText, "\n## 8. Подтверждения\n")
@@ -100,38 +73,12 @@ func TestD123_MCPDocsPlacementReResolutionAndVisibilityWindow(t *testing.T) {
 	}
 	guideConfirmSection, _, _ := strings.Cut(afterGuideConfirm, "\n## ")
 
-	guideLBCaveat := findParagraph(guideConfirmSection, func(p string) bool {
+	guideLBPolicy := findParagraph(guideConfirmSection, func(p string) bool {
 		return strings.Contains(p, "`lb_create`") && strings.Contains(p, "`target_group_id`")
 	})
-	if guideLBCaveat == "" {
-		t.Fatalf("D123: docs/guide.md section \"## 8. Подтверждения\" must contain the lb_create placement re-resolution caveat paragraph")
-	}
-	if strings.Contains(guideLBCaveat, "не разрешаются повторно") {
-		t.Errorf("D123: lb_create caveat in docs/guide.md negates re-resolution; paragraph=%q", guideLBCaveat)
-	}
-	for _, check := range []struct {
-		name     string
-		sentence string
-	}{
-		{
-			"saved_plan_contrast",
-			"Для платных созданий без сохранённого плана — в частности, для `evo lb create` (MCP `lb_create`, в отличие от `deploy_apply(plan_id)`, где зона и подсеть зафиксированы в плане) —",
-		},
-		{
-			"cli_and_mcp_confirmation_equivalence",
-			"при повторном вызове с `--yes` (как и с `confirmed=true` в MCP)",
-		},
-		{
-			"re_resolution_at_send_and_target_group_id_source",
-			"параметры ресурса, вычисляемые по текущему состоянию облака (зона, подсеть и VPC, в том числе взятая из текущей карточки целевой группы), разрешаются повторно на момент отправки, тогда как `target_group_id` берётся из аргумента.",
-		},
-		{
-			"stale_preview_recheck",
-			"Если окружение изменилось между показом превью и подтверждением, нужно заново проверить превью перед отправкой.",
-		},
-	} {
-		if !strings.Contains(guideLBCaveat, check.sentence) {
-			t.Errorf("D123: lb_create caveat in docs/guide.md missing %s clause %q; paragraph=%q", check.name, check.sentence, guideLBCaveat)
+	for _, want := range []string{"`preview_id`", "зон", "подсеть", "VPC", "`confirmation_required`", "без запроса на создание", "`--yes`"} {
+		if !strings.Contains(guideLBPolicy, want) {
+			t.Errorf("D123: docs/guide.md missing %q in the placement guarantee", want)
 		}
 	}
 

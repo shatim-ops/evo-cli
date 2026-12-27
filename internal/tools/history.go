@@ -278,10 +278,14 @@ func resourceKind(tool string) string {
 // tool lives in: the parent its delete declares (a cluster, a bucket); ""
 // for a resource of a project.
 func resourceParent(tool string) string {
-	if d, ok := deleteOf(tool); ok {
-		return d.parent
+	return decls[tool].resourceParent()
+}
+
+func (d Decl) resourceParent() string {
+	if d.Delete.arg != "" {
+		return d.Delete.parent
 	}
-	if c, ok := createdOf(tool); ok && c.delete != "" {
+	if c := d.Created; c.delete != "" {
 		if d, ok := deleteOf(c.delete); ok {
 			return d.parent
 		}

@@ -180,7 +180,7 @@ func elapsedComparison(cmp *ast.BinaryExpr) (token.Token, ast.Expr) {
 func elapsedValue(e ast.Expr) bool {
 	switch x := ast.Unparen(e).(type) {
 	case *ast.CallExpr:
-		return readsWallClock(x) && !isSel(x.Fun, "time", "Until")
+		return isSel(x.Fun, "time", "Since") || isSel(x.Fun, "time", "Now")
 	case *ast.Ident:
 		if x.Obj != nil {
 			switch decl := x.Obj.Decl.(type) {

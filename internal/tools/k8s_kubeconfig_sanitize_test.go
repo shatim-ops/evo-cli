@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -151,7 +152,7 @@ users:
 			if !readOnly {
 				embOut, embErr := r.handlers["k8s_kubeconfig"](context.Background(), map[string]any{
 					"cluster_id":  clusterID,
-					"embed_token": true,
+					"embed_token": true, "confirmed": true,
 				})
 				if embErr {
 					t.Fatalf("k8s_kubeconfig(embed_token=true) failed: %s", embOut)
@@ -271,5 +272,84 @@ users:
 				}
 			}
 		})
+	}
+}
+
+func TestK8sKubeconfigPreviewVerifiesCluster(t *testing.T) {
+	world := &faultAPI{}
+	r := faultAPIRegistry(t, world)
+	var reads, exports int
+	missing := true
+	httpretry.DefaultBase = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet && req.URL.Path == "/v3/clusters/"+faultCluster {
+			reads++
+			if missing {
+				return jsonResponse(http.StatusNotFound, map[string]any{"message": "not found"}), nil
+			}
+			return jsonResponse(http.StatusOK, map[string]any{"id": faultCluster, "name": "demo", "projectId": dbaasProject}), nil
+		}
+		exports++
+		return world.RoundTrip(req)
+	})
+	args := map[string]any{"cluster_id": faultCluster, "embed_token": true}
+	m, text, failed := callNamed(t, r, "k8s_kubeconfig", args)
+	if !failed || m["reason"] != "NOT_FOUND" || m["status"] == "confirmation_required" || exports != 0 {
+		t.Fatal(text)
+	}
+	missing = false
+	for _, network := range []string{"", "NETWORK_TYPE_PRIVATE"} {
+		want := "public"
+		if network != "" {
+			args["network"] = network
+			want = network
+		}
+		m, text, _ = callNamed(t, r, "k8s_kubeconfig", args)
+		target, _ := m["target"].(map[string]any)
+		if m["status"] != "confirmation_required" || m["network"] != want || target["id"] != faultCluster || target["name"] != "demo" || exports != 0 {
+			t.Fatal(text)
+		}
+	}
+	p, err := r.planK8sKubeconfig(t.Context(), args)
+	if err != nil || p.provenProject != dbaasProject {
+		t.Fatalf("cluster project not proven: %v", err)
+	}
+	before := reads
+	args["embed_token"] = false
+	_, text, failed = callNamed(t, r, "k8s_kubeconfig", args)
+	if failed || reads != before || exports != 1 {
+		t.Fatalf("raw: %s, extra reads %d, exports %d", text, reads-before, exports)
+	}
+}
+
+// The same read has two distinct sources of cloud text. Check the actual
+// declaration as well as the marker sent to clients in both responses.
+func TestUntrusted_EveryCloudFieldDeclared(t *testing.T) {
+	r := faultAPIRegistry(t, &faultAPI{})
+	httpretry.DefaultBase = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/v3/clusters/" + faultCluster:
+			return jsonResponse(http.StatusOK, map[string]any{"id": faultCluster, "name": hostileName}), nil
+		case "/v3/clusters/" + faultCluster + ":getKubeConfig":
+			return jsonResponse(http.StatusOK, map[string]any{"config": "kind: Config\ncurrent-context: " + hostileMarker + "\n"}), nil
+		default:
+			t.Fatalf("unexpected call: %s", req.URL.Path)
+			return nil, nil
+		}
+	})
+	tl, _ := r.Lookup("k8s_kubeconfig")
+	for _, tc := range []struct {
+		embed bool
+		field string
+	}{{true, "target"}, {false, "kubeconfig"}} {
+		m, text, _ := callNamed(t, r, tl.Name, map[string]any{"cluster_id": faultCluster, "embed_token": tc.embed})
+		got := carriers(m)
+		if !slices.Contains(got, tc.field) {
+			t.Fatalf("missing cloud text in %s: %s", tc.field, text)
+		}
+		for _, field := range got {
+			if !slices.Contains(tl.Decl.Untrusted.fields, field) || !slices.Contains(marked(m), field) {
+				t.Errorf("undeclared or unmarked cloud field %q: %s", field, text)
+			}
+		}
 	}
 }

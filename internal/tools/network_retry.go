@@ -35,7 +35,7 @@ import (
 const networkVisibilityWindow = 60 * time.Second
 
 func networkCreate(tool string) bool {
-	return tool == "dns_record_create" || tool == "vpc_route_create" || tool == "snat_create"
+	return decls[tool].NetworkCreate
 }
 
 func observedDNSRecord(ctx context.Context, r *Registry, in intent.Intent) (map[string]any, bool) {

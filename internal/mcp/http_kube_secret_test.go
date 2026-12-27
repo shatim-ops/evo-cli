@@ -429,6 +429,9 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				}
 				if transport == "stdio" {
 					var out bytes.Buffer
+					if tool == "provision" {
+						rawReq = []byte(approveStdio(t, s, string(rawReq)))
+					}
 					if err := s.Run(strings.NewReader(initLine+"\n"+string(rawReq)+"\n"), &out); err != nil {
 						t.Fatal(err)
 					}
@@ -443,7 +446,15 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				} else {
 					h := NewHTTPHandler(s, HTTPOptions{})
 					defer h.Close()
-					req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(string(rawReq)))
+					sid := ""
+					body := string(rawReq)
+					if tool == "provision" {
+						body, sid = approveRecorder(t, h, body)
+					}
+					req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(body))
+					if sid != "" {
+						req.Header.Set(headerSessionID, sid)
+					}
 					req.Header.Set("Content-Type", "application/json")
 					req.Header.Set("Accept", "text/event-stream, application/json")
 					w := httptest.NewRecorder()
@@ -921,6 +932,32 @@ func TestK8sKubectl_HelpAndKubercPolicy(t *testing.T) {
 		frobHTTP, frobHTTPErr := call(httpSrv, "k8s_kubectl", map[string]any{"cluster_id": cid, "args": "frobnicate"})
 		if !frobHTTPErr || !strings.Contains(frobHTTP, `"USAGE"`) || strings.Contains(frobHTTP, "confirmation_required") || strings.Contains(frobHTTP, "frobnicate") {
 			t.Fatalf("HTTP (allowExport=%v) frobnicate = (isErr=%v) %s, want USAGE before consent without echo", allowExport, frobHTTPErr, frobHTTP)
+		}
+	}
+}
+
+func TestKubectlFlattenRequiresSecretExport(t *testing.T) {
+	orig := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = orig })
+	for _, ro := range []bool{false, true} {
+		s := newTestServer(t)
+		w := httpWording
+		if ro {
+			s.SetReadOnly()
+			w = readOnlyWording
+		} else {
+			s.restrictForHTTP(false)
+		}
+		for _, flag := range []string{"--flatten", "--flatten=1"} {
+			args := "config view " + flag
+			if err := kubectlCheck(strings.Fields(args), false, w); err == nil || !strings.Contains(err.Error(), "--flatten is disabled") {
+				t.Errorf("%s: %v", args, err)
+			}
+			text, failed := s.handlers["k8s_kubectl"](t.Context(), map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "args": args, "confirmed": true})
+			if !failed || !strings.Contains(text, "USAGE") || !strings.Contains(text, map[bool]string{true: "--read-only", false: "--allow-secret-export"}[ro]) {
+				t.Errorf("%s: %s", args, text)
+			}
 		}
 	}
 }

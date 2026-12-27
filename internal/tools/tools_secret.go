@@ -203,8 +203,18 @@ func (s *Registry) planSecretDelete(ctx context.Context, args map[string]any) (*
 		return nil, err
 	}
 	// A secret that is not there is already deleted (D26).
-	if _, err := cli.Get(ctx, path); err != nil {
+	secret, err := cli.Get(ctx, path)
+	if err != nil {
 		return answered(s.deleteFailed("secret_delete", path, err)), nil
+	}
+	if s.projectBound && (!deleteProjectMatches(ctx, secret, cli.ProjectID()) || secret["path"] != nil && secret["path"] != path) {
+		return nil, boundDeleteNotFound("secret_delete", path)
+	}
+	state, status := stringArg(secret, "state"), stringArg(secret, "status")
+	for _, value := range []string{state, status} {
+		if strings.EqualFold(strings.TrimSpace(value), "DESTROYED") {
+			return answered(s.alreadyDeletedStatus("secret_delete", "", path, value)), nil
+		}
 	}
 	// confirmed=true authorizes deleting the secret AND all its versions,
 	// so force defaults to true — otherwise the API 400s with "cannot
@@ -225,12 +235,13 @@ func (s *Registry) planSecretDelete(ctx context.Context, args map[string]any) (*
 		preview["message"] = i18n.Tf("secret_delete PERMANENTLY deletes secret %q if it has no active versions and no resource uses it (force=false: otherwise the service refuses the delete, by its specification).",
 			"secret_delete БЕЗВОЗВРАТНО удаляет секрет %q, если у него нет активных версий и его не использует ни один ресурс (force=false: иначе сервис откажет в удалении — по его спецификации).", path)
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	p := &Plan{provenProject: projectField(secret), Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := cli.Delete(ctx, path, force); err != nil {
 			return s.deleteFailed("secret_delete", path, fmt.Errorf(i18n.T("delete secret: %w", "удаление секрета: %w"), err))
 		}
 		return toJSON(map[string]any{"status": "deleted", "path": path}), false
-	}}, nil
+	}}
+	return s.deleteWithState("secret_delete", path, p, state, status), nil
 }
 
 // secretID is the id of the secret a create answered ({"secret": {...}}).

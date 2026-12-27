@@ -160,6 +160,12 @@ func TestSec_ProvisionPasswordMaskedOverHTTP(t *testing.T) {
 			if tc.ownerKey {
 				args["image_metadata"] = map[string]any{"public_key": provisionOwnerKey}
 			}
+			if !tc.http || tc.ownerKey {
+				delete(args, "confirmed")
+				preview, _, _ := callMCPTool(t, s, "provision", args)
+				args["preview_id"] = preview["preview_id"]
+				args["confirmed"] = true
+			}
 			params, err := json.Marshal(map[string]any{"name": "provision", "arguments": args, "_meta": map[string]string{"progressToken": "vm"}})
 			if err != nil {
 				t.Fatal(err)

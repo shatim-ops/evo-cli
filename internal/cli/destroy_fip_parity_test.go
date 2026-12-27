@@ -704,7 +704,7 @@ func TestDestroyScenario4_AReleasedResponseLostPreservesB_CLIAndMCP(t *testing.T
 	)
 
 	for _, surf := range []surface{surfEvoDestroy, surfVMDelete, surfMCPDestroy} {
-		t.Run(string(surf), func(t *testing.T) {
+		runDestroyPollCase(t, string(surf), func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			prevClock := clock.Now
@@ -908,12 +908,12 @@ func TestDestroyScenario4_AReleasedResponseLostPreservesB_CLIAndMCP(t *testing.T
 			newProcess()
 			switch surf {
 			case surfEvoDestroy:
-				code, out, errOut := runCLI(t, "", "--json", "--yes", "destroy")
+				code, out, errOut := runDestroyCLI(t, "--json", "--yes", "destroy")
 				if code != 0 || !strings.Contains(out, `"cleanup_pending": true`) {
 					t.Fatalf("attempt 1 evo destroy: code=%d out=%s err=%s", code, out, errOut)
 				}
 			case surfVMDelete:
-				code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+				code, out, errOut := runDestroyCLI(t, "--json", "--yes", "vm", "delete", vmID)
 				if code != 0 || !strings.Contains(out, `"cleanup_pending": true`) {
 					t.Fatalf("attempt 1 vm delete: code=%d out=%s err=%s", code, out, errOut)
 				}
@@ -949,13 +949,13 @@ func TestDestroyScenario4_AReleasedResponseLostPreservesB_CLIAndMCP(t *testing.T
 			var retry2Out string
 			switch surf {
 			case surfEvoDestroy:
-				code, out, errOut := runCLI(t, "", "--json", "--yes", "destroy")
+				code, out, errOut := runDestroyCLI(t, "--json", "--yes", "destroy")
 				if code != 0 || !strings.Contains(out, `"status": "partial"`) || !strings.Contains(out, `"cleanup_pending": true`) {
 					t.Fatalf("attempt 2 evo destroy: code=%d out=%s err=%s", code, out, errOut)
 				}
 				retry2Out = out
 			case surfVMDelete:
-				code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+				code, out, errOut := runDestroyCLI(t, "--json", "--yes", "vm", "delete", vmID)
 				if code != 0 || !strings.Contains(out, `"cleanup_pending": true`) {
 					t.Fatalf("attempt 2 vm delete: code=%d out=%s err=%s", code, out, errOut)
 				}
@@ -987,7 +987,7 @@ func TestDestroyScenario4_AReleasedResponseLostPreservesB_CLIAndMCP(t *testing.T
 
 			// doctor while B still exists must keep destroy receipt open and warn about B.
 			newProcess()
-			docCode1, docOut1, docErr1 := runCLI(t, "", "--json", "doctor")
+			docCode1, docOut1, docErr1 := runDestroyCLI(t, "--json", "doctor")
 			if docCode1 != 0 || !doctorHasPending(t, docOut1) || !strings.Contains(docOut1, fipB) {
 				t.Fatalf("doctor while B exists must keep pending warning naming %s (code=%d):\n%s\n%s", fipB, docCode1, docOut1, docErr1)
 			}
@@ -997,7 +997,7 @@ func TestDestroyScenario4_AReleasedResponseLostPreservesB_CLIAndMCP(t *testing.T
 			fipBAlive = false
 			mu.Unlock()
 			newProcess()
-			docCode2, docOut2, docErr2 := runCLI(t, "", "--json", "doctor")
+			docCode2, docOut2, docErr2 := runDestroyCLI(t, "--json", "doctor")
 			if docCode2 != 0 {
 				t.Fatalf("doctor after B release failed (code=%d):\n%s\n%s", docCode2, docOut2, docErr2)
 			}
@@ -1086,7 +1086,7 @@ func runDestroyCrashChild(t *testing.T, mode string) {
 		e.Probe = healthyProbe
 		e.Timings = engine.Timings{
 			DestroyPollInterval: 5 * time.Millisecond,
-			DestroyPollTimeout:  200 * time.Millisecond,
+			DestroyPollTimeout:  parityTimings.DestroyPollTimeout,
 			FIPRetryInterval:    5 * time.Millisecond,
 		}
 		return e, nil
@@ -3288,7 +3288,11 @@ func TestDestroy_MCPAllowProject_TwoStepHeldDeletingThenGoneClearsHistoryLive(t 
 	if !ok {
 		t.Fatal("destroy tool not found in registry")
 	}
-	ans1Text, ans1Err := destroyTool.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+	var ans1Text string
+	var ans1Err bool
+	synctest.Test(t, func(t *testing.T) {
+		ans1Text, ans1Err = destroyTool.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+	})
 	var out1 map[string]any
 	if ans1Err || json.Unmarshal([]byte(ans1Text), &out1) != nil || out1["status"] != "deleting" {
 		t.Fatalf("step 1 want status=deleting, got err=%v text=%s", ans1Err, ans1Text)
@@ -3584,7 +3588,7 @@ func TestDestroy_MCPAllowProject_HeldSettledOnlyByFullListAbsence(t *testing.T) 
 	}
 
 	for _, sc := range scenarios {
-		t.Run(sc.name, func(t *testing.T) {
+		runDestroyPollCase(t, sc.name, func(t *testing.T) {
 			reqVMID := sc.targetVMID
 			if reqVMID == "" {
 				reqVMID = vmID
@@ -3971,7 +3975,7 @@ func TestDestroy_MCPAllowProject_HeldSurvivesUnreadableState_OnlyAAndAB(t *testi
 
 	for _, fs := range fipSets {
 		for _, sm := range stepModes {
-			t.Run(fs.name+"/"+sm.name, func(t *testing.T) {
+			runDestroyPollCase(t, fs.name+"/"+sm.name, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -5010,7 +5014,7 @@ func TestDoctor_HeldDestroyReceipt_IncompleteOrCaseMismatchedVMList(t *testing.T
 	for _, surf := range surfaces {
 		for _, sk := range stateKinds {
 			for _, tc := range cases {
-				t.Run(surf+"/"+sk.name+"/"+tc.name, func(t *testing.T) {
+				runDestroyPollCase(t, surf+"/"+sk.name+"/"+tc.name, func(t *testing.T) {
 					w, _ := withJSONWorld(t)
 					prevEngine := toolEngine
 					toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -5266,7 +5270,7 @@ func TestDoctor_HeldDestroyReceipt_IncompleteOrCaseMismatchedVMList(t *testing.T
 					var docText string
 					switch surf {
 					case "cli":
-						_, stdout, stderr := runCLI(t, "", "--json", "doctor")
+						_, stdout, stderr := runDestroyCLI(t, "--json", "doctor")
 						docText = stdout
 						if strings.TrimSpace(docText) == "" {
 							t.Fatalf("cli doctor produced empty stdout; stderr=%s", stderr)
@@ -5392,7 +5396,7 @@ func TestDestroy_MCPAllowProject_HeldSurvivesSecondPageHTTP400_OnlyAAndAB(t *tes
 		{name: "only_fip_A", hasB: false},
 		{name: "fip_A_and_user_B", hasB: true},
 	} {
-		t.Run(fs.name, func(t *testing.T) {
+		runDestroyPollCase(t, fs.name, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			prevEngine := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -5866,7 +5870,7 @@ func TestDestroy_PrimaryDeleteHTTP500ReceiptSurvivesSecondPageHTTP400AndDoctorCl
 		{name: "allow_project_page2_http400", projectBound: true, retryPhase: phasePage2HTTP400},
 		{name: "allow_project_page2_http500", projectBound: true, retryPhase: phasePage2HTTP500},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		runDestroyPollCase(t, tc.name, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			prevEngine := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -6242,7 +6246,7 @@ func TestDestroy_ContradictoryListDeletingAndGet404NeverConfirmsDeleted_CLIAndMC
 
 	for _, surf := range []surfaceKind{surfMCPUnrestricted, surfMCPAllowProject, surfCLIVMDelete, surfCLIEvoDestroy} {
 		for _, uc := range uuidCases {
-			t.Run(string(surf)+"/"+uc.name, func(t *testing.T) {
+			runDestroyPollCase(t, string(surf)+"/"+uc.name, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -6426,12 +6430,12 @@ func TestDestroy_ContradictoryListDeletingAndGet404NeverConfirmsDeleted_CLIAndMC
 						t.Fatalf("step 1 want status=deleting, got err=%v text=%s", isErr1, ans1)
 					}
 				case surfCLIVMDelete:
-					code1, out1, err1 := runCLI(t, "", "--json", "--yes", "vm", "delete", uc.targetVMID)
+					code1, out1, err1 := runDestroyCLI(t, "--json", "--yes", "vm", "delete", uc.targetVMID)
 					if code1 == 0 {
 						t.Fatalf("step 1 CLI vm delete expected non-zero unconfirmed exit, got 0: out=%s err=%s", out1, err1)
 					}
 				case surfCLIEvoDestroy:
-					code1, out1, err1 := runCLI(t, "", "--json", "--yes", "destroy")
+					code1, out1, err1 := runDestroyCLI(t, "--json", "--yes", "destroy")
 					if code1 == 0 {
 						t.Fatalf("step 1 CLI destroy expected non-zero unconfirmed exit, got 0: out=%s err=%s", out1, err1)
 					}
@@ -6479,12 +6483,12 @@ func TestDestroy_ContradictoryListDeletingAndGet404NeverConfirmsDeleted_CLIAndMC
 						t.Fatalf("step 2 prematurely confirmed deletion on contradictory list+404 (err=%v): %s", isErr2, ans2)
 					}
 				case surfCLIVMDelete:
-					code2, out2, err2 := runCLI(t, "", "--json", "--yes", "vm", "delete", uc.targetVMID)
+					code2, out2, err2 := runDestroyCLI(t, "--json", "--yes", "vm", "delete", uc.targetVMID)
 					if code2 == 0 {
 						t.Fatalf("step 2 CLI vm delete prematurely succeeded on contradictory list+404: out=%s err=%s", out2, err2)
 					}
 				case surfCLIEvoDestroy:
-					code2, out2, err2 := runCLI(t, "", "--json", "--yes", "destroy")
+					code2, out2, err2 := runDestroyCLI(t, "--json", "--yes", "destroy")
 					if code2 == 0 {
 						t.Fatalf("step 2 CLI destroy prematurely succeeded on contradictory list+404: out=%s err=%s", out2, err2)
 					}
@@ -6563,7 +6567,7 @@ func TestDestroy_SecondPageHTTP400_ConsecutiveMCPRetriesJournalParity_AAndAB(t *
 		{name: "only_A_unrestricted_held", hasB: false, projectBound: false, initialHeld: true},
 		{name: "A_and_B_allow_project_held", hasB: true, projectBound: true, initialHeld: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		runDestroyPollCase(t, tc.name, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			prevEngine := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -6828,7 +6832,7 @@ func TestDestroy_SecondPageHTTP400_ConsecutiveMCPRetriesJournalParity_AAndAB(t *
 			// In unrestricted mode, also verify CLI evo vm delete produces the exact same journal state.
 			if !tc.projectBound {
 				newProcess()
-				codeCLI, outCLI, errCLI := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+				codeCLI, outCLI, errCLI := runDestroyCLI(t, "--json", "--yes", "vm", "delete", vmID)
 				if codeCLI == 0 {
 					t.Fatalf("CLI retry expected API_ERROR on page-2 HTTP 400, got 0: out=%s err=%s", outCLI, errCLI)
 				}
@@ -6873,7 +6877,7 @@ func TestDestroy_FirstRunningVM_Contradictory404RequiresCompleteList_FourSurface
 	)
 
 	for _, surf := range []surfaceKind{surfMCPUnrestricted, surfMCPAllowProject, surfCLIVMDelete, surfCLIEvoDestroy} {
-		t.Run(string(surf), func(t *testing.T) {
+		runDestroyPollCase(t, string(surf), func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			prevEngine := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -7075,12 +7079,12 @@ func TestDestroy_FirstRunningVM_Contradictory404RequiresCompleteList_FourSurface
 					t.Fatalf("step 1 prematurely returned terminal status (err=%v): %s", isErr1, ans1)
 				}
 			case surfCLIVMDelete:
-				code1, out1, err1 := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+				code1, out1, err1 := runDestroyCLI(t, "--json", "--yes", "vm", "delete", vmID)
 				if code1 == 0 {
 					t.Fatalf("step 1 CLI vm delete prematurely succeeded: out=%s err=%s", out1, err1)
 				}
 			case surfCLIEvoDestroy:
-				code1, out1, err1 := runCLI(t, "", "--json", "--yes", "destroy")
+				code1, out1, err1 := runDestroyCLI(t, "--json", "--yes", "destroy")
 				if code1 == 0 {
 					t.Fatalf("step 1 CLI destroy prematurely succeeded: out=%s err=%s", out1, err1)
 				}
@@ -7130,12 +7134,12 @@ func TestDestroy_FirstRunningVM_Contradictory404RequiresCompleteList_FourSurface
 					t.Fatalf("step 2 %s want completed cleanup, got err=%v text=%s", surf, isErr2, ans2)
 				}
 			case surfCLIVMDelete:
-				code2, out2, err2 := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+				code2, out2, err2 := runDestroyCLI(t, "--json", "--yes", "vm", "delete", vmID)
 				if code2 != 0 {
 					t.Fatalf("step 2 CLI vm delete failed after confirmed absence: code=%d out=%s err=%s", code2, out2, err2)
 				}
 			case surfCLIEvoDestroy:
-				code2, out2, err2 := runCLI(t, "", "--json", "--yes", "destroy")
+				code2, out2, err2 := runDestroyCLI(t, "--json", "--yes", "destroy")
 				if code2 != 0 {
 					t.Fatalf("step 2 CLI destroy failed after confirmed absence: code=%d out=%s err=%s", code2, out2, err2)
 				}
@@ -7235,7 +7239,7 @@ func TestDestroy_CheckedRecordUnknownList_PreservesOpenReceiptAndSkipsFIPRelease
 	}
 
 	for _, lm := range listModes {
-		t.Run(lm.name, func(t *testing.T) {
+		runDestroyPollCase(t, lm.name, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			prevEngine := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -7390,7 +7394,7 @@ func TestDestroy_CheckedRecordUnknownList_PreservesOpenReceiptAndSkipsFIPRelease
 			}
 
 			// Step 1: initial evo destroy times out while VM is deleting -> leaves 1 open receipt.
-			code1, out1, err1 := runCLI(t, "", "--json", "--yes", "destroy")
+			code1, out1, err1 := runDestroyCLI(t, "--json", "--yes", "destroy")
 			if code1 == 0 {
 				t.Fatalf("step 1 expected non-zero unconfirmed exit, got 0: out=%s err=%s", out1, err1)
 			}
@@ -7413,7 +7417,7 @@ func TestDestroy_CheckedRecordUnknownList_PreservesOpenReceiptAndSkipsFIPRelease
 			mu.Unlock()
 			newProcess()
 
-			code2, out2, err2 := runCLI(t, "", "--json", "--yes", "destroy")
+			code2, out2, err2 := runDestroyCLI(t, "--json", "--yes", "destroy")
 			if code2 == 0 {
 				t.Fatalf("step 2 must fail closed on unknown VM list after GET 404, got 0: out=%s err=%s", out2, err2)
 			}
@@ -7449,7 +7453,7 @@ func TestDestroy_CheckedRecordUnknownList_PreservesOpenReceiptAndSkipsFIPRelease
 			mu.Unlock()
 			newProcess()
 
-			code3, out3, err3 := runCLI(t, "", "--json", "--yes", "destroy")
+			code3, out3, err3 := runDestroyCLI(t, "--json", "--yes", "destroy")
 			if code3 != 0 {
 				t.Fatalf("step 3 expected cleanup success after total=0, got code=%d out=%s err=%s", code3, out3, err3)
 			}
@@ -7521,7 +7525,7 @@ func TestDestroy_IncompleteListOnRetry_PreservesReceiptAndSkipsFIP_FourSurfaces(
 
 	for _, surf := range []surfaceKind{surfMCPUnrestricted, surfMCPAllowProject, surfCLIVMDelete, surfCLIEvoDestroy} {
 		for _, lm := range listModes {
-			t.Run(string(surf)+"/"+lm.name, func(t *testing.T) {
+			runDestroyPollCase(t, string(surf)+"/"+lm.name, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -7563,7 +7567,7 @@ func TestDestroy_IncompleteListOnRetry_PreservesReceiptAndSkipsFIP_FourSurfaces(
 
 				var mu sync.Mutex
 				step := 1
-				vmDeletes := 0
+				vmDeletes, polls := 0, 0
 				fipADeletes := 0
 				fipBDeletes := 0
 				inner := w.rt.extra
@@ -7622,6 +7626,11 @@ func TestDestroy_IncompleteListOnRetry_PreservesReceiptAndSkipsFIP_FourSurfaces(
 							}
 							return rec.Result(), nil
 						case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID:
+							mu.Lock()
+							if curStep == 1 && vmDeletes > 0 {
+								polls++
+							}
+							mu.Unlock()
 							rec := httptest.NewRecorder()
 							rec.Header().Set("Content-Type", "application/json")
 							if curStep == 1 {
@@ -7735,17 +7744,30 @@ func TestDestroy_IncompleteListOnRetry_PreservesReceiptAndSkipsFIP_FourSurfaces(
 						ans, isErr := dTool.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
 						return !isErr, ans
 					case surfCLIVMDelete:
-						code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+						code, out, errOut := runDestroyCLI(t, "--json", "--yes", "vm", "delete", vmID)
 						return code == 0, out + errOut
 					case surfCLIEvoDestroy:
-						code, out, errOut := runCLI(t, "", "--json", "--yes", "destroy")
+						code, out, errOut := runDestroyCLI(t, "--json", "--yes", "destroy")
 						return code == 0, out + errOut
 					}
 					return false, ""
 				}
 
 				// Step 1: initial delete times out / hits budget while VM is deleting -> leaves 1 open receipt.
-				_, _ = runStep()
+				ok1, text1 := runStep()
+				mu.Lock()
+				gotPolls := polls
+				mu.Unlock()
+				if gotPolls == 0 {
+					t.Fatalf("step 1 never polled the VM after DELETE: %s", text1)
+				}
+				if surf == surfMCPUnrestricted || surf == surfMCPAllowProject {
+					if !ok1 || parseObject(text1)["status"] != "deleting" {
+						t.Fatalf("step 1 want deleting at the MCP deadline: %s", text1)
+					}
+				} else if failure, found := errorEnvelope(text1); ok1 || !found || failure.Code != 5 || failure.Reason != "API_ERROR" {
+					t.Fatalf("step 1 want unconfirmed deletion (API_ERROR/5): %s", text1)
+				}
 				dir := intent.Dir(w.dir)
 				pending1 := intent.Pending(dir)
 				if len(pending1) != 1 {
@@ -7854,7 +7876,7 @@ func TestDestroy_ActiveVMDelete404StillListed_FourSurfaces(t *testing.T) {
 	)
 
 	for _, surf := range []surfaceKind{surfMCPUnrestricted, surfMCPAllowProject, surfCLIVMDelete, surfCLIEvoDestroy} {
-		t.Run(string(surf), func(t *testing.T) {
+		runDestroyPollCase(t, string(surf), func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			prevEngine := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -8062,7 +8084,7 @@ func TestDestroy_ActiveVMDelete404StillListed_FourSurfaces(t *testing.T) {
 					t.Fatalf("step 1 contradictory DELETE 404 must report 404 contradiction rather than accepted deletion: %s", ans1)
 				}
 			case surfCLIVMDelete:
-				code1, out1, err1 := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+				code1, out1, err1 := runDestroyCLI(t, "--json", "--yes", "vm", "delete", vmID)
 				if code1 == 0 {
 					t.Fatalf("step 1 CLI vm delete prematurely succeeded on contradictory DELETE 404: out=%s err=%s", out1, err1)
 				}
@@ -8071,7 +8093,7 @@ func TestDestroy_ActiveVMDelete404StillListed_FourSurfaces(t *testing.T) {
 					t.Fatalf("step 1 CLI vm delete contradictory DELETE 404 must report 404 contradiction: out=%s err=%s", out1, err1)
 				}
 			case surfCLIEvoDestroy:
-				code1, out1, err1 := runCLI(t, "", "--json", "--yes", "destroy")
+				code1, out1, err1 := runDestroyCLI(t, "--json", "--yes", "destroy")
 				if code1 == 0 {
 					t.Fatalf("step 1 CLI destroy prematurely succeeded on contradictory DELETE 404: out=%s err=%s", out1, err1)
 				}
@@ -8123,12 +8145,12 @@ func TestDestroy_ActiveVMDelete404StillListed_FourSurfaces(t *testing.T) {
 					t.Fatalf("step 2 %s want completed cleanup after total=0, got err=%v text=%s", surf, isErr2, ans2)
 				}
 			case surfCLIVMDelete:
-				code2, out2, err2 := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+				code2, out2, err2 := runDestroyCLI(t, "--json", "--yes", "vm", "delete", vmID)
 				if code2 != 0 {
 					t.Fatalf("step 2 CLI vm delete failed after total=0: code=%d out=%s err=%s", code2, out2, err2)
 				}
 			case surfCLIEvoDestroy:
-				code2, out2, err2 := runCLI(t, "", "--json", "--yes", "destroy")
+				code2, out2, err2 := runDestroyCLI(t, "--json", "--yes", "destroy")
 				if code2 != 0 {
 					t.Fatalf("step 2 CLI destroy failed after total=0: code=%d out=%s err=%s", code2, out2, err2)
 				}
@@ -8193,7 +8215,7 @@ func TestDestroy_MCPAllowProject_HeldSurvivesTransientFIPListError_OnlyAAndAB(t 
 
 	for _, fs := range fipSets {
 		for _, es := range fipErrStatuses {
-			t.Run(fs.name+"/"+es.name, func(t *testing.T) {
+			runDestroyPollCase(t, fs.name+"/"+es.name, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -8660,7 +8682,7 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 
 	for _, fs := range fipSets {
 		for _, kd := range kinds {
-			check := func(t *testing.T) {
+			runDestroyPollCase(t, fs.name+"/"+kd.name, func(t *testing.T) {
 				caseVMID := kd.caseVMID
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
@@ -8988,11 +9010,6 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 				if gotVM != 1 || gotA != 0 || gotB != 0 {
 					t.Fatalf("step 2 DELETE counts: vm=%d (want 1) fipA=%d (want 0) fipB=%d (want 0)", gotVM, gotA, gotB)
 				}
-			}
-			t.Run(fs.name+"/"+kd.name, func(t *testing.T) {
-				// Only the simulated wait for deletion should consume the call
-				// budget, independent of how long local receipt writes take.
-				synctest.Test(t, check)
 			})
 		}
 	}
@@ -9182,7 +9199,7 @@ func TestDestroy_MCPHeld_SettledByCLIDestroy(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		runDestroyPollCase(t, tc.name, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			prevEngine := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -9410,7 +9427,7 @@ func TestDestroy_MCPHeld_SettledByCLIDestroy(t *testing.T) {
 
 			// Step 3: CLI destroy --yes completes cleanup.
 			newProcess()
-			code, stdout, stderr := runCLI(t, "", "destroy", "--yes", "--json")
+			code, stdout, stderr := runDestroyCLI(t, "destroy", "--yes", "--json")
 			if code != 0 {
 				t.Fatalf("step 3 CLI destroy exit %d:\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 			}
@@ -9503,7 +9520,7 @@ func TestDestroy_MCPHeld_CLIFIPListErrorPreservesStateAndRecovers(t *testing.T) 
 	)
 
 	for _, errStatus := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
-		t.Run(fmt.Sprintf("list_fips_http_%d", errStatus), func(t *testing.T) {
+		runDestroyPollCase(t, fmt.Sprintf("list_fips_http_%d", errStatus), func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			prevEngine := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -9699,7 +9716,7 @@ func TestDestroy_MCPHeld_CLIFIPListErrorPreservesStateAndRecovers(t *testing.T) 
 			// Step 3: CLI destroy --yes --json must keep cleanup_pending=true,
 			// preserve deployment and original Held receipt, and keep history unknown.
 			newProcess()
-			code2, stdout2, stderr2 := runCLI(t, "", "destroy", "--yes", "--json")
+			code2, stdout2, stderr2 := runDestroyCLI(t, "destroy", "--yes", "--json")
 			if code2 != 0 {
 				t.Fatalf("step 3 CLI destroy exit %d:\nstdout:\n%s\nstderr:\n%s", code2, stdout2, stderr2)
 			}
@@ -9755,7 +9772,7 @@ func TestDestroy_MCPHeld_CLIFIPListErrorPreservesStateAndRecovers(t *testing.T) 
 
 			// Step 5: repeat CLI destroy --yes --json completes cleanly with 0 extra DELETEs.
 			newProcess()
-			code3, stdout3, stderr3 := runCLI(t, "", "destroy", "--yes", "--json")
+			code3, stdout3, stderr3 := runDestroyCLI(t, "destroy", "--yes", "--json")
 			if code3 != 0 {
 				t.Fatalf("step 5 CLI destroy exit %d:\nstdout:\n%s\nstderr:\n%s", code3, stdout3, stderr3)
 			}
@@ -9852,7 +9869,7 @@ func TestDestroy_MCPHeld_InterfaceBoundFIPUnknown_CLIAndMCPConsistency(t *testin
 
 	for _, sfCase := range surfaces {
 		for _, mCase := range modes {
-			t.Run(sfCase.name+"/"+mCase.name, func(t *testing.T) {
+			runDestroyPollCase(t, sfCase.name+"/"+mCase.name, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -10047,7 +10064,7 @@ func TestDestroy_MCPHeld_InterfaceBoundFIPUnknown_CLIAndMCPConsistency(t *testin
 				runRepeat := func() (status string, cleanupPending bool, raw string) {
 					newProcess()
 					if sfCase.isCLI {
-						code, stdout, stderr := runCLI(t, "", "destroy", "--yes", "--json")
+						code, stdout, stderr := runDestroyCLI(t, "destroy", "--yes", "--json")
 						if code != 0 {
 							t.Fatalf("CLI destroy exit %d:\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 						}
@@ -10250,7 +10267,7 @@ func TestDestroy_PriorUnknownContradictoryFIPB_FailClosed_CLIAndMCP(t *testing.T
 
 	for _, sfCase := range surfaces {
 		for _, tc := range contradictions {
-			t.Run(sfCase.name+"/"+tc.name, func(t *testing.T) {
+			runDestroyPollCase(t, sfCase.name+"/"+tc.name, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -10435,7 +10452,7 @@ func TestDestroy_PriorUnknownContradictoryFIPB_FailClosed_CLIAndMCP(t *testing.T
 				newProcess()
 				var raw2 string
 				if sfCase.isCLI {
-					code, stdout, stderr := runCLI(t, "", "destroy", "--yes", "--json")
+					code, stdout, stderr := runDestroyCLI(t, "destroy", "--yes", "--json")
 					if code != 0 {
 						t.Fatalf("CLI destroy exit %d:\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 					}
@@ -11043,7 +11060,7 @@ func TestDestroy_InterfaceBoundFIPA_PostDeleteFreeFIPBMatrix_CLIAndMCP(t *testin
 
 	for _, sfCase := range surfaces {
 		for _, sc := range scenarios {
-			t.Run(sfCase.name+"/"+sc.name, func(t *testing.T) {
+			runDestroyPollCase(t, sfCase.name+"/"+sc.name, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -11241,7 +11258,7 @@ func TestDestroy_InterfaceBoundFIPA_PostDeleteFreeFIPBMatrix_CLIAndMCP(t *testin
 				newProcess()
 				var raw2 string
 				if sfCase.isCLI {
-					code, stdout, stderr := runCLI(t, "", "destroy", "--yes", "--json")
+					code, stdout, stderr := runDestroyCLI(t, "destroy", "--yes", "--json")
 					if code != 0 {
 						t.Fatalf("step 2 CLI exit %d:\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 					}
@@ -11894,7 +11911,7 @@ func TestDestroy_ReleaseIPFalse_MixedAUnknown_ThenRetryReleaseA_CleanClose(t *te
 	}
 
 	for _, mode := range modes {
-		t.Run(mode.name, func(t *testing.T) {
+		runDestroyPollCase(t, mode.name, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			prevEngine := toolEngine
 			toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -12079,7 +12096,7 @@ func TestDestroy_ReleaseIPFalse_MixedAUnknown_ThenRetryReleaseA_CleanClose(t *te
 			newProcess()
 			var raw2 string
 			if mode.retryCLI {
-				code, stdout, stderr := runCLI(t, "", "destroy", "--yes", "--json")
+				code, stdout, stderr := runDestroyCLI(t, "destroy", "--yes", "--json")
 				if code != 0 {
 					t.Fatalf("step 2 CLI exit %d:\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 				}

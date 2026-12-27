@@ -20,7 +20,11 @@ type MCPTool struct {
 // call. They are hints, not the gate: mutating tools still need
 // confirmed=true. Clients of older revisions ignore the field.
 //
-// destructiveHint means something only for a mutation and defaults to true,
+// External tools (D56 §6) explicitly set openWorldHint. Even for reads,
+// readOnlyHint and idempotentHint are omitted. Only destructive changes set
+// destructiveHint (true). Clients may assume true when it is absent.
+//
+// For built-ins, destructiveHint means something only for a mutation and defaults to true,
 // so a mutation always carries it (false for one that only adds or changes
 // in place) and a read leaves it out; readOnlyHint and idempotentHint
 // default to false and are written only when true; openWorldHint defaults
@@ -41,7 +45,7 @@ type MCPAnnotations struct {
 // not read-only, so the client asks the person before the call; it changes
 // nothing, so it is idempotent and says destructiveHint false (the default
 // of a tool that is not read-only is true). A read with side effects
-// (HasSideEffects: stack_status, k8s_kubeconfig) is neither
+// (HasSideEffects: stack_status) is neither
 // read-only nor idempotent, and destroys nothing.
 func (t Tool) MCPAnnotations() MCPAnnotations {
 	// A provider's claim of read-only behavior is no basis for automatic
@@ -58,8 +62,7 @@ func (t Tool) MCPAnnotations() MCPAnnotations {
 	case EffectSecret:
 		return MCPAnnotations{DestructiveHint: &no, IdempotentHint: true}
 	case EffectSideEffects:
-		// Not a read although it takes no consent: the stack advances, a
-		// token is minted; nothing is destroyed.
+		// Not a read although it takes no consent: the stack advances.
 		return MCPAnnotations{DestructiveHint: &no}
 	case EffectDestructive:
 		return MCPAnnotations{DestructiveHint: &yes}

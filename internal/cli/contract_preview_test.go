@@ -227,6 +227,11 @@ func TestContract_PreviewPriceInTool(t *testing.T) {
 	if cli["preview_token"] == mcpPreview["preview_token"] {
 		t.Fatalf("separate provision previews reused the same preview_token %q", cli["preview_token"])
 	}
+	if cli["preview_id"] == nil || mcpPreview["preview_id"] == nil || cli["preview_id"] == mcpPreview["preview_id"] {
+		t.Fatal("expected distinct provision preview IDs")
+	}
+	delete(cli, "preview_id")
+	delete(mcpPreview, "preview_id")
 	delete(cli, "preview_token")
 	delete(mcpPreview, "preview_token")
 	if !reflect.DeepEqual(cli, mcpPreview) {
@@ -315,7 +320,7 @@ func comparePreviews(t *testing.T, name string, pc parityCommand, srv parityMCP,
 	got["stdio"] = stdioDetails(t, srv.stdio, pc.tool.Name, pc.args)
 	got["http --allow-secret-export"] = httpDetails(t, srv.export, pc.tool.Name, pc.args)
 	h := httpDetails(t, srv.http, pc.tool.Name, pc.args)
-	if httpDisabled()[pc.tool.Name] {
+	if httpDisabled()[pc.tool.Name] || pc.tool.Name == "k8s_kubeconfig" && tools.NeedsConsent(pc.tool, pc.args) {
 		// H5: disabled over HTTP, before its preview.
 		if msg, _ := h["error"].(string); h["status"] != "error" || !strings.Contains(msg, "is disabled over HTTP") {
 			lines = append(lines, name+": http: not the refusal of H5: "+clipLine(fmt.Sprint(h)))
@@ -846,13 +851,15 @@ func healthyProbe(_ context.Context, _ string, ports []int, _ time.Duration) []v
 // parityTimings are the waits of the parity worlds' engines: every field
 // set, since a zero one is the production wait, which the fakes answering
 // at once only turn into sleep (TestParityWorlds_NoProductionWaits).
+// Allow the full fixture ceiling for a real-clock confirmation (e.g. over
+// loopback HTTP). Tests exercising the deadline use virtual time instead.
 var parityTimings = engine.Timings{
 	VMPollInterval: 2 * time.Millisecond, VMPollTimeout: 50 * time.Millisecond, VMProgressInterval: time.Second,
 	IfacePollInterval: time.Millisecond, FIPRetryInterval: time.Millisecond, FIPLookupInterval: time.Millisecond,
 	FIPPollInterval: time.Millisecond, FIPSettleTimeout: 20 * time.Millisecond, SSHRetryInterval: time.Millisecond, SSHSlowNote: time.Second,
 	SettleDelay: time.Millisecond, VerifyTimeout: 50 * time.Millisecond,
 	DockerPollInterval: time.Millisecond, DockerWaitTimeout: 50 * time.Millisecond, StagePollInterval: time.Millisecond,
-	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: 50 * time.Millisecond,
+	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: time.Second,
 	DeletableWaitTimeout: 50 * time.Millisecond, DeletablePollInterval: time.Millisecond,
 	StatusRefreshTimeout: 50 * time.Millisecond,
 }
@@ -880,11 +887,51 @@ func httpDetails(t *testing.T, ts *httptest.Server, name string, args map[string
 
 func httpRaw(t *testing.T, ts *httptest.Server, name string, args map[string]any) []byte {
 	t.Helper()
+	return httpInSession(t, ts, name, args, "")
+}
+
+func approvedStdioRaw(t *testing.T, s *mcp.Server, name string, args map[string]any) []byte {
+	t.Helper()
+	args = copyArgs(args)
+	delete(args, "preview_id")
+	delete(args, "confirmed")
+	preview := stdioDetails(t, s, name, args)
+	if preview["preview_id"] == nil {
+		t.Fatalf("%s: expected approval ID, got %v", name, preview)
+	}
+	args["confirmed"] = true
+	args["preview_id"] = preview["preview_id"]
+	return stdioRaw(t, s, name, args)
+}
+
+func approvedHTTPRaw(t *testing.T, ts *httptest.Server, name string, args map[string]any) []byte {
+	t.Helper()
+	_, sid := parityPost(t, ts, []byte(stdioInit), "")
+	args = copyArgs(args)
+	delete(args, "confirmed")
+	delete(args, "preview_id")
+	preview := toolTextDetails(t, name, httpInSession(t, ts, name, args, sid))
+	if sid == "" || preview["preview_id"] == nil {
+		t.Fatalf("%s: expected session and approval ID, got %v", name, preview)
+	}
+	args["confirmed"] = true
+	args["preview_id"] = preview["preview_id"]
+	return httpInSession(t, ts, name, args, sid)
+}
+
+func httpInSession(t *testing.T, ts *httptest.Server, name string, args map[string]any, sid string) []byte {
+	t.Helper()
 	flagJSON, flagDryRun, flagYes = false, false, false
 	body, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": name, "arguments": args},
 	})
+	raw, _ := parityPost(t, ts, body, sid)
+	return raw
+}
+
+func parityPost(t *testing.T, ts *httptest.Server, body []byte, sid string) ([]byte, string) {
+	t.Helper()
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -892,13 +939,16 @@ func httpRaw(t *testing.T, ts *httptest.Server, name string, args map[string]any
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer parity-token")
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
 	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
-	return raw
+	return raw, resp.Header.Get("Mcp-Session-Id")
 }
 
 func toolTextDetails(t *testing.T, name string, raw []byte) map[string]any {
@@ -1015,4 +1065,21 @@ func keySet(m map[string]any) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// createWithApproval exercises the preview and the signed-off send on
+// the same server. A receipt can settle the call before consent is needed.
+func createWithApproval(t *testing.T, s *mcp.Server, params map[string]any) (roAnswer, []string) {
+	t.Helper()
+	name := params["name"].(string)
+	args := params["arguments"].(map[string]any)
+	if args["confirmed"] == true {
+		delete(args, "confirmed")
+		preview := stdioDetails(t, s, name, args)
+		args["confirmed"] = true
+		if id := preview["preview_id"]; id != nil {
+			args["preview_id"] = id
+		}
+	}
+	return (roServers{}).stdio(t, s, "tools/call", params)
 }

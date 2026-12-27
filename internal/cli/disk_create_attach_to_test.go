@@ -146,13 +146,13 @@ func TestDiskCreate_EmptyAttachToRefusedAndOmittedAllowed(t *testing.T) {
 
 	// Each positive control starts with no receipt for the other creation.
 	t.Chdir(t.TempDir())
-	ans := callStdioTool(t, "disk_create", map[string]any{
+	ans, _ := roDecode(t, approvedStdioRaw(t, newParityServer(), "disk_create", map[string]any{
 		"name":      "qa",
 		"size_gb":   float64(5),
 		"zone":      zoneID,
 		"disk_type": "SSD",
 		"confirmed": true,
-	})
+	}))
 	if ans.isErr || parseObject(ans.text)["status"] != "created" {
 		t.Fatalf("MCP omitted attach_to: want created, got isErr=%v text=%s", ans.isErr, ans.text)
 	}

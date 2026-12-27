@@ -30,8 +30,6 @@ import (
 // call: asked about.
 func TestIntent_ACallInFlightIsNotACutCall(t *testing.T) {
 	const tool = "cert_renew" // stands for a tool of the list
-	everySendIsAChange[tool] = changeRule{read: "cert_get"}
-	t.Cleanup(func() { delete(everySendIsAChange, tool) })
 	this := &state.Maker{KeyID: config.MaskKeyID("k")}
 	for _, c := range []struct {
 		name      string
@@ -46,6 +44,7 @@ func TestIntent_ACallInFlightIsNotACutCall(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+			r.tools[r.byName[tool]].Decl.Change = changeRule{read: "cert_get"}
 			eng, _ := r.newEngine(nil)
 			t.Chdir(eng.StateDir)
 			dir := intent.Dir(eng.StateDir)
@@ -105,12 +104,11 @@ func TestIntent_ACallInFlightIsNotACutCall(t *testing.T) {
 // question, so the CLI exits 3 (У3).
 func TestIntent_ARecordThatCannotGoOnIsACutCall(t *testing.T) {
 	const tool = "cert_renew"
-	everySendIsAChange[tool] = changeRule{read: "cert_get"}
-	t.Cleanup(func() { delete(everySendIsAChange, tool) })
 	this := &state.Maker{KeyID: config.MaskKeyID("k")}
 	args := func() map[string]any { return map[string]any{"certificate_id": resMine, "confirmed": true} }
 	setup := func(t *testing.T) (*Registry, string, Handler) {
 		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		r.tools[r.byName[tool]].Decl.Change = changeRule{read: "cert_get"}
 		eng, _ := r.newEngine(nil)
 		t.Chdir(eng.StateDir)
 		tl, _ := r.Lookup(tool)

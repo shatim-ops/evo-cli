@@ -69,6 +69,10 @@ func TestRedisCreate_DryRunAcrossSurfaces(t *testing.T) {
 	}
 	i18n.SetLang(i18n.EN)
 	mcp := stdioDetails(t, newParityServer(), "redis_create", map[string]any{"name": "cache", "cpu": 2, "ram": 4})
+	if mcp["preview_id"] == nil {
+		t.Fatal("missing MCP preview ID")
+	}
+	delete(mcp, "preview_id")
 	preview := mcp["preview"].(map[string]any)
 	will := mcp["will_create"].(map[string]any)
 	classes := preview["price_classes"].([]any)
@@ -87,6 +91,10 @@ func TestRedisCreate_DryRunAcrossSurfaces(t *testing.T) {
 	for _, command := range [][]string{tree, {"tools", "call", "redis_create", "--dry-run", "--arg", "name=cache", "--arg", "cpu=2", "--arg", "ram=4"}} {
 		code, out, stderr := runCLI(t, "", append(command, "--json")...)
 		details, ok := dryRunDetails(out)
+		if details["preview_id"] == nil {
+			t.Fatal("missing CLI preview ID")
+		}
+		delete(details, "preview_id")
 		if code != 0 || !ok || !reflect.DeepEqual(details, mcp) {
 			t.Fatalf("%v: exit %d, stderr %q, preview differs from MCP: %s", command, code, stderr, valueDiff(details, mcp))
 		}

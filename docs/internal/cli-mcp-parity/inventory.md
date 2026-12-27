@@ -230,11 +230,11 @@
 | `evo ar list` | `ar_list` | — | — | — | — | — |
 | `evo ar operation` | `ar_operation` | operation_id | — | — | — | — |
 | `evo audit events` | `audit_events` | — | — | — | — | — |
-| `evo backup create` | `backup_create` | name | — | — | confirmed | — |
+| `evo backup create` | `backup_create` | name | — | preview_id | confirmed | — |
 | `evo backup delete` | `backup_delete` | backup_id | — | — | confirmed | — |
 | `evo backup get` | `backup_get` | backup_id | — | — | — | — |
 | `evo backup list` | `backup_list` | — | — | — | — | — |
-| `evo backup restore` | `backup_restore` | backup_id | — | — | confirmed | — |
+| `evo backup restore` | `backup_restore` | backup_id | — | preview_id | confirmed | — |
 | `evo billing balance` | `billing_balance` | — | — | — | — | render |
 | `evo billing consumption` | `billing_consumption` | — | project_id→--project-id | — | — | render |
 | `evo billing finops` | `billing_finops` | — | project_id→--project-id | — | — | render |
@@ -259,7 +259,7 @@
 | `evo deploy list` | `list` | — | — | — | — | — |
 | `evo deploy plan` | `deploy_plan` | — | image_metadata→--meta, ports→--port | — | — | pairs:image_metadata |
 | `evo disk attach` | `disk_attach` | disk_id | — | — | confirmed | — |
-| `evo disk create` | `disk_create` | name | — | retry_confirmation | confirmed | — |
+| `evo disk create` | `disk_create` | name | — | preview_id, retry_confirmation | confirmed | — |
 | `evo disk delete` | `disk_delete` | disk_id | — | — | confirmed | — |
 | `evo disk detach` | `disk_detach` | disk_id | — | — | confirmed | — |
 | `evo disk get` | `disk_get` | disk_id | — | — | — | — |
@@ -271,26 +271,26 @@
 | `evo dns record-delete` | `dns_record_delete` | record_id | — | — | confirmed | — |
 | `evo dns record-get` | `dns_record_get` | record_id | — | — | — | — |
 | `evo dns records` | `dns_records` | zone_id | — | — | — | — |
-| `evo dns zone-create` | `dns_zone_create` | domain | — | — | confirmed | — |
+| `evo dns zone-create` | `dns_zone_create` | domain | — | preview_id | confirmed | — |
 | `evo dns zone-delete` | `dns_zone_delete` | id | — | — | confirmed | — |
 | `evo dns zone-get` | `dns_zone_get` | id | — | — | — | — |
 | `evo dns zone-unlink` | `dns_zone_unlink` | zone_id | — | — | confirmed | render |
 | `evo dns zones` | `dns_zones` | — | — | — | — | — |
 | `evo iam service-accounts` | `iam_service_accounts` | — | project_id→--project-id | — | — | — |
-| `evo image create` | `image_create` | name | — | — | confirmed | — |
+| `evo image create` | `image_create` | name | — | preview_id | confirmed | — |
 | `evo image delete` | `image_delete` | image_id | — | — | confirmed | — |
 | `evo image get` | `image_get` | image_id\|image | — | — | — | render |
 | `evo image list` | `image_list` | query? | — | — | — | render |
 | `evo k8s add-addon` | `k8s_add_addon` | cluster_id name | — | — | confirmed | file:config |
-| `evo k8s add-nodepool` | `k8s_add_nodepool` | cluster_id | — | — | confirmed | — |
+| `evo k8s add-nodepool` | `k8s_add_nodepool` | cluster_id | — | preview_id | confirmed | — |
 | `evo k8s addon-versions` | `k8s_addon_versions` | name | — | — | — | render |
 | `evo k8s addons` | `k8s_addons` | query? | — | — | — | render |
 | `evo k8s apply` | `k8s_apply` | cluster_id | — | — | confirmed | raw |
-| `evo k8s create` | `k8s_create` | — | — | — | confirmed | — |
+| `evo k8s create` | `k8s_create` | — | — | preview_id | confirmed | — |
 | `evo k8s delete` | `k8s_delete` | cluster_id | — | — | confirmed | — |
 | `evo k8s get` | `k8s_get` | cluster_id | — | — | — | — |
 | `evo k8s helm` | `k8s_helm` | cluster_id action | — | — | confirmed | raw |
-| `evo k8s kubeconfig` | `k8s_kubeconfig` | cluster_id | — | — | — | — |
+| `evo k8s kubeconfig` | `k8s_kubeconfig` | cluster_id | — | — | confirmed | — |
 | `evo k8s kubectl` | `k8s_kubectl` | cluster_id args... | — | — | confirmed | raw |
 | `evo k8s list` | `k8s_list` | — | — | — | — | — |
 | `evo k8s nodepool-delete` | `k8s_nodepool_delete` | nodepool_id | — | — | confirmed | — |
@@ -302,14 +302,14 @@
 | `evo k8s options` | `k8s_options` | — | — | — | — | — |
 | `evo k8s plan` | `k8s_plan` | — | — | — | — | — |
 | `evo k8s upgrade` | `k8s_upgrade` | cluster_id | — | preview_id | confirmed | — |
-| `evo kafka create` | `kafka_create` | name | — | — | confirmed | — |
+| `evo kafka create` | `kafka_create` | name | — | preview_id | confirmed | — |
 | `evo kafka delete` | `kafka_delete` | cluster_id | — | — | confirmed | — |
 | `evo kafka get` | `kafka_get` | cluster_id | — | — | — | — |
 | `evo kafka list` | `kafka_list` | — | — | — | — | — |
 | `evo kafka operation` | `kafka_operation` | operation_id | — | — | — | — |
 | `evo kafka specs` | `kafka_specs` | — | — | — | — | — |
 | `evo kafka versions` | `kafka_versions` | — | — | — | — | — |
-| `evo lb create` | `lb_create` | name | — | — | confirmed | — |
+| `evo lb create` | `lb_create` | name | — | preview_id | confirmed | — |
 | `evo lb delete` | `lb_delete` | id | — | — | confirmed | — |
 | `evo lb get` | `lb_get` | id | — | — | — | — |
 | `evo lb list` | `lb_list` | — | — | — | — | — |
@@ -321,7 +321,7 @@
 | `evo org quotas` | `org_quotas` | — | project_id→--project-id | — | — | — |
 | `evo pg backup-create` | `pg_backup_create` | cluster_id name | — | — | confirmed | — |
 | `evo pg backups` | `pg_backups` | cluster_id | — | — | — | — |
-| `evo pg create` | `pg_create` | name | — | — | confirmed | — |
+| `evo pg create` | `pg_create` | name | — | preview_id | confirmed | — |
 | `evo pg databases` | `pg_databases` | cluster_id | — | — | — | — |
 | `evo pg db-create` | `pg_db_create` | cluster_id name | — | — | confirmed | — |
 | `evo pg db-delete` | `pg_db_delete` | cluster_id name | — | — | confirmed | — |
@@ -334,7 +334,7 @@
 | `evo pg user-delete` | `pg_user_delete` | cluster_id name | — | — | confirmed | — |
 | `evo pg users` | `pg_users` | cluster_id | — | — | — | — |
 | `evo pg versions` | `pg_versions` | — | — | — | — | — |
-| `evo redis create` | `redis_create` | name | — | — | confirmed | — |
+| `evo redis create` | `redis_create` | name | — | preview_id | confirmed | — |
 | `evo redis delete` | `redis_delete` | cluster_id | — | — | confirmed | — |
 | `evo redis get` | `redis_get` | cluster_id | — | — | — | — |
 | `evo redis list` | `redis_list` | — | — | — | — | — |
@@ -354,19 +354,19 @@
 | `evo secret get` | `secret_get` | path | — | — | — | — |
 | `evo secret list` | `secret_list` | — | — | — | — | — |
 | `evo secret value` | `secret_value` | path | — | — | confirmed | — |
-| `evo snat create` | `snat_create` | name | — | retry_confirmation | confirmed | — |
+| `evo snat create` | `snat_create` | name | — | preview_id, retry_confirmation | confirmed | — |
 | `evo snat delete` | `snat_delete` | id | — | — | confirmed | — |
 | `evo snat list` | `snat_list` | — | — | — | — | — |
 | `evo stack apply` | `stack_apply` | job_id | — | — | confirmed | — |
 | `evo stack destroy` | `stack_destroy` | job_id | — | — | confirmed | — |
 | `evo stack plan` | `stack_plan` | — | — | — | — | file:manifest |
 | `evo stack status` | `stack_status` | job_id | — | — | — | — |
-| `evo tg create` | `tg_create` | name | — | — | confirmed | — |
+| `evo tg create` | `tg_create` | name | — | preview_id | confirmed | — |
 | `evo tg delete` | `tg_delete` | id | — | — | confirmed | — |
 | `evo tg get` | `tg_get` | id | — | — | — | — |
 | `evo tg list` | `tg_list` | — | — | — | — | — |
 | `evo vm console` | `vm_console` | vm_id\|name | — | — | — | — |
-| `evo vm create` | `provision` | name | image_metadata→--meta, ports→--port | retry_confirmation | confirmed, project_id, region | pairs:image_metadata, render |
+| `evo vm create` | `provision` | name | image_metadata→--meta, ports→--port | preview_id, retry_confirmation | confirmed, project_id, region | pairs:image_metadata, render |
 | `evo vm delete` | `destroy` | vm_id\|name | — | — | confirmed | — |
 | `evo vm flavors` | `list_flavors` | — | — | — | — | — |
 | `evo vm get` | `vm_get` | vm_id\|name | — | — | — | render |
@@ -426,7 +426,7 @@
 | `evo help` | локальная | — | нет, справка cobra | справка cobra |
 | `evo init` | локальная | — | да | интерактивно выбирает зону и образ и пишет .evo.yaml в текущий каталог |
 | `evo intent` | локальная | — | да | локальные квитанции рабочей папки и решение человека у терминала |
-| `evo intent close` | локальная | — | да | ручное решение оператора об одной версии квитанции на его машине (Unix; поддержка Windows запланирована на 1.11) |
+| `evo intent close` | локальная | — | да | ручное решение оператора об одной версии квитанции на его машине (Unix) |
 | `evo list-zones` | алиас | `list_zones` | нет, скрыта | скрытый устаревший алиас evo vm zones: его --json — массив зон, а не ответ инструмента; удаляется в v2.0 |
 | `evo login` | локальная | — | да | вход человека в браузере и страница согласия на loopback-порту его машины; ключ записывается в профиль на диске; у MCP-сервера инструмента нет — браузер и порт на машине человека |
 | `evo logout` | локальная | — | да | удаляет ключ, созданный evo login, его же токеном, и профиль на диске той машины, где стоит evo |

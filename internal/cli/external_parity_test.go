@@ -53,6 +53,7 @@ func parityLedger(t *testing.T) *ledgerFixture {
 		e := mod.Declaration(op)
 		e.TokenSource = "env"
 		if e.Kind == "mutation" {
+			e.CallerFingerprint = func(context.Context) (string, error) { return "fixture", nil }
 			e.Plan = func(ctx context.Context, args map[string]any) (map[string]any, error) {
 				if e.MutationKind == "create" {
 					return nil, nil

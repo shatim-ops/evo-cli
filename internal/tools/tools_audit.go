@@ -6,9 +6,9 @@ package tools
 
 import (
 	"context"
-	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/audit"
+	"github.com/shatim-ops/evo-cli/internal/clock"
 )
 
 // auditClient builds an authenticated Audit Logging client.
@@ -34,7 +34,7 @@ func (s *Registry) handleAuditEvents(ctx context.Context, args map[string]any) (
 	if err != nil {
 		return errResult(err), true
 	}
-	end := time.Now()
+	end := clock.Now()
 	opts := audit.ListOptions{
 		Start:     end.Add(-since),
 		End:       end,

@@ -36,7 +36,7 @@ SEND = "result.out, err = s.sendMutation(op, args)"
 EXCHANGE = "m.exchange(ctx, mod, op, args, secrets, mutationBudget, begin)"
 CONTROLS = [
     ("receipt", "gateway/client.go",
-     [(GUARD, ""), ('\t"github.com/shatim-ops/evo-cli/internal/httpretry"\n', "")],
+     [(GUARD, "")],
      "gateway", "TestLedgerOutcomes/created/tree", "missing durable Sent at provider"),
     ("project", "gateway/schema.go", [(PROJECT, "")],
      "gateway", "TestLedgerOutcomes/foreign/tree", "exit=0 want 5"),

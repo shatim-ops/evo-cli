@@ -78,9 +78,13 @@ func TestCloudReceiptsRedactedAcrossCLIAndMCP(t *testing.T) {
 				result, _ := parseObject(string(raw))["result"].(map[string]any)
 				check(where, string(raw), toolTextDetails(t, tc.tool, raw), result["isError"] == true)
 			}
-			checkMCP("MCP stdio", stdioRaw(t, srv.stdio, tc.tool, args))
+			stdio, httpCall := stdioRaw, httpRaw
+			if tc.tool == "image_create" {
+				stdio, httpCall = approvedStdioRaw, approvedHTTPRaw
+			}
+			checkMCP("MCP stdio", stdio(t, srv.stdio, tc.tool, args))
 			forgetRun(w)
-			checkMCP("MCP HTTP", httpRaw(t, srv.http, tc.tool, args))
+			checkMCP("MCP HTTP", httpCall(t, srv.http, tc.tool, args))
 			forgetRun(w)
 			argJSON, _ := json.Marshal(tc.args)
 			code, out, errOut := runCLI(t, "", "tools", "call", tc.tool, "--args-json", string(argJSON), "--yes", "--json")

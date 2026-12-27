@@ -159,7 +159,7 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 				} else {
 					agent := mcp.New(toolEngine, "fixture")
 					declareStateDir(agent)
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					reply, _ := createWithApproval(t, agent, map[string]any{
 						"name":      "dns_zone_create",
 						"arguments": map[string]any{"domain": "d113.example.com.", "confirmed": true},
 					})
@@ -234,7 +234,7 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 				} else {
 					agent := mcp.New(toolEngine, "fixture")
 					declareStateDir(agent)
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					reply, _ := createWithApproval(t, agent, map[string]any{
 						"name":      "dns_zone_create",
 						"arguments": map[string]any{"domain": "d113.example.com.", "confirmed": true},
 					})
@@ -399,7 +399,7 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 				} else {
 					agent := mcp.New(toolEngine, "fixture")
 					declareStateDir(agent)
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					reply, _ := createWithApproval(t, agent, map[string]any{
 						"name":      "disk_create",
 						"arguments": map[string]any{"name": "d107disk", "size_gb": 10, "confirmed": true},
 					})
@@ -429,7 +429,7 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 				} else {
 					agent := mcp.New(toolEngine, "fixture")
 					declareStateDir(agent)
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					reply, _ := createWithApproval(t, agent, map[string]any{
 						"name":      "disk_create",
 						"arguments": map[string]any{"name": "d107disk", "size_gb": 10, "confirmed": true},
 					})
@@ -525,7 +525,7 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 					if tc.pendingVis == "private" {
 						mcpArgs["type"] = "private"
 					}
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					reply, _ := createWithApproval(t, agent, map[string]any{
 						"name":      "dns_zone_create",
 						"arguments": mcpArgs,
 					})
@@ -696,7 +696,7 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 					} else {
 						mcpArgs = map[string]any{"name": "disk-inc", "size_gb": 10, "confirmed": true}
 					}
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					reply, _ := createWithApproval(t, agent, map[string]any{
 						"name":      kind,
 						"arguments": mcpArgs,
 					})
@@ -810,7 +810,7 @@ func TestMadeRepeat_HTTP202_OperationWithoutResourceID_DNSZone_CLIAndMCP(t *test
 					if vis == "private" {
 						mcpArgs["type"] = "private"
 					}
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					reply, _ := createWithApproval(t, agent, map[string]any{
 						"name":      "dns_zone_create",
 						"arguments": mcpArgs,
 					})

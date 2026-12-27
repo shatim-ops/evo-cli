@@ -98,14 +98,16 @@ func TestProgress_Stdio(t *testing.T) {
 	for _, token := range []string{`"p-1"`, `7`} {
 		cloud := &provisionCloud{}
 		var out bytes.Buffer
-		if err := provisionServer(t, cloud).Run(strings.NewReader(initLine+"\n"+progressCall(token)+"\n"), &out); err != nil {
+		s := provisionServer(t, cloud)
+		if err := s.Run(strings.NewReader(initLine+"\n"+approveStdio(t, s, progressCall(token))+"\n"), &out); err != nil {
 			t.Fatal(err)
 		}
 		checkProgress(t, decodeLines(t, out.String()), token, cloud.password())
 	}
 
 	var out bytes.Buffer
-	if err := provisionServer(t, &provisionCloud{}).Run(strings.NewReader(initLine+"\n"+progressCall("")+"\n"), &out); err != nil {
+	s := provisionServer(t, &provisionCloud{})
+	if err := s.Run(strings.NewReader(initLine+"\n"+approveStdio(t, s, progressCall(""))+"\n"), &out); err != nil {
 		t.Fatal(err)
 	}
 	if msgs := decodeLines(t, out.String()); len(msgs) != 1 || string(msgs[0].ID) != "1" {
@@ -128,7 +130,8 @@ func TestProgress_HTTP(t *testing.T) {
 		ts.Close()
 	})
 
-	resp := post(t, ts, progressCall(`"p-http"`), map[string]string{"Accept": "application/json, text/event-stream"})
+	sid := initSession(t, ts)
+	resp := post(t, ts, approveHTTP(t, ts, sid, progressCall(`"p-http"`)), map[string]string{headerSessionID: sid, "Accept": "application/json, text/event-stream"})
 	var msgs []rpcMessage
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)

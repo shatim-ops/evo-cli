@@ -384,6 +384,11 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 			}
 			assertStructured(t, preview, true)
 			provArgs["confirmed"] = true
+			if transport == "stdio" {
+				provArgs["preview_id"] = preview["preview_id"]
+			} else {
+				provArgs["preview_token"] = preview["preview_token"]
+			}
 			provReply := call("provision", provArgs)
 			if provReply["status"] != "ok" {
 				t.Fatalf("mcp-%s provision failed: %v", transport, provReply)

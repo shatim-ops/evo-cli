@@ -29,7 +29,8 @@ import (
 func sampleCommandOp(send tools.Handler) tools.ExternalOp {
 	return tools.ExternalOp{
 		External: true, Group: "sample", Module: "sample", Name: "sample_create", Verb: "create",
-		Kind: "mutation", MutationKind: "create", ObjectKind: "widget", Version: "1",
+		CallerFingerprint: func(context.Context) (string, error) { return "fixture", nil },
+		Kind:              "mutation", MutationKind: "create", ObjectKind: "widget", Version: "1",
 		ManifestSHA256: strings.Repeat("a", 64), Address: "https://example.invalid",
 		TokenSource: "file", ProjectProof: "object", ReadAfter: "sample_get",
 		Cost: "unknown", EffectsEN: "Creates", EffectsRU: "Создаёт",

@@ -8,8 +8,8 @@ package pricing
 // Query volume is a separate tariff item and is unknown before creation.
 const (
 	dnsZoneDailyRub   = 1.098 // RUB per zone per day, including VAT
-	dnsTariffDate     = "28.09.2026"
-	dnsTariffVersion  = "260918"
+	dnsTariffDate     = "07.12.2026"
+	dnsTariffVersion  = "261127"
 	dnsZoneSource     = "Evolution DNS tariff of " + dnsTariffDate + " (version " + dnsTariffVersion + "), with VAT (zone only). "
 	dnsZoneSourceRU   = "тариф Evolution DNS от " + dnsTariffDate + " (версия " + dnsTariffVersion + "), с НДС (только зона). "
 	privateZoneSource = dnsZoneSource + "Queries to private zones are free"

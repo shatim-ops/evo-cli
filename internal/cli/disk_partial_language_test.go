@@ -91,9 +91,9 @@ func TestDiskCreate_PartialLanguage(t *testing.T) {
 					args := map[string]any{"name": "data", "size_gb": 10, "disk_type": "SSD", "attach_to": "web", "confirmed": true}
 					var reply map[string]any
 					if surface.mode == "stdio" {
-						reply = stdioDetails(t, mcp.stdio, "disk_create", args)
+						reply = toolTextDetails(t, "disk_create", approvedStdioRaw(t, mcp.stdio, "disk_create", args))
 					} else {
-						reply = httpDetails(t, mcp.http, "disk_create", args)
+						reply = toolTextDetails(t, "disk_create", approvedHTTPRaw(t, mcp.http, "disk_create", args))
 					}
 					message, _ := reply["error"].(string)
 					hint, _ := reply["hint"].(string)

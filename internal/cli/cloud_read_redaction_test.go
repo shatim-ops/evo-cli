@@ -273,7 +273,7 @@ func TestImageCreate_DefaultsPreservePublicFields(t *testing.T) {
 			check(out+stderr, parseObject(out))
 			forgetRun(w)
 			args["confirmed"] = true
-			raw := stdioRaw(t, servers.stdio, "image_create", args)
+			raw := approvedStdioRaw(t, servers.stdio, "image_create", args)
 			reply, _ := roDecode(t, raw)
 			if reply.isErr || reply.rpcErr != "" {
 				t.Fatalf("MCP: %s", raw)

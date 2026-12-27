@@ -290,7 +290,7 @@ func TestCAWait_StdioInterruptedProcessReturnsReadOnlyContinuation(t *testing.T)
 				cancel()
 				return nil, r.Context().Err()
 			}
-			body = `{"name":"web","status":"DELETING"}`
+			body = caWaitAppCard(writes)
 		case http.MethodDelete:
 			writes++
 			body = `{"done":false}`

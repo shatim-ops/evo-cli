@@ -9,8 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -154,7 +154,7 @@ func (e *Engine) checkSavedPlanVMs(ctx context.Context, projectID string) error 
 		return nil
 	}
 	seen := make(map[string]bool, len(plans))
-	now := time.Now()
+	now := clock.Now()
 	for _, p := range plans {
 		if p == nil || p.ExpiresAt.IsZero() || now.After(p.ExpiresAt) {
 			continue

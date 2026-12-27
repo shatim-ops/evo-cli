@@ -39,6 +39,7 @@ type ExternalOp struct {
 	NoDeleteReasonEN, NoDeleteReasonRU                           string
 	SecretArgs, ObjectArgs                                       []string
 	ArgDescriptionsRU                                            map[string]string
+	CallerFingerprint                                            func(context.Context) (string, error) `json:"-"`
 	Plan                                                         func(context.Context, map[string]any) (map[string]any, error)
 	Send                                                         func(ctx context.Context, args map[string]any, begin func() error) (string, bool)
 	External                                                     bool
@@ -332,7 +333,7 @@ func (e ExternalOp) valid() bool {
 		return false
 	}
 	if e.Kind == "mutation" {
-		if e.Handler != nil || e.Send == nil || e.Plan == nil || e.Module == "" || e.Version == "" || e.ManifestSHA256 == "" || e.Address == "" || e.ObjectKind == "" || (!e.keyless() && e.TokenSource != "profile") {
+		if e.Handler != nil || e.CallerFingerprint == nil || e.Send == nil || e.Plan == nil || e.Module == "" || e.Version == "" || e.ManifestSHA256 == "" || e.Address == "" || e.ObjectKind == "" || (!e.keyless() && e.TokenSource != "profile") {
 			return false
 		}
 		switch e.MutationKind {

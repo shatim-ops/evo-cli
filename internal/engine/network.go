@@ -32,6 +32,7 @@ type vmNetwork struct {
 	SecurityGroupID string
 	SecurityGroup   string
 	group           *provision.SecurityGroup
+	groupListReason sgrules.PortReason
 	gateway         string
 	check           NetworkCheck
 	listed          bool
@@ -112,7 +113,12 @@ func (e *Engine) selectNetwork(ctx context.Context, projectID, zoneRef string) (
 
 	sgs, err := e.Cloud.ListSecurityGroups(ctx, projectID)
 	if err != nil {
-		return n, fmt.Errorf(i18n.T("list security groups: %w", "список групп безопасности: %w"), err)
+		// Share only the classification with the preview. A live deploy
+		// still stops here, without printing the adapter's response body.
+		n.groupListReason = portReadReason(err)
+		return n, clerrors.Wrap(clerrors.Reason(err),
+			i18n.T("Could not list security groups.", "Не удалось получить список групп безопасности."),
+			i18n.T("Check project access and retry.", "Проверьте доступ к проекту и повторите попытку."), err)
 	}
 	if want := e.Config.SecurityGroup; want != "" {
 		for _, g := range sgs {

@@ -428,12 +428,71 @@ func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
 	}
 }
 
+func TestDocs_BreakingDecisions111ExplainAllConditions(t *testing.T) {
+	data, err := os.ReadFile("../../docs/internal/standalone/DECISIONS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for row := range strings.SplitSeq(string(data), "\n") {
+		cells := strings.SplitN(row, " | ", 4)
+		if len(cells) != 4 || !decisionRow.MatchString(row) || !strings.Contains(cells[1], "ломающее изменение в 1.11") {
+			continue
+		}
+		id := strings.TrimPrefix(cells[0], "| ")
+		seen[id] = true
+		why := cells[3]
+		for n := 1; n <= 5; n++ {
+			marker := fmt.Sprintf("**%d.**", n)
+			_, rest, ok := strings.Cut(why, marker)
+			if !ok {
+				t.Errorf("%s: missing or out of order %s in rationale", id, marker)
+				break
+			}
+			why = rest
+		}
+	}
+	for n := 139; n <= 145; n++ {
+		if !seen[fmt.Sprintf("D%d", n)] {
+			t.Errorf("missing breaking decision D%d for 1.11", n)
+		}
+	}
+}
+
 // A row must describe one change in full. An unrelated occurrence of the
 // same decision in another row does not document the affected command.
 func TestBreakingChangesAreInReleasing(t *testing.T) {
 	b, err := os.ReadFile("../../docs/RELEASING.md")
 	if err != nil {
 		t.Fatal(err)
+	}
+	paths, err := filepath.Glob("../../changelog.d/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]bool{}
+	for row := range strings.SplitSeq(string(b), "\n") {
+		if strings.HasPrefix(row, "| 1.11.0 |") {
+			for _, m := range decisionRef.FindAllStringSubmatch(row, -1) {
+				rows[m[1]] = true
+			}
+		}
+	}
+	for _, path := range paths {
+		if filepath.Base(path) == "README.md" {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, section := range migrationSection.FindAllSubmatch(data, -1) {
+			for _, m := range decisionRef.FindAllSubmatch(section[1], -1) {
+				if !rows[string(m[1])] {
+					t.Errorf("%s: %s missing from 1.11.0 in RELEASING.md", path, m[0])
+				}
+			}
+		}
 	}
 	for _, want := range [][]string{
 		{"D107", "disk_create", "CONFIRMATION_REQUIRED", "код 3", "retry_confirmation"},
@@ -497,5 +556,45 @@ func TestChangelogMigrationContracts(t *testing.T) {
 		if !found {
 			t.Errorf("missing migration item covering %q", want)
 		}
+	}
+}
+
+func TestDocs_DecisionNumbersAreContiguous(t *testing.T) {
+	table, err := os.ReadFile("../../docs/internal/standalone/DECISIONS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := 1
+	for _, row := range decisionRow.FindAllSubmatch(table, -1) {
+		n := string(row[1])
+		// D2 and D3 each have a historical revision after D9.
+		if next == 10 && (n == "2" || n == "3") {
+			continue
+		}
+		if n != fmt.Sprint(next) {
+			t.Fatalf("expected D%d, found D%s", next, n)
+		}
+		next++
+	}
+	if next == 1 {
+		t.Fatal("empty decision table")
+	}
+}
+
+func TestDocs_DecisionReservesAfter111Fold(t *testing.T) {
+	table, err := os.ReadFile("../../docs/internal/standalone/DECISIONS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changelog, err := os.ReadFile("../../CHANGELOG.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	folded := strings.Replace(string(changelog), "## [Не выпущено]", "## [Не выпущено]\n\n## [1.11.0] — 2026-12-27", 1)
+	if !releasedRow("1.11").MatchString(folded) {
+		t.Fatal("missing simulated release")
+	}
+	if problems := reserveProblems(string(table), folded); len(problems) != 0 {
+		t.Fatal(problems)
 	}
 }

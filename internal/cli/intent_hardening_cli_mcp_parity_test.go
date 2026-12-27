@@ -252,10 +252,13 @@ func TestK8sRepeatAndHTTP202_CLIAndMCP(t *testing.T) {
 						} else {
 							mcpArgs = map[string]any{"name": "k8s-202", "subnet_id": subnetID, "cluster_sa_id": saID, "zone": "ru.AZ-1", "confirmed": true}
 						}
-						reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
-							"name":      tc.tool,
-							"arguments": mcpArgs,
-						})
+						params := map[string]any{"name": tc.tool, "arguments": mcpArgs}
+						var reply roAnswer
+						if posts.Load() == 0 {
+							reply, _ = createWithApproval(t, agent, params)
+						} else {
+							reply, _ = (roServers{}).stdio(t, agent, "tools/call", params)
+						}
 						if reply.isErr {
 							t.Fatalf("mcp %s failed: %s", tc.tool, reply.text)
 						}
@@ -362,7 +365,7 @@ func TestUUIDCaseAndDefaultVPCCanonicalization_CLIAndMCP(t *testing.T) {
 					if explicitVPC != "" {
 						mcpArgs["vpc_id"] = explicitVPC
 					}
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					reply, _ := createWithApproval(t, agent, map[string]any{
 						"name":      "dns_zone_create",
 						"arguments": mcpArgs,
 					})
@@ -620,7 +623,7 @@ func TestDNSPrivateZoneStrictLinkedVPC_CLIAndMCP(t *testing.T) {
 			} else {
 				agent := mcp.New(toolEngine, "fixture")
 				declareStateDir(agent)
-				reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+				reply, _ := createWithApproval(t, agent, map[string]any{
 					"name":      "dns_zone_create",
 					"arguments": map[string]any{"domain": "priv.example.", "type": "private", "vpc_id": vpcA, "confirmed": true},
 				})

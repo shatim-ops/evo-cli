@@ -123,6 +123,7 @@ const (
 	// Refused before the question because the resource is still being created
 	// (D61): USAGE with resource_status; 0 writes either way.
 	svcRowPassingRefused svcStateRow = "refused: still creating"
+	svcRowAlreadyDeleted svcStateRow = "already_deleted"
 	// Asks for confirmation without a state warning; 1 write after confirmed=true.
 	svcRowAsks svcStateRow = "asks"
 	// Asks for confirmation with a warning naming the state; 1 write after confirmed=true.
@@ -173,7 +174,7 @@ var serviceStateRows = map[string]map[string]svcStateRow{
 		"STATE_UNSPECIFIED": svcRowAsks,
 		"ENABLED":           svcRowAsks,
 		"DISABLED":          svcRowAsks,
-		"DESTROYED":         svcRowAsks,
+		"DESTROYED":         svcRowAlreadyDeleted,
 	},
 	"secret_add_version": {
 		"STATE_UNSPECIFIED": svcRowAsks,
@@ -248,6 +249,10 @@ func TestStates_Services_EveryStateOfTheSpecHasAWorld(t *testing.T) {
 				case svcRowPassingRefused:
 					if !isErr || m["reason"] != clerrors.CodeUsage || m["resource_status"] != state {
 						problem = "not USAGE with resource_status"
+					}
+				case svcRowAlreadyDeleted:
+					if isErr || m["status"] != "already_deleted" || m["existed"] != false || m["resource_status"] != state {
+						problem = "not already_deleted with existed=false and resource_status"
 					}
 				case svcRowAsks, svcRowAsksWarned:
 					if confirmed {

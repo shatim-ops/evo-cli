@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -345,8 +346,8 @@ func TestMutationOutcomeMatrixBeforeSend(t *testing.T) {
 			case "local limit":
 				x.limits.total = maxCalls
 			case "iam":
-				x.tokens = ProfileTokenSource(func(context.Context) (auth.Token, error) {
-					return auth.Token{}, clerrors.New(clerrors.CodeAuthFailed, "private-test-value", "")
+				x.tokens = ProfileResolver(func() (ProfileTokenSource, string, error) {
+					return nil, "", clerrors.New(clerrors.CodeAuthFailed, "private-test-value", "")
 				})
 			}
 			text, bad := h(t.Context(), args)
@@ -645,5 +646,154 @@ func TestScalarSecretEnvelope(t *testing.T) {
 	}
 	if _, err := (responseGuard{token: "4"}).rpcResult([]byte(honest), 4); err == nil {
 		t.Error("raw bearer check bypassed")
+	}
+}
+
+func TestExternalCutCreateFollowedBy429KeepsPriorReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		v      gatewayworld.Variant
+		reason string
+		prior  bool
+	}{
+		{"success", gatewayworld.Variant{}, "", false},
+		{"502", gatewayworld.Variant{MutationHTTP: 502}, "API_ERROR", false},
+		{"timeout", gatewayworld.Variant{MutationHTTP: 408}, "API_ERROR", false},
+		{"429", gatewayworld.Variant{MutationHTTP: 429}, "API_RATE_LIMITED", true},
+		{"rate", gatewayworld.Variant{Reject: "rate_limited"}, "API_RATE_LIMITED", true},
+		{"denied", gatewayworld.Variant{Reject: "forbidden"}, "AUTH_FAILED", true},
+		{"invalid", gatewayworld.Variant{Reject: "invalid"}, "API_ERROR", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, r := newLedger(t)
+			dir := intent.Dir(r.StateDir())
+			input := doc{"name": "one"}
+			x.Configure(gatewayworld.Variant{Ledger: true, MutationFault: gatewayworld.Drop})
+			h, args := ledgerPreview(t, r, "create", input)
+			if _, bad := h(t.Context(), args); !bad {
+				t.Fatal("expected interruption")
+			}
+			old := intent.Pending(dir)
+			if len(old) != 1 {
+				t.Fatal("missing prior receipt")
+			}
+			tc.v.Ledger = true
+			x.Configure(tc.v)
+			h, args = ledgerPreview(t, r, "create", input)
+			text, bad := h(t.Context(), args)
+			pending := intent.Pending(dir)
+			if x.Snapshot().Mutations != 2 || bad != (tc.reason != "") {
+				t.Fatal("unexpected retry")
+			}
+			if !bad {
+				if len(pending) != 0 {
+					t.Fatal("success did not settle")
+				}
+				return
+			}
+			if parseDoc(t, text)["reason"] != tc.reason || len(pending) != 1 || (pending[0].ID == old[0].ID) != tc.prior {
+				t.Fatal("incorrect receipt after retry")
+			}
+			text, _ = h(t.Context(), doc{"name": "one", "project_id": gatewayworld.A})
+			if !strings.Contains(text, "interrupted") || !strings.Contains(text, pending[0].ID) {
+				t.Fatal("missing interruption on next preview")
+			}
+		})
+	}
+}
+
+func TestModulePreviewCaller(t *testing.T) {
+	for _, mode := range []string{"refresh", "key", "secret", "account", "file", "env"} {
+		t.Run(mode, func(t *testing.T) {
+			x, _ := newLedgerModule(t, "api.cloud.ru", ledger(t))
+			key, secret, sa := "key-canary", profileSecret, "sa-canary"
+			const ref = "EVO_MODULE_LEDGER_TOKEN"
+			var file string
+			switch mode {
+			case "env":
+			case "file":
+				dir, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				file = filepath.Join(dir, ref)
+				mustWrite(t, file, []byte(x.creds.value))
+				x.tokens = FileTokenSource{Dir: dir}
+			default:
+				x.tokens = ProfileResolver(func() (ProfileTokenSource, string, error) {
+					return func(context.Context) (auth.Token, error) { return auth.Token{Value: x.Token(gatewayworld.S1)}, nil }, ProfileFingerprint(sa, key, secret), nil
+				})
+			}
+			_, ops, err := x.register()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := tools.NewWithExternal(func(map[string]any) (*engine.Engine, error) {
+				e := &engine.Engine{}
+				e.Config.ProjectID, e.Config.KeyID, e.Config.Secret, e.Config.ServiceAccountID = gatewayworld.A, key, secret, sa
+				return e, nil
+			}, ops)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.SetStateDir(t.TempDir())
+			tl, _ := r.Lookup("ledger_entry_update")
+			fp, err := tl.Decl.Op.CallerFingerprint(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := doc{"project_id": gatewayworld.A, "id": gatewayworld.X, "active": false}
+			preview, _ := tl.Handler(t.Context(), args)
+			args["preview_id"] = parseDoc(t, preview)["preview_id"]
+			if args["preview_id"] == nil {
+				t.Fatalf("missing preview %s", preview)
+			}
+			args["confirmed"] = true
+			switch mode {
+			case "refresh":
+				x.Refresh(gatewayworld.S1)
+			case "key":
+				key += "2"
+			case "secret":
+				secret += "2"
+			case "account":
+				sa += "2"
+			case "file":
+				x.Refresh(gatewayworld.S1)
+				mustWrite(t, file, []byte(x.Token(gatewayworld.S1)))
+			case "env":
+				x.Refresh(gatewayworld.S1)
+				t.Setenv(ref, x.Token(gatewayworld.S1))
+			}
+			text, bad := tl.Handler(t.Context(), args)
+			for _, v := range []string{fp, profileSecret, x.creds.value, x.Token(gatewayworld.S1)} {
+				if strings.Contains(preview+text, v) {
+					t.Fatal("credentials in response")
+				}
+			}
+			if mode == "refresh" {
+				if bad || x.Snapshot().Mutations != 1 {
+					t.Fatalf("refresh lost approval: %s", text)
+				}
+			} else if !bad || parseDoc(t, text)["status"] != "confirmation_required" || x.Snapshot().Mutations != 0 {
+				t.Fatalf("expected fresh approval: %s", text)
+			}
+		})
+	}
+}
+
+func TestCallerRotationBetweenPlanAndDispatch(t *testing.T) {
+	x, r := newLedger(t)
+	tl, _ := r.Lookup("ledger_entry_create")
+	h, args := ledgerPreview(t, r, "create", doc{"name": "one"})
+	send := tl.Decl.Op.Send
+	tl.Decl.Op.Send = func(ctx context.Context, args doc, begin func() error) (string, bool) {
+		x.Refresh(gatewayworld.S1)
+		t.Setenv("EVO_MODULE_LEDGER_TOKEN", x.Token(gatewayworld.S1))
+		return send(ctx, args, begin)
+	}
+	text, bad := h(t.Context(), args)
+	if !bad || parseDoc(t, text)["reason"] != "CONFIRMATION_REQUIRED" || x.Snapshot().AuthChecks != 0 || len(intent.Pending(intent.Dir(r.StateDir()))) != 0 {
+		t.Fatal("credential changed before dispatch")
 	}
 }

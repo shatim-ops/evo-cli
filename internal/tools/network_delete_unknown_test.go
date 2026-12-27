@@ -127,7 +127,7 @@ func TestNetworkDeleteAfterLostResponse(t *testing.T) {
 				case "delete_after_orphaned_send", "create_after_orphaned_send", "orphaned_unsent_absent", "create_after_unsent_delete", "create_while_delete_in_flight":
 					// An unfinished delete by ID has no journal project. A
 					// live sender still holds its lock even when the ID is gone.
-					_, target := intentResource(tool, args)
+					_, target := decls[tool].intentResource(args)
 					in := intent.Intent{Tool: tool, Target: target, Canon: r.canonArgs(tool, args), Key: eng.Maker(), StartedAt: clock.Now()}
 					if tc.name == "create_while_delete_in_flight" {
 						in.PID = os.Getpid()
@@ -149,7 +149,7 @@ func TestNetworkDeleteAfterLostResponse(t *testing.T) {
 					live = false
 				case "legacy_sender", "legacy_sender_active", "legacy_sender_absent", "orphaned_sender", "forged_return":
 					// A legacy receipt has the timestamp but no signed sender ID.
-					_, target := intentResource(tool, args)
+					_, target := decls[tool].intentResource(args)
 					old, err = intent.Open(intent.Dir(root), intent.Intent{Tool: tool, Target: target, Canon: r.canonArgs(tool, args), Key: eng.Maker(), ProjectID: dbaasProject, StartedAt: clock.Now(), PID: os.Getpid()})
 					if err != nil {
 						t.Fatal(err)
