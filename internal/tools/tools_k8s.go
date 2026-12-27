@@ -230,44 +230,69 @@ func (p k8sPlan) resolved() map[string]any {
 	return out
 }
 
-// pickK8sFlavor is the flavor of the masters (k8s_create, k8s_plan) or of
-// the nodes (k8s_add_nodepool), one choice for both (FB123-6): want by its
-// name, else the smallest without a GPU with cpu and ram, ties by name and
-// id whatever the order of the catalogue (D27). An explicit name that is
-// not in the catalogue, or one with a GPU, is refused for what it is, not
-// as a want of cpu and ram nobody asked (FB123-7). USAGE either way.
-func pickK8sFlavor(flavors []mk8s.Flavor, want string, cpu, ram int) (mk8s.Flavor, error) {
-	hint := i18n.T("k8s_options lists the flavors.", "Конфигурации — в выводе evo k8s options.")
-	if want != "" {
-		for _, f := range flavors {
+type k8sFlavorPurpose string
+
+const (
+	k8sControlPlane k8sFlavorPurpose = "CONTROLPLANE"
+	k8sDataPlane    k8sFlavorPurpose = "DATAPLANE"
+)
+
+// Older catalogues omit purpose. When present, only the requested role
+// qualifies, in either the short or the full API enum spelling.
+func (p k8sFlavorPurpose) matches(purpose string) bool {
+	return purpose == "" || strings.EqualFold(purpose, string(p)) || strings.EqualFold(purpose, "FLAVOR_PURPOSE_"+string(p))
+}
+
+// pickK8sFlavor resolves both masters and workers (D29). Names can repeat
+// across purposes with different IDs. An explicit name overrides the size
+// constraints, but never the purpose or GPU restrictions.
+func pickK8sFlavor(flavors []mk8s.Flavor, purpose k8sFlavorPurpose, want string, cpu, ram int) (mk8s.Flavor, error) {
+	var best *mk8s.Flavor
+	var named, gpu bool
+	for i := range flavors {
+		f := &flavors[i]
+		if want != "" {
 			if f.Name != want {
 				continue
 			}
-			if f.GPU != 0 {
-				return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-					i18n.Tf("flavor %q has a GPU: evo runs no masters or nodes on a GPU flavor", "у конфигурации %q есть GPU: evo не ставит на GPU мастера и узлы", want), hint)
-			}
-			return f, nil
-		}
-		return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("flavor %q is not in the catalogue of Managed Kubernetes", "конфигурации %q нет в каталоге Managed Kubernetes", want), hint)
-	}
-	var best *mk8s.Flavor
-	for i := range flavors {
-		f := &flavors[i]
-		if f.GPU != 0 || f.CPU < cpu || f.RAM < ram {
+			named = true
+		} else if f.CPU < cpu || f.RAM < ram {
 			continue
 		}
+		if !purpose.matches(f.Purpose) {
+			continue
+		}
+		if f.GPU != 0 {
+			gpu = true
+			continue
+		}
+		// D27: choose the smallest fit, breaking ties by name and ID.
 		if best == nil || cmp.Or(cmp.Compare(f.CPU, best.CPU), cmp.Compare(f.RAM, best.RAM),
 			provision.CompareByNameID(f.Name, f.FlavorID, best.Name, best.FlavorID)) < 0 {
 			best = f
 		}
 	}
-	if best == nil {
-		return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-			i18n.T("no k8s flavor without a GPU matches the requested cpu and ram_gb", "нет конфигурации k8s без GPU для запрошенных cpu и ram_gb"), hint)
+	if best != nil {
+		return *best, nil
 	}
-	return *best, nil
+
+	hint := i18n.T("k8s_options lists the flavors.", "Конфигурации — в выводе evo k8s options.")
+	role := i18n.T("the control plane", "мастер-узлов")
+	if purpose == k8sDataPlane {
+		role = i18n.T("worker nodes", "рабочих узлов")
+	}
+	var msg string
+	switch {
+	case want == "":
+		msg = i18n.Tf("no k8s flavor without a GPU for %s matches the requested cpu and ram_gb", "нет конфигурации k8s без GPU для %s с запрошенными cpu и ram_gb", role)
+	case !named:
+		msg = i18n.Tf("flavor %q is not in the catalogue of Managed Kubernetes", "конфигурации %q нет в каталоге Managed Kubernetes", want)
+	case gpu:
+		msg = i18n.Tf("flavor %q has a GPU: evo runs no masters or nodes on a GPU flavor", "у конфигурации %q есть GPU: evo не ставит на GPU мастера и узлы", want)
+	default:
+		msg = i18n.Tf("flavor %q is not available for %s", "конфигурация %q недоступна для %s", want, role)
+	}
+	return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage, msg, hint)
 }
 
 // resolveK8sPlan resolves the create parameters (version, flavor, zone,
@@ -310,7 +335,7 @@ func (s *Registry) resolveK8sPlan(ctx context.Context, args map[string]any) (k8s
 		}
 	}
 
-	flavor, err := pickK8sFlavor(pc.Flavors, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
+	flavor, err := pickK8sFlavor(pc.Flavors, k8sControlPlane, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
 	if err != nil {
 		return k8sPlan{}, err
 	}
@@ -1204,7 +1229,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	flavor, err := pickK8sFlavor(pc.Flavors, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
+	flavor, err := pickK8sFlavor(pc.Flavors, k8sDataPlane, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
 	if err != nil {
 		return nil, err
 	}
