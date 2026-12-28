@@ -57,6 +57,97 @@ func treeCmdOf(t *testing.T, group, verb string) treeCmd {
 	return treeCmd{}
 }
 
+func TestTreeLeafCache_EmbeddedAndDynamic(t *testing.T) {
+	reg := tools.New(nil)
+	c := treeCmd{Tool: "cache_sample_list", CLISpec: tools.CLISpec{Verb: "list"}}
+	previous := i18n.Lang()
+	t.Cleanup(func() {
+		i18n.SetLang(previous)
+		treeLeafCacheMu.Lock()
+		defer treeLeafCacheMu.Unlock()
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			delete(treeLeafCache, treeLeafKey{tool: c.Tool, lang: lang})
+		}
+	})
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		i18n.SetLang(lang)
+		tool := tools.Tool{
+			Name: c.Tool, Decl: tools.Decl{External: true, Embedded: true},
+			ArgDescriptionsRU: map[string]string{"enabled": "Включено"},
+		}
+		check := func(desc, want string) {
+			t.Helper()
+			tool.InputSchema = map[string]any{"properties": map[string]any{
+				"enabled": map[string]any{"type": "boolean", "description": desc},
+			}}
+			flag := newTreeLeaf(reg, c, tool).Flags().Lookup("enabled")
+			if flag == nil || flag.Usage != want || flag.NoOptDefVal != "true" {
+				t.Fatalf("%s: expected --enabled with usage %q and implicit true, got %v", lang, want, flag)
+			}
+		}
+		check("Enabled", i18n.T("Enabled", "Включено"))
+		// Different module versions may declare the same tool name.
+		tool.Decl.Embedded = false
+		tool.ArgDescriptionsRU = nil
+		check("First", "First")
+		check("Second", "Second")
+		// A cache hit must still supply the original localized flag.
+		tool.Decl.Embedded = true
+		check("Uncached", i18n.T("Enabled", "Включено"))
+	}
+}
+
+func TestTreeLeafCache_IndependentFlags(t *testing.T) {
+	reg := tools.New(nil)
+	// A boolean filter has both a mutable value and a help annotation.
+	for _, tool := range reg.Tools() {
+		filters := tools.ListFilters(tool)
+		if len(filters) == 0 || tool.CLI.Verb == "" {
+			continue
+		}
+		c := treeCmd{Tool: tool.Name, CLISpec: tool.CLI}
+		cmd := newTreeLeaf(reg, c, tool)
+		for _, arg := range filters {
+			name := c.flagName(arg)
+			flag := cmd.Flags().Lookup(name)
+			if flag != nil && flag.Value.Type() == "bool" && flag.DefValue == "false" {
+				checkIndependentTreeFlags(t, reg, c, tool, name)
+				return
+			}
+		}
+	}
+	t.Fatal("no boolean filter flag in the registry")
+}
+
+func checkIndependentTreeFlags(t *testing.T, reg *tools.Registry, c treeCmd, tool tools.Tool, name string) {
+	t.Helper()
+	build := func() {
+		cmd := newTreeLeaf(reg, c, tool)
+		flag := cmd.Flags().Lookup(name)
+		if flag == nil || flag.Changed || flag.Value.String() != "false" || cmd.Annotations[toolAnnotation] != c.Tool {
+			t.Errorf("%s: expected a fresh command with an unset --%s", c.Tool, name)
+			return
+		}
+		group := flag.Annotations[filterFlagAnnotation]
+		if len(group) != 1 || group[0] != "true" {
+			t.Errorf("unexpected filter annotation %v", group)
+			return
+		}
+		if err := cmd.Flags().Set(name, "true"); err != nil {
+			t.Error(err)
+		}
+		group[0] = "changed"
+		cmd.Annotations[toolAnnotation] = "changed"
+	}
+	build()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(build)
+	}
+	wg.Wait()
+	build()
+}
+
 // The trees must not drift from the registry: every command names an
 // existing tool, its positional arguments are arguments of that tool, every
 // required argument is reachable, and every tool of the tree groups has a
