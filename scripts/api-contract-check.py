@@ -1849,7 +1849,7 @@ def adapter_request(op):
     body = request.get("body", {})
     proof = response["project"]
     pointers = set(response.get("fields", {}).values()) | set(response.get("assert_equals", {}))
-    pointers.update(proof[k] for k in ("path", "link", "embedded_id") if k in proof)
+    pointers.update(proof[k] for k in ("path", "prefix_path", "link", "embedded_id") if k in proof)
     prefix = dotted(response["items"]) + "[]." if "items" in response else ""
     reads = [prefix + dotted(p) for p in pointers]
     reads.extend(dotted(page[k]) for k in ("next", "total") if k in page)

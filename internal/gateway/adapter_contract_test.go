@@ -20,7 +20,7 @@ import (
 
 type adapterContract struct {
 	Code, Method, Path string
-	Query, Body        []string
+	Query, Body, Reads []string
 	Constants          map[string]string
 }
 
@@ -93,6 +93,7 @@ func exerciseWireContract(t *testing.T, a *adapter, op Operation, args map[strin
 		}
 	}
 	route := a.routes[op.UpstreamName]
+	wire.checkProjectReads(t, route.Response)
 	key := [16]byte{1}
 	if p := route.Request.Page; p != nil && p.Mode == "cursor" {
 		var page adapterPage
@@ -141,6 +142,28 @@ func exerciseWireContract(t *testing.T, a *adapter, op Operation, args map[strin
 	_, wrote, err := a.invoke(ctx, op, args, adapterBearer, key, begin)
 	if err != nil || wrote != (op.Mutation != nil) || sent != 1 || guarded != (route.Guard != "") {
 		t.Fatalf("invoke: sent %d, wrote %t, guard %t, error %v", sent, wrote, guarded, err)
+	}
+}
+
+// Project proofs are read from the wire even when the fields are not
+// returned to the caller. List selectors are relative to each item.
+func (w adapterContract) checkProjectReads(t *testing.T, response adapterResponse) {
+	t.Helper()
+	dotted := func(path string) string {
+		return strings.ReplaceAll(strings.TrimPrefix(path, "/"), "/", ".")
+	}
+	prefix := ""
+	if response.Items != "" {
+		prefix = dotted(response.Items) + "[]."
+	}
+	p := response.Project
+	for _, path := range []string{p.Path, p.PrefixPath, p.Link, p.EmbeddedID} {
+		if path == "" {
+			continue
+		}
+		if field := prefix + dotted(path); !slices.Contains(w.Reads, field) {
+			t.Errorf("missing project proof %q in reads", field)
+		}
 	}
 }
 
