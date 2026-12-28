@@ -43,12 +43,34 @@ class Controls(unittest.TestCase):
                 # Windows runners need no coreutils for the offline test.
                 with patch.object(subprocess, "check_output", return_value=digest.encode()) as sha:
                     if pin == digest and host == "example.org":
-                        m.verify(m.work, "bundle", pin, "repo", dest)
+                        m.verify(m.work, "bundle", pin, "ledger", dest)
                         sha.assert_called_once_with(["sha256sum", str(dest / "index.json")],
                                                     stderr=subprocess.PIPE)
                     else:
                         with self.assertRaises(ValueError):
-                            m.verify(m.work, "bundle", pin, "repo", dest)
+                            m.verify(m.work, "bundle", pin, "ledger", dest)
+
+    def test_reserved_groups_rejected(self):
+        bundle = m.work / "bundle"
+        bundle.mkdir()
+        index = json.dumps({"entries": [{"endpoint": "https://example.org"}]}).encode()
+        (bundle / "index.json").write_bytes(index)
+        (bundle / "index.sig").write_bytes(b"signature")
+        digest = hashlib.sha256(index).hexdigest()
+        for group in ("cnapp", "wf", "repo"):
+            dest = m.work / group
+            with self.subTest(group=group), patch.object(
+                    subprocess, "check_output", return_value=digest.encode()) as sha:
+                with self.assertRaises(ValueError):
+                    m.verify(m.work, "bundle", digest, group, dest)
+                self.assertFalse(dest.exists())
+                sha.assert_not_called()
+            for source in ("profile", "file", "env"):
+                with self.subTest(group=group, source=source), patch.dict(
+                        os.environ, TOKEN="private-token", XDG_CONFIG_HOME=str(m.work)):
+                    with self.assertRaises(ValueError):
+                        m.credentials(group, source)
+                    self.assertIn("TOKEN", os.environ)
 
     def test_error_is_not_evidence_of_isolation(self):
         for code, reason in [(1, "API_ERROR"), (4, "CONFIG_INVALID"), (0, "NOT_FOUND")]:
@@ -129,8 +151,8 @@ class Controls(unittest.TestCase):
         fixture.update(local_id=local, foreign_id=foreign, foreign_project_id=b,
                        foreign_token="private-canary-token")
         m.source = "env"
-        os.environ.update(MODULE="wf", STAGE="isolation_neg", CLOUDRU_PROJECT_ID=a)
-        ref = "EVO_MODULE_WF_TOKEN"
+        os.environ.update(MODULE="ledger", STAGE="isolation_neg", CLOUDRU_PROJECT_ID=a)
+        ref = "EVO_MODULE_LEDGER_TOKEN"
         receipts = m.work / ".evo/intents"
         receipts.mkdir(parents=True)
 
@@ -196,7 +218,7 @@ class Controls(unittest.TestCase):
             if mode == "unguarded":
                 for verb in ("update", "delete"):
                     del ops[verb]["mutation"]["preflight_get"]
-            os.environ.update(TOKEN="private-primary-token", FIXTURES=json.dumps({"wf": probe}))
+            os.environ.update(TOKEN="private-primary-token", FIXTURES=json.dumps({"ledger": probe}))
             with self.subTest(mode=mode), patch.object(m, "manifest", return_value=ops), patch.object(
                     subprocess, "run", run), redirect_stdout(log), redirect_stderr(log):
                 if mode in ("success", "no token", "unguarded"):

@@ -24,7 +24,11 @@ func TestWorkflows_CloudModules(t *testing.T) {
 			t.Errorf("missing required %s", key)
 		}
 	}
-	for key, opts := range map[string]string{"module_token_source": "[profile file env]", "probe_stage": "[readonly isolation_neg crud_e2e]"} {
+	for key, opts := range map[string]string{
+		"modules":             "[ledger]",
+		"module_token_source": "[profile file env]",
+		"probe_stage":         "[readonly isolation_neg crud_e2e]",
+	} {
 		v, _ := inputs[key].(map[string]any)
 		if v["type"] != "choice" || fmt.Sprint(v["options"]) != opts {
 			t.Errorf("unexpected choices for %s", key)
