@@ -24,7 +24,7 @@ on:
         description: Module group
         required: true
         type: choice
-        options: [cnapp, wf, repo]
+        options: [ledger]
       probe_stage:
         description: Live gate
         required: true

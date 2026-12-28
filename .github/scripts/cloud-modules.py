@@ -1,10 +1,10 @@
 """Manual module gates. No payload, identifier or exception text goes to CI.
 
 MODULE_PROBES_JSON is a protected map keyed by group. Example entry:
-{"list":"sample_item_list","list_args":{},"get":"sample_item_get",
+{"list":"ledger_entry_list","list_args":{},"get":"ledger_entry_get",
  "local_id":"<known ID>","foreign_id":"<known object outside this project>",
  "foreign_project_id":"<other project UUID>","foreign_token":"<read-only canary token>",
- "create":"sample_item_create","create_args":{},"update":"sample_item_update",
+ "create":"ledger_entry_create","create_args":{},"update":"ledger_entry_update",
  "update_args":{"active":false},"cleanup":{"id":"<verified ID>","name":"evo-ci-123-1-0123456789abcdef"}}
 
 Only the list is needed for readonly. Isolation requires a positive get in
@@ -29,7 +29,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import UUID
 
-GROUPS = ("cnapp", "wf", "repo")
+GROUPS = ("ledger",)
 
 
 def require(condition):
