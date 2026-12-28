@@ -243,6 +243,7 @@ func (m *mount) credentials(ctx context.Context) (TokenSource, [16]byte) {
 // httpretry.NoteWriteStrict immediately before the mutation RPC.
 type ExternalOp struct {
 	recoveryList                                                 string
+	input                                                        *Schema
 	IDLists                                                      map[string]string
 	DeleteOperation, ListOperation                               string
 	Kind, Module, Version, ManifestSHA256, Address, TokenSource  string

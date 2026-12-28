@@ -204,12 +204,10 @@ func validExternalReview(in intent.Intent, project string) bool {
 			return false
 		}
 		if op.MutationKind == "create" {
-			// A create has no object ID before the send. Its name is stored
-			// separately. The only other evidence is the admitted project
-			// and, if repeated in the proof, the exact same name.
-			_, invalid := provision.NameDefect(in.Name, maxPlainNameLen)
-			return op.TargetArg == "" && in.Target == "" && in.TargetID == "" && !invalid &&
-				(len(args) == 1 || len(args) == 2 && args["name"] == in.Name)
+			// A create has no object ID before the send. The proof may
+			// repeat a supplied name exactly, never an omitted one.
+			return op.TargetArg == "" && in.Target == "" && in.TargetID == "" && op.ValidCreateReceiptName(in.Name) &&
+				(len(args) == 1 || len(args) == 2 && in.Name != "" && args["name"] == in.Name)
 		}
 		if op.TargetArg != arg || !projectscope.IsNonZeroUUID(id) {
 			return false

@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -354,29 +355,46 @@ func TestIntentCloseEmbeddedCreates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var checked int
+	var checked, optional int
 	for _, tool := range tools.New(nil).Tools() {
 		op := tool.Decl.Op
 		if !tool.Decl.Embedded || op.MutationKind != "create" {
 			continue
 		}
 		checked++
-		for _, ended := range []bool{true, false} {
+		nameRequired := slices.Contains(requiredArgs(tool), "name")
+		if !nameRequired {
+			optional++
+		}
+		for _, tc := range []struct {
+			name  string
+			ended bool
+		}{
+			{"review-sample", true}, {"review-sample", false},
+			{"", true}, {"", false},
+		} {
 			// A crashed sender left a durable send mark but no live owner lock.
 			rec, err := intent.Open(intent.Dir(root), intent.Intent{
 				Tool: tool.Name, Operation: tool.Name, Module: op.Module, Version: op.Version,
 				External: true, ExternalCanon: proof, ProjectID: pvProject, TokenSource: "profile",
-				Name: "review-sample", StartedAt: time.Now(), Surface: "cli", PID: 99999999,
-				Counts: true, Sent: true, Ended: ended, Key: state.NewMaker("", fakeKeyID),
+				Name: tc.name, StartedAt: time.Now(), Surface: "cli", PID: 99999999,
+				Counts: true, Sent: true, Ended: tc.ended, Key: state.NewMaker("", fakeKeyID),
 				KeyFingerprint: intent.KeyFingerprint(fakeKeyID), KeyAuthDigest: intent.KeyAuthDigest(fakeKeyID, fakeSecret),
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			code, text := runIntentClosePTY(t, []string{"intent", "close", rec.ID}, rec.ID, "same terminal")
-			if code != 0 || !strings.Contains(text, rec.Name) || !strings.Contains(text, tool.Name) ||
-				!strings.Contains(text, "Local review closed. The cloud outcome is unknown.") {
-				t.Fatalf("%s ended=%t: exit %d: %s", tool.Name, ended, code, text)
+			wantClosed := tc.name != "" || !nameRequired
+			if wantClosed {
+				detail := fmt.Sprintf("Tool %q, name %q, target %q,", tool.Name, tc.name, rec.Target)
+				if code != 0 || !strings.Contains(text, detail) ||
+					!strings.Contains(text, "Local review closed. The cloud outcome is unknown.") {
+					t.Fatalf("%s name=%q ended=%t: exit %d: %s", tool.Name, tc.name, tc.ended, code, text)
+				}
+			} else if code != 1 || !strings.Contains(text, "Cannot verify the project and target") ||
+				strings.Contains(text, "Enter the full receipt ID:") {
+				t.Fatalf("%s ended=%t: missing required name: exit %d: %s", tool.Name, tc.ended, code, text)
 			}
 			snap, err := intent.PreviewManual(root, rec.ID, "default")
 			if err != nil {
@@ -384,13 +402,16 @@ func TestIntentCloseEmbeddedCreates(t *testing.T) {
 			}
 			marked, err := snap.Marked()
 			snap.Close()
-			if err != nil || !marked || snap.Record.Ended != ended || !snap.Record.Sent {
-				t.Fatalf("%s ended=%t: receipt or review lost: %v", tool.Name, ended, err)
+			if err != nil || marked != wantClosed {
+				t.Fatalf("%s name=%q ended=%t: marked=%t, want %t: %v", tool.Name, tc.name, tc.ended, marked, wantClosed, err)
+			}
+			if snap.Record.Name != tc.name || snap.Record.Ended != tc.ended || !snap.Record.Sent {
+				t.Fatalf("%s name=%q ended=%t: receipt changed", tool.Name, tc.name, tc.ended)
 			}
 		}
 	}
-	if checked != 2 {
-		t.Fatalf("checked %d embedded creates, want 2", checked)
+	if checked != 2 || optional != 1 {
+		t.Fatalf("checked %d embedded creates (%d with optional name), want 2 (1 with optional name)", checked, optional)
 	}
 }
 

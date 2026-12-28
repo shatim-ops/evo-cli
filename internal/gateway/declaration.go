@@ -7,6 +7,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -45,7 +46,7 @@ func (mod Module) Declaration(op Operation) ExternalOp {
 		GroupHelpRU: mod.GroupHelp.RU, GroupHelpEN: mod.GroupHelp.EN,
 		DescriptionRU: op.Description.RU, DescriptionEN: op.Description.EN,
 		ProjectProof: op.ProjectProof, ArgDescriptionsRU: map[string]string{},
-		InputSchema: input.registrySchema(),
+		input: &input, InputSchema: input.registrySchema(),
 		ValidateArgs: func(args map[string]any) error {
 			if err := input.Validate(args); err != nil {
 				return clerrors.New(clerrors.CodeUsage, err.Error(), "")
@@ -112,6 +113,18 @@ func (mod Module) Declaration(op Operation) ExternalOp {
 		}
 	}
 	return e
+}
+
+// ValidCreateReceiptName checks the recorded name against the same typed
+// input as ValidateArgs. An empty receipt field represents an omitted argument.
+func (e ExternalOp) ValidCreateReceiptName(name string) bool {
+	if e.MutationKind != "create" || e.input == nil {
+		return false
+	}
+	if name == "" {
+		return !slices.Contains(e.input.Required, "name")
+	}
+	return e.input.Properties["name"].valid(name)
 }
 
 func (mu Mutation) readAfter() string {
