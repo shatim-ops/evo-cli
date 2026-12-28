@@ -37,14 +37,13 @@ func TestWorkflows_NightlyCloudIsReadOnly(t *testing.T) {
 	if !ok || ro.Environment != "cloud-readonly" || strings.Contains(ro.If, "schedule") {
 		t.Errorf("cloud-e2e: job readonly (environment %q, if %q) does not run on schedule with the read-only key", ro.Environment, ro.If)
 	}
-	// Pin the entire expression around the ref comparison as well. A valid
-	// pair buried inside a wider OR must not grant the key to another ref.
-	const pair = "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.11-gateway-integration')"
-	if ro.If != "${{ !inputs.cleanup_only && "+pair+" && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') }}" {
-		t.Errorf("readonly: unexpected event, ref or cleanup gate %q", ro.If)
+	// Pin both expressions so a wider OR cannot grant the key to another ref.
+	const mainRef = "github.ref == 'refs/heads/main'"
+	if ro.If != "${{ !inputs.cleanup_only && "+mainRef+" }}" {
+		t.Errorf("readonly: unexpected ref or cleanup gate %q", ro.If)
 	}
 	pf := w.Jobs["preflight"]
-	if pf.Environment != "${{ "+pair+" && 'cloud-readonly' || 'cloud-e2e' }}" || pf.If != "${{ github.event_name != 'schedule' && !inputs.cleanup_only }}" {
+	if pf.Environment != "${{ "+mainRef+" && 'cloud-readonly' || 'cloud-e2e' }}" || pf.If != "${{ github.event_name != 'schedule' && !inputs.cleanup_only }}" {
 		t.Errorf("preflight: unexpected environment or trigger: %q, %q", pf.Environment, pf.If)
 	}
 	skipped := w.Jobs["readonly-skipped"]
@@ -60,7 +59,7 @@ func TestWorkflows_NightlyCloudIsReadOnly(t *testing.T) {
 		cleanup, want bool
 	}{
 		{"refs/heads/main", "workflow_dispatch", false, true},
-		{"refs/heads/release/1.11-gateway-integration", "workflow_dispatch", false, true},
+		{"refs/heads/release/1.11-gateway-integration", "workflow_dispatch", false, false},
 		{"refs/heads/release/other", "workflow_dispatch", false, false},
 		{"refs/heads/release/other", "workflow_dispatch", true, false},
 		{"refs/heads/release/1.10-integration", "workflow_dispatch", false, false},
