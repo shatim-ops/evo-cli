@@ -54,8 +54,8 @@ func TestIntentManualWindowsRefusal(t *testing.T) {
 		lang string
 		want []string
 	}{
-		{"en", []string{"Windows", "1.11"}},
-		{"ru", []string{"Windows", "1.11"}},
+		{"en", []string{"Windows", "not supported"}},
+		{"ru", []string{"Windows", "не поддерживается"}},
 	} {
 		i18n.SetLang(tc.lang)
 		snap, err := PreviewManual(root, rec.ID, "default")

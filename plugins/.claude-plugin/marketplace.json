@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "cloudru-evolution",
-      "displayName": "Cloud.ru Evolution cMCP",
+      "displayName": "Cloud.ru Evolution CMCP",
       "source": "./cloudru-evolution",
       "description": "Управляйте инфраструктурой Cloud.ru Evolution в чате. Развёртывайте приложения, находите причины сбоев и отслеживайте расходы проекта."
     }

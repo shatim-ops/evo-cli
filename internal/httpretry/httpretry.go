@@ -212,6 +212,43 @@ func WriteRefused(ctx context.Context) error {
 	return nil
 }
 
+// NoteWriteStrict admits a single external mutation. The sender calls it
+// immediately before tools/call, after discovery and all read-only checks.
+func NoteWriteStrict(ctx context.Context) error {
+	c, ok := ctx.Value(writesKey{}).(*writes)
+	_, read := ctx.Value(notAChangeKey{}).(bool)
+	if !ok || read {
+		return i18n.Err("external write requires a write counter", "для внешнего изменения нужен счётчик отправок")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Discovery and the write share one deadline. Keep at least ten
+	// seconds for the RPC before marking the intent as sent.
+	if until, ok := ctx.Deadline(); ok && until.Before(time.Now().Add(10*time.Second)) {
+		return context.DeadlineExceeded
+	}
+	if c.n.Load() != 0 {
+		return i18n.Err("external write already counted", "отправка внешнего изменения уже учтена")
+	}
+	if c.mark != nil {
+		c.marked, c.err = c.mark()
+		if c.err != nil {
+			return c.err
+		}
+		if !c.marked {
+			return i18n.Err("external write requires an open intent", "для внешнего изменения нужно открытое намерение")
+		}
+	}
+	c.n.Add(1)
+	return nil
+}
+
 // NoteWrite counts one write of ctx right before it goes out. A write
 // that goes out other than over HTTP — kubectl, helm, a command over ssh
 // — is told by its sender; evo's HTTP clients tell their own. An error:

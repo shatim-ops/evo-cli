@@ -5,13 +5,16 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,23 +27,26 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/jsoncheck"
 	"github.com/shatim-ops/evo-cli/internal/login"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
-// newRegistry builds the tool registry with the same engine factory as the
+// cliEngineFactory builds engines with the same configuration as the
 // MCP server: credentials, profile, project and region resolve exactly as
 // for every other command. A run builds it once (newRootCmd, registryOf);
 // tests count the builds.
+func cliEngineFactory(overrides map[string]any) (*engine.Engine, error) {
+	if overrides == nil {
+		overrides = map[string]any{}
+	}
+	return toolEngine(overrides)
+}
+
 var newRegistry = func() *tools.Registry {
-	reg := tools.New(func(overrides map[string]any) (*engine.Engine, error) {
-		if overrides == nil {
-			overrides = map[string]any{}
-		}
-		return toolEngine(overrides)
-	})
+	reg := tools.New(cliEngineFactory)
 	declareStateDir(reg)
 	return reg
 }
@@ -91,7 +97,7 @@ func cmdPrinter(cmd *cobra.Command) *output.Printer {
 	return output.NewWithWriters(cmd.OutOrStdout(), cmd.ErrOrStderr(), mode, false)
 }
 
-func newToolsCmd() *cobra.Command {
+func newToolsCmd(reg *tools.Registry) *cobra.Command {
 	cmd := asGroup(&cobra.Command{
 		Use: "tools",
 		Short: i18n.T("List, describe and call any of the evo tools (the same ones the MCP server exposes)",
@@ -122,7 +128,7 @@ same. The service's own text is passed through in its original language.`, `Лю
 С --json сообщения evo английские. Ключи JSON и коды статусов одинаковы
 в обоих языках. Собственный текст сервиса передаётся на языке источника.`),
 	})
-	cmd.AddCommand(newToolsListCmd(), newToolsDescribeCmd(), newToolsCallCmd())
+	cmd.AddCommand(newToolsListCmd(reg), newToolsDescribeCmd(), newToolsCallCmd(reg))
 	return cmd
 }
 
@@ -143,7 +149,7 @@ type toolInfo struct {
 	line string
 }
 
-func newToolsListCmd() *cobra.Command {
+func newToolsListCmd(reg *tools.Registry) *cobra.Command {
 	var group string
 	cmd := &cobra.Command{
 		Use: "list",
@@ -152,9 +158,9 @@ func newToolsListCmd() *cobra.Command {
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p := cmdPrinter(cmd)
-			if group != "" && !knownGroup(group) {
-				return clerrors.New(clerrors.CodeUsage, i18n.T("unknown group", "неизвестная группа"),
-					i18n.T("Groups: ", "Группы: ")+strings.Join(tools.Groups(), ", "))
+			if group != "" && !slices.Contains(reg.Groups(), group) {
+				return moduleLookupError(cmd, i18n.T("unknown group", "неизвестная группа"),
+					i18n.T("Groups: ", "Группы: ")+strings.Join(reg.Groups(), ", "))
 			}
 			var list []toolInfo
 			for _, t := range registryOf(cmd).Tools() {
@@ -188,20 +194,11 @@ func newToolsListCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&group, "group", "", i18n.T("Show only this group (", "Только эта группа (")+strings.Join(tools.Groups(), ", ")+")")
-	_ = cmd.RegisterFlagCompletionFunc("group", func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
-		return tools.Groups(), cobra.ShellCompDirectiveNoFileComp
+	cmd.Flags().StringVar(&group, "group", "", i18n.T("Show only this group (", "Только эта группа (")+strings.Join(reg.Groups(), ", ")+")")
+	_ = cmd.RegisterFlagCompletionFunc("group", func(cmd *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+		return registryOf(cmd).Groups(), cobra.ShellCompDirectiveNoFileComp
 	})
 	return cmd
-}
-
-func knownGroup(g string) bool {
-	for _, k := range tools.Groups() {
-		if k == g {
-			return true
-		}
-	}
-	return false
 }
 
 // abbreviations end with a dot that does not end the sentence.
@@ -262,7 +259,7 @@ func newToolsDescribeCmd() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeToolNames,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			t, err := lookupTool(registryOf(cmd), args[0])
+			t, err := lookupTool(cmd, args[0])
 			if err != nil {
 				return err
 			}
@@ -360,12 +357,12 @@ func schemaParams(t tools.Tool) []param {
 	return out
 }
 
-func lookupTool(reg *tools.Registry, name string) (tools.Tool, error) {
-	t, ok := reg.Lookup(name)
+func lookupTool(cmd *cobra.Command, name string) (tools.Tool, error) {
+	t, ok := registryOf(cmd).Lookup(name)
 	if !ok {
 		// The name is not repeated: it may be anything typed, a secret in
 		// the wrong place included (#2353).
-		return tools.Tool{}, clerrors.New(clerrors.CodeUsage, i18n.T("unknown tool", "неизвестный инструмент"),
+		return tools.Tool{}, moduleLookupError(cmd, i18n.T("unknown tool", "неизвестный инструмент"),
 			i18n.T("Run 'evo tools list' to see the tools.", "Список инструментов: 'evo tools list'."))
 	}
 	return t, nil
@@ -384,7 +381,8 @@ func completeToolNames(cmd *cobra.Command, args []string, _ string) ([]string, c
 
 // --- tools call ---
 
-func newToolsCallCmd() *cobra.Command {
+func newToolsCallCmd(reg *tools.Registry) *cobra.Command {
+	files := map[string]string{}
 	var (
 		argPairs []string
 		argsJSON string
@@ -398,7 +396,7 @@ func newToolsCallCmd() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeToolNames,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runToolsCall(cmd, args[0], argsFile, argsJSON, argPairs, wait)
+			return runToolsCall(cmd, args[0], argsFile, argsJSON, argPairs, wait, files)
 		},
 	}
 	cmd.Flags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Use the preview_token from a previous preview", "Использовать preview_token из предыдущего превью"))
@@ -407,6 +405,21 @@ func newToolsCallCmd() *cobra.Command {
 	cmd.Flags().StringVar(&argsFile, "args-file", "", i18n.T("Read tool arguments from a JSON file", "Прочитать аргументы инструмента из файла JSON"))
 	cmd.Flags().BoolVar(&wait, "wait", false, i18n.T("For tools that take wait (provision, deploy_apply, the deletes): their wait argument, --wait=false answers at once. For tools that take wait_seconds (*_operation, stack_status): wait for the final state, polling with backoff up to the tool's limit",
 		"Для инструментов с wait (provision, deploy_apply, удаления) — их аргумент wait, --wait=false отвечает сразу. Для инструментов с wait_seconds (*_operation, stack_status) — ждать конечного состояния, опрашивая с нарастающей паузой до предела инструмента"))
+	// Only named file flags can supply an external secret, including
+	// when the generic call command is used instead of a group command.
+	for _, t := range reg.Tools() {
+		op := t.Decl.Op
+		if !t.Decl.External || op == nil {
+			continue
+		}
+		for _, arg := range slices.Concat(op.SecretArgs, op.ObjectArgs) {
+			flag := secretFileFlag(strings.ReplaceAll(arg, "_", "-"))
+			if cmd.Flags().Lookup(flag) == nil {
+				files[flag] = arg
+				cmd.Flags().String(flag, "", i18n.T("Module argument file or '-' for stdin", "Файл аргумента модуля или '-' для stdin"))
+			}
+		}
+	}
 	return cmd
 }
 
@@ -456,13 +469,43 @@ with a code (API_UNREACHABLE, AUTH_FAILED, ...) exits as that code does for
 any other command (see docs/exit-codes.md); without a code, 4 when the tool
 reported that something was not found, 5 otherwise.`
 
-func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs []string, wait bool) error {
-	t, err := lookupTool(registryOf(cmd), name)
+func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs []string, wait bool, files map[string]string) error {
+	t, err := lookupTool(cmd, name)
 	if err != nil {
 		return err
 	}
-	callArgs, err := buildToolArgs(t, argsFile, argsJSON, argPairs)
+	// File flags are registered across operations. Count all of them
+	// before an unsupported flag can compete for the selected tool's input.
+	if err := checkExternalStdin(cmd, argsFile, slices.Collect(maps.Values(files))); err != nil {
+		return err
+	}
+	input := toolFileInput{stdin: cmd.InOrStdin(), values: map[string]any{}}
+	for flag, arg := range files {
+		if !cmd.Flags().Changed(flag) {
+			continue
+		}
+		p := param{Name: arg, Type: "string"}
+		secret := t.CLI.SecretFiles[arg]
+		if !t.Decl.External || t.Decl.Op == nil {
+			return externalArgError(arg)
+		}
+		if !secret {
+			if !slices.Contains(t.Decl.Op.ObjectArgs, arg) {
+				return externalArgError(arg)
+			}
+			p.Type = "object"
+		}
+		value, _, err := externalFlag(cmd, p, strings.TrimSuffix(flag, "-file"), secret)
+		if err != nil {
+			return err
+		}
+		input.values[arg] = value
+	}
+	callArgs, err := buildToolArgs(t, argsFile, argsJSON, argPairs, input)
 	if err != nil {
+		if unknown, ok := err.(*unknownGroupError); ok {
+			return moduleLookupError(cmd, unknown.Message, unknown.Hint)
+		}
 		return err
 	}
 	if cmd.Flags().Changed("confirm-preview") && (callArgs["preview_token"] != nil || flagConfirmPreview == "") {
@@ -483,30 +526,54 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 	return err
 }
 
+// agent_skill checks its group enum before the tool is invoked. Preserve
+// that specific lookup failure without matching localized error text.
+type unknownGroupError struct{ *clerrors.CLIError }
+
+func (e *unknownGroupError) Unwrap() error { return e.CLIError }
+
+type toolFileInput struct {
+	stdin  io.Reader
+	values map[string]any
+}
+
 // buildToolArgs merges the argument sources and checks them against the
 // tool's schema.
-func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[string]any, error) {
+func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, files ...toolFileInput) (map[string]any, error) {
 	args := map[string]any{}
+	var input toolFileInput
+	if len(files) != 0 {
+		input = files[0]
+	}
 	if file != "" {
-		data, err := os.ReadFile(file)
+		var data []byte
+		var err error
+		if op := t.Decl.Op; op != nil && op.Kind != "" {
+			if file == "-" && input.stdin == nil {
+				return nil, externalArgError("--args-file")
+			}
+			data, err = externalFile(file, input.stdin)
+			if err != nil {
+				return nil, externalArgError("--args-file")
+			}
+		} else {
+			data, err = os.ReadFile(file)
+		}
 		if err != nil {
 			return nil, clerrors.Wrap(clerrors.CodeUsage, i18n.T("read --args-file: ", "чтение --args-file: ")+err.Error(), "", err)
 		}
-		if err := mergeJSONArgs(args, data, "--args-file"); err != nil {
+		if err := mergeJSONArgs(t, args, data, "--args-file"); err != nil {
 			return nil, err
 		}
 	}
 	if rawJSON != "" {
-		if err := mergeJSONArgs(args, []byte(rawJSON), "--args-json"); err != nil {
+		if err := mergeJSONArgs(t, args, []byte(rawJSON), "--args-json"); err != nil {
 			return nil, err
 		}
 	}
 	params := map[string]param{}
 	for _, p := range schemaParams(t) {
 		params[p.Name] = p
-	}
-	if hasPreviewTokenPattern(t) {
-		params["preview_token"] = param{Name: "preview_token", Type: "string"}
 	}
 	paramOf := func(name string) (param, bool) {
 		if p, ok := params[name]; ok {
@@ -526,7 +593,7 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 		if name == "confirmed" {
 			continue // refused below with a hint
 		}
-		if v == nil {
+		if v == nil && !t.Decl.External {
 			delete(args, name) // null: as if not given
 			continue
 		}
@@ -561,11 +628,28 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 			}
 			continue
 		}
+		if t.Decl.External {
+			if t.CLI.SecretFiles[name] {
+				return nil, externalArgError(name)
+			}
+			v, err := externalArg(p, value)
+			if err != nil {
+				return nil, err
+			}
+			args[name] = v
+			continue
+		}
 		v, err := coerceArg(p, value)
 		if err != nil {
 			return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--arg %s: %v", name, err), "")
 		}
 		args[name] = v
+	}
+	for name, value := range input.values {
+		if _, exists := args[name]; exists {
+			return nil, externalArgError(name)
+		}
+		args[name] = value
 	}
 	if _, ok := args["confirmed"]; ok {
 		return nil, clerrors.New(clerrors.CodeUsage, i18n.T("confirmed is not an argument here", "confirmed здесь не аргумент"),
@@ -578,6 +662,12 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 	// handler, which silently takes its default; a string for an array is
 	// the form MCP takes ("80,443").
 	if err := tools.CheckArgs(t, args); err != nil {
+		if t.Name == "agent_skill" {
+			_, group := args["group"].(string)
+			if ce, ok := err.(*clerrors.CLIError); ok && group && ce.Code == clerrors.CodeUsage {
+				return nil, &unknownGroupError{ce}
+			}
+		}
 		return nil, err
 	}
 	for name, v := range args {
@@ -608,15 +698,70 @@ func describeHint(tool string) string {
 	return i18n.Tf("Run 'evo tools describe %s'.", "Аргументы инструмента: 'evo tools describe %s'.", tool)
 }
 
-func mergeJSONArgs(dst map[string]any, data []byte, from string) error {
+func mergeJSONArgs(t tools.Tool, dst map[string]any, data []byte, from string) error {
+	if !jsoncheck.ValidUnicode(data) {
+		return tools.JSONEncodingError()
+	}
 	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	if t.Decl.External {
+		if err := t.CheckExternalSource(data); err != nil {
+			return err
+		}
+	}
+	if op := t.Decl.Op; op != nil && op.Kind != "" {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		if dec.Decode(&m) != nil {
+			return externalArgError(from)
+		}
+		for name := range t.CLI.SecretFiles {
+			if _, ok := m[name]; ok {
+				return externalArgError(name)
+			}
+		}
+	} else if err := json.Unmarshal(data, &m); err != nil {
 		return clerrors.New(clerrors.CodeUsage, from+": "+tools.JSONProblem(err), "")
 	}
 	for k, v := range m {
 		dst[k] = v
 	}
 	return nil
+}
+
+func externalArgError(name string) error {
+	return clerrors.New(clerrors.CodeUsage, i18n.Tf("Invalid argument %s", "Некорректный аргумент %s", name), "")
+}
+
+// Parse an external value without echoing it or converting numbers through
+// float64. Validate object bytes before decoding loses duplicate keys.
+func externalArg(p param, raw string) (any, error) {
+	switch p.Type {
+	case "integer":
+		if _, err := strconv.ParseInt(raw, 10, 64); err != nil || !json.Valid([]byte(raw)) {
+			return nil, externalArgError(p.Name)
+		}
+		return json.Number(raw), nil
+	case "object", "array":
+		if !json.Valid([]byte(raw)) {
+			return nil, externalArgError(p.Name)
+		}
+		if err := tools.CheckExternalJSON([]byte(`{"arg":` + raw + `}`)); err != nil {
+			return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("%s: %v", p.Name, err), "")
+		}
+		d := json.NewDecoder(strings.NewReader(raw))
+		d.UseNumber()
+		var v any
+		if d.Decode(&v) != nil {
+			return nil, externalArgError(p.Name)
+		}
+		return v, nil
+	default:
+		v, err := coerceArg(p, raw)
+		if err != nil {
+			return nil, externalArgError(p.Name)
+		}
+		return v, nil
+	}
 }
 
 // unknownArgError refuses an argument the tool does not take: msg names it
@@ -783,7 +928,7 @@ func applyWait(t tools.Tool, wait bool, args map[string]any) error {
 // hints word a refusal for the caller (toolError).
 func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[string]any, human bool, hints toolHints) (string, error) {
 	if flagConfirmPreview != "" && args["preview_token"] == nil {
-		if !hasPreviewTokenPattern(t) {
+		if !hasPreviewToken(t) {
 			return "", clerrors.New(clerrors.CodeUsage,
 				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))
@@ -791,7 +936,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		args["preview_token"] = flagConfirmPreview
 	}
 	var binding string
-	if human {
+	if human && !t.Decl.External {
 		if cfg, err := configOf(nil); err == nil && (loginStore{name: cfg.Profile}).Refuses(login.ForMe) == nil {
 			binding = cfg.PersonalLoginBinding()
 		}
@@ -851,7 +996,15 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			text, isErr = t.Handler(ctx, args)
 		}
 	}
-	if resp := parseObject(text); resp["status"] == "confirmation_required" {
+	var resp map[string]any
+	if t.Decl.External {
+		dec := json.NewDecoder(strings.NewReader(text))
+		dec.UseNumber()
+		_ = dec.Decode(&resp)
+	} else {
+		resp = parseObject(text)
+	}
+	if resp["status"] == "confirmation_required" {
 		interrupted := resp["interrupted"]
 		recovery, _ := interrupted.(map[string]any)
 		retryToken, _ := recovery["retry_confirmation"].(string)
@@ -914,7 +1067,10 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			confirmed["vm_id"] = id
 		}
 		var preview confirm.Preview
-		if !human {
+		if t.Decl.External {
+			preview = toolPreview(t.Name, resp)
+			preview.Summary = toolSummary(t)
+		} else if !human {
 			preview = toolPreview(t.Name, resp)
 		} else if p, ok := createPreview(t.Name, resp); ok {
 			preview = p
@@ -941,7 +1097,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			ask.Hint = cutCallHint(cmd, interrupted, args)
 			if retryToken != "" {
 				confirmed["retry_confirmation"] = retryToken
-			} else if m, _ := interrupted.(map[string]any); t.Name != "deploy" || m["floating_ip"] == nil {
+			} else if m, _ := interrupted.(map[string]any); !t.Decl.External && (t.Name != "deploy" || m["floating_ip"] == nil) {
 				ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
 			}
 		}

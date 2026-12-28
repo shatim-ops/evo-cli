@@ -49,7 +49,8 @@ var madePublishLockTimeout = engine.PreviewLookupTimeout
 // (intent.Settle), and the answer names it (namedKept). An intent that
 // cannot be written refuses the call before it goes out.
 func (r *Registry) beginIntent(ctx context.Context, name string, args map[string]any) (end func(answer string, errFlag ...bool) string, err error) {
-	if r.newEngine == nil {
+	d := r.declOf(name)
+	if r.newEngine == nil && !d.External {
 		return func(answer string, _ ...bool) string { return answer }, nil
 	}
 	// The directory is the registry's, declared at its build: a record
@@ -58,7 +59,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if !ok {
 		return nil, errNoStateDir()
 	}
-	in := intent.Intent{Tool: name, Surface: "mcp", PID: os.Getpid(), StartedAt: clock.Now(), Canon: r.canonArgs(name, args), TrimSelectors: decls[name].TrimSelectors}
+	in := intent.Intent{Tool: name, Surface: "mcp", PID: os.Getpid(), StartedAt: clock.Now(), Canon: r.canonArgs(name, args), TrimSelectors: d.TrimSelectors}
 	// Its writes are counted (intended): the first marks the record
 	// before it goes out, and a record of a killed call without the mark
 	// sent nothing (intent.Intent.Counts).
@@ -70,12 +71,19 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	// handler may yet reach the cloud, and no repeat settles a record
 	// whose key is not known (the interim delta audit of 1.9, FB19I-32;
 	// «Риск», conclusion 177, У9).
-	eng, noEngine := r.engineOfProjectCall(ctx, args)
+	var eng *engine.Engine
+	var noEngine error
+	if !d.External || !d.Op.keyless() {
+		eng, noEngine = r.engineOfProjectCall(ctx, args)
+		if d.External && noEngine != nil {
+			return nil, noEngine
+		}
+	}
 	if eng != nil {
 		in.Zone, in.Key = eng.Config.Region, pinnedMaker(ctx, eng)
 		in.KeyFingerprint = makerFingerprint(eng)
 		in.KeyAuthDigest = intent.KeyAuthDigest(eng.Config.KeyID, eng.Config.Secret)
-		if groupOf(name) == "s3" && eng.Config.S3.AccessKey != "" {
+		if !d.External && groupOf(name) == "s3" && eng.Config.S3.AccessKey != "" {
 			in.S3Endpoint = s3.CanonicalEndpoint(eng.Config.S3.Endpoint)
 			in.S3Principal = s3PrincipalFingerprint(eng.Config.S3.AccessKey)
 		}
@@ -95,28 +103,36 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if in.Name, in.Target, err = r.resourceOf(ctx, name, args); err != nil {
 		return nil, err
 	}
-	if decls[name].RepeatCard != nil {
-		in.MadeFingerprint = madeFingerprint(name, in.Canon, in.Name, in.Target)
-	}
-	in.ProjectID = firstNonEmptyStr(callProject(ctx), projectOfCall(eng, in, args))
-	if planID := stringArg(args, "plan_id"); planID != "" {
-		if plan, lErr := deployplan.Load(root, planID); lErr == nil && plan != nil {
-			if callProject(ctx) == "" && plan.ProjectID != "" {
-				in.ProjectID = plan.ProjectID
-			}
-			if in.Name == "" && plan.VM.Name != "" {
-				in.Name = plan.VM.Name
+	if d.External {
+		op := d.Op
+		in.External, in.Module, in.Version, in.Operation = true, op.Module, op.Version, op.Name
+		in.TokenSource, in.TargetID = op.TokenSource, canonicalExternalTarget(stringArg(args, op.TargetArg))
+		in.ProjectID = firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"))
+		in.ExternalCanon = in.Canon
+	} else {
+		if d.RepeatCard != nil {
+			in.MadeFingerprint = madeFingerprint(name, in.Canon, in.Name, in.Target)
+		}
+		in.ProjectID = firstNonEmptyStr(callProject(ctx), projectOfCall(eng, in, args))
+		if planID := stringArg(args, "plan_id"); planID != "" {
+			if plan, lErr := deployplan.Load(root, planID); lErr == nil && plan != nil {
+				if callProject(ctx) == "" && plan.ProjectID != "" {
+					in.ProjectID = plan.ProjectID
+				}
+				if in.Name == "" && plan.VM.Name != "" {
+					in.Name = plan.VM.Name
+				}
 			}
 		}
-	}
-	if in.Name == "" && isNamelessCreateByID(name) && listsCreatedVM(name) && eng != nil {
-		in.Name = eng.DeployTargetVMName(boolArg(args, "force", false))
-	}
-	if z, _ := args["zone"].(string); z != "" {
-		in.Zone = z
-	}
-	if scopeFn := decls[name].IntentScope; scopeFn != nil {
-		in.Visibility, in.LinkedVPCID = scopeFn(args)
+		if in.Name == "" && r.isNamelessCreateByID(name) && r.listsCreatedVM(name) && eng != nil {
+			in.Name = eng.DeployTargetVMName(boolArg(args, "force", false))
+		}
+		if z, _ := args["zone"].(string); z != "" {
+			in.Zone = z
+		}
+		if scopeFn := d.IntentScope; scopeFn != nil {
+			in.Visibility, in.LinkedVPCID = scopeFn(args)
+		}
 	}
 	dir := intent.Dir(root)
 	rec, err := intent.Open(dir, in)
@@ -175,7 +191,19 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if rec.Parties == nil {
 			rec.Parties = r.partiesOf(ctx, name, args)
 		}
-		out := historyOutcome(name, args, answer, isErr)
+		out := r.historyOutcome(name, args, answer, isErr)
+		if d.External {
+			// Never infer settlement from a name, another send, or a paired delete.
+			switch {
+			case !rec.Sent && !callSent(ctx):
+				intent.Discard(rec)
+			case isErr && externalOutcomeUnknown(ctx, answer):
+				intent.End(rec, out)
+			default:
+				intent.Close(rec, out)
+			}
+			return answer
+		}
 		if c, isCreate := createdOf(name); isCreate && c.id != "" && out.ResourceID != "" {
 			rec.AcceptedID = out.ResourceID
 		}
@@ -191,7 +219,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
 		}
-		if name == "deploy" && out.ResourceID != "" {
+		if r.declOf(name).IntentZoneFromRegion && out.ResourceID != "" {
 			var parsed struct {
 				Region string `json:"region"`
 			}
@@ -216,7 +244,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				return answer
 			}
 		}
-		if decls[name].DurableTeardown {
+		if r.declOf(name).DurableTeardown {
 			writes, counted := httpretry.Writes(ctx)
 			noMutation := counted && writes == 0 && !rec.Sent && !callSent(ctx)
 			// A confirmed call can observe the terminal job before doing
@@ -287,7 +315,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if next, goesOn := sameToolNext(name, answer); goesOn && !isErr && answerReason(answer) == "" {
 			// Named as a call of the step would be (the same rule of the
 			// project of a call addressed by id).
-			rec.Name, rec.Target = intentResource(name, next)
+			rec.Name, rec.Target = r.intentResource(name, next)
 			if _, _, byID := intentTarget(rec); byID && callProject(ctx) == "" && stringArg(next, "project_id") == "" {
 				rec.ProjectID = ""
 			}
@@ -400,7 +428,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			r.settleRetainedDestroy(ctx, dir, rec, releasedIDs, answerUnknownRetainedFIPCleared(answer), settledOf(out))
 			return answer
 		}
-		if decls[name].DurableTeardown && !isErr && answerReason(answer) == "" && (answerStatus(answer) == "destroyed" || answerStatus(answer) == "already_destroyed") {
+		if r.declOf(name).DurableTeardown && !isErr && answerReason(answer) == "" && (answerStatus(answer) == "destroyed" || answerStatus(answer) == "already_destroyed") {
 			_ = intent.CloseWithDurableJournal(rec, out)
 		} else {
 			intent.Close(rec, out)
@@ -411,10 +439,10 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if networkCreate(name) {
 			return answer // Earlier sends are closed only by observed evidence or a redeemed decision.
 		}
-		if decls[name].RetryReview != nil && (isErr || out.Reason != "" || out.Result == history.Error) {
+		if r.declOf(name).RetryReview != nil && (isErr || out.Reason != "" || out.Result == history.Error) {
 			return answer // A failed or refused retry never resolves an earlier unknown send.
 		}
-		if !answerSettlesEarlier(name, answer, out) {
+		if !r.answerSettlesEarlier(name, answer, out) {
 			return answer
 		}
 		settledOut := settledOf(out)
@@ -438,11 +466,8 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	}, nil
 }
 
-func isNamelessCreateByID(tool string) bool {
-	d, ok := decls[tool]
-	if !ok {
-		return false
-	}
+func (r *Registry) isNamelessCreateByID(tool string) bool {
+	d := r.declOf(tool)
 	return d.Nameless != "" && d.Created.id != "" && d.Created.arg == "" && resourceParent(tool) == ""
 }
 
@@ -451,7 +476,7 @@ func (r *Registry) settleCall(ctx context.Context, dir string, done intent.Inten
 	if !ok {
 		return nil
 	}
-	requireByID := isNamelessCreateByID(done.Tool)
+	requireByID := r.isNamelessCreateByID(done.Tool)
 	byID := requireByID || (done.Name == "" && done.Target == "")
 	if byID {
 		if done.AcceptedID == "" || out.CleanupPending || out.Reason != "" ||
@@ -856,7 +881,7 @@ func (r *Registry) settleRetainedDestroy(ctx context.Context, dir string, curren
 // the CLI returns early with deploy_action=unchanged before reaching the
 // consent gate. Project, owner, and VM ID are verified against local state.
 func (r *Registry) settleUnchangedDeploy(ctx context.Context, name string, args map[string]any, answer string) {
-	if !isNamelessCreateByID(name) || !isUnchangedDeploy(answer) {
+	if !r.isNamelessCreateByID(name) || !isUnchangedDeploy(answer) {
 		return
 	}
 	root, ok := r.stateDir()
@@ -1094,10 +1119,10 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		if in.StartedAt.After(done.StartedAt) || in.InFlight() || (in.Held && !hasTargetID) {
 			if (in.AcceptedID != "" && sameResourceID(in.AcceptedID, out.ResourceID)) || targetMatchesCreateID(in.Target, c, d, out.ResourceID) {
 				ambiguousName = true
-			} else if !hasSpecializedCreateMatcher(in.Tool) && c.arg == "" && c.id != "" && in.AcceptedID == "" && !hasTargetID &&
+			} else if !r.hasSpecializedCreateMatcher(in.Tool) && c.arg == "" && c.id != "" && in.AcceptedID == "" && !hasTargetID &&
 				in.Name != "" && slices.Contains(deletedNames, in.Name) &&
 				createListParentMatches(in, c, out, deletedParent) &&
-				(decls[in.Tool].MatchDeletedScope == nil || decls[in.Tool].MatchDeletedScope(in, deletedVis, deletedVPCIDs)) {
+				(r.declOf(in.Tool).MatchDeletedScope == nil || r.declOf(in.Tool).MatchDeletedScope(in, deletedVis, deletedVPCIDs)) {
 				ambiguousName = true
 			}
 			continue
@@ -1121,7 +1146,7 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 	var nameOnlyMatches []intent.Intent
 	for _, in := range eligible {
 		c, _ := createdOf(in.Tool)
-		switch classifyCreateMatch(in, c, d, out, journalIDs[in.ID], ambiguousJournal[in.ID], journalComplete, deletedNames, deletedParent, deletedVis, deletedVPCIDs) {
+		switch r.classifyCreateMatch(in, c, d, out, journalIDs[in.ID], ambiguousJournal[in.ID], journalComplete, deletedNames, deletedParent, deletedVis, deletedVPCIDs) {
 		case createMatchExact:
 			exactMatches = append(exactMatches, in)
 		case createMatchNameOnly:
@@ -1221,12 +1246,12 @@ const (
 // zone and type or a backup's source resource. Such creates must not fall back
 // to name-only settlement in settleCreatedByDelete; only an exact confirmed
 // resource ID or the tool's specialized settlement path may close them.
-func hasSpecializedCreateMatcher(tool string) bool {
-	rule := everySendIsAChange[tool]
+func (r *Registry) hasSpecializedCreateMatcher(tool string) bool {
+	rule := r.declOf(tool).changeRule()
 	return rule.observe != nil || rule.checkList != nil
 }
 
-func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string, journalAmbiguous, journalComplete bool, deletedNames []string, deletedParent, deletedVis string, deletedVPCIDs []string) createMatchKind {
+func (r *Registry) classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string, journalAmbiguous, journalComplete bool, deletedNames []string, deletedParent, deletedVis string, deletedVPCIDs []string) createMatchKind {
 	if out.ResourceID == "" {
 		return createMatchNone
 	}
@@ -1267,7 +1292,7 @@ func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out histor
 	if journalAmbiguous || !journalComplete {
 		return createMatchNone
 	}
-	if hasSpecializedCreateMatcher(in.Tool) {
+	if r.hasSpecializedCreateMatcher(in.Tool) {
 		return createMatchNone
 	}
 	// A named create cut before the cloud returned an ID (e.g. SIGKILL or
@@ -1279,7 +1304,7 @@ func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out histor
 	if !createListParentMatches(in, c, out, deletedParent) {
 		return createMatchNone
 	}
-	if matchScope := decls[in.Tool].MatchDeletedScope; matchScope != nil && !matchScope(in, deletedVis, deletedVPCIDs) {
+	if matchScope := r.declOf(in.Tool).MatchDeletedScope; matchScope != nil && !matchScope(in, deletedVis, deletedVPCIDs) {
 		return createMatchNone
 	}
 	return createMatchNameOnly
@@ -1291,10 +1316,10 @@ func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out histor
 // or unexpected shape fails closed (returns false) so an ambiguous ID-less
 // receipt stays open for operator review.
 func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Intent, c created, activeProject, deletedID string) bool {
-	if hasSpecializedCreateMatcher(in.Tool) {
+	if r.hasSpecializedCreateMatcher(in.Tool) {
 		return false
 	}
-	if c.list == "" && listsCreatedVM(in.Tool) {
+	if c.list == "" && r.listsCreatedVM(in.Tool) {
 		c.list = r.listToolOf(in.Tool)
 		c.field = "vms"
 	}
@@ -1334,8 +1359,8 @@ func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Inten
 	if !ok {
 		return false
 	}
-	matchScope := decls[in.Tool].MatchListedRow
-	requireStatus := listsCreatedVM(in.Tool) || anyListedItemHasNonEmptyStatus(items)
+	matchScope := r.declOf(in.Tool).MatchListedRow
+	requireStatus := r.listsCreatedVM(in.Tool) || anyListedItemHasNonEmptyStatus(items)
 	seenIDs := make(map[string]bool, len(items))
 	for _, it := range items {
 		o, ok := it.(map[string]any)
@@ -1762,9 +1787,8 @@ func noteIntentScope(ctx context.Context, visibility, linkedVPCID string) {
 	}
 }
 
-func listsCreatedVM(tool string) bool {
-	d, ok := decls[tool]
-	return ok && d.Created.id == continuedVMArg
+func (r *Registry) listsCreatedVM(tool string) bool {
+	return r.declOf(tool).Created.id == continuedVMArg
 }
 
 // noteIntentProject records a resource's proven canonical project on the active
@@ -1865,9 +1889,9 @@ func mergeRetainedFIPIntoIntent(in *intent.Intent, retained engine.PriorRetained
 // recordAcceptedDeployVM persists AcceptedID atomically onto the open deploy
 // intent receipt as soon as the VM ID is known (before state.Write), without
 // duplicating a journal line on normal return.
-func recordAcceptedDeployVM(ctx context.Context, vmID string) error {
+func (r *Registry) recordAcceptedDeployVM(ctx context.Context, vmID string) error {
 	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
-	if own == nil || !own.hasOpen || !listsCreatedVM(own.open.Tool) {
+	if own == nil || !own.hasOpen || !r.listsCreatedVM(own.open.Tool) {
 		return nil
 	}
 	own.open.AcceptedID = vmID
@@ -1901,11 +1925,11 @@ func recordResolvedTarget(ctx context.Context, arg, id string) {
 // pre-check read (such as 403/401/429) or a refusal closes only the current
 // call's own intent; an earlier sent delete receipt stays open until a later
 // call observes the resource's actual state.
-func answerSettlesEarlier(tool, answer string, out history.Outcome) bool {
+func (r *Registry) answerSettlesEarlier(tool, answer string, out history.Outcome) bool {
 	if out.CleanupPending {
 		return false
 	}
-	if decls[tool].DurableTeardown {
+	if r.declOf(tool).DurableTeardown {
 		// Earlier teardown receipts are closed strictly by the tool's durable
 		// settlement path after flushing job state and journal durability.
 		return false
@@ -2016,7 +2040,7 @@ func (r *Registry) settleConfirmedDelete(ctx context.Context, name string, args 
 		Target:        target,
 		StartedAt:     clock.Now(),
 		Canon:         r.canonArgs(name, args),
-		TrimSelectors: decls[name].TrimSelectors,
+		TrimSelectors: r.declOf(name).TrimSelectors,
 		Parties:       r.partiesOf(ctx, name, args),
 	}
 	if eng != nil {
@@ -2103,9 +2127,9 @@ func (r *Registry) enrichSettledDelete(tool, answer string, settled []intent.Int
 // Keep its input target (such as the image ID) intact for repeat matching, and
 // persist AcceptedID directly onto the intent receipt so even SIGKILL before
 // returning leaves a matchable link.
-func recordAcceptedVM(ctx context.Context, vmID string) error {
+func (r *Registry) recordAcceptedVM(ctx context.Context, vmID string) error {
 	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
-	if own == nil || !own.hasOpen || !listsCreatedVM(own.open.Tool) {
+	if own == nil || !own.hasOpen || !r.listsCreatedVM(own.open.Tool) {
 		return nil // a stack step has its own recovery record
 	}
 	in := own.open
@@ -2148,7 +2172,9 @@ func (r *Registry) intentWriteError(tool string, err error) error {
 // record before evo asks for consent (#2517).
 func (r *Registry) checkIntentDirWritable(tool string) error {
 	if r.newEngine == nil {
-		return nil
+		if i, ok := r.byName[tool]; !ok || !r.tools[i].Decl.External {
+			return nil
+		}
 	}
 	root, ok := r.stateDir()
 	if !ok {
@@ -2181,7 +2207,7 @@ func (r *Registry) sameRecordProject(project string) func(string) bool {
 }
 
 func (r *Registry) settleProjectPredicate(done intent.Intent) (func(string) bool, bool) {
-	if decls[done.Tool].SettleRequiresProvenOwner {
+	if r.declOf(done.Tool).SettleRequiresProvenOwner {
 		proj := projectscope.Canonical(done.ProjectID)
 		if proj == "" || !r.admitRecordProject(proj) {
 			return nil, false
@@ -2275,7 +2301,7 @@ func (r *Registry) matchesRecord(ctx context.Context, in intent.Intent, eng *eng
 	if project == "" && eng != nil {
 		// A layer used directly can establish a named create's project
 		// through its engine. A by-ID target always needs its own proof.
-		if len(targetArgs(in.Tool)) != 0 || !r.admitRecordProject(eng.Config.ProjectID) {
+		if len(r.declOf(in.Tool).targetArgs()) != 0 || !r.admitRecordProject(eng.Config.ProjectID) {
 			return false
 		}
 		project = projectscope.Canonical(eng.Config.ProjectID)
@@ -2311,30 +2337,30 @@ var waitArgs = map[string]bool{"wait": true, "wait_seconds": true}
 // normalizeDeleteSelector applies the whitespace trimming declared on
 // Decl.TrimSelectors so intent names, canonical arguments, and repeat checks
 // agree with the planner.
-func normalizeDeleteSelector(tool, arg, value string) string {
-	if slices.Contains(decls[tool].TrimSelectors, arg) {
+func (d Decl) normalizeDeleteSelector(arg, value string) string {
+	if slices.Contains(d.TrimSelectors, arg) {
 		return strings.TrimSpace(value)
 	}
 	return value
 }
 
-func sameIntentName(tool, a, b string) bool {
-	if len(decls[tool].TrimSelectors) > 0 {
+func (r *Registry) sameIntentName(tool, a, b string) bool {
+	if len(r.declOf(tool).TrimSelectors) > 0 {
 		return strings.TrimSpace(a) == strings.TrimSpace(b)
 	}
 	return a == b
 }
 
-func sameIntentTarget(tool, a, b string) bool {
+func (r *Registry) sameIntentTarget(tool, a, b string) bool {
 	if a == b {
 		return true
 	}
-	if len(decls[tool].TrimSelectors) == 0 {
+	if len(r.declOf(tool).TrimSelectors) == 0 {
 		return false
 	}
 	argA, valA, okA := strings.Cut(a, "=")
 	argB, valB, okB := strings.Cut(b, "=")
-	return okA && okB && argA == argB && slices.Contains(decls[tool].TrimSelectors, argA) &&
+	return okA && okB && argA == argB && slices.Contains(r.declOf(tool).TrimSelectors, argA) &&
 		strings.TrimSpace(valA) == strings.TrimSpace(valB)
 }
 
@@ -2361,6 +2387,20 @@ func isToolIDArg(d Decl, arg string) bool {
 // canonArgs fingerprints the call without consent, wait settings or secrets.
 // Only the fingerprint's copy of each identifier changes spelling.
 func (r *Registry) canonArgs(name string, args map[string]any, extra ...string) []byte {
+	if op := r.declOf(name).Op; op != nil {
+		safe := externalArgs(args)
+		for _, key := range op.SecretArgs {
+			delete(safe, key)
+		}
+		for _, key := range op.ObjectArgs {
+			if v, ok := safe[key]; ok {
+				b, _ := json.Marshal(v)
+				sum := sha256.Sum256(b)
+				safe[key] = "sha256:" + hex.EncodeToString(sum[:])
+			}
+		}
+		return marshalArgs(safe)
+	}
 	sig := r.printArgs(name, args, true, extra...)
 	delete(sig, "confirmed")
 	delete(sig, "preview_id")
@@ -2380,7 +2420,7 @@ func (r *Registry) printArgs(name string, args map[string]any, foldUUID bool, ex
 			return
 		}
 		if sv, ok := v.(string); ok {
-			v = normalizeDeleteSelector(name, k, sv)
+			v = r.declOf(name).normalizeDeleteSelector(k, sv)
 		}
 		sig[k] = t.printValue(k, v, foldUUID)
 	}
@@ -2510,8 +2550,8 @@ const (
 // спрашивает заново»; D107). The resource is told by its name — and by
 // the parent it is made in, parent, when it has one — whatever the other
 // arguments of the repeat are.
-func paidCreate(tool, parent string, name func(args map[string]any) string) changeRule {
-	return changeRule{read: decls[tool].Created.list, made: true,
+func paidCreate(parent string, name func(args map[string]any) string) changeRule {
+	return changeRule{made: true,
 		target: func(_ context.Context, _ *Registry, args map[string]any) (string, string, error) {
 			target := ""
 			if id := stringArg(args, parent); parent != "" && id != "" {
@@ -2523,8 +2563,8 @@ func paidCreate(tool, parent string, name func(args map[string]any) string) chan
 
 // unbilledCreate is paidCreate of a resource with no price of its own
 // (notBilled).
-func unbilledCreate(tool, parent string, name func(args map[string]any) string) changeRule {
-	rule := paidCreate(tool, parent, name)
+func unbilledCreate(parent string, name func(args map[string]any) string) changeRule {
+	rule := paidCreate(parent, name)
 	rule.notBilled = true
 	return rule
 }
@@ -2542,65 +2582,28 @@ func nameArg(args map[string]any) string { return stringArg(args, "name") }
 // вызов — новое изменение»; «Риск», conclusion 138). The list is of new
 // tools: a shipped tool does not join it without a decision — its
 // consented call would start to answer a question.
-var everySendIsAChange = map[string]changeRule{
-	"dns_record_create": {read: "dns_records", made: true, notBilled: true, target: dnsRecordTarget, nameSeparator: "\x00", observe: observedDNSRecord},
-	"vpc_route_create":  {read: "vpc_routes", made: true, target: vpcRouteTarget, observe: observedVPCRoute},
-	"snat_create":       {read: "snat_list", made: true, projectScopedObserve: true, target: snatTarget, observe: observedGateway},
-	// A reboot has no «already»: the VM runs before it and after it
-	// (docs/internal/briefs/ops-wave-1.md §5).
-	"vm_reboot": {read: "vm_get", target: vmTarget("vm_reboot")},
-	// A start or a stop is made once the VM is where it leads: the state
-	// of the VM tells the outcome of a cut call, and only a VM back where
-	// the change started is asked about (the interim delta audit of 1.9,
-	// FB19I-2; «Риск», conclusion 177, У13).
-	"vm_start": {read: "vm_get", target: vmTarget("vm_start"), settledBy: vmSettled("vm_start")},
-	"vm_stop":  {read: "vm_get", target: vmTarget("vm_stop"), settledBy: vmSettled("vm_stop")},
-	// A backup by the same name is found before the question, but a lost
-	// answer may leave it not yet listed: a repeat would make a second,
-	// billed with no term («Риск», conclusion 164, У5; the audit of #1544,
-	// Б2).
-	"backup_create": {read: "backup_list", checkList: checkBackupCreateList},
-	// A restore makes a new disk each time it is sent: the disk of a cut
-	// one may come and be billed though the list does not show it yet
-	// («Риск», conclusion 164, У5; the probe of #1580).
-	"backup_restore": {read: "disk_list"},
-	// The same rule is found before the question, but after a lost answer
-	// the list of rules may not show it yet: a repeat would make a second
-	// rule (the interim delta audit of 1.9, FB19I-12).
-	// The group is told by its id however the call names it (#1608).
-	"sg_rule_create": {read: "list_security_groups", target: groupTarget("sg_rule_create", "security_group", sgRuleArgsValid)},
-	// The creates billed at the price of a cluster (D107).
-	// The name is the one the plan of the tool makes the resource by:
-	// the same function, where the tool has a default of its own.
-	"disk_create":      paidCreate("disk_create", "", nameArg),
-	"pg_create":        paidCreate("pg_create", "", nameArg),
-	"kafka_create":     paidCreate("kafka_create", "", nameArg),
-	"redis_create":     paidCreate("redis_create", "", nameArg),
-	"k8s_create":       paidCreate("k8s_create", "", k8sClusterNameArg),
-	"k8s_add_nodepool": paidCreate("k8s_add_nodepool", "cluster_id", nodePoolName),
-	"lb_create":        paidCreate("lb_create", "", nameArg),
-	// The five more of D107 (the owner's decision of 13.11): a resource
-	// billed or limited by the platform, its repeat after a lost answer a
-	// second one while the list does not show the first.
-	"vpc_create":       paidCreate("vpc_create", "", nameArg),
-	"tg_create":        paidCreate("tg_create", "", nameArg),
-	"ar_create":        paidCreate("ar_create", "", nameArg),
-	"cert_import":      paidCreate("cert_import", "", nameArg),
-	"pg_backup_create": paidCreate("pg_backup_create", "cluster_id", nameArg),
-	// D112 (the owner's decision of 17.11, #1999): a create whose 2xx
-	// names nothing it made (receipt.ErrUnusable) has an unknown outcome,
-	// and no second create follows it — the same call again asks, as a
-	// repeat of D107 does: a database or a user of a cluster while its list
-	// does not show the name, a version of a secret always, for a second
-	// version is a second change (Астра, #2113).
-	"pg_db_create":   unbilledCreate("pg_db_create", "cluster_id", nameArg),
-	"pg_user_create": unbilledCreate("pg_user_create", "cluster_id", nameArg),
-	"secret_add_version": {read: "secret_get", target: func(_ context.Context, _ *Registry, args map[string]any) (string, string, error) {
-		if path := stringArg(args, "path"); path != "" {
-			return "", "path=" + path, nil
+var everySendIsAChange map[string]changeRule
+
+// RecordsChange reports whether repeated sends need independent receipts.
+func (d Decl) RecordsChange() bool { return d.changeRule().read != "" }
+
+func (d Decl) changeRule() changeRule {
+	rule := d.Change
+	if rule.made && rule.read == "" {
+		rule.read = d.Created.list
+	}
+	return rule
+}
+
+func changeIndex(declarations map[string]Decl) map[string]changeRule {
+	index := make(map[string]changeRule)
+	for name, d := range declarations {
+		rule := d.changeRule()
+		if rule.read != "" {
+			index[name] = rule
 		}
-		return "", "", nil
-	}},
+	}
+	return index
 }
 
 // spelledArgs are the arguments that name the resource of the record in
@@ -2627,26 +2630,81 @@ func (r *Registry) named(ctx context.Context, name string, args map[string]any) 
 	if resource, target, err := r.resourceOf(ctx, name, args); err == nil {
 		return resource, target
 	}
-	return intentResource(name, args)
+	return r.intentResource(name, args)
 }
 
 // resourceOf is what the layer tells the resource of a call of tool name
 // by: as the tool resolves it (changeRule.target), else as the call names
 // it (intentResource). An error is the read of the resolver that failed.
 func (r *Registry) resourceOf(ctx context.Context, name string, args map[string]any) (resource, target string, err error) {
-	if rule := everySendIsAChange[name]; rule.target != nil {
+	if rule := r.declOf(name).changeRule(); rule.target != nil {
 		return rule.target(ctx, r, args)
 	}
-	resource, target = intentResource(name, args)
+	resource, target = r.intentResource(name, args)
 	if proven, ok := targetOfCall(ctx, name); ok {
 		// VM actions accept a name as the alternative to vm_id. Their
 		// continuation uses the resolved VM ID and has no output name.
 		if proven.argument == "vm_id" && target == "" {
 			resource = ""
 		}
-		_, target = intentResource(name, map[string]any{proven.argument: proven.id})
+		_, target = r.intentResource(name, map[string]any{proven.argument: proven.id})
 	}
 	return resource, target, nil
+}
+
+func (r *Registry) intentResource(name string, args map[string]any) (string, string) {
+	if op := r.declOf(name).Op; op != nil {
+		if op.TargetArg == "" {
+			return "", ""
+		}
+		return "", op.TargetArg + "=" + stringArg(args, op.TargetArg)
+	}
+	return r.declOf(name).intentResource(args)
+}
+
+// externalCalls reads only the admitted project. A partial scan cannot
+// authorize a write. A create has no target, regardless of its name.
+func (r *Registry) externalCalls(ctx context.Context, name string, args map[string]any) (cut, running []intent.Intent, err error) {
+	op := r.declOf(name).Op
+	project := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"))
+	root, ok := r.stateDir()
+	if !ok {
+		return nil, nil, errNoStateDir()
+	}
+	if !r.admitRecordProject(project) {
+		return nil, nil, clierrors.ProjectRequired()
+	}
+	all, err := intent.PendingForCheckedReadOnly(intent.Dir(root), func(id string) bool { return id == project })
+	if err != nil {
+		return nil, nil, err
+	}
+	target := canonicalExternalTarget(stringArg(args, op.TargetArg))
+	for _, in := range all {
+		if !in.External || in.Module != op.Module || in.Operation != op.Name || in.ProjectID != project || (op.MutationKind != "create" && canonicalExternalTarget(in.TargetID) != target) {
+			continue
+		}
+		if in.InFlight() {
+			running = append(running, in)
+			continue
+		}
+		cut = append(cut, in)
+	}
+	return cut, running, nil
+}
+
+func (r *Registry) closeExternal(ctx context.Context, cut []intent.Intent) error {
+	defer forgetPending(ctx)
+	for _, in := range cut {
+		d := r.declOf(in.Tool)
+		if d.Op == nil {
+			return externalBusy()
+		}
+		out := history.Outcome{Result: history.Unknown, Kind: d.Group + "/" + d.Op.ObjectKind, ResourceID: in.TargetID}
+		if err := intent.CloseWithDurableJournal(in, out); err != nil {
+			return r.intentWriteError(in.Tool, err)
+		}
+	}
+	return nil
 }
 
 // cutCalls are the records of this caller's own cut calls of the tool name
@@ -2669,7 +2727,14 @@ func (r *Registry) callsGoingOn(ctx context.Context, name string, args map[strin
 
 // callsOn is cutCalls, or callsGoingOn when inFlight.
 func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any, inFlight bool) []intent.Intent {
-	if everySendIsAChange[name].read == "" {
+	if r.declOf(name).External {
+		cut, running, _ := r.externalCalls(ctx, name, args)
+		if inFlight {
+			return running
+		}
+		return cut
+	}
+	if r.declOf(name).changeRule().read == "" {
 		return nil
 	}
 	// A resource that cannot be resolved names no cut call here: the call
@@ -2760,7 +2825,7 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 		// journal already recorded an own terminal outcome (Found/Deleted) or
 		// exact ID for this receipt so a failed earlier unlink never lets a
 		// later namesake resource B overwrite resource A.
-		if everySendIsAChange[name].made {
+		if r.declOf(name).changeRule().made {
 			recID := ""
 			if c, isCreate := createdOf(in.Tool); isCreate && c.arg == "" && c.id != "" {
 				jIDs, termIDs, ambig, complete := r.recordedOwnOutcomesChecked(ctx, in.Dir, []intent.Intent{in})
@@ -2789,7 +2854,7 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 					mine = append(mine, in)
 					continue
 				}
-				if decls[name].RetryReview != nil && !confirmAttempted(ctx) {
+				if r.declOf(name).RetryReview != nil && !confirmAttempted(ctx) {
 					// The preview will refuse a name that already exists.
 					// Leave the receipt for doctor to verify and close.
 					continue
@@ -2802,7 +2867,7 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 		}
 		// The resource tells the outcome (settledBy): made — the record
 		// closes; going on — nobody is asked, the plan waits for it.
-		if settled := everySendIsAChange[name].settledBy; settled != nil {
+		if settled := r.declOf(name).changeRule().settledBy; settled != nil {
 			switch o, err := settled(ctx, r, args); {
 			case err == nil && o == outcomeMade:
 				// The change is made on a resource that was there.
@@ -2828,8 +2893,8 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 	return mine
 }
 
-func displayIntentName(tool, name string) string {
-	if separator := everySendIsAChange[tool].nameSeparator; separator != "" {
+func (r *Registry) displayIntentName(tool, name string) string {
+	if separator := r.declOf(tool).changeRule().nameSeparator; separator != "" {
 		return strings.ReplaceAll(name, separator, " ")
 	}
 	return name
@@ -2844,10 +2909,10 @@ func displayIntentName(tool, name string) string {
 // (read_tool: a command of the CLI names its own command by it). It sends to the person, not to
 // «confirmed again»: the consent given was to one change («Риск»,
 // conclusion 145, У1).
-func cutCallWarning(ctx context.Context, name string, mine []intent.Intent) (message string, interrupted map[string]any) {
+func (r *Registry) cutCallWarning(ctx context.Context, name string, mine []intent.Intent) (message string, interrupted map[string]any) {
 	last := mine[len(mine)-1]
-	what := firstNonEmptyStr(displayIntentName(name, last.Name), last.Target)
-	rule := everySendIsAChange[name]
+	what := firstNonEmptyStr(r.displayIntentName(name, last.Name), last.Target)
+	rule := r.declOf(name).changeRule()
 	interrupted = map[string]any{"tool": name, "read_tool": rule.read, "started_at": last.StartedAt.UTC().Format(time.RFC3339), "calls": len(mine)}
 	action, read := commandForCaller(ctx, name), commandForCaller(ctx, rule.read)
 	if rule.made {
@@ -2888,7 +2953,7 @@ func cutCallWarning(ctx context.Context, name string, mine []intent.Intent) (mes
 // preview: nothing is sent either way.
 func (r *Registry) askAgainAfterACut(ctx context.Context, name string, args map[string]any, plan func(context.Context) (string, bool)) (string, bool) {
 	if going := r.callsGoingOn(ctx, name, args); len(going) > 0 {
-		return goingOnAnswer(ctx, name, going), true
+		return r.goingOnAnswer(ctx, name, going), true
 	}
 	mine := r.cutCalls(ctx, name, args)
 	if len(mine) == 0 {
@@ -2897,7 +2962,7 @@ func (r *Registry) askAgainAfterACut(ctx context.Context, name string, args map[
 	if err := r.checkWritableForConsent(ctx, name); err != nil {
 		return errResult(err), true
 	}
-	message, interrupted := cutCallWarning(ctx, name, mine)
+	message, interrupted := r.cutCallWarning(ctx, name, mine)
 	out := map[string]any{"status": "confirmation_required"}
 	if text, _ := plan(ctx); answerStatus(text) == "confirmation_required" {
 		var m map[string]any
@@ -2919,10 +2984,10 @@ func (r *Registry) askAgainAfterACut(ctx context.Context, name string, args map[
 // on, and a send now would be a second change on one consent («Риск»,
 // conclusion 138). Nothing is sent, and the record stays the earlier
 // call's: once it returns, its outcome is its own (A19-9, #2429).
-func goingOnAnswer(ctx context.Context, name string, going []intent.Intent) string {
+func (r *Registry) goingOnAnswer(ctx context.Context, name string, going []intent.Intent) string {
 	last := going[len(going)-1]
-	what := firstNonEmptyStr(displayIntentName(name, last.Name), last.Target)
-	rule := everySendIsAChange[name]
+	what := firstNonEmptyStr(r.displayIntentName(name, last.Name), last.Target)
+	rule := r.declOf(name).changeRule()
 	// The reason is that of every question (the CLI exits 3 on it): the
 	// cloud was not called («Риск», conclusion 401, У3).
 	return toJSON(map[string]any{"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired, "going_on": map[string]any{"calls": len(going), "read": rule.read},
@@ -2953,7 +3018,7 @@ func (r *Registry) closeAsked(ctx context.Context, mine []intent.Intent) {
 			// A question leaves the evidence available to every process.
 			continue
 		}
-		if mcpSession && everySendIsAChange[in.Tool].made {
+		if mcpSession && r.declOf(in.Tool).changeRule().made {
 			// In MCP sessions, issuing confirmation_required for a cut paid/named
 			// create must not retire the open receipt, otherwise a follow-up
 			// confirmed repeat would send a second paid create while the resource
@@ -2976,7 +3041,7 @@ func (r *Registry) closeAsked(ctx context.Context, mine []intent.Intent) {
 // (interrupted.floating_ip, addressQuestion) records the person's answer
 // on its mark.
 func (r *Registry) CutCallAnswered(ctx context.Context, name string, args map[string]any, interrupted any) {
-	if networkCreate(name) {
+	if r.declOf(name).External || networkCreate(name) {
 		return // Only redemption or an observed outcome may retire these sends.
 	}
 	r.addressAnswered(args, interrupted)
@@ -3006,7 +3071,7 @@ func (r *Registry) questionNamesTheCut(ctx context.Context, name string, args ma
 	if json.Unmarshal([]byte(answer), &m) != nil {
 		return answer
 	}
-	message, interrupted := cutCallWarning(ctx, name, mine)
+	message, interrupted := r.cutCallWarning(ctx, name, mine)
 	if was, _ := m["message"].(string); was != "" {
 		message += " " + was
 	}
@@ -3058,7 +3123,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 	if !ok {
 		return answer
 	}
-	namelessCreate := isNamelessCreateByID(name)
+	namelessCreate := r.isNamelessCreateByID(name)
 	createdAnsID := ""
 	if namelessCreate {
 		createdAnsID = answerCreatedID(name, answer)
@@ -3186,7 +3251,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			continue
 		}
 		intent.Close(in, out)
-		if isNamelessCreateByID(name) {
+		if r.isNamelessCreateByID(name) {
 			r.settleCall(ctx, dir, done, settledOf(out))
 		}
 		forgetPending(ctx)
@@ -3396,7 +3461,7 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 		if r.projectBound && (in.OpenedHere() || (own != nil && slices.Contains(own.ids, in.ID))) {
 			continue
 		}
-		if in.Tool == name && sameIntentName(name, in.Name, resource) && sameIntentTarget(name, in.Target, target) && in.Key != nil {
+		if in.Tool == name && r.sameIntentName(name, in.Name, resource) && r.sameIntentTarget(name, in.Target, target) && in.Key != nil {
 			same = append(same, in)
 		}
 	}
@@ -3436,25 +3501,25 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 // DNS zone by its name, else by its domain, the name the platform gives a
 // zone without one (#1989) — else name; and, for a call on an existing
 // resource, its first declared id argument (Decl.IDArgs) as «argument=id».
-func intentResource(tool string, args map[string]any) (name, target string) {
+func (d Decl) intentResource(args map[string]any) (name, target string) {
 	arg := "name"
-	if c, ok := createdOf(tool); ok && c.arg != "" {
+	if c := d.Created; c.arg != "" {
 		arg = c.arg
 	}
 	name, _ = args[arg].(string)
-	if c, ok := createNameOf(tool); ok && name == "" {
+	if c := d.CreateName; name == "" {
 		for _, a := range c.args {
 			if name, _ = args[a].(string); name != "" {
 				break
 			}
 		}
 	}
-	for _, a := range decls[tool].IDArgs {
-		if a.why == whyProjectArg {
+	for _, a := range d.IDArgs {
+		if a.why == whyProjectArg || a.name == "preview_id" {
 			continue
 		}
 		if v, _ := args[a.name].(string); v != "" {
-			if v = normalizeDeleteSelector(tool, a.name, v); v != "" {
+			if v = d.normalizeDeleteSelector(a.name, v); v != "" {
 				return name, a.name + "=" + v
 			}
 		}
@@ -3462,17 +3527,17 @@ func intentResource(tool string, args map[string]any) (name, target string) {
 	// A delete that also accepts an alternative selector (such as ip_address
 	// alongside id) still names its resource when called by that selector.
 	if name == "" {
-		if d, ok := deleteOf(tool); ok {
-			for _, set := range decls[tool].RequiredOneOf {
-				if !slices.Contains(set, d.arg) {
+		if del := d.Delete; del.arg != "" {
+			for _, set := range d.RequiredOneOf {
+				if !slices.Contains(set, del.arg) {
 					continue
 				}
 				for _, alt := range set {
-					if alt == d.arg {
+					if alt == del.arg {
 						continue
 					}
 					if v, _ := args[alt].(string); v != "" {
-						if v = normalizeDeleteSelector(tool, alt, v); v != "" {
+						if v = d.normalizeDeleteSelector(alt, v); v != "" {
 							return v, ""
 						}
 					}
@@ -3480,7 +3545,7 @@ func intentResource(tool string, args map[string]any) (name, target string) {
 			}
 		}
 	}
-	if parent := resourceParent(tool); parent != "" {
+	if parent := d.resourceParent(); parent != "" {
 		if v, _ := args[parent].(string); v != "" {
 			return name, parent + "=" + v
 		}
@@ -3765,6 +3830,10 @@ func answerLocalTimeout(answer string) bool {
 	return json.Unmarshal([]byte(answer), &a) == nil && a.LocalTimeout
 }
 
+func externalOutcomeUnknown(ctx context.Context, answer string) bool {
+	return callerErr(ctx) != nil || answerOutcomeUnknown(answer) || answerReason(answer) == ""
+}
+
 func answerOutcomeUnknown(answer string) bool {
 	if strings.Contains(answer, `"`+apiRefusedField+`"`) {
 		var result struct {
@@ -3925,6 +3994,9 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	var named []intent.Intent
 	engines := map[string]*engine.Engine{}
 	engineFor := func(in intent.Intent) *engine.Engine {
+		if in.External {
+			return nil
+		}
 		project := ""
 		if r.projectBound {
 			project = projectscope.Canonical(in.ProjectID)
@@ -3966,7 +4038,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	// places of the newest: for a tool that asks no question after a cut
 	// call the note is the only word of it (У3-1).
 	slices.SortStableFunc(named, func(a, b intent.Intent) int { return a.StartedAt.Compare(b.StartedAt) })
-	matches := func(in intent.Intent) bool { return kept[pendingRecordID{in.Dir, in.ID}] || call.names(in) }
+	matches := func(in intent.Intent) bool { return kept[pendingRecordID{in.Dir, in.ID}] || call.names(r, in) }
 	others := 0
 	for _, in := range named {
 		if !matches(in) {
@@ -4013,15 +4085,15 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 type callResource struct{ name, target string }
 
 // callOn is the resource of a call of tool with args.
-func callOn(tool string, args map[string]any) callResource {
-	name, target := intentResource(tool, args)
+func (r *Registry) callOn(tool string, args map[string]any) callResource {
+	name, target := r.intentResource(tool, args)
 	return callResource{name, target}
 }
 
 // names tells a record of the resource: by its name or by its target,
 // whichever tool left it — a delete after a cut create of it.
-func (c callResource) names(in intent.Intent) bool {
-	return c.name != "" && sameIntentName(in.Tool, in.Name, c.name) || c.target != "" && sameIntentTarget(in.Tool, in.Target, c.target)
+func (c callResource) names(r *Registry, in intent.Intent) bool {
+	return c.name != "" && r.sameIntentName(in.Tool, in.Name, c.name) || c.target != "" && r.sameIntentTarget(in.Tool, in.Target, c.target)
 }
 
 // foldPendingAfter is how many records of cut calls the first answer and
@@ -4054,6 +4126,18 @@ func (r *Registry) pendingIntentsReadOnly(root string) []intent.Intent {
 // name from the cloud does (quoteCloud; FB180-2, R-67).
 func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pendingAccessSnap) (note string, hasAccess bool) {
 	cli := len(snap) > 0 && snap[0] != nil && snap[0].cli
+	if in.External {
+		d := r.declOf(in.Tool)
+		action := in.Tool
+		if cli && d.External {
+			action = (Tool{Name: in.Tool, Decl: d, CLI: d.CLI}).cliCommand()
+		}
+		note = i18n.Tf("Outcome of %s in project %s is unknown.", "Исход %s в проекте %s неизвестен.", quoteCloud(action), quoteCloud(in.ProjectID))
+		if d.Op != nil && d.Op.ReadAfter != "" {
+			note += i18n.Tf(" Check with %s.", " Проверьте через %s.", quoteCloud(d.Op.ReadAfter))
+		}
+		return note, false
+	}
 	formatTool := func(name string) string {
 		if cli {
 			return cliCommand(name)
@@ -4109,12 +4193,12 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 	var rawName string
 	if isCreate {
 		if createTargetIsResource {
-			rawName = firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.AcceptedID, in.Target)
+			rawName = firstNonEmptyStr(r.displayIntentName(in.Tool, in.Name), in.AcceptedID, in.Target)
 		} else {
-			rawName = firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.AcceptedID)
+			rawName = firstNonEmptyStr(r.displayIntentName(in.Tool, in.Name), in.AcceptedID)
 		}
 	} else {
-		rawName = firstNonEmptyStr(displayIntentName(in.Tool, in.Name), in.Target, in.AcceptedID)
+		rawName = firstNonEmptyStr(r.displayIntentName(in.Tool, in.Name), in.Target, in.AcceptedID)
 	}
 	name := rawName
 	if name == "" {
@@ -4136,9 +4220,9 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 			tool, label, where, started, quoteCloud(in.Surface), in.PID), false
 	}
 	outcome := i18n.T("the cloud did not answer, the outcome is unknown", "облако не ответило, исход неизвестен")
-	if in.Tool == "ca_delete" {
-		// The DELETE may have answered before cancellation interrupted the poll.
-		outcome = i18n.T("deletion has not been confirmed", "удаление не подтверждено")
+	var followUp string
+	if pending := r.declOf(in.Tool).PendingOutcome; pending != nil {
+		outcome, followUp = pending()
 	}
 	head := i18n.Tf("%s %s%s, started %s (%s, pid %d): %s",
 		"%s %s%s, начат %s (%s, pid %d): %s",
@@ -4163,13 +4247,12 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 		return head + i18n.Tf(" — sent with another key (%s): a call with this key does not close the record; run evo doctor with that key",
 			" — отправлено другим ключом (%s): вызов этим ключом запись не закроет; запустите evo doctor с тем ключом", quoteCloud(in.Key.KeyID)), false
 	}
-	if in.Tool == "ca_delete" {
-		return head + i18n.T(" — check the app by name with ca_get (evo ca get in the CLI)",
-			" — проверьте приложение по имени через ca_get (в CLI — evo ca get)"), false
+	if followUp != "" {
+		return head + followUp, false
 	}
 	// List-checkable creates with their own retry review explain both
 	// discovery and the fresh approval below. Other changes need a read.
-	if read := everySendIsAChange[in.Tool].read; read != "" && !(isCreate && decls[in.Tool].RetryReview != nil) {
+	if read := r.declOf(in.Tool).changeRule().read; read != "" && !(isCreate && r.declOf(in.Tool).RetryReview != nil) {
 		return head + i18n.Tf(" — check the result with %s; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
 			" — проверьте результат через %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool), false
 	}
@@ -4191,17 +4274,17 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 	// A list-checkable create refuses with USAGE if the resource already exists
 	// in the cloud (creating no duplicate and keeping the record open): send the
 	// caller to evo doctor to check the list and close the record when created.
-	if isCreate && (c.list != "" || listsCreatedVM(in.Tool)) {
+	if isCreate && (c.list != "" || r.listsCreatedVM(in.Tool)) {
 		listTool := quoteCloud(formatTool(r.listToolOf(in.Tool)))
 		if rawName == "" {
 			return head + i18n.Tf(" — check %s; run evo doctor to check the outcome",
 				" — проверьте %s; запустите evo doctor, чтобы проверить исход", listTool), false
 		}
-		if isNamelessCreateByID(in.Tool) {
+		if r.isNamelessCreateByID(in.Tool) {
 			return head + i18n.Tf(" — check %s for %s; run evo doctor to check the list and close the record if it was created",
 				" — проверьте %s по %s; запустите evo doctor — он проверит список и закроет запись, если ресурс создан", listTool, name), false
 		}
-		if decls[in.Tool].RetryReview != nil {
+		if r.declOf(in.Tool).RetryReview != nil {
 			return head + i18n.Tf(" — check %s for %s; run evo doctor to close the record if it was created (if it is not there, repeating %s requires a fresh confirmation while the outcome is unknown)",
 				" — проверьте %s по %s; запустите evo doctor, чтобы закрыть запись, если ресурс создан (если его нет, повтор %s потребует отдельного подтверждения, пока исход неизвестен)", listTool, name, tool), false
 		}
@@ -4476,7 +4559,7 @@ func (r *Registry) checkListedResourceDetailExt(ctx context.Context, in intent.I
 	if in.ProjectID != "" && active != "" && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(active) {
 		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", "", nil, false, false
 	}
-	rule := everySendIsAChange[in.Tool]
+	rule := r.declOf(in.Tool).changeRule()
 	if checkList := rule.checkList; checkList != nil {
 		if active != "" {
 			ctx = withCallProject(ctx, active)
@@ -4505,7 +4588,7 @@ func (r *Registry) checkListedResourceDetailExt(ctx context.Context, in intent.I
 		if id == "" || in.AcceptedID != "" && !sameResourceID(id, in.AcceptedID) || recordedVMID != "" && !sameResourceID(id, recordedVMID) {
 			return "", false, "", "", nil, complete && id == "", false
 		}
-		list := decls[in.Tool].Created.list
+		list := r.declOf(in.Tool).Created.list
 		if callerOf(ctx) != nil {
 			list = cliCommand(list)
 		}
@@ -4521,7 +4604,7 @@ func (r *Registry) checkListedResourceDetailExt(ctx context.Context, in intent.I
 
 func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.Intent, recordedVMID string) (found string, settled bool, listedID, listedStatus string, row map[string]any, confirmedAbsent, nameMatchedUnusable bool) {
 	c, isCreate := createdOf(in.Tool)
-	if isCreate && c.list == "" && listsCreatedVM(in.Tool) {
+	if isCreate && c.list == "" && r.listsCreatedVM(in.Tool) {
 		c.list = r.listToolOf(in.Tool)
 		c.field = "vms"
 	}
@@ -4609,8 +4692,8 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 			in.Visibility = ctxVis
 		}
 	}
-	matchScope := decls[in.Tool].MatchListedRow
-	requireStatus := listsCreatedVM(in.Tool) || anyListedItemHasNonEmptyStatus(items)
+	matchScope := r.declOf(in.Tool).MatchListedRow
+	requireStatus := r.listsCreatedVM(in.Tool) || anyListedItemHasNonEmptyStatus(items)
 	seenIDs := make(map[string]bool, len(items))
 	for _, it := range items {
 		o, ok := it.(map[string]any)
@@ -4837,15 +4920,14 @@ func backupSourceTypeForArg(targetArg string) string {
 	}
 }
 
-// listToolOf is the read that names what tool may have made: <service>_list
-// of a <service>_create, vm_list of the VM tools, else the tool itself
-// (its preview names the resource).
+// listToolOf prefers the declared list or status tool, then the service
+// list or the delete target's list, then the tool's own preview.
 func (r *Registry) listToolOf(tool string) string {
-	switch tool {
-	case "provision", "deploy", "deploy_apply", "destroy":
-		return "vm_list"
-	case "stack_apply", "stack_destroy":
-		return "stack_status"
+	if op := r.declOf(tool).Op; op != nil {
+		return op.ReadAfter
+	}
+	if list := r.declOf(tool).IntentListTool; list != "" {
+		return list
 	}
 	if c, ok := createdOf(tool); ok && c.list != "" {
 		return c.list
@@ -4858,7 +4940,7 @@ func (r *Registry) listToolOf(tool string) string {
 		}
 	}
 	if d, ok := deleteOf(tool); ok {
-		for _, a := range decls[tool].IDArgs {
+		for _, a := range r.declOf(tool).IDArgs {
 			if a.name == d.arg && a.kind != nil && a.kind.listTool != "" {
 				return a.kind.listTool
 			}

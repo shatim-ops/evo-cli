@@ -33,6 +33,7 @@ const (
 	vmRowApplyFailed vmLifecycleRow = "deploy_apply: adopts error state"
 	// deploy_apply: asks on confirmed=false; confirmed=true refuses non-running VM with vm_status=state.
 	vmRowApplyOtherState vmLifecycleRow = "deploy_apply: adopts other state"
+	vmRowDestroyBusy     vmLifecycleRow = "destroy: refuses during a rebuild"
 	// destroy: asks on confirmed=false; confirmed=true sends 1 DeleteVMInProject and answers ok.
 	vmRowDestroyDeletes vmLifecycleRow = "destroy: asks then deletes"
 	// destroy: asks on confirmed=false; confirmed=true skips DeleteVMInProject (0 deletes) and waits;
@@ -56,6 +57,7 @@ var vmLifecycleStateRows = map[string]map[string]vmLifecycleRow{
 		"starting":       vmRowDeployAsks,
 		"stopping":       vmRowDeployStopped,
 		"rebooting":      vmRowDeployAsks,
+		"rebuilding":     vmRowDeployAsks,
 		"deleting":       vmRowDeployAsks,
 		"updating":       vmRowDeployAsks,
 	},
@@ -69,6 +71,7 @@ var vmLifecycleStateRows = map[string]map[string]vmLifecycleRow{
 		"starting":       vmRowApplyWaitsTimeout,
 		"stopping":       vmRowApplyOtherState,
 		"rebooting":      vmRowApplyOtherState,
+		"rebuilding":     vmRowApplyWaitsTimeout,
 		"deleting":       vmRowApplyOtherState,
 		"updating":       vmRowApplyOtherState,
 	},
@@ -82,6 +85,7 @@ var vmLifecycleStateRows = map[string]map[string]vmLifecycleRow{
 		"starting":       vmRowDestroyDeletes,
 		"stopping":       vmRowDestroyDeletes,
 		"rebooting":      vmRowDestroyDeletes,
+		"rebuilding":     vmRowDestroyBusy,
 		"deleting":       vmRowDestroyWaitsDeleting,
 		"updating":       vmRowDestroyDeletes,
 	},
@@ -95,6 +99,7 @@ var vmLifecycleStateRows = map[string]map[string]vmLifecycleRow{
 		"starting":       vmRowProvisionTaken,
 		"stopping":       vmRowProvisionTaken,
 		"rebooting":      vmRowProvisionTaken,
+		"rebuilding":     vmRowProvisionTaken,
 		"deleting":       vmRowProvisionTaken,
 		"updating":       vmRowProvisionTaken,
 	},
@@ -230,7 +235,11 @@ func TestStates_VMLifecycle_EveryStateOfTheSpecHasAWorld(t *testing.T) {
 				deletes := countCloudCalls(cloud, "DeleteVM") - beforeDeletes
 				wantDeletes := 0
 				var problem string
-				if !confirmed {
+				if row == vmRowDestroyBusy {
+					if !isErr || m["reason"] != clerrors.CodeUsage || !strings.Contains(text, state) {
+						problem = "not USAGE naming the busy state"
+					}
+				} else if !confirmed {
 					if m["status"] != "confirmation_required" {
 						problem = "no question"
 					}

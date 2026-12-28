@@ -65,3 +65,61 @@ func TestGate_NoConsentNeeded(t *testing.T) {
 		t.Errorf("a read verb asked for consent: isErr %v ran %v", isErr, ran)
 	}
 }
+
+func TestGate_CreatePreviewBinding(t *testing.T) {
+	for _, change := range []string{"unchanged", "session", "project", "price", "request", "argument", "missing", "replay"} {
+		t.Run(change, func(t *testing.T) {
+			r := New(nil)
+			ctx := WithConsentSession(t.Context(), "mcp:client-a")
+			project, request, price := "project-a", "subnet-a", 12
+			reads, writes := 0, 0
+			handler := r.gated("disk_create", func(ctx context.Context, args map[string]any) (*Plan, error) {
+				if args["preview_id"] != nil || args["confirmed"] != nil {
+					t.Fatal("consent fields reached planner")
+				}
+				return &Plan{createProject: project, createRequest: request, PreviewOf: func(context.Context) (map[string]any, error) {
+					reads++
+					return map[string]any{"preview": map[string]any{"price": price}}, nil
+				}, Execute: func(context.Context) (string, bool) { writes++; return `{"status":"created"}`, false }}, nil
+			})
+			args := map[string]any{"name": "data", "size_gb": 10}
+			text, failed := handler(ctx, args)
+			var first map[string]any
+			if !failed || json.Unmarshal([]byte(text), &first) != nil || first["preview_id"] == nil || writes != 0 || reads != 1 {
+				t.Fatalf("preview %s, reads %d writes %d", text, reads, writes)
+			}
+			args["confirmed"] = true
+			args["preview_id"] = first["preview_id"]
+			switch change {
+			case "session":
+				ctx = WithConsentSession(ctx, "mcp:client-b")
+			case "project":
+				project = "project-b"
+			case "price":
+				price++
+			case "request":
+				request = "subnet-b"
+			case "argument":
+				args["size_gb"] = 20
+			case "missing":
+				delete(args, "preview_id")
+			case "replay":
+				if _, failed := handler(ctx, args); failed || writes != 1 {
+					t.Fatal("initial confirmation failed")
+				}
+			}
+			beforeReads, beforeWrites := reads, writes
+			text, failed = handler(ctx, args)
+			if reads != beforeReads+1 {
+				t.Fatal("expected one price lookup per call")
+			}
+			if change == "unchanged" {
+				if failed || writes != 1 {
+					t.Fatalf("confirmation %s, writes %d", text, writes)
+				}
+			} else if !failed || answerStatus(text) != "confirmation_required" || writes != beforeWrites {
+				t.Fatalf("drift %s, writes %d", text, writes)
+			}
+		})
+	}
+}

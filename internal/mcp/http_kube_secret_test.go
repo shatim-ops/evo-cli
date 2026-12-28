@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -26,11 +27,15 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
-func installFakeKubeBin(t *testing.T, mode string) {
+func installFakeKubeBin(t *testing.T) {
 	t.Helper()
 	bin := ensureMCPFakeKubeBinDir(t)
-	t.Setenv("EVO_TEST_FAKE_KUBE", mode)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, name := range []string{"kubectl", "helm"} {
+		if p, err := exec.LookPath(name); err != nil || filepath.Dir(p) != bin {
+			t.Fatalf("fake %s is not first on PATH: %q, %v", name, p, err)
+		}
+	}
 }
 
 // The HTTP policy names a refused kubectl flag or misplaced argument by its
@@ -171,7 +176,7 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 		crossRevSec   = "CANARY_U1_CROSS_REV_405"
 	)
 
-	installFakeKubeBin(t, "repo-sleep")
+	installFakeKubeBin(t)
 
 	origBin := binaryAvailable
 	binaryAvailable = func(string) bool { return true }
@@ -180,9 +185,9 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 	origLookup := lookupIP
 	lookupIP = func(_ context.Context, host string) ([]net.IP, error) {
 		if host == "charts.example.com" {
-			return []net.IP{net.ParseIP("203.0.113.7")}, nil
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
 		}
-		return []net.IP{net.ParseIP("203.0.113.8")}, nil
+		return []net.IP{net.ParseIP("8.8.8.8")}, nil
 	}
 	t.Cleanup(func() { lookupIP = origLookup })
 
@@ -424,6 +429,9 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				}
 				if transport == "stdio" {
 					var out bytes.Buffer
+					if tool == "provision" {
+						rawReq = []byte(approveStdio(t, s, string(rawReq)))
+					}
 					if err := s.Run(strings.NewReader(initLine+"\n"+string(rawReq)+"\n"), &out); err != nil {
 						t.Fatal(err)
 					}
@@ -438,7 +446,15 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				} else {
 					h := NewHTTPHandler(s, HTTPOptions{})
 					defer h.Close()
-					req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(string(rawReq)))
+					sid := ""
+					body := string(rawReq)
+					if tool == "provision" {
+						body, sid = approveRecorder(t, h, body)
+					}
+					req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(body))
+					if sid != "" {
+						req.Header.Set(headerSessionID, sid)
+					}
 					req.Header.Set("Content-Type", "application/json")
 					req.Header.Set("Accept", "text/event-stream, application/json")
 					w := httptest.NewRecorder()
@@ -785,7 +801,7 @@ func TestK8sHelm_PathologicalYAML_StdioAndHTTP_EarlyUsage(t *testing.T) {
 func TestPublicURL_PortWithAtInPathOrQuery_AndCredentialedURLs(t *testing.T) {
 	origLookup := lookupIP
 	lookupIP = func(_ context.Context, host string) ([]net.IP, error) {
-		return []net.IP{net.ParseIP("203.0.113.7")}, nil
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
 	}
 	t.Cleanup(func() { lookupIP = origLookup })
 
@@ -916,6 +932,32 @@ func TestK8sKubectl_HelpAndKubercPolicy(t *testing.T) {
 		frobHTTP, frobHTTPErr := call(httpSrv, "k8s_kubectl", map[string]any{"cluster_id": cid, "args": "frobnicate"})
 		if !frobHTTPErr || !strings.Contains(frobHTTP, `"USAGE"`) || strings.Contains(frobHTTP, "confirmation_required") || strings.Contains(frobHTTP, "frobnicate") {
 			t.Fatalf("HTTP (allowExport=%v) frobnicate = (isErr=%v) %s, want USAGE before consent without echo", allowExport, frobHTTPErr, frobHTTP)
+		}
+	}
+}
+
+func TestKubectlFlattenRequiresSecretExport(t *testing.T) {
+	orig := binaryAvailable
+	binaryAvailable = func(string) bool { return true }
+	t.Cleanup(func() { binaryAvailable = orig })
+	for _, ro := range []bool{false, true} {
+		s := newTestServer(t)
+		w := httpWording
+		if ro {
+			s.SetReadOnly()
+			w = readOnlyWording
+		} else {
+			s.restrictForHTTP(false)
+		}
+		for _, flag := range []string{"--flatten", "--flatten=1"} {
+			args := "config view " + flag
+			if err := kubectlCheck(strings.Fields(args), false, w); err == nil || !strings.Contains(err.Error(), "--flatten is disabled") {
+				t.Errorf("%s: %v", args, err)
+			}
+			text, failed := s.handlers["k8s_kubectl"](t.Context(), map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "args": args, "confirmed": true})
+			if !failed || !strings.Contains(text, "USAGE") || !strings.Contains(text, map[bool]string{true: "--read-only", false: "--allow-secret-export"}[ro]) {
+				t.Errorf("%s: %s", args, text)
+			}
 		}
 	}
 }

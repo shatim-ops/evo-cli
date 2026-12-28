@@ -29,10 +29,15 @@ func resolveConfig(p *output.Printer, flags map[string]any) (config.Config, erro
 // configOf resolves the configuration for the selected profile: the
 // profile, ./.evo.yaml, the environment and flags.
 func configOf(flags map[string]any) (config.Config, error) {
+	return resolveProfile(flags, false)
+}
+
+func resolveProfile(flags map[string]any, skipCredentials bool) (config.Config, error) {
 	cfg, _, err := config.ResolveWithSources(config.Options{
-		Profile:     flagProfile,
-		ProjectFile: projectConfigPath(),
-		Flags:       flags,
+		SkipCredentials: skipCredentials,
+		Profile:         flagProfile,
+		ProjectFile:     projectConfigPath(),
+		Flags:           flags,
 	})
 	return cfg, err
 }

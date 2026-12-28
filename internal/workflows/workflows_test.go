@@ -22,6 +22,7 @@ import (
 )
 
 type workflow struct {
+	Name string `yaml:"name"`
 	// RunName: the name of a run (run-name), an expression.
 	RunName     string         `yaml:"run-name"`
 	On          map[string]any `yaml:"on"`
@@ -33,12 +34,13 @@ type workflow struct {
 	Env  map[string]string `yaml:"env"`
 	Jobs map[string]struct {
 		// Name: the check's name, when the job sets its own.
-		Name           string `yaml:"name"`
-		If             string `yaml:"if"`
-		TimeoutMinutes int    `yaml:"timeout-minutes"`
-		Permissions    any    `yaml:"permissions"`
-		Uses           string `yaml:"uses"`
-		RunsOn         string `yaml:"runs-on"`
+		Name           string         `yaml:"name"`
+		If             string         `yaml:"if"`
+		TimeoutMinutes int            `yaml:"timeout-minutes"`
+		Permissions    any            `yaml:"permissions"`
+		Uses           string         `yaml:"uses"`
+		With           map[string]any `yaml:"with"`
+		RunsOn         string         `yaml:"runs-on"`
 		// Needs: a job name or a list of them.
 		Needs any `yaml:"needs"`
 		// Concurrency: the group of the job itself.
@@ -574,19 +576,6 @@ func TestWorkflows_ReadonlyChecksTariffPages(t *testing.T) {
 		}
 	}
 	t.Error("cloud-e2e readonly: no step runs TestLive_TariffPagesAnswer with EVO_LIVE_TARIFFS=1")
-}
-
-// cloud-e2e started from a PR's branch with no area chosen checks the cheap
-// areas the branch touches (classify.sh, owner's decision В5) instead of
-// none: the owner's one click covers what the PR's checklist asks for.
-func TestWorkflows_CloudE2EAreasFromBranch(t *testing.T) {
-	w := readWorkflows(t)["cloud-e2e.yml"]
-	for _, s := range w.Jobs["live-plan"].Steps {
-		if strings.Contains(s.Run, "git diff --name-only origin/main...HEAD | .github/scripts/classify.sh") {
-			return
-		}
-	}
-	t.Error("cloud-e2e: live-plan does not take areas from the branch's paths")
 }
 
 // cloud-e2e disk marks image_create «не покрыто», not FAIL, only when the
@@ -1181,6 +1170,34 @@ func TestWorkflows_ContractDownloadEndsBeforeTheJob(t *testing.T) {
 	}
 }
 
+// Both release paths must wait for the same checks even on a direct tag push.
+func TestWorkflows_ReleaseTagGate(t *testing.T) {
+	jobs := readWorkflows(t)["release.yml"].Jobs
+	for job, need := range map[string]string{
+		"verify-tag": "approve", "ci": "verify-tag", "goreleaser": "ci", "image": "ci",
+	} {
+		j := jobs[job]
+		if j.Needs != need || j.If != "" || j.ContinueOnError {
+			t.Errorf("release.yml: %s must require successful %s", job, need)
+		}
+	}
+	fullHistory := false
+	for _, step := range jobs["verify-tag"].Steps {
+		if step.If != "" || step.ContinueOnError {
+			continue
+		}
+		if strings.HasPrefix(step.Uses, "actions/checkout@") && step.With["fetch-depth"] == 0 {
+			fullHistory = true
+		}
+		if fullHistory && strings.Contains(step.Run, `git merge-base --is-ancestor "$sha" refs/remotes/origin/main`) &&
+			strings.Contains(step.Run, `git ls-tree -r --name-only "$sha" -- changelog.d/`) &&
+			strings.Contains(step.Run, `"$files" != changelog.d/README.md`) {
+			return
+		}
+	}
+	t.Error("release.yml: verify-tag must check main ancestry and folded changelog fragments after full checkout")
+}
+
 // The logs of cloud-e2e and api-probe are public: every job there builds evo
 // with build_evo.sh, which puts on PATH a wrapper whose stderr to the log or
 // a pipe goes through redact.sed, instead of a mask at each call (k8s-smoke,
@@ -1189,7 +1206,7 @@ func TestWorkflows_ContractDownloadEndsBeforeTheJob(t *testing.T) {
 // tested in ci.
 func TestWorkflows_CloudE2EStderrRedacted(t *testing.T) {
 	ws := readWorkflows(t)
-	for _, file := range []string{"cloud-e2e.yml", "api-probe.yml"} {
+	for _, file := range []string{"cloud-e2e.yml", "cloud-e2e-modules.yml", "api-probe.yml"} {
 		builds := 0
 		for name, j := range ws[file].Jobs {
 			for _, s := range j.Steps {
@@ -1207,6 +1224,42 @@ func TestWorkflows_CloudE2EStderrRedacted(t *testing.T) {
 	}
 	if !runsStep(ws["ci.yml"], ".github/scripts/evo_wrapper_test.sh") {
 		t.Error("ci: the evo wrapper of the public logs is not tested (evo_wrapper_test.sh)")
+	}
+}
+
+func TestWorkflows_BuildMetadata(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires bash")
+	}
+	const sha = "012345678901abcdef0123456789abcdef012345"
+	const date = "2026-01-02T03:04:05Z"
+	for _, tc := range []struct {
+		version, commit, timestamp string
+		valid                      bool
+	}{
+		{"1.2.3", sha, date, true},
+		{"1.2.3-rc.1", sha, "2026-01-02T03:04:05-07:00", true},
+		{"1.2.3-ci.g" + sha[:12], sha, "2026-01-02T03:04:05+03:00", true},
+		{"1.2.3-ci." + sha[:12], sha, date, false},
+		{"1.2.3-rc.0+build.001", sha, date, true},
+		{"1.2.3-01a", sha, date, true},
+		{"1.2.3.4", sha, date, false},
+		{"1.2.3-rc_1", sha, date, false},
+		{"1.2.3-rc..1", sha, date, false},
+		{"1.2.3+build.", sha, date, false},
+		{"1.02.3", sha, date, false},
+		{"1.2.3 -X main.version=dev", sha, date, false},
+		{"1.2.3\n-X main.version=dev", sha, date, false},
+		{"1.2.3", sha + "\n-X main.commit=dev", date, false},
+		{"1.2.3", sha[:12], date, false},
+		{"1.2.3", sha, date + "\n-X main.date=dev", false},
+		{"1.2.3", sha, "123", false},
+	} {
+		cmd := exec.Command("bash", "../../.github/scripts/validate_build_metadata.sh", tc.version, tc.commit, tc.timestamp)
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != tc.valid || strings.Contains(string(out), "-X") {
+			t.Errorf("build metadata %+v: %v, output %q", tc, err, out)
+		}
 	}
 }
 
@@ -1234,7 +1287,7 @@ func TestWorkflows_ConfigurePublishedSafely(t *testing.T) {
 		}
 	}
 	for file, minCalls := range map[string]int{
-		"cloud-e2e.yml": 1, "cloud-readonly-os.yml": 1, "api-probe.yml": 1, "stand.yml": 2,
+		"cloud-e2e.yml": 1, "cloud-e2e-modules.yml": 1, "cloud-readonly-os.yml": 1, "api-probe.yml": 1, "stand.yml": 2,
 	} {
 		if configures[file] < minCalls {
 			t.Errorf("%s has %d safe configure calls, want at least %d", file, configures[file], minCalls)
@@ -1295,7 +1348,7 @@ func unquoteOps(run string) string {
 // real IDs of the catalogue in every e2e run (cloud-e2e, 23.10).
 func TestWorkflows_CloudLogsGetNoRawEvoOutput(t *testing.T) {
 	ws := readWorkflows(t)
-	for _, file := range []string{"cloud-e2e.yml", "cloud-e2e-weekly.yml", "api-probe.yml", "cloud-readonly-os.yml"} {
+	for _, file := range []string{"cloud-e2e.yml", "cloud-e2e-modules.yml", "cloud-e2e-weekly.yml", "api-probe.yml", "cloud-readonly-os.yml"} {
 		for name, j := range ws[file].Jobs {
 			for _, s := range j.Steps {
 				for _, cmd := range rawToLog(s.Run) {

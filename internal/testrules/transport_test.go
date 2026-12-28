@@ -85,6 +85,13 @@ func TestTransport_OneBase(t *testing.T) {
 					}
 					switch sel.Sel.Name {
 					case "Transport":
+						// Module calls must never enter the cloud transport or its proxy.
+						if rel+"\t"+fn == "internal/gateway/client.go\tmoduleHTTP" {
+							if !hasKey(x, "DialContext") || !hasKey(x, "Proxy") {
+								bad = append(bad, where(x, fn)+": missing module dial or proxy policy")
+							}
+							return true
+						}
 						if rel+"\t"+fn != transportFactory {
 							bad = append(bad, where(x, fn)+": an http.Transport of its own — build on httpretry.NewBaseTransport")
 						}

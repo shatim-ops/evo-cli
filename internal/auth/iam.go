@@ -406,8 +406,12 @@ func (p *IAMProvider) exchangeOnce(ctx context.Context, id string) (tok Token, r
 		return Token{}, false, ce
 	}
 	if resp.StatusCode != http.StatusOK {
+		code := clerrors.CodeAPIError
+		if resp.StatusCode == http.StatusTooManyRequests {
+			code = clerrors.CodeAPIRateLimited
+		}
 		return Token{}, resp.StatusCode >= 500, clerrors.New(
-			clerrors.CodeAPIError,
+			code,
 			i18n.Tf("IAM token exchange failed with status %d", "не удалось получить токен IAM: статус %d", resp.StatusCode),
 			i18n.T("Retry later; if it persists, verify the key ID and secret",
 				"Повторите позже; если ошибка не уходит, проверьте Key ID и секрет"),

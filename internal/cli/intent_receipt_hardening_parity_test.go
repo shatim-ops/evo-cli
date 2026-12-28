@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,11 +29,33 @@ import (
 
 func deadProcessPID(t *testing.T) int {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$")
+	var cmd *exec.Cmd
+	if runtime.GOOS == "darwin" {
+		// Avoid starting another race-instrumented test binary just to get a PID.
+		if _, err := os.Stat("/usr/bin/true"); err == nil {
+			cmd = exec.CommandContext(t.Context(), "/usr/bin/true")
+		}
+	}
+	if cmd == nil {
+		cmd = exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$")
+	}
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("spawn dead pid helper: %v", err)
 	}
 	return cmd.Process.Pid
+}
+
+func TestDeadProcessPID_ReturnsDistinctDeadPIDs(t *testing.T) {
+	first, second := deadProcessPID(t), deadProcessPID(t)
+	if first <= 0 || second <= 0 || first == second {
+		t.Fatalf("want distinct positive PIDs, got %d and %d", first, second)
+	}
+	for _, pid := range []int{first, second} {
+		owner := intent.Intent{PID: pid, StartedAt: clock.Now()}
+		if pid == os.Getpid() || owner.InFlight() {
+			t.Errorf("PID %d is still alive", pid)
+		}
+	}
 }
 
 // Two disk_create receipts (exact A with AcceptedID=D + ID-less B sharing the
@@ -108,7 +131,7 @@ func TestJournalDeletedClaimsBlockLaggingDoctor_CLIAndMCP(t *testing.T) {
 				} else {
 					agent := mcp.New(toolEngine, "fixture")
 					declareStateDir(agent)
-					_, _ = (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					_, _ = createWithApproval(t, agent, map[string]any{
 						"name":      "disk_create",
 						"arguments": map[string]any{"name": "lag-disk", "size_gb": 10, "confirmed": true},
 					})
@@ -253,7 +276,7 @@ func TestDNSVisibilityIsolation_DoctorAndRepeat_CLIAndMCP(t *testing.T) {
 					if tc.createVis == "private" {
 						mcpArgs["type"] = "private"
 					}
-					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					reply, _ := createWithApproval(t, agent, map[string]any{
 						"name":      "dns_zone_create",
 						"arguments": mcpArgs,
 					})
@@ -432,7 +455,7 @@ func TestUppercaseResourceID_LowercaseOpRead_CLIAndMCP(t *testing.T) {
 				}
 				agent := mcp.New(toolEngine, "fixture")
 				declareStateDir(agent)
-				reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+				reply, _ := createWithApproval(t, agent, map[string]any{
 					"name":      "dns_zone_create",
 					"arguments": map[string]any{"domain": "case.example.com.", "confirmed": true},
 				})

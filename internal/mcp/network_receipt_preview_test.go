@@ -243,6 +243,10 @@ func TestMCP_NetworkCreatePreviewPreservesCreateReceipts(t *testing.T) {
 
 			// Seed an authentic active create receipt via one confirmed call while the resource is still creating.
 			seedArgs := maps.Clone(tc.args)
+			if tl, _ := s.reg.Lookup(tc.tool); tl.Decl.BindCreatePreview {
+				preview, _, _ := callMCPTool(t, s, tc.tool, tc.args)
+				seedArgs["preview_id"] = preview["preview_id"]
+			}
 			seedArgs["confirmed"] = true
 			_, seedText, seedErr := callMCPTool(t, s, tc.tool, seedArgs)
 			if seedErr || api.posts.Load() != 1 {

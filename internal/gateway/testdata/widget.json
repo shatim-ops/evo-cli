@@ -1,0 +1,27 @@
+{
+  "contract": "1.0",
+  "module": "widget",
+  "version": "1.2.0",
+  "owner": "widget-team",
+  "on_call": "example-duty",
+  "prefix": "widget_",
+  "group": "widget",
+  "group_help": {"ru": "Записи каталога", "en": "Catalog items"},
+  "endpoint": "https://widget.invalid/mcp",
+  "auth": "EVO_MODULE_WIDGET_TOKEN",
+  "tools": [{
+    "name": "widget_item_get",
+    "profile": "object-get/1",
+    "object_kind": "item",
+    "upstream_name": "get_object",
+    "cli": {"verb": "item-get"},
+    "title": "Read a catalog item",
+    "description": {"ru": "Прочитать запись каталога", "en": "Read an item by ID"},
+    "id": {"ru": "Код записи", "en": "Item code", "minLength": 1, "maxLength": 16},
+    "fields": [
+      {"name": "name", "ru": "Название", "en": "Name", "maxLength": 128},
+      {"name": "status", "ru": "Статус", "en": "Status", "maxLength": 16,
+       "enum": ["ready", "paused"], "note": {"ru": "Состояние записи", "en": "Record state"}}
+    ]
+  }]
+}

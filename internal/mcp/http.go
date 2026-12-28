@@ -24,6 +24,7 @@ import (
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -528,12 +529,22 @@ func (h *HTTPHandler) dispatch(ctx context.Context, scope string, req *rpcReques
 		ctx = tools.WithStatelessConsentSession(ctx, "mcp:http-stateless")
 	}
 	start := time.Now()
-	resp = h.srv.handle(ctx, scope, req)
-	if h.opts.Logger != nil {
-		var p struct {
-			Name string `json:"name"`
+	var p struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(req.Params, &p)
+	// H18 applies to every HTTP call, including stateless, batch and SSE.
+	// Refuse before entering any handler, regardless of server flags.
+	if t, ok := h.srv.reg.Lookup(p.Name); ok && t.Decl.External {
+		if !req.isNotification() {
+			resp = h.srv.toolResult(req, tools.ErrResult(clierrors.New(clierrors.CodeUsage,
+				i18n.T("External modules are disabled over MCP HTTP (H18).", "Внешние модули отключены по MCP HTTP (H18)."),
+				i18n.T("Ask the server operator about access.", "Уточните доступ у администратора сервера."))), true)
 		}
-		_ = json.Unmarshal(req.Params, &p)
+	} else {
+		resp = h.srv.handle(ctx, scope, req)
+	}
+	if h.opts.Logger != nil {
 		status := callStatus(resp)
 		if ctx.Err() != nil {
 			status = "cancelled: " + context.Cause(ctx).Error()

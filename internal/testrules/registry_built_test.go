@@ -28,10 +28,10 @@ import (
 // "file: function" → why they build a registry of their own. A closed
 // list: a call not here fails the test, and so does a line with no call.
 var registryBuiltIn = map[string]string{
-	"internal/cli/tools.go: newRegistry":          "the registry of the run: the one build",
-	"internal/cli/agent.go: toolsetsHint":         "reads the names of the tools with no engine, outside a run's tree",
-	"internal/cli/agent_skill.go: agentSkillBody": "reads the descriptions of the tools with no engine",
-	"internal/cli/configure.go: configureZones":   "one tool over the engine the wizard has just made, before a run has a registry",
+	"internal/cli/main.go: newRootCmd":          "offline built-in tree only for recognizing --modules among command-specific flag values",
+	"internal/cli/tools.go: newRegistry":        "the registry of the run: the one build",
+	"internal/cli/agent.go: toolsetsHint":       "reads the names of the tools with no engine, outside a run's tree",
+	"internal/cli/configure.go: configureZones": "one tool over the engine the wizard has just made, before a run has a registry",
 }
 
 func TestCLI_BuildsTheRegistryInOnePlace(t *testing.T) {

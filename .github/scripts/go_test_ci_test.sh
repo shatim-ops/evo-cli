@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Проверка go_test_ci.sh (job ci) на поддельном go: на Windows пакеты — два
-# прохода, internal/tools один после остальных (проба #494: 0 сбоев рантайма
+# Проверка go_test_ci.sh (job ci) на поддельном go: на Windows проходы
+# последовательны, internal/tools один после остальных (проба #494: 0 сбоев рантайма
 # из 300 против 14 из 828); сбой рантайма Go без падения теста — пакеты к
 # одному повтору (#370, вариант 1) и код 0; падение теста, сбой со стеком
 # через internal/config, сбой без имени пакета — код 1 без повтора.
@@ -23,19 +23,30 @@ case "$1" in
 list)
 	[ "$2" = ./internal/tools ] && { echo github.com/shatim-ops/evo-cli/internal/tools; exit 0; }
 	[ "$2" = ./internal/cli ] && { echo github.com/shatim-ops/evo-cli/internal/cli; exit 0; }
+	if [ -f "$d/list_partial_fail" ]; then
+		echo github.com/shatim-ops/evo-cli/cmd/evo
+		exit 1
+	fi
 	printf '%s\n' github.com/shatim-ops/evo-cli/cmd/evo github.com/shatim-ops/evo-cli/internal/tools github.com/shatim-ops/evo-cli/internal/cli ;;
 test)
 	shift
 	echo "$*" >>"$d/calls"
 	n=$(awk 'END {print NR}' "$d/calls")
-	# Проходы Linux и macOS идут вместе, в любом порядке: ответ — по виду
-	# прохода (половина A internal/cli — -run, B — -skip, остальные
-	# пакеты — rest), а не по номеру вызова.
+	# Порядок параллельных проходов не задан: отвечаем по пакету и флагу.
 	case " $* " in
-	*" -run "*) n=A ;;
-	*" -skip "*) n=B ;;
+	*"/internal/tools -run "*) n=toolsA ;;
+	*"/internal/tools -skip "*) n=toolsB ;;
+	*"/internal/cli -run "*) n=A ;;
+	*"/internal/cli -skip "*) n=B ;;
 	*) [ -f "$d/test.rest" ] && n=rest ;;
 	esac
+	if [ -f "$d/trace_waves" ]; then
+		case "$n" in
+		toolsA|toolsB) echo "tools-start-$n" >>"$d/events" ;;
+		A|B) echo "cli-start-$n" >>"$d/events" ;;
+		*) echo "rest-start" >>"$d/events"; sleep 0.2; echo "rest-done" >>"$d/events" ;;
+		esac
+	fi
 	if [ -f "$d/test.$n" ]; then cat "$d/test.$n"; exit "$(cat "$d/test.$n.rc")"; fi
 	pkg=pkg
 	for a in "$@"; do case $a in github.com/*) pkg=$a; break ;; esac; done
@@ -78,31 +89,52 @@ answer() { # N КОД; вывод — stdin
 	echo "$2" >"$FAKE_DIR/test.$1.rc"
 }
 flags="-race -count=1 -shuffle=off"
-rest="$flags $m/cmd/evo $m/internal/cli"
-alone="$flags $tools"
-# Linux и macOS: остальные пакеты и две половины internal/cli вместе.
+# Сравниваем весь набор вызовов. Для каждого пакета ровно два запуска
+# с одним выражением: дополнение включает и тесты вне диапазона A-Z.
 half='^Test[A-OR]'
-together=("$flags $m/cmd/evo $tools" "$flags $m/internal/cli -run $half" "$flags $m/internal/cli -skip $half")
+toolsHalf='^Test[A-P]'
+halves=("$flags $m/internal/cli -run $half" "$flags $m/internal/cli -skip $half"
+        "$flags $tools -run $toolsHalf" "$flags $tools -skip $toolsHalf")
+together=("$flags $m/cmd/evo" "${halves[@]}")
 crash=$(printf 'runtime: marked free object in span\nfatal error: found pointer to free object\n\ngoroutine 5 [running]:\nruntime.bgsweep(0x0)\nFAIL\t%s\t21.3s\nFAIL\n' "$tools")
 
 fresh linux
 case_ linux Linux 0 "" "${together[@]}"
 
 fresh windows
-case_ windows Windows 0 "" "$rest" "$alone"
+case_ windows Windows 0 "" "${together[@]}"
 
-# Pull request на Windows — пакеты с кодом Windows и internal/engine одним
-# проходом, internal/tools — вторым, один (решение владельца 13.11); Linux —
-# всё.
+# Windows PR: тот же набор пакетов с кодом Windows, engine и tools.
+# На Linux PR идут все пакеты.
 fresh windows-pr
-EVENT=pull_request case_ windows-pr Windows 0 "" "$flags ./internal/cli ./internal/config ./internal/intent ./internal/journal ./internal/engine" "$alone"
+EVENT=pull_request case_ windows-pr Windows 0 "" "$flags ./internal/config ./internal/gateway ./internal/intent ./internal/journal ./internal/engine" "${halves[@]}"
 fresh linux-pr
 EVENT=pull_request case_ linux-pr Linux 0 "" "${together[@]}"
 
+# macOS: rest завершается до старта половин cli, затем идут половины tools.
+fresh macos-waves
+: >"$FAKE_DIR/trace_waves"
+EVENT=pull_request case_ macos-waves macOS 0 "" "${together[@]}"
+events=$(cat "$FAKE_DIR/events" 2>/dev/null)
+first_two=$(head -n 2 "$FAKE_DIR/events" 2>/dev/null)
+if [ "$first_two" != $'rest-start\nrest-done' ] || [ "$(sed -n '3,4p' "$FAKE_DIR/events" | sort)" != $'cli-start-A\ncli-start-B' ]; then
+	printf 'FAIL macos-waves: волна 1 (rest) не завершилась до старта половин cli:\n%s\n' "$events"
+	fail=1
+fi
+
+fresh crash-macos
+answer rest 1 <<<"$crash"
+case_ crash-macos macOS 0 "$tools" "${together[@]}"
+
+fresh half-fail-macos
+answer B 1 <<<"$(printf -- '--- FAIL: TestZ (0.01s)\nFAIL\nFAIL\t%s/internal/cli\t1.0s\n' "$m")"
+case_ half-fail-macos macOS 1 "" "${together[@]}"
+grep -q -- '--- FAIL: TestZ' "$FAKE_DIR/out" || { echo "FAIL half-fail-macos: вывод половины B не в журнале"; fail=1; }
+
 # Сбой рантайма в internal/tools: код 0, tools — к повтору.
 fresh crash
-answer 2 1 <<<"$crash"
-case_ crash Windows 0 "$tools" "$rest" "$alone"
+answer toolsA 1 <<<"$crash"
+case_ crash Windows 0 "$tools" "${together[@]}"
 
 # Первичный сбой Windows с вторичной ошибкой unsafe.Slice. В журнале
 # первой попытки остаётся весь исходный вывод, включая стек и FAIL пакета.
@@ -111,8 +143,8 @@ windows_stack() {
 }
 stack=$(windows_stack "$tools")
 fresh windows-stack
-answer 2 1 <<<"$stack"
-case_ windows-stack Windows 0 "$tools" "$rest" "$alone"
+answer toolsA 1 <<<"$stack"
+case_ windows-stack Windows 0 "$tools" "${together[@]}"
 [[ $(cat "$FAKE_DIR/out") == *"$stack"* ]] || { echo "FAIL windows-stack: вывод первой попытки неполный"; fail=1; }
 
 fresh linux-stack
@@ -120,13 +152,13 @@ answer rest 1 <<<"$stack"
 case_ linux-stack Linux 1 "" "${together[@]}"
 
 fresh race
-answer 2 1 <<<"$stack"$'\nWARNING: DATA RACE'
-case_ race Windows 1 "" "$rest" "$alone"
+answer toolsA 1 <<<"$stack"$'\nWARNING: DATA RACE'
+case_ race Windows 1 "" "${together[@]}"
 
 for pkg in config intent; do
 	fresh "$pkg-fail"
 	answer 1 1 <<<"$(windows_stack "$m/internal/$pkg")"
-	case_ "$pkg-fail" Windows 1 "" "$rest" "$alone"
+	case_ "$pkg-fail" Windows 1 "" "${together[@]}"
 done
 
 # Сбой рантайма на Linux: тот же повтор.
@@ -144,14 +176,14 @@ grep -q -- '--- FAIL: TestZ' "$FAKE_DIR/out" || { echo "FAIL half-fail: выво
 # Падение теста — не сбой: код 1, без повтора.
 fresh test-fail
 answer 1 1 <<<"$(printf -- '--- FAIL: TestX (0.01s)\nFAIL\nFAIL\t%s/internal/cli\t1.0s\n' "$m")"
-case_ test-fail Windows 1 "" "$rest" "$alone"
+case_ test-fail Windows 1 "" "${together[@]}"
 
 # Сбой рантайма в tools и падение теста в другом пакете: повтор спрятал бы
 # падение — код 1.
 fresh crash-and-fail
 answer 1 1 <<<"$(printf -- '--- FAIL: TestX (0.01s)\nFAIL\nFAIL\t%s/internal/cli\t1.0s\n' "$m")"
-answer 2 1 <<<"$crash"
-case_ crash-and-fail Windows 1 "" "$rest" "$alone"
+answer toolsA 1 <<<"$crash"
+case_ crash-and-fail Windows 1 "" "${together[@]}"
 
 # Стек через internal/config — дефект продукта, не повтор (#370).
 fresh config-stack
@@ -241,6 +273,8 @@ fresh times-none
 answer rest 0 <<<"PASS"
 answer A 0 <<<"PASS"
 answer B 0 <<<"PASS"
+answer toolsA 0 <<<"PASS"
+answer toolsB 0 <<<"PASS"
 times_ times-none Linux 0 -race -timeout 20m
 has times-none out '^::warning::go test, Linux: время пакетов не разобрано'
 
@@ -256,13 +290,25 @@ answer rest 1 <<<"$(printf -- '--- FAIL: TestX (0.01s)\nFAIL\nFAIL\t%s/internal/
 times_ times-fail Linux 1 -race -timeout 20m
 has times-fail summary '^| internal/cli | 700 |'
 
-# Два прохода Windows — одна таблица на оба.
+# Все проходы Windows — одна таблица.
 fresh times-windows
 answer 1 0 <<<"$(printf 'ok  \t%s/internal/cli\t100.0s\n' "$m")"
-answer 2 0 <<<"$(printf 'ok  \t%s/internal/tools\t300.0s\n' "$m")"
+answer toolsA 0 <<<"$(printf 'ok  \t%s/internal/tools\t300.0s\n' "$m")"
 times_ times-windows Windows 0 -race -timeout 20m
 [ "$(grep -c 'Время пакетов go test' "$FAKE_DIR/summary")" = 1 ] || { echo "FAIL times-windows: таблица не одна"; fail=1; }
 [ "$(grep '^| internal' "$FAKE_DIR/summary" | head -1)" = '| internal/tools | 300 |' ] || { echo "FAIL times-windows: порядок"; cat "$FAKE_DIR/summary"; fail=1; }
+
+for os in Linux macOS Windows; do
+	for part in A B toolsA toolsB; do
+		fresh "$os-$part"
+		answer "$part" 1 <<<"--- FAIL: TestFailure (0.01s)"
+		case_ "$os-$part" "$os" 1 "" "${together[@]}"
+	done
+	# Даже при частичном выводе go list не запускаем ни одного прохода.
+	fresh "$os-list-partial-fail"
+	: >"$FAKE_DIR/list_partial_fail"
+	case_ "$os-list-partial-fail" "$os" 1 ""
+done
 
 [ "$fail" = 0 ] && echo "go_test_ci: ok"
 exit "$fail"

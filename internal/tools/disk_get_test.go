@@ -110,12 +110,18 @@ func TestDiskGetCard(t *testing.T) {
 // place can never enter the explanation.
 func TestDiskGetUnknownFields(t *testing.T) {
 	fields := []string{"name", "state", "size_gb", "bootable", "disk_type", "zone", "encrypted", "readonly", "shared", "serial_id", "vms"}
-	for _, kind := range []string{"missing", "null", "wrong type", "false and empty", "partial attachment", "invalid attachment"} {
+	for _, kind := range []string{"missing", "available without vms", "Bare Metal without vms", "null", "wrong type", "false and empty", "partial attachment", "invalid attachment"} {
 		t.Run(kind, func(t *testing.T) {
 			raw := map[string]any{"id": faultDisk}
 			want := maps.Clone(raw)
 			missing := slices.Clone(fields)
 			switch kind {
+			case "available without vms":
+				raw["state"], want["state"] = "available", "available"
+				missing = slices.DeleteFunc(missing, func(k string) bool { return k == "state" })
+			case "Bare Metal without vms":
+				servers := []any{map[string]any{"id": "server-1", "name": "bm-1"}}
+				raw["servers"], want["servers"] = servers, servers
 			case "null":
 				for _, key := range []string{"name", "state", "size", "bootable", "disk_type", "availability_zone", "encrypted", "readonly", "shared", "serial_id", "vms"} {
 					raw[key] = nil

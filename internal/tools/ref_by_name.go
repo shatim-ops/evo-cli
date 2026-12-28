@@ -95,8 +95,8 @@ type nameRef struct {
 }
 
 // takesName: the argument of the tool is in Decl.RefArgs.
-func takesName(tool, arg string) bool {
-	for _, ra := range decls[tool].RefArgs {
+func (d Decl) takesName(arg string) bool {
+	for _, ra := range d.RefArgs {
 		if ra.arg == arg {
 			return true
 		}

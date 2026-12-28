@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/login"
@@ -82,7 +83,10 @@ func grantingWorld(t *testing.T, v loginworld.Variant, aud login.Audience) *logi
 
 func TestLoginLogout_OnTheWorld(t *testing.T) {
 	setupCLI(t)
-	w := grantingWorld(t, loginworld.Variant{}, login.ForAgent)
+	// Reusing an unchanged role assumes the same whole-second expiry at
+	// preview and grant. Advance neither the client nor the issuer here.
+	stoppedClock(t)
+	w := grantingWorld(t, loginworld.Variant{Now: clock.Now}, login.ForAgent)
 
 	code, stdout, stderr := runCLI(t, "", "--json", "login", "--for", "agent", "--key-ttl", "7d")
 	if code != 0 {
@@ -131,7 +135,7 @@ func TestLoginLogout_OnTheWorld(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("login again: exit %d\n%s\n%s", code, stdout, stderr)
 	}
-	role := login.TResultRole(time.Now(), false) // the date is the world's: the line without it
+	role := login.TResultRole(clock.Now(), false)
 	for _, want := range []string{role[:len(role)-len("02.01.2006")], login.TResultReused("evo-agent", ""), login.TResultCheck("agent")} {
 		if !strings.Contains(stdout+stderr, want) {
 			t.Errorf("no %q in the result:\n%s\n%s", want, stdout, stderr)

@@ -19,11 +19,11 @@ import (
 // outer is the outermost layer of a tool's handler, in New and in Wrap
 // alike: the session journal over the check of the arguments, so a call
 // the check refuses is recorded too (D46).
-func outer(name string, schema map[string]any, h Handler) Handler {
-	return journaled(name, schema, checkedArgs(name, schema, func(ctx context.Context, args map[string]any) (string, bool) {
+func outer(t Tool, h Handler) Handler {
+	return journaled(t.Name, t.InputSchema, checkedArgs(t, func(ctx context.Context, args map[string]any) (string, bool) {
 		ctx = secretsent.Watch(httpretry.TraceRequests(ctx))
 		text, isErr := h(ctx, args)
-		text = secretWriteAnswer(ctx, name, args, text, isErr)
+		text = secretWriteAnswer(ctx, t.Name, args, text, isErr)
 		if isErr {
 			text = withRequestID(ctx, text)
 		}

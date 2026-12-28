@@ -22,11 +22,12 @@ import (
 const settleVM = "00000000-0000-4000-8000-0000000000f1"
 
 // transientDiskCloud is the fault world with one VM and a disk in state
-// from until the read number settleAt (0: never), then in_use.
+// from until the read number settleAt (0: never), then available for attach or in_use for detach.
 type transientDiskCloud struct {
 	*faultCloud
 	mu       sync.Mutex
 	from     string
+	free     bool
 	settleAt int
 	reads    int
 	writes   []string
@@ -37,13 +38,20 @@ func (c *transientDiskCloud) state() string {
 	defer c.mu.Unlock()
 	c.reads++
 	if c.settleAt > 0 && c.reads >= c.settleAt {
+		if c.free {
+			return "available"
+		}
 		return "in_use"
 	}
 	return c.from
 }
 
 func (c *transientDiskCloud) GetDisk(context.Context, string) (map[string]any, error) {
-	return map[string]any{"id": faultDisk, "name": "data", "size": float64(20), "state": c.state()}, nil
+	d := map[string]any{"id": faultDisk, "name": "data", "size": float64(20), "state": c.state()}
+	if d["state"] == "in_use" {
+		d["vms"] = []any{map[string]any{"id": settleVM}}
+	}
+	return d, nil
 }
 
 func (c *transientDiskCloud) ListDisks(context.Context, string) ([]map[string]any, error) {
@@ -109,7 +117,7 @@ func withConfirmed(args map[string]any, confirmed bool) map[string]any {
 // is written.
 func TestDiskChange_TransientStateRefusedBeforeTheQuestion(t *testing.T) {
 	for name, args := range diskChanges {
-		for _, st := range []string{"attaching", "detaching", "extending", "creating"} {
+		for _, st := range []string{"attaching", "detaching", "extending", "creating", "reimaging", "backing_up", "image_creating"} {
 			for _, confirmed := range []bool{false, true} {
 				c := &transientDiskCloud{faultCloud: &faultCloud{}, from: st}
 				m, text, isErr := callNamed(t, transientDiskRegistry(t, c), name, withConfirmed(args, confirmed))
@@ -125,11 +133,11 @@ func TestDiskChange_TransientStateRefusedBeforeTheQuestion(t *testing.T) {
 // one — the preview without consent, the change with it.
 func TestDiskChange_WaitsForATransientStateToSettle(t *testing.T) {
 	for name, args := range diskChanges {
-		c := &transientDiskCloud{faultCloud: &faultCloud{}, from: "extending", settleAt: 3}
+		c := &transientDiskCloud{faultCloud: &faultCloud{}, from: "extending", settleAt: 3, free: name == "disk_attach"}
 		if m, text, _ := callNamed(t, transientDiskRegistry(t, c), name, withConfirmed(args, false)); m["status"] != "confirmation_required" {
 			t.Errorf("%s without consent: %s", name, text)
 		}
-		c = &transientDiskCloud{faultCloud: &faultCloud{}, from: "extending", settleAt: 3}
+		c = &transientDiskCloud{faultCloud: &faultCloud{}, from: "extending", settleAt: 3, free: name == "disk_attach"}
 		if _, text, isErr := callNamed(t, transientDiskRegistry(t, c), name, withConfirmed(args, true)); isErr || len(c.writes) != 1 {
 			t.Errorf("%s with consent: %s (writes %v)", name, text, c.writes)
 		}

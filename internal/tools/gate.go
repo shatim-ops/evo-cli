@@ -6,19 +6,26 @@ package tools
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // The gate of consent is one function of the registry (owner's decision
@@ -40,9 +47,8 @@ type Plan struct {
 	// Preview is the answer the consent is asked on, without its status:
 	// the gate answers it as confirmation_required.
 	Preview map[string]any
-	// PreviewOf builds the preview when the question is asked, in place
-	// of Preview: for a preview that costs a request the execution does
-	// not need (the price), so a consented call does not make it. An
+	// PreviewOf builds the preview when asking for consent or rechecking
+	// a bound create, including any lookups needed to price the plan. An
 	// error refuses the call, as the planner's. It only builds the preview
 	// (the price, the quota, the names): every refusal of the call itself
 	// is the planner's — one made here would be skipped silently by a call
@@ -74,6 +80,11 @@ type Plan struct {
 	// preview previously shown for the same transition in PreviewSession.
 	// PreviewVerify, when non-nil, validates the finalized preview (after
 	// outer decorators such as namedProject) before recording the binding.
+	// createProject comes from the client issuing the write. createRequest
+	// covers resolved IDs that are not part of the human-readable preview.
+	createProject  string
+	resumingVM     bool // A verified receipt resumes an existing VM without creating one.
+	createRequest  any
 	PreviewBinding string
 	PreviewSession string
 	PreviewVerify  func(finalPreview map[string]any) bool
@@ -167,7 +178,12 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if confirmed != confirmAttempted(ctx) {
 			planCtx = context.WithValue(planCtx, confirmAttemptedKey{}, confirmed)
 		}
-		p, err := plan(planCtx, args)
+		planArgs := args
+		if t.Decl.BindCreatePreview {
+			// Consent metadata must not be echoed as a resource parameter.
+			planArgs = withoutConsent(args)
+		}
+		p, err := plan(planCtx, planArgs)
 		if err != nil {
 			return errResult(err), true
 		}
@@ -179,12 +195,31 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		var hasPriorSig bool
 		previewChanged := false
 		previewExpired := false
+		tokenOnly := false
 		directCLIYes := false
 		if c := callerOf(ctx); c != nil && c.Yes {
 			directCLIYes = true
 		}
+		// Stack steps run under the job's approval. Top-level CLI and MCP
+		// calls carry an explicit consent session, including stateless HTTP.
+		if t.Decl.BindCreatePreview && !p.resumingVM && tr == nil && HasConsentSession(ctx) {
+			session := consentSession(ctx)
+			// Stateless provision already has a one-use capability. Bind its
+			// signature to the same resolved inputs instead of a transient session.
+			tokenOnly = isStatelessConsentSession(ctx) && supportsPreviewToken(name) && p.PreviewKey != "" && p.PreviewSig != ""
+			if tokenOnly {
+				session = "stateless"
+			}
+			if err := p.bindCreate(ctx, session, name, planArgs); err != nil {
+				return errResult(err), true
+			}
+			if tokenOnly {
+				p.PreviewSig, p.PreviewBinding = p.PreviewBinding, ""
+				previewChanged = confirmed && previewToken == ""
+			}
+		}
 		if confirmed && NeedsConsent(t, args) && p.PreviewKey != "" && p.PreviewSig != "" {
-			sig, status := r.checkPreviewSigWithToken(ctx, p.PreviewKey, previewToken)
+			sig, status := r.lookupPreviewSig(ctx, p.PreviewKey, previewToken, tokenOnly)
 			if status == previewSigAbsent && p.PreviewAnchorSig != "" {
 				sig, status = p.PreviewAnchorSig, previewSigValid
 			}
@@ -214,36 +249,17 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 				previewChanged = true
 			}
 		}
-		if p.PreviewBinding != "" {
-			suppliedPreviewID, _ := args["preview_id"].(string)
-			if !confirmed || !r.consumePreviewBinding(p.PreviewBinding, suppliedPreviewID) {
-				var issuedPreviewID string
-				if !isStatelessConsentSession(ctx) {
-					issuedPreviewID = newPreviewID()
-				}
-				text, isErr, ok := previewResponse(ctx, p, confirmed, issuedPreviewID)
-				if ok && issuedPreviewID != "" {
-					if pending, hasSlot := ctx.Value(pendingPreviewBindingKey{}).(*pendingPreviewBinding); hasSlot && pending != nil {
-						pending.session = p.PreviewSession
-						pending.key = p.PreviewBinding
-						pending.previewID = issuedPreviewID
-						pending.verify = p.PreviewVerify
-					} else {
-						r.recordPreviewBinding(p.PreviewSession, p.PreviewBinding, issuedPreviewID)
-					}
-				}
-				return text, isErr
+		ask := (!confirmed || previewChanged) && NeedsConsent(t, args)
+		if p.PreviewBinding != "" && !ask {
+			ask = !r.consumePreviewBinding(p.PreviewBinding, stringArg(args, "preview_id"))
+		}
+		if ask {
+			out, err := previewResponse(ctx, p, confirmed)
+			if err != nil {
+				return errResult(err), true
 			}
-		} else if (!confirmed || previewChanged) && NeedsConsent(t, args) {
-			preview := p.Preview
-			if p.PreviewOf != nil {
-				if preview, err = p.PreviewOf(ctx); err != nil {
-					return errResult(err), true
-				}
-			}
-			out := map[string]any{"status": "confirmation_required"}
-			for k, v := range preview {
-				out[k] = v
+			if confirmed && t.Decl.BindCreatePreview {
+				out["reason"] = clierrors.CodeConfirmationRequired
 			}
 			if previewExpired {
 				out["warning"] = i18n.T(
@@ -287,6 +303,15 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 					r.recordPreviewTarget(p.PreviewTargetSession, p.PreviewTargetKey, p.PreviewTarget)
 				} else {
 					r.clearPreviewTarget(p.PreviewTargetKey)
+				}
+			}
+			if p.PreviewBinding != "" && !isStatelessConsentSession(ctx) {
+				id := newPreviewID()
+				out["preview_id"] = id
+				if pending, _ := ctx.Value(pendingPreviewBindingKey{}).(*pendingPreviewBinding); pending != nil {
+					*pending = pendingPreviewBinding{session: p.PreviewSession, key: p.PreviewBinding, previewID: id, verify: p.PreviewVerify}
+				} else {
+					r.recordPreviewBinding(p.PreviewSession, p.PreviewBinding, id)
 				}
 			}
 			return toJSON(out), true
@@ -333,6 +358,264 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		}
 		return text, isErr
 	}
+}
+
+func declareExternalConsent(schema map[string]any) {
+	schema["properties"].(map[string]any)["confirmed"] = confirmedProp()
+}
+
+func externalArgs(args map[string]any) map[string]any {
+	out := maps.Clone(args)
+	if out == nil {
+		out = map[string]any{}
+	}
+	delete(out, "confirmed")
+	delete(out, "preview_id")
+	return out
+}
+
+var previewMACKey = sync.OnceValue(func() []byte {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	return key
+})
+
+// externalBinding lives only in memory. JSON orders object keys, preserves
+// json.Number, and keeps types distinct. Each component is length-prefixed.
+func externalBinding(session string, op *ExternalOp, project, callerFP string, args, current map[string]any, ids []string) (string, error) {
+	h := hmac.New(sha256.New, previewMACKey())
+	add := func(b []byte) {
+		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(b))))
+		h.Write(b)
+	}
+	for _, s := range []string{session, op.Module, op.Version, op.ManifestSHA256, op.Address, op.Name, project, op.TokenSource, callerFP} {
+		add([]byte(s))
+	}
+	input, err := json.Marshal(externalArgs(args))
+	if err != nil {
+		return "", err
+	}
+	add(input)
+	state, err := json.Marshal(current)
+	if err != nil {
+		return "", err
+	}
+	fingerprint := sha256.Sum256(state)
+	add(fingerprint[:])
+	for _, id := range ids {
+		add([]byte(id))
+	}
+	return string(h.Sum(nil)), nil
+}
+
+func externalIDs(records []intent.Intent) []string {
+	ids := make([]string, len(records))
+	for i, in := range records {
+		ids[i] = in.ID
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func (op *ExternalOp) preview(args, current map[string]any) map[string]any {
+	shown := maps.Clone(args)
+	for _, k := range op.SecretArgs {
+		if _, ok := shown[k]; ok {
+			shown[k] = "***"
+		}
+	}
+	cost := i18n.T("Price unknown, the resource may incur charges", "Цена неизвестна, ресурс может быть платным")
+	switch op.Cost {
+	case "paid":
+		cost = i18n.T("Paid operation, price unknown", "Платная операция, цена неизвестна")
+	case "free":
+		cost = i18n.Tf("Free according to %s", "Бесплатно по тарифу: %s", op.CostSource)
+	}
+	p := map[string]any{"operation": op.Name, "project_id": args["project_id"], "arguments": shown,
+		"module": map[string]any{"name": op.Module, "version": op.Version}, "cost": cost, "effects": i18n.T(op.EffectsEN, op.EffectsRU)}
+	if current != nil {
+		p["current"] = current
+	}
+	if reason := i18n.T(op.NoDeleteReasonEN, op.NoDeleteReasonRU); reason != "" {
+		p["no_delete_reason"] = reason
+	}
+	if op.ProjectProof == "path_only" {
+		p["warning"] = i18n.T("The provider does not confirm project ownership", "Принадлежность проекту поставщик не подтверждает")
+	}
+	return p
+}
+
+func (r *Registry) externalPlanner(t Tool) Planner {
+	return func(ctx context.Context, args map[string]any) (*Plan, error) {
+		op := r.declOf(t.Name).Op
+		project := callProject(ctx)
+		if !projectscope.IsUUID(project) {
+			return nil, clierrors.ProjectRequired()
+		}
+		if _, ok := r.stateDir(); !ok {
+			return nil, errNoStateDir()
+		}
+		input := externalArgs(args)
+		input["project_id"] = project
+		if op.TargetArg != "" && stringArg(input, op.TargetArg) == "" {
+			return nil, ruleErr(op.TargetArg, nil, i18n.Tf("%s is required", "нужен %s", op.TargetArg))
+		}
+		preflight, cancel := context.WithTimeout(ctx, 8*time.Second)
+		callerFP, err := op.CallerFingerprint(preflight)
+		if err != nil || callerFP == "" {
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+			return nil, clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Missing module identity", "Не удалось определить учётные данные модуля"), "")
+		}
+		current, err := op.Plan(context.WithValue(preflight, externalCallerKey{}, callerFP), deepCloneSchemaMap(input))
+		cancel()
+		missing := (op.MutationKind == "delete" || op.MutationKind == "update") && clierrors.Reason(err) == clierrors.CodeNotFound
+		if err != nil && !missing {
+			return nil, err
+		}
+		cut, running, scanErr := r.externalCalls(ctx, t.Name, input)
+		if scanErr != nil {
+			return nil, r.intentWriteError(t.Name, scanErr)
+		}
+		if missing {
+			if len(cut) > 0 {
+				if !isDryRun(ctx) {
+					if err := r.closeExternal(ctx, cut); err != nil {
+						return nil, err
+					}
+				}
+				if op.MutationKind == "update" {
+					return nil, err
+				}
+				return nil, clierrors.New(clierrors.CodeNotFound, i18n.T("Object not found. The previous deletion may have succeeded.", "Объект не найден. Предыдущее удаление могло пройти."), "")
+			}
+			return nil, err
+		}
+		if len(running) > 0 {
+			return nil, externalBusy()
+		}
+		if err := r.checkWritableForConsent(ctx, t.Name); err != nil {
+			return nil, err
+		}
+		session := consentSession(ctx)
+		ids := externalIDs(cut)
+		binding, err := externalBinding(session, op, project, callerFP, input, current, ids)
+		if err != nil {
+			return nil, clierrors.New(clierrors.CodeUsage, i18n.T("Invalid preview data", "Некорректные данные превью"), "")
+		}
+		out := map[string]any{"preview": op.preview(input, current)}
+		if len(cut) > 0 {
+			out["interrupted"] = map[string]any{"ids": ids, "tool": t.Name, "calls": len(ids), "read_tool": op.ReadAfter}
+			out["message"] = i18n.T("The earlier call may have succeeded. Check its outcome before approving another change.", "Предыдущий вызов мог пройти. Проверьте исход перед согласием на ещё одно изменение.")
+		}
+		return &Plan{Preview: out, PreviewSession: session, PreviewBinding: binding, Execute: func(ctx context.Context) (string, bool) {
+			return r.executeExternal(context.WithValue(ctx, externalCallerKey{}, callerFP), t, input, ids)
+		}}, nil
+	}
+}
+
+type externalCallerKey struct{}
+
+// CheckExternalCaller compares the credential selected for the exchange
+// with the one bound to consent. Standalone reads have no pin.
+func CheckExternalCaller(ctx context.Context, fingerprint string) error {
+	if expected, ok := ctx.Value(externalCallerKey{}).(string); ok && !hmac.Equal([]byte(expected), []byte(fingerprint)) {
+		return clierrors.New(clierrors.CodeConfirmationRequired, i18n.T("Module credentials changed. Request a new preview.", "Учётные данные модуля изменились. Запросите новое превью."), "")
+	}
+	return nil
+}
+
+func externalBusy() error {
+	return clierrors.New(clierrors.CodeAPIRateLimited, i18n.T("Another call changed the pending records. Request a new preview.", "Другой вызов изменил записи намерений. Запросите новое превью."), "")
+}
+
+// Serialize only the local reservation. After Open, the owner lock on
+// the new record protects it until the call has returned.
+func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string]any, ids []string) (string, bool) {
+	op := t.Decl.Op
+	root, _ := r.stateDir()
+	holder := ctx
+	ctx = httpretry.CountWrites(ctx, func() (bool, error) { return markSent(holder, nil) })
+	scope := []string{"external", op.Module, t.Name, callProject(ctx), canonicalExternalTarget(stringArg(input, op.TargetArg))}
+	key, _ := json.Marshal(scope)
+	lock, err := intent.LockCreate(ctx, intent.Dir(root), string(key))
+	if err != nil {
+		return errResult(r.intentWriteError(t.Name, err)), true
+	}
+	cut, running, err := r.externalCalls(ctx, t.Name, input)
+	if err != nil || len(running) > 0 || !slices.Equal(ids, externalIDs(cut)) {
+		lock.Close()
+		if err != nil {
+			return errResult(r.intentWriteError(t.Name, err)), true
+		}
+		return errResult(externalBusy()), true
+	}
+	// Recheck after waiting for the reservation, before publishing a receipt.
+	left, bounded := budgetLeft(ctx)
+	deadline, timed := ctx.Deadline()
+	if (bounded && left < 30*time.Second) || (timed && time.Until(deadline) < 30*time.Second) || ctx.Err() != nil {
+		lock.Close()
+		return errResult(context.DeadlineExceeded), true
+	}
+	// The module checks its slot, catalog and credential before opening
+	// a receipt. Keep the reservation until the owner lock takes over.
+	var end func(string, ...bool) string
+	var openErr error
+	returned := false
+	defer func() {
+		if lock != nil {
+			lock.Close()
+		}
+		if !returned && end != nil {
+			end(toJSON(map[string]any{"reason": clierrors.ReasonInterrupted}), true)
+		}
+	}()
+	begin := func() error {
+		if lock == nil {
+			return externalBusy()
+		}
+		end, openErr = r.beginIntent(ctx, t.Name, input)
+		lock.Close()
+		lock = nil
+		if openErr == nil {
+			progress, _ := progressOf(ctx)
+			progress.Step(0, 0, i18n.Tf("Calling %s", "Вызов %s", t.Name))
+		}
+		return openErr
+	}
+	// The gateway bounds discovery and the write to 22s. Keep 8s for read-back.
+	send, cancel := context.WithTimeout(httpretry.Once(ctx), 30*time.Second)
+	defer cancel()
+	op.noteSecrets(send)
+	text, failed := op.Send(send, input, begin)
+	if openErr != nil {
+		return errResult(openErr), true
+	}
+	if end == nil {
+		if failed {
+			return text, true
+		}
+		return errResult(clierrors.New(clierrors.CodeAPIError, i18n.T("Missing module write receipt", "Нет отметки об отправке модулю"), "")), true
+	}
+	// A definite rejection settles only the new attempt. An unknown
+	// outcome replaces the earlier receipt while the new owner lock is held.
+	sent := callSent(ctx)
+	absent := (op.MutationKind == "delete" || op.MutationKind == "update") && answerReason(text) == clierrors.CodeNotFound
+	if sent && len(cut) != 0 && (!failed || absent || externalOutcomeUnknown(ctx, text)) {
+		if err := r.closeExternal(ctx, cut); err != nil {
+			config.Warn(i18n.T("Could not close a previous module call. Check the history before retrying.",
+				"Не удалось закрыть прежний вызов модуля. Проверьте историю перед повтором."))
+		}
+	}
+	if err := httpretry.WriteRefused(ctx); err != nil {
+		text, failed = errResult(r.intentWriteError(t.Name, err)), true
+	} else if !failed && !sent {
+		text, failed = errResult(clierrors.New(clierrors.CodeAPIError, i18n.T("Missing module write receipt", "Нет отметки об отправке модулю"), "")), true
+	}
+	returned = true
+	return end(text, failed), failed
 }
 
 // engineGated is the gate of a tool the engine drives itself (deploy, the
@@ -482,14 +765,16 @@ func createReceiptReadOnly(ctx context.Context, t Tool, args map[string]any, con
 // confirmed itself — so no consented call reaches the cloud unrecorded.
 // One layer for every such tool, set in New (release plan 1.8, (и)).
 func (r *Registry) intended(t Tool, next Handler) Handler {
-	if !takesConsent(t) {
+	// External operations open their intent in Plan.Execute, only after
+	// the gate has consumed the approval. No built-in retry policy applies.
+	if !takesConsent(t) || t.Decl.External {
 		return next
 	}
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		if t.Name == "subnet_delete" && stringArg(args, "name") != "" {
+		if resolve := t.Decl.ResolveIntentName; resolve != nil && stringArg(args, "name") != "" {
 			confirmed, _ := args["confirmed"].(bool)
 			var err error
-			args, err = r.subnetDeleteArgs(ctx, args, confirmed)
+			args, err = resolve(r, ctx, args, confirmed)
 			if err != nil {
 				return errResult(err), true
 			}
@@ -500,8 +785,8 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// outer stack_destroy intent receipt.
 		depth, _ := ctx.Value(journalDepthKey{}).(int)
 		if depth > 1 {
-			if !networkCreate(t.Name) {
-				if t.Name == "destroy" {
+			if !t.Decl.NetworkCreate {
+				if t.Decl.IsolateNestedRecords {
 					ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
 				}
 				return next(ctx, args)
@@ -529,7 +814,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			ctx = withConfirmAttempted(ctx)
 		}
 		dryRun := !confirmed && isDryRun(ctx)
-		readOnlyPreview := networkCreate(t.Name) && createReceiptReadOnly(ctx, t, args, confirmed)
+		readOnlyPreview := t.Decl.NetworkCreate && createReceiptReadOnly(ctx, t, args, confirmed)
 		if readOnlyPreview {
 			if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
 				own.readOnlyPreview = true
@@ -550,7 +835,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				ctx = resCtx
 			}
 		}
-		if networkCreate(t.Name) && r.newEngine != nil {
+		if t.Decl.NetworkCreate && r.newEngine != nil {
 			if readOnlyPreview {
 				ro, err := r.reserveNetworkReadOnly(ctx, t.Name, args, dryRun)
 				if err != nil {
@@ -741,20 +1026,41 @@ func nextSameCall(answer map[string]any, tool string, args map[string]any) {
 	nextStep(answer, tool, next)
 }
 
-func previewResponse(ctx context.Context, p *Plan, confirmed bool, previewID string) (string, bool, bool) {
+// bindCreate materializes lazy pricing once per call. Only the HMAC and
+// the opaque one-use ID survive the call, never the arguments or secrets.
+func (p *Plan) bindCreate(ctx context.Context, session, name string, args map[string]any) error {
+	if p.PreviewOf != nil {
+		preview, err := p.PreviewOf(ctx)
+		if err != nil {
+			return err
+		}
+		p.Preview, p.PreviewOf = preview, nil
+	}
+	project := projectscope.Canonical(p.createProject)
+	if project == "" {
+		return clierrors.ProjectRequired()
+	}
+	payload := []any{"create", session, name, project, args, p.Preview, p.createRequest, p.PreviewSig}
+	mac := hmac.New(sha256.New, previewMACKey())
+	if err := json.NewEncoder(mac).Encode(payload); err != nil {
+		return clierrors.New(clierrors.CodeUsage, i18n.T("Invalid preview data", "Некорректные данные превью"), "")
+	}
+	p.PreviewBinding = string(mac.Sum(nil))
+	p.PreviewSession = session
+	return nil
+}
+
+func previewResponse(ctx context.Context, p *Plan, confirmed bool) (map[string]any, error) {
 	preview := p.Preview
 	if p.PreviewOf != nil {
 		var err error
 		if preview, err = p.PreviewOf(ctx); err != nil {
-			return errResult(err), true, false
+			return nil, err
 		}
 	}
 	out := map[string]any{"status": "confirmation_required"}
 	for k, v := range preview {
 		out[k] = v
-	}
-	if previewID != "" {
-		out["preview_id"] = previewID
 	}
 	if (confirmed || confirmAttempted(ctx)) && p.PreviewBinding != "" && isStatelessConsentSession(ctx) {
 		guidance := i18n.T(
@@ -768,7 +1074,7 @@ func previewResponse(ctx context.Context, p *Plan, confirmed bool, previewID str
 			out["message"] = guidance
 		}
 	}
-	return toJSON(out), true, true
+	return out, nil
 }
 
 type pendingPreviewBinding struct {
@@ -817,6 +1123,10 @@ func newPreviewID() string {
 
 func declarePreviewID(t Tool) {
 	props := t.InputSchema["properties"].(map[string]any)
+	if t.Decl.BindCreatePreview || t.Decl.External {
+		props["preview_id"] = uuidProp("From the approved preview")
+		return
+	}
 	props["preview_id"] = uuidProp("One-use preview_id returned by confirmation_required. Supply with confirmed=true only after the person approves this preview.")
 }
 

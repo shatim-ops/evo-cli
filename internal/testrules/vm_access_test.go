@@ -7,6 +7,7 @@
 package testrules
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -213,10 +214,45 @@ func TestVMAccessOutput(t *testing.T) {
 				defer rd.Close()
 				cmd.ExtraFiles = []*os.File{wr}
 				var out, stderr bytes.Buffer
-				cmd.Stdout = &out
+				interactive := scenario == "stdio" && stdin != ""
+				if !interactive {
+					cmd.Stdout = &out
+				}
 				cmd.Stderr = &stderr
-				cmd.Stdin = strings.NewReader(stdin)
-				err = cmd.Run()
+				if interactive {
+					input, e := cmd.StdinPipe()
+					if e != nil {
+						t.Fatal(e)
+					}
+					output, e := cmd.StdoutPipe()
+					if e != nil {
+						t.Fatal(e)
+					}
+					if e = cmd.Start(); e != nil {
+						t.Fatal(e)
+					}
+					init, call, _ := strings.Cut(stdin, "\n")
+					fmt.Fprintln(input, init)
+					fmt.Fprintln(input, strings.Replace(strings.Replace(call, `"id":1`, `"id":9`, 1), `,"confirmed":true`, "", 1))
+					reader := bufio.NewReader(io.TeeReader(output, &out))
+					if _, e = reader.ReadBytes('\n'); e != nil {
+						t.Fatal(e)
+					}
+					preview, e := reader.ReadBytes('\n')
+					if e != nil {
+						t.Fatal(e)
+					}
+					id := vmApprovalID(t, preview)
+					fmt.Fprint(input, strings.Replace(call, `"confirmed":true`, fmt.Sprintf(`"confirmed":true,"preview_id":%q`, id), 1))
+					input.Close()
+					if _, e = io.Copy(io.Discard, reader); e != nil {
+						t.Fatal(e)
+					}
+					err = cmd.Wait()
+				} else {
+					cmd.Stdin = strings.NewReader(stdin)
+					err = cmd.Run()
+				}
 				wr.Close()
 				var got string
 				dec := json.NewDecoder(rd)

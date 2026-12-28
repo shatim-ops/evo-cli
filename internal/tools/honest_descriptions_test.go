@@ -23,6 +23,9 @@ func TestDescriptions_SayWhatIsBuilt(t *testing.T) {
 		if !ok {
 			t.Fatalf("no tool %s", name)
 		}
+		if name == "ca_start" && !strings.Contains(tl.ShortRU, "платно") {
+			t.Error("ca_start: Russian summary must mention billing")
+		}
 		en = tl.Description
 		for _, d := range tl.ArgDescriptionsRU {
 			ru += " " + d
@@ -48,6 +51,8 @@ func TestDescriptions_SayWhatIsBuilt(t *testing.T) {
 		{"vpc_create", []string{"subnet", "подсет"}, nil},
 		{"redis_create", []string{"three billed hosts", "три платных узла"}, nil},
 		{"ca_deploy", []string{"billed", "оплачива"}, nil},
+		{"ca_start", []string{"billed while running", "billable.", "оплачива"}, []string{"billable. billable"}},
+		{"cert_private_key", []string{"secret private key", "takes pem or base64", "принимает pem как есть или в base64"}, []string{"takes the key base64-encoded", "принимает ключ в base64"}},
 	} {
 		en, ru := text(c.tool)
 		en, ru = strings.ToLower(en), strings.ToLower(ru)

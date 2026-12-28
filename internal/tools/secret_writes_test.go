@@ -29,7 +29,7 @@ func TestSecretWrites_ServiceTextAndFieldsStayIn(t *testing.T) {
 			return failed(ctx, fmt.Errorf("write: %w", err), nil), true
 		}
 		c := &Caller{}
-		text, isErr := outer(tool, map[string]any{}, refused)(WithCaller(context.Background(), c), map[string]any{})
+		text, isErr := outer(Tool{Name: tool}, refused)(WithCaller(context.Background(), c), map[string]any{})
 		if !isErr || strings.Contains(text, secretWriteMark) {
 			t.Errorf("%s: the refusal shows the service's text: %s", tool, text)
 		}
@@ -43,7 +43,7 @@ func TestSecretWrites_ServiceTextAndFieldsStayIn(t *testing.T) {
 			return toJSON(map[string]any{"status": "created", o.field: map[string]any{"id": "id-1", "extra": secretWriteMark,
 				"nested": map[string]any{"x": secretWriteMark}}}), false
 		}
-		text, _ = outer(tool, map[string]any{}, ok)(context.Background(), map[string]any{})
+		text, _ = outer(Tool{Name: tool}, ok)(context.Background(), map[string]any{})
 		if strings.Contains(text, secretWriteMark) || !strings.Contains(text, "id-1") {
 			t.Errorf("%s: the success shows a field not declared, or lost its id: %s", tool, text)
 		}
@@ -55,7 +55,7 @@ func TestSecretWrites_ServiceTextAndFieldsStayIn(t *testing.T) {
 			return failed(ctx, fmt.Errorf("add version: %w", fmt.Errorf("secret API 400: bad value %s", secretWriteMark)), nil), true
 		}
 		c := &Caller{}
-		text, _ := outer(tool, map[string]any{}, refused)(WithCaller(context.Background(), c), map[string]any{})
+		text, _ := outer(Tool{Name: tool}, refused)(WithCaller(context.Background(), c), map[string]any{})
 		if strings.Contains(text, secretWriteMark) || c.Err == nil || strings.Contains(c.Err.Error(), secretWriteMark) || !strings.Contains(text, "400") {
 			t.Errorf("%s: the client's refusal shows the service's text, or lost its status: %s / %v", tool, text, c.Err)
 		}
@@ -64,7 +64,7 @@ func TestSecretWrites_ServiceTextAndFieldsStayIn(t *testing.T) {
 	local := func(ctx context.Context, _ map[string]any) (string, bool) {
 		return failed(ctx, usageErr("'path' and 'value' are required "+secretWriteMark, "нужны 'path' и 'value' "+secretWriteMark), nil), true
 	}
-	if text, _ := outer("secret_create", map[string]any{}, local)(context.Background(), map[string]any{}); !strings.Contains(text, secretWriteMark) {
+	if text, _ := outer(Tool{Name: "secret_create"}, local)(context.Background(), map[string]any{}); !strings.Contains(text, secretWriteMark) {
 		t.Errorf("evo's own refusal lost its words: %s", text)
 	}
 }

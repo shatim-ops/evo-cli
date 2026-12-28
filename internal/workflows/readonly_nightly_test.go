@@ -39,13 +39,19 @@ func TestWorkflows_NightlyCloudIsReadOnly(t *testing.T) {
 	}
 	// Pin the entire expression around the ref comparison as well. A valid
 	// pair buried inside a wider OR must not grant the key to another ref.
-	const pair = "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration')"
+	const pair = "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.11-gateway-integration')"
 	if ro.If != "${{ !inputs.cleanup_only && "+pair+" && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') }}" {
 		t.Errorf("readonly: unexpected event, ref or cleanup gate %q", ro.If)
 	}
 	pf := w.Jobs["preflight"]
 	if pf.Environment != "${{ "+pair+" && 'cloud-readonly' || 'cloud-e2e' }}" || pf.If != "${{ github.event_name != 'schedule' && !inputs.cleanup_only }}" {
 		t.Errorf("preflight: unexpected environment or trigger: %q, %q", pf.Environment, pf.If)
+	}
+	skipped := w.Jobs["readonly-skipped"]
+	perm, ok := skipped.Permissions.(map[string]any)
+	if !ok || len(perm) != 0 || skipped.Environment != "" || len(skipped.Env) != 0 || len(skipped.Steps) != 1 || len(skipped.Steps[0].Env) != 0 ||
+		!strings.Contains(skipped.Steps[0].Run, "::notice::") || !strings.Contains(skipped.Steps[0].Run, "$GITHUB_STEP_SUMMARY") || strings.Contains(skipped.Steps[0].Run, "secrets.") {
+		t.Error("expected an unprivileged readonly skip notice")
 	}
 	// Comparisons and boolean operators used by this gate have the same
 	// truth table in Go. Substitute the event context into the YAML itself.
@@ -54,20 +60,28 @@ func TestWorkflows_NightlyCloudIsReadOnly(t *testing.T) {
 		cleanup, want bool
 	}{
 		{"refs/heads/main", "workflow_dispatch", false, true},
-		{"refs/heads/release/1.10-integration", "workflow_dispatch", false, true},
+		{"refs/heads/release/1.11-gateway-integration", "workflow_dispatch", false, true},
 		{"refs/heads/release/other", "workflow_dispatch", false, false},
+		{"refs/heads/release/other", "workflow_dispatch", true, false},
+		{"refs/heads/release/1.10-integration", "workflow_dispatch", false, false},
 		{"refs/pull/1/merge", "workflow_dispatch", false, false},
 		{"refs/heads/main", "schedule", false, true},
-		{"refs/heads/release/1.10-integration", "schedule", false, false},
+		{"refs/heads/release/1.11-gateway-integration", "schedule", false, false},
 		{"refs/heads/main", "workflow_dispatch", true, false},
-		{"refs/heads/release/1.10-integration", "workflow_dispatch", true, false},
+		{"refs/heads/release/1.11-gateway-integration", "workflow_dispatch", true, false},
 	} {
-		expr := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(ro.If, "${{"), "}}"))
-		expr = strings.NewReplacer("github.ref", strconv.Quote(tc.ref), "github.event_name", strconv.Quote(tc.event),
-			"inputs.cleanup_only", strconv.FormatBool(tc.cleanup), "'", `"`).Replace(expr)
-		value, err := types.Eval(token.NewFileSet(), nil, token.NoPos, expr)
-		if err != nil || value.Value.Kind() != constant.Bool || constant.BoolVal(value.Value) != tc.want {
-			t.Errorf("readonly(ref=%s, event=%s, cleanup=%t): %v, %v; want %t", tc.ref, tc.event, tc.cleanup, value.Value, err, tc.want)
+		for name, gate := range map[string]string{"readonly": ro.If, "readonly-skipped": skipped.If} {
+			want := tc.want
+			if name == "readonly-skipped" {
+				want = tc.event == "workflow_dispatch" && !tc.cleanup && !tc.want
+			}
+			expr := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(gate, "${{"), "}}"))
+			expr = strings.NewReplacer("github.ref", strconv.Quote(tc.ref), "github.event_name", strconv.Quote(tc.event),
+				"inputs.cleanup_only", strconv.FormatBool(tc.cleanup), "'", `"`).Replace(expr)
+			value, err := types.Eval(token.NewFileSet(), nil, token.NoPos, expr)
+			if err != nil || value.Value.Kind() != constant.Bool || constant.BoolVal(value.Value) != want {
+				t.Errorf("%s(ref=%s, event=%s, cleanup=%t): %v, %v; want %t", name, tc.ref, tc.event, tc.cleanup, value.Value, err, want)
+			}
 		}
 	}
 	if osJob := ws["cloud-readonly-os.yml"].Jobs["readonly"]; osJob.If != "${{ github.ref == 'refs/heads/main' }}" || osJob.Environment != "cloud-readonly" {
@@ -86,7 +100,7 @@ func TestWorkflows_NightlyCloudIsReadOnly(t *testing.T) {
 			if off[name] {
 				continue
 			}
-			o := strings.Contains(j.If, "github.event_name != 'schedule'") || strings.HasPrefix(j.If, "${{ inputs.")
+			o := (name == "readonly-skipped" && strings.HasPrefix(j.If, "${{ github.event_name == 'workflow_dispatch' && ")) || strings.Contains(j.If, "github.event_name != 'schedule'") || strings.HasPrefix(j.If, "${{ inputs.")
 			// A job skipped in its needs is skipped too, unless its if
 			// runs it anyway (always(), !cancelled()).
 			if !strings.Contains(j.If, "always()") && !strings.Contains(j.If, "cancelled()") {

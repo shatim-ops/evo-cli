@@ -1,0 +1,392 @@
+{
+  "contract": "1.1",
+  "module": "ledger",
+  "version": "1.2.0",
+  "owner": "ledger-team",
+  "on_call": "example-duty",
+  "prefix": "ledger_",
+  "group": "ledger",
+  "group_help": {
+    "ru": "Записи",
+    "en": "Entries"
+  },
+  "endpoint": "https://example.invalid/mcp",
+  "auth": "EVO_MODULE_LEDGER_TOKEN",
+  "tools": [
+    {
+      "name": "ledger_entry_get",
+      "profile": "object-get/1",
+      "object_kind": "entry",
+      "upstream_name": "entry.get",
+      "cli": {
+        "verb": "entry-get"
+      },
+      "description": {
+        "ru": "Открыть",
+        "en": "Entry get"
+      },
+      "project_proof": "object",
+      "id": {
+        "ru": "Код",
+        "en": "ID",
+        "minLength": 1,
+        "maxLength": 64
+      },
+      "fields": [
+        {
+          "name": "name",
+          "type": "string",
+          "ru": "Имя",
+          "en": "Name",
+          "maxLength": 1024
+        },
+        {
+          "name": "amount",
+          "type": "integer",
+          "ru": "Число",
+          "en": "Amount",
+          "optional": true
+        },
+        {
+          "name": "active",
+          "type": "boolean",
+          "ru": "Активна",
+          "en": "Active",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "ledger_entry_list",
+      "profile": "object-list/1",
+      "object_kind": "entry",
+      "upstream_name": "entry.list",
+      "cli": {
+        "verb": "entry-list"
+      },
+      "description": {
+        "ru": "Список",
+        "en": "Entry list"
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "state",
+          "type": "string",
+          "ru": "Статус",
+          "en": "State",
+          "enum": [
+            "open",
+            "closed"
+          ],
+          "max_length": 16
+        }
+      ],
+      "item": {
+        "id": {
+          "ru": "Код",
+          "en": "ID",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 1024
+          },
+          {
+            "name": "amount",
+            "type": "integer",
+            "ru": "Число",
+            "en": "Amount",
+            "optional": true
+          },
+          {
+            "name": "active",
+            "type": "boolean",
+            "ru": "Активна",
+            "en": "Active",
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "ledger_entry_create",
+      "profile": "mutation/1",
+      "object_kind": "entry",
+      "upstream_name": "entry.create",
+      "cli": {
+        "verb": "entry-create"
+      },
+      "description": {
+        "ru": "Создать",
+        "en": "Entry create"
+      },
+      "project_proof": "object",
+      "mutation": {
+        "kind": "create",
+        "destructive": false,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Изменит запись",
+          "en": "Changes the entry"
+        },
+        "result_mode": "object",
+        "read_after": "ledger_entry_get",
+        "delete_operation": "ledger_entry_delete"
+      },
+      "args": [
+        {
+          "name": "name",
+          "type": "string",
+          "max_length": 128,
+          "ru": "Имя",
+          "en": "Name",
+          "required": true
+        },
+        {
+          "name": "tags",
+          "type": "string_array",
+          "ru": "Метки",
+          "en": "Tags",
+          "max_items": 32,
+          "max_item_length": 256
+        },
+        {
+          "name": "settings",
+          "type": "object",
+          "ru": "Настройки",
+          "en": "Settings"
+        },
+        {
+          "name": "access_code",
+          "type": "string",
+          "secret": true,
+          "max_length": 256,
+          "ru": "Код",
+          "en": "Code"
+        }
+      ],
+      "at_most_one": [
+        [
+          "tags",
+          "settings"
+        ]
+      ],
+      "result": {
+        "id": {
+          "ru": "Код",
+          "en": "ID",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 1024
+          },
+          {
+            "name": "amount",
+            "type": "integer",
+            "ru": "Число",
+            "en": "Amount",
+            "optional": true
+          },
+          {
+            "name": "active",
+            "type": "boolean",
+            "ru": "Активна",
+            "en": "Active",
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "ledger_entry_update",
+      "profile": "mutation/1",
+      "object_kind": "entry",
+      "upstream_name": "entry.update",
+      "cli": {
+        "verb": "entry-update"
+      },
+      "description": {
+        "ru": "Изменить",
+        "en": "Entry update"
+      },
+      "project_proof": "object",
+      "mutation": {
+        "kind": "update",
+        "destructive": false,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Изменит запись",
+          "en": "Changes the entry"
+        },
+        "result_mode": "object",
+        "read_after": "ledger_entry_get",
+        "target_arg": "id",
+        "preflight_get": "ledger_entry_get"
+      },
+      "args": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "position": true,
+          "ref": "ledger_entry_get",
+          "max_length": 64,
+          "ru": "Код",
+          "en": "ID"
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "max_length": 128,
+          "ru": "Имя",
+          "en": "Name"
+        },
+        {
+          "name": "amount",
+          "type": "integer",
+          "minimum": -10,
+          "maximum": 9007199254740991,
+          "ru": "Число",
+          "en": "Amount"
+        },
+        {
+          "name": "active",
+          "type": "boolean",
+          "ru": "Активна",
+          "en": "Active"
+        }
+      ],
+      "result": {
+        "id": {
+          "ru": "Код",
+          "en": "ID",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 1024
+          },
+          {
+            "name": "amount",
+            "type": "integer",
+            "ru": "Число",
+            "en": "Amount",
+            "optional": true
+          },
+          {
+            "name": "active",
+            "type": "boolean",
+            "ru": "Активна",
+            "en": "Active",
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "ledger_entry_run",
+      "profile": "mutation/1",
+      "object_kind": "entry",
+      "upstream_name": "entry.run",
+      "cli": {
+        "verb": "entry-run"
+      },
+      "description": {
+        "ru": "Запустить",
+        "en": "Entry run"
+      },
+      "project_proof": "parent",
+      "mutation": {
+        "kind": "action",
+        "destructive": false,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Изменит запись",
+          "en": "Changes the entry"
+        },
+        "result_mode": "object",
+        "read_after": "ledger_entry_list",
+        "target_arg": "id",
+        "preflight_get": "ledger_entry_get",
+        "result_object_kind": "run"
+      },
+      "args": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "position": true,
+          "ref": "ledger_entry_get",
+          "max_length": 64,
+          "ru": "Код",
+          "en": "ID"
+        }
+      ],
+      "result": {
+        "id": {
+          "ru": "Код",
+          "en": "ID",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "fields": []
+      }
+    },
+    {
+      "name": "ledger_entry_delete",
+      "profile": "mutation/1",
+      "object_kind": "entry",
+      "upstream_name": "entry.delete",
+      "cli": {
+        "verb": "entry-delete"
+      },
+      "description": {
+        "ru": "Удалить",
+        "en": "Entry delete"
+      },
+      "project_proof": "object",
+      "mutation": {
+        "kind": "delete",
+        "destructive": true,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Изменит запись",
+          "en": "Changes the entry"
+        },
+        "result_mode": "empty",
+        "read_after": "ledger_entry_get",
+        "target_arg": "id",
+        "preflight_get": "ledger_entry_get"
+      },
+      "args": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "position": true,
+          "ref": "ledger_entry_get",
+          "max_length": 64,
+          "ru": "Код",
+          "en": "ID"
+        }
+      ]
+    }
+  ]
+}

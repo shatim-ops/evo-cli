@@ -43,7 +43,7 @@ const (
 var stateVerdicts = map[string]map[string]string{
 	"vm": {"running": checkOK, "stopped": checkProblem, "error": checkProblem, "error_creating": checkProblem,
 		"error_deleting": checkProblem, "creating": checkProblem, "starting": checkProblem, "stopping": checkProblem,
-		"rebooting": checkProblem, "deleting": checkProblem, "updating": checkProblem},
+		"rebooting": checkProblem, "rebuilding": checkProblem, "deleting": checkProblem, "updating": checkProblem},
 	"interface": {"created": checkOK, "error": checkProblem, "error_creating": checkProblem, "error_deleting": checkProblem,
 		"creating": checkProblem, "deleting": checkProblem, "updating": checkProblem},
 	"subnet": {"created": checkOK, "error": checkProblem, "error_creating": checkProblem, "error_deleting": checkProblem,

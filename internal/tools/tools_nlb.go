@@ -295,7 +295,7 @@ func (s *Registry) planTgCreate(ctx context.Context, args map[string]any) (*Plan
 		"targets": specs,
 		"preview": tgPreview(name, named, ifaceTypes),
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		body := map[string]any{"project_id": cli.ProjectID(), "name": name, "target_vm_specs": specs}
 		op, err := cli.CreateTargetGroup(ctx, body)
 		if err != nil || op.ID == "" {
@@ -434,7 +434,7 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 		"listener": fmt.Sprintf("%d→%d", port, targetPort), "target_port": targetPort,
 		"rule_name": "rule-" + name, "listener_name": fmt.Sprintf("lst-%d", port),
 		"health_check_port": hcPort,
-		"subnet_id":         subnetID, "zone": firstNonEmptyStr(zone.Name, zone.ID), "external": external,
+		"zone_id":           zone.ID, "subnet_id": subnetID, "zone": firstNonEmptyStr(zone.Name, zone.ID), "external": external,
 		"health_check": healthCheck,
 	}
 	if subnetName != "" {
@@ -456,7 +456,7 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 	if len(warnings) > 0 {
 		out["warnings"] = warnings
 	}
-	return &Plan{Preview: out, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), createRequest: body, Preview: out, Execute: func(ctx context.Context) (string, bool) {
 		op, err := cli.CreateNLB(ctx, body)
 		if err != nil || op.ID == "" {
 			if err == nil {

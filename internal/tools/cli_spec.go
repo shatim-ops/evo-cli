@@ -109,7 +109,7 @@ var cliSpecs = map[string]CLISpec{
 	"backup_restore":  {Group: "backup", Verb: "restore", Args: []string{"backup_id"}},
 	"backup_delete":   {Group: "backup", Verb: "delete", Args: []string{"backup_id"}},
 	"disk_get":        {Group: "disk", Verb: "get", Args: []string{"disk_id"}},
-	"disk_list":       {Group: "disk", Verb: "list", Columns: []string{"id", "name", "size_gb", "state", "disk_type", "zone", "attached_to"}},
+	"disk_list":       {Group: "disk", Verb: "list", Columns: []string{"id", "name", "size_gb", "state", "disk_type", "zone", "attached", "attached_to", "servers"}},
 	"list_disk_types": {Group: "disk", Verb: "types"},
 	"disk_create":     {Group: "disk", Verb: "create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"name"}},
 	"disk_attach":     {Group: "disk", Verb: "attach", Args: []string{"disk_id"}},
@@ -330,10 +330,10 @@ const dnsRecordsVerb = "records"
 // cliCommand is the command of the CLI that runs tool («evo disk attach»):
 // what a Russian text of the CLI names where the English one names the
 // tool (D6, #1834). A tool with no command is named as it is.
-func cliCommand(tool string) string {
-	spec, ok := commandOf(tool)
-	if !ok {
-		return tool
+func (t Tool) cliCommand() string {
+	spec := t.Decl.CLI
+	if spec.Verb == "" && spec.Group == "" {
+		return t.Name
 	}
 	return strings.Join(slices.DeleteFunc([]string{"evo", spec.Group, spec.Verb}, func(s string) bool { return s == "" }), " ")
 }

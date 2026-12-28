@@ -1265,7 +1265,7 @@ func checkInactivePolicyFiles(t *testing.T, active []string, fset *token.FileSet
 
 // checkPolicyTypeInvariants uses fail-closed go/types with real compiled
 // imports to verify that:
-//   - only New/wrapHandler/handleToolCall touch mcp.Server.handlers,
+//   - only NewWithRegistry/wrapHandler/handleToolCall touch mcp.Server.handlers,
 //     SetReadOnly/wrapHandler touch mcp.Server.gated, restrict touches
 //     mcp.Server.httpApplied, and restrictSecrets touches redactSecrets;
 //   - (*Server).wrapHandler is called exactly once (in restrict, with its tool
@@ -1472,7 +1472,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 					for _, elt := range node.Elts {
 						kv, ok := elt.(*ast.KeyValueExpr)
 						if !ok {
-							if enclosingFn != "New" {
+							if enclosingFn != "NewWithRegistry" {
 								t.Errorf("%s: unkeyed Server literal in %s", fset.Position(elt.Pos()), enclosingFn)
 							}
 							continue
@@ -1484,8 +1484,8 @@ func checkPolicyTypeInvariants(t *testing.T) {
 						switch info.Uses[keyIdent] {
 						case handlersField:
 							seen["handlers:"+enclosingFn] = true
-							if enclosingFn != "New" {
-								t.Errorf("%s: %s initializes Server.handlers outside New", fset.Position(kv.Pos()), enclosingFn)
+							if enclosingFn != "NewWithRegistry" {
+								t.Errorf("%s: %s initializes Server.handlers outside NewWithRegistry", fset.Position(kv.Pos()), enclosingFn)
 							}
 						case gatedField:
 							seen["gated:"+enclosingFn] = true
@@ -1495,8 +1495,8 @@ func checkPolicyTypeInvariants(t *testing.T) {
 						case httpAppliedField:
 							t.Errorf("%s: %s initializes Server.httpApplied in composite literal", fset.Position(kv.Pos()), enclosingFn)
 						case regField:
-							if enclosingFn != "New" {
-								t.Errorf("%s: %s initializes Server.reg outside New", fset.Position(kv.Pos()), enclosingFn)
+							if enclosingFn != "NewWithRegistry" {
+								t.Errorf("%s: %s initializes Server.reg outside NewWithRegistry", fset.Position(kv.Pos()), enclosingFn)
 							}
 						}
 					}
@@ -1525,11 +1525,11 @@ func checkPolicyTypeInvariants(t *testing.T) {
 				case handlersField:
 					seen["handlers:"+enclosingFn] = true
 					switch enclosingFn {
-					case "New":
+					case "NewWithRegistry":
 						idx, ok := parent.(*ast.IndexExpr)
 						assign, assignOK := grandparent.(*ast.AssignStmt)
 						if !ok || idx.X != node || !assignOK || len(assign.Lhs) != 1 || assign.Lhs[0] != idx || len(assign.Rhs) != 1 {
-							t.Errorf("%s: New uses Server.handlers outside direct table population", fset.Position(node.Pos()))
+							t.Errorf("%s: NewWithRegistry uses Server.handlers outside direct table population", fset.Position(node.Pos()))
 							break
 						}
 						keySel, keyOK := idx.Index.(*ast.SelectorExpr)
@@ -1541,7 +1541,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 							return id, ok
 						}()
 						if !identOK || !isRangeOverRegTools(stack, info.Uses[keyIdent], regField, info) || !isDirectToolHandlerWrap(assign.Rhs[0], toolHandlerType, info) {
-							t.Errorf("%s: New writes Server.handlers with non-standard key or wrapped handler", fset.Position(assign.Pos()))
+							t.Errorf("%s: NewWithRegistry writes Server.handlers with non-standard key or wrapped handler", fset.Position(assign.Pos()))
 						}
 					case "wrapHandler":
 						idx, ok := parent.(*ast.IndexExpr)
@@ -1566,7 +1566,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 							t.Errorf("%s: handleToolCall uses Server.handlers outside read-only lookup", fset.Position(node.Pos()))
 						}
 					default:
-						t.Errorf("%s: %s references Server.handlers outside New/wrapHandler/handleToolCall (no aliasing or direct mutation allowed)", fset.Position(node.Pos()), enclosingFn)
+						t.Errorf("%s: %s references Server.handlers outside NewWithRegistry/wrapHandler/handleToolCall (no aliasing or direct mutation allowed)", fset.Position(node.Pos()), enclosingFn)
 					}
 				case gatedField:
 					seen["gated:"+enclosingFn] = true
@@ -1725,7 +1725,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 		t.Errorf("go/types invariant self-check: expected at least 9 Server.restrict calls, observed %d", restrictCalls)
 	}
 	for _, want := range []string{
-		"handlers:New",
+		"handlers:NewWithRegistry",
 		"handlers:wrapHandler",
 		"handlers:handleToolCall",
 		"gated:SetReadOnly",
@@ -1734,7 +1734,7 @@ func checkPolicyTypeInvariants(t *testing.T) {
 		"wrapHandler:restrict",
 		"reg.Wrap:wrapHandler",
 		"redactSecrets:restrictSecrets",
-		"tool.Handler:New",
+		"tool.Handler:NewWithRegistry",
 		"tool.Handler:wrapHandler",
 	} {
 		if !seen[want] {

@@ -26,9 +26,8 @@ import (
 // «Риск», conclusion 176, У1 and У2).
 func TestIntent_ACommandsQuestionKeepsTheCutCallUntilAPersonAnswers(t *testing.T) {
 	const tool = "cert_renew" // stands for a tool of the list
-	everySendIsAChange[tool] = changeRule{read: "cert_get"}
-	t.Cleanup(func() { delete(everySendIsAChange, tool) })
 	r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+	r.tools[r.byName[tool]].Decl.Change = changeRule{read: "cert_get"}
 	eng, _ := r.newEngine(nil)
 	dir := intent.Dir(eng.StateDir)
 	if _, err := intent.Open(dir, intent.Intent{Tool: tool, Target: "certificate_id=" + resMine, Key: &state.Maker{KeyID: config.MaskKeyID("k")}}); err != nil {

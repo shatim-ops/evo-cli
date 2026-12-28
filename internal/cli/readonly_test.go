@@ -400,14 +400,6 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 			if surface == "http" && tl.Name == "doctor" {
 				continue // H10: doctor is disabled over HTTP, --read-only or not
 			}
-			if tl.Name == "k8s_kubeconfig" {
-				// H6 on this --read-only server: the default embeds the
-				// cluster token (checked with the cases of TestReadOnly_EveryTool).
-				if !a.isErr || !strings.Contains(a.text, "on this --read-only server") {
-					bad = append(bad, tl.Name+" over "+surface+": the embedded token is not refused: "+clipLine(a.text))
-				}
-				continue
-			}
 			got := parseObject(a.text)
 			if _, masked := got["redacted"]; masked {
 				// H7 on a --read-only server: the masked fields are the
@@ -459,7 +451,11 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 	for _, confirmed := range []bool{false, true} {
 		for surface, do := range map[string]func(any) roAnswer{"stdio": roStdio, "http": roHTTP} {
 			a, writes := call(confirmed, do)
-			if !roRefused(a) {
+			refused := roRefused(a)
+			if tools.IsSensitive(tl) && !tools.AlwaysNeedsConsent(tl) {
+				refused = a.isErr && parseObject(a.text)["reason"] == "USAGE" && strings.Contains(a.text, "embedded token is disabled on this --read-only server")
+			}
+			if !refused {
 				bad = append(bad, fmt.Sprintf("%s over %s (confirmed=%v): not the refusal of --read-only: %s", tl.Name, surface, confirmed, clipLine(a.text)))
 			}
 			if len(writes) > 0 {

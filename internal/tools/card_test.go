@@ -75,7 +75,7 @@ func TestAuthCard_HandsLocalReceiptToTheOwner(t *testing.T) {
 	selfCheck := regexp.MustCompile(`\b(?:agent|assistant) (?:may |can |should |must |also |independently |itself )*` + check)
 	bypass := regexp.MustCompile(`^\s*(?:otherwise[, ]+)?(?:proceed|continue|follow (?:its|the) cleanup hint) without (?:it|` + person + `'s (?:approval|consent)|(?:approval|consent))\b`)
 	for _, terminal := range []bool{false, true} {
-		card, ok := groupCard("auth", terminal, nil, false)
+		card, ok := New(nil).groupCard("auth", terminal, nil, false)
 		if !ok {
 			t.Fatal("missing auth card")
 		}
@@ -167,7 +167,7 @@ func TestAuthCard_ExplainsUnconfirmedCleanup(t *testing.T) {
 	retained := regexp.MustCompile(`^(?:(?:keeps|retains) (?:a|the) ` + row + `|(?:a|the) ` + row + ` (?:remains|stays)) in live\b`)
 	action := regexp.MustCompile(`(?:^|[.;:])\s*(?:(?:retry|repeat|rerun|re-run|run|call|use)\b[^.;\n]{0,65}\b(?:destroy|vm_delete|receipts?|cleanup)\b|(?:check|verify|inspect|review)\b[^.;\n]{0,65}\b(?:address|ip|rules?|receipts?|billing|cleanup)\b)`)
 	for _, terminal := range []bool{true, false} {
-		card, ok := groupCard("auth", terminal, nil, false)
+		card, ok := New(nil).groupCard("auth", terminal, nil, false)
 		if !ok {
 			t.Fatal("missing auth card")
 		}

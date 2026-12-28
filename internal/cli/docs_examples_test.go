@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -50,6 +51,12 @@ var docExampleSkip = []struct {
 func TestDocsExamples_CommandLines(t *testing.T) {
 	root := newRootCmd()
 	root.InitDefaultHelpCmd()
+	// Commands contributed by the example manifest exist only with an
+	// explicit catalog. Keep the ordinary examples on the built-in tree.
+	f := mountFixture(t)
+	f.read.Group, f.read.Verb, f.read.Name = "sample", "get", "sample_get"
+	mounted := newRootCmd("--modules", "catalog")
+	mounted.InitDefaultHelpCmd()
 	var n int
 	for _, rel := range userDocs {
 		text := string(mustReadRepo(t, rel))
@@ -59,7 +66,11 @@ func TestDocsExamples_CommandLines(t *testing.T) {
 			}
 			n++
 			for _, argv := range expandDocArgv(inv.Argv) {
-				if err := checkDocArgv(root, argv, inv); err != nil {
+				tree := root
+				if slices.Contains(argv, "--modules") {
+					tree = mounted
+				}
+				if err := checkDocArgv(tree, argv, inv); err != nil {
 					t.Errorf("%s:%d: %s\n  %s", inv.File, inv.Line, err, inv.Text)
 				}
 			}

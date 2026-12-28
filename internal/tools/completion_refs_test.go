@@ -50,13 +50,16 @@ var refUncompleted = map[string]struct{ why, item string }{}
 // name in a new tool without a line in valueRefs or Decl.NoCompletion was left
 // without Tab, silently.
 func TestCompletion_EveryReferenceIsCompletedOrSaysWhy(t *testing.T) {
-	r := New(nil)
+	r, err := NewWithExternal(nil, []ExternalRead{sampleExternalRead()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	seen := map[string]bool{}
 	var missing []string
 	for _, tl := range r.Tools() {
 		props, _ := tl.InputSchema["properties"].(map[string]any)
 		for arg := range props {
-			if !refArg.MatchString(arg) {
+			if !refArg.MatchString(arg) && !(tl.Decl.External && arg == "id") {
 				continue
 			}
 			if _, no := tl.Decl.NoCompletion[arg]; no {

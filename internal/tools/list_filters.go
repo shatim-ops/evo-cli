@@ -199,8 +199,8 @@ func boolFilter(arg, en, ru string, fields ...string) listFilter {
 // item of each list; scripts/api-contract.json names them at the request,
 // and job contract compares them with the specification).
 var (
-	vmStates         = []string{"running", "stopped", "error", "error_creating", "error_deleting", "creating", "starting", "stopping", "rebooting", "deleting", "updating"}
-	diskStates       = []string{"available", "in_use", "reserved", "error", "error_creating", "error_deleting", "creating", "updating", "deleting", "attaching", "detaching"}
+	vmStates         = provision.KnownVMStates
+	diskStates       = []string{"available", "in_use", "reserved", "error", "error_creating", "error_deleting", "creating", "updating", "deleting", "attaching", "detaching", "reimaging", "backing_up", "image_creating"}
 	fipStates        = []string{"available", "in_use", "error", "error_creating", "error_deleting", "creating", "deleting", "updating", "attaching", "detaching"}
 	networkStates    = []string{"created", "error", "error_creating", "error_deleting", "creating", "deleting", "updating"}
 	k8sStatuses      = []string{"OBJECT_STATUS_PENDING", "OBJECT_STATUS_PROVISIONING", "OBJECT_STATUS_RUNNING", "OBJECT_STATUS_RESUMING", "OBJECT_STATUS_DELETING", "OBJECT_STATUS_ERROR", "OBJECT_STATUS_SCALING_UP", "OBJECT_STATUS_SCALING_DOWN", "OBJECT_STATUS_STOPPING", "OBJECT_STATUS_STOPPED", "OBJECT_STATUS_SUSPENDING", "OBJECT_STATUS_SUSPENDED", "OBJECT_STATUS_UPGRADING", "OBJECT_STATUS_EDITING", "OBJECT_STATUS_ADDING", "OBJECT_STATUS_DELETED"}
@@ -230,7 +230,7 @@ var listSpecs = withSets(map[string]listSpec{
 	}},
 	"disk_list": {rows: "disks", filters: []listFilter{
 		zoneFilter().inCloud("/api/v1/disks", "availability_zone_id"), enumFilter("state", diskStates...), nameFilter(),
-		boolFilter("attached", "true: only attached to a VM; false: only free.", "true — только подключённые к ВМ, false — только свободные", "attached_to"),
+		{arg: "attached", kind: filterBool, knownBool: true, en: "true: attached to a VM or Bare Metal server. false: free. Both exclude unknown attachments.", ru: "true — подключённые к ВМ или серверу Bare Metal, false — свободные. Оба значения исключают диски с неизвестными подключениями"},
 		{arg: "type", kind: filterRef, ref: "list_disk_types", fields: []string{"disk_type"}, en: "Only of this disk type: name.", ru: "Только этого типа диска: имя"},
 		boolFilter("bootable", "true: only bootable; false: only the others.", "true — только загрузочные, false — только остальные"),
 	}},

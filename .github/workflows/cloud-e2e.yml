@@ -178,10 +178,10 @@ jobs:
   # группа безопасности, имена прогона свободны, квоты ресурсов прогона не
   # исчерпаны; остатки прошлых прогонов — списком в отчёт. Провал — один
   # отчёт со всеми причинами (.github/scripts/e2e-preflight.sh), и джобы с
-  # ресурсами не стартуют (needs: preflight). Для main и release/1.10-integration
+  # ресурсами не стартуют (needs: preflight). Для main и release/1.11-gateway-integration
   # используется ключ чтения, для остальных веток требуется одобрение cloud-e2e.
   preflight:
-    environment: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration') && 'cloud-readonly' || 'cloud-e2e' }}
+    environment: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.11-gateway-integration') && 'cloud-readonly' || 'cloud-e2e' }}
     if: ${{ github.event_name != 'schedule' && !inputs.cleanup_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -236,6 +236,16 @@ jobs:
         with:
           job: preflight
 
+  readonly-skipped:
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.cleanup_only && !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.11-gateway-integration') }}
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Explain skipped readonly job
+        run: |
+          echo "::notice::readonly skipped. Only main and release/1.11-gateway-integration can use cloud-readonly." | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Без платных ресурсов: чтения API через CLI, все инструменты только для
   # чтения без аргументов, MCP по stdio и HTTP (гейт подтверждения,
   # --allow-project, 401 без токена). Идёт параллельно с e2e; в лог — только
@@ -245,7 +255,7 @@ jobs:
     # cloud-readonly, без одобрения — job идёт и в автономной работе.
     # Релизная ветка допускается только при ручном запуске.
     environment: cloud-readonly
-    if: ${{ !inputs.cleanup_only && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.10-integration') && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
+    if: ${{ !inputs.cleanup_only && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.11-gateway-integration') && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -595,6 +605,11 @@ jobs:
 
       - id: areas
         env:
+          E2E_CORE: ${{ inputs.e2e_core }}
+          OS_SMOKE: ${{ inputs.os_smoke }}
+          K8S_SMOKE: ${{ inputs.k8s_smoke }}
+          DBAAS_SMOKE: ${{ inputs.dbaas_smoke }}
+          REDIS_SA: ${{ inputs.redis_standalone_probe }}
           DISK: ${{ inputs.disk_smoke }}
           NET: ${{ inputs.net_smoke }}
           DNS: ${{ inputs.dns_smoke }}
@@ -625,12 +640,25 @@ jobs:
             esac
           done
           if [ ${#a[@]} = 0 ]; then
-            # e2e — основной прогон, он идёт всегда; в live его нет.
-            read -ra a <<<"$(git diff --name-only origin/main...HEAD | .github/scripts/classify.sh |
-              sed -n 's/^before=//p' | tr ' ' '\n' | grep -vx e2e | tr '\n' ' ')"
+            # read не передаёт код возврата подстановки. Ошибка на любом
+            # этапе выбора областей должна остановить план даже при E2E_CORE.
+            files="$(git diff --name-only origin/main...HEAD)" || exit $?
+            classified="$(.github/scripts/classify.sh <<<"$files")" || exit $?
+            before="$(grep '^before=' <<<"$classified")" || exit $?
+            read -ra candidates <<<"${before#before=}"
+            for area in "${candidates[@]}"; do
+              # Основной прогон e2e выполняется отдельно от live.
+              [ "$area" = e2e ] || a+=("$area")
+            done
             echo "::notice title=live-plan::области не выбраны; по изменениям ветки: ${a[*]:-нет}"
           fi
-          echo "areas=$(printf '%s\n' "${a[@]}" | jq -Rnc '[inputs | select(. != "")]')" >> "$GITHUB_OUTPUT"
+          if [ ${#a[@]} = 0 ] && [ "$E2E_CORE" != true ] && [ "$OS_SMOKE" != true ] &&
+            [ "$K8S_SMOKE" != true ] && [ "$DBAAS_SMOKE" != true ] && [ "$REDIS_SA" != true ]; then
+            echo "::error::live-plan: пустой прогон cloud-e2e (e2e_core=false и не выбрана ни одна область/сервис)"
+            exit 1
+          fi
+          areas="$(printf '%s\n' "${a[@]}" | jq -Rnc '[inputs | select(. != "")]')" || exit $?
+          echo "areas=$areas" >> "$GITHUB_OUTPUT"
 
   # Изменяющие инструменты вживую, по области на job (.github/scripts/
   # cloud-live.sh): ресурсы evo-e2e-<область>-<run>, удаление в том же job и

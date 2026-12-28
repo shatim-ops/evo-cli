@@ -24,6 +24,8 @@ const (
 	diskRowTakenUsage diskStateRow = "refused: name taken"
 	// Transient state waited until timeout, then USAGE «until the state settles»; 0 writes.
 	diskRowSettles diskStateRow = "refused: waits for state to settle"
+	// No delete during an image or backup operation, even with consent.
+	diskRowBusy diskStateRow = "refused: disk busy"
 	// Attached to a VM (in_use): USAGE naming attached_vms before the question; 0 writes.
 	diskRowAttachedUsage diskStateRow = "refused: attached to VM"
 	// Already detached (available with no VM): already_detached, 0 writes.
@@ -49,6 +51,9 @@ var diskStateRows = map[string]map[string]diskStateRow{
 		"deleting":       diskRowTakenUsage,
 		"attaching":      diskRowTakenUsage,
 		"detaching":      diskRowTakenUsage,
+		"reimaging":      diskRowTakenUsage,
+		"backing_up":     diskRowTakenUsage,
+		"image_creating": diskRowTakenUsage,
 	},
 	"disk_attach": {
 		"available":      diskRowAsks,
@@ -62,6 +67,9 @@ var diskStateRows = map[string]map[string]diskStateRow{
 		"deleting":       diskRowAsks,
 		"attaching":      diskRowSettles,
 		"detaching":      diskRowSettles,
+		"reimaging":      diskRowSettles,
+		"backing_up":     diskRowSettles,
+		"image_creating": diskRowSettles,
 	},
 	"disk_detach": {
 		"available":      diskRowAlreadyDetached,
@@ -75,6 +83,9 @@ var diskStateRows = map[string]map[string]diskStateRow{
 		"deleting":       diskRowAsks,
 		"attaching":      diskRowSettles,
 		"detaching":      diskRowSettles,
+		"reimaging":      diskRowSettles,
+		"backing_up":     diskRowSettles,
+		"image_creating": diskRowSettles,
 	},
 	"disk_resize": {
 		"available":      diskRowAsks,
@@ -88,6 +99,9 @@ var diskStateRows = map[string]map[string]diskStateRow{
 		"deleting":       diskRowAsks,
 		"attaching":      diskRowSettles,
 		"detaching":      diskRowSettles,
+		"reimaging":      diskRowSettles,
+		"backing_up":     diskRowSettles,
+		"image_creating": diskRowSettles,
 	},
 	"disk_delete": {
 		"available":      diskRowAsks,
@@ -101,6 +115,9 @@ var diskStateRows = map[string]map[string]diskStateRow{
 		"deleting":       diskRowAlreadyDeleting,
 		"attaching":      diskRowAsks,
 		"detaching":      diskRowAsks,
+		"reimaging":      diskRowBusy,
+		"backing_up":     diskRowBusy,
+		"image_creating": diskRowBusy,
 	},
 }
 
@@ -141,6 +158,10 @@ func TestStates_Disks_EveryStateOfTheSpecHasAWorld(t *testing.T) {
 					if !isErr || m["reason"] != clerrors.CodeUsage || !strings.Contains(text, state) || !strings.Contains(text, "until the state settles") {
 						problem = "not USAGE naming state and settle message"
 					}
+				case diskRowBusy:
+					if !isErr || m["reason"] != clerrors.CodeUsage || !strings.Contains(text, state) {
+						problem = "not USAGE naming the busy state"
+					}
 				case diskRowAttachedUsage:
 					if !isErr || m["reason"] != clerrors.CodeUsage || m["attached_vms"] == nil {
 						problem = "not USAGE naming attached_vms"
@@ -171,6 +192,22 @@ func TestStates_Disks_EveryStateOfTheSpecHasAWorld(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestDiskResize_BusyCardOverridesAvailableList(t *testing.T) {
+	rt := diskStateWorld("disk_resize", "backing_up")
+	card := rt.handle
+	available := diskStateWorld("disk_resize", "available")
+	rt.handle = func(r *http.Request) (int, string) {
+		if r.URL.Path == "/api/v1/disks" {
+			return available.handle(r)
+		}
+		return card(r)
+	}
+	m, text, isErr := callNamed(t, stateWorldReg(t, rt), "disk_resize", diskStateArgs("disk_resize", true))
+	if !isErr || m["reason"] != clerrors.CodeUsage || !strings.Contains(text, "backing_up") || rt.writes() != 0 {
+		t.Errorf("resize with a busy disk card: %s, calls %v", text, rt.snapshot())
 	}
 }
 

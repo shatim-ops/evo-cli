@@ -447,8 +447,10 @@ func TestD114_HelmChartAndRepoURLRawPercentEncoded_CLIAndMCP(t *testing.T) {
 		rawChart = "C%2fSEC%2FPASS%20B%402"
 		decChart = "C/SEC/PASS B@2"
 	)
-	repoURL := "https://ops:" + rawRepo + "@203.0.113.7/repo"
-	chartURL := "https://ops:" + rawChart + "@203.0.113.7/charts/web-1.0.tgz"
+	// A public literal passes the MCP HTTP address check without DNS.
+	// Only the fake helm below handles the URLs.
+	repoURL := "https://ops:" + rawRepo + "@93.184.216.34/repo"
+	chartURL := "https://ops:" + rawChart + "@93.184.216.34/charts/web-1.0.tgz"
 
 	w, _ := withJSONWorld(t)
 	putFakeKubeHelper(t, fakeKubeConfig{

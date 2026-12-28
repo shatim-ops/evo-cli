@@ -814,7 +814,7 @@ func VMFailed(status string) bool {
 }
 
 // KnownVMStates are the VM lifecycle states recognized from the compute API.
-var KnownVMStates = []string{"running", "stopped", "error", "error_creating", "error_deleting", "creating", "starting", "stopping", "rebooting", "deleting", "updating"}
+var KnownVMStates = []string{"running", "stopped", "error", "error_creating", "error_deleting", "creating", "starting", "stopping", "rebooting", "deleting", "updating", "rebuilding"}
 
 // SafeVMStatus filters a cloud VM state through the allowlist so untrusted
 // or secret-echoing cloud text cannot reach progress lines or answers.
@@ -853,6 +853,7 @@ type ImageDetail struct {
 	CreatedTime string `json:"created_time,omitempty"`
 	OS          string `json:"os"`
 	Status      string `json:"status"`
+	State       string `json:"state,omitempty"`
 	MinCPU      int    `json:"min_cpu"`
 	MinRAM      int    `json:"min_ram"`
 	MinDisk     int    `json:"min_disk"`

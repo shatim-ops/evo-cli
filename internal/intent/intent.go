@@ -89,6 +89,15 @@ type Intent struct {
 	Tool string   `json:"tool"`
 	Args []string `json:"args,omitempty"`
 	Name string   `json:"name,omitempty"`
+	// External operations match on module, operation, project and target.
+	// ExternalCanon contains only the sanitized projection supplied by the gate.
+	External      bool            `json:"external,omitempty"`
+	Module        string          `json:"module,omitempty"`
+	Version       string          `json:"version,omitempty"`
+	Operation     string          `json:"operation,omitempty"`
+	TargetID      string          `json:"target_id,omitempty"`
+	TokenSource   string          `json:"token_source,omitempty"`
+	ExternalCanon json.RawMessage `json:"canon,omitempty"`
 	// Target is the resource a call on an existing one names, as
 	// «argument=id» (vm_id=…): a delete, a resize. Not a secret.
 	Target string `json:"target,omitempty"`
@@ -863,7 +872,7 @@ var (
 // any cloud write and is followed by a durable MarkSent before the first HTTP
 // write leaves the process.
 func needsDurableSync(in Intent) bool {
-	return !in.Counts || in.Sent || in.Ended || in.Held || in.FloatingIPRetained ||
+	return in.External || !in.Counts || in.Sent || in.Ended || in.Held || in.FloatingIPRetained ||
 		in.AcceptedID != "" || in.AcceptedOperation != "" || !in.ObservedAt.IsZero() || !in.CutSend.IsZero()
 }
 
@@ -875,6 +884,11 @@ func writeInRoot(root *os.Root, in Intent) error {
 	data, err := json.MarshalIndent(in, "", "  ")
 	if err != nil {
 		return err
+	}
+	// The sanitized argument projection can still be large. Never send
+	// under a receipt the next process cannot read.
+	if in.External && len(data) > maxIntentFileBytes {
+		return os.ErrInvalid
 	}
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
@@ -1369,6 +1383,9 @@ func readReceiptInRoot(root *os.Root, dir, name, id string) (Intent, error) {
 	}
 	if err := json.Unmarshal(data, &in); err != nil {
 		return in, err
+	}
+	if in.External {
+		in.Canon = in.ExternalCanon
 	}
 	if in.ID != id || strings.TrimSpace(in.Tool) == "" {
 		return in, os.ErrInvalid

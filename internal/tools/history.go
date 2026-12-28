@@ -19,6 +19,35 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
+func (r *Registry) historyOutcome(name string, args map[string]any, answer string, isErr bool) history.Outcome {
+	d := r.declOf(name)
+	if !d.External {
+		return historyOutcome(name, args, answer, isErr)
+	}
+	op := d.Op
+	var result struct{ ID, Status string }
+	_ = json.Unmarshal([]byte(answer), &result)
+	out := history.Outcome{Kind: d.Group + "/" + op.ObjectKind, ResourceID: firstNonEmptyStr(result.ID, stringArg(args, op.TargetArg)), Result: history.Unknown}
+	switch {
+	case isErr:
+		out.Reason = answerReason(answer)
+		if out.Reason != "" && !answerOutcomeUnknown(answer) {
+			out.Result = history.Error
+		}
+	case op.MutationKind == "delete":
+		if result.Status == "deleted" {
+			out.Result = history.Deleted
+		}
+	case op.MutationKind == "create":
+		if result.Status == "created" && result.ID != "" {
+			out.Result = history.Created
+		}
+	default:
+		out.Result = history.Changed
+	}
+	return out
+}
+
 // historyOutcome is what the answer of a call of tool name with args says
 // for the journal of changes (D43): one reading of an answer for every
 // point that ends a record of an intent. A line closes only on an outcome
@@ -249,10 +278,14 @@ func resourceKind(tool string) string {
 // tool lives in: the parent its delete declares (a cluster, a bucket); ""
 // for a resource of a project.
 func resourceParent(tool string) string {
-	if d, ok := deleteOf(tool); ok {
-		return d.parent
+	return decls[tool].resourceParent()
+}
+
+func (d Decl) resourceParent() string {
+	if d.Delete.arg != "" {
+		return d.Delete.parent
 	}
-	if c, ok := createdOf(tool); ok && c.delete != "" {
+	if c := d.Created; c.delete != "" {
 		if d, ok := deleteOf(c.delete); ok {
 			return d.parent
 		}

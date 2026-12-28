@@ -10,14 +10,17 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -286,12 +289,12 @@ func TestProvision_CLIAndMCP_ErrorRecoveryParity(t *testing.T) {
 					case "mcp":
 						i18n.SetLang(i18n.EN)
 						servers := parityServers(t)
-						reply := stdioDetails(t, servers.stdio, "provision", map[string]any{
+						reply := toolTextDetails(t, "provision", approvedStdioRaw(t, servers.stdio, "provision", map[string]any{
 							"name":           "web-1",
 							"image":          "Ubuntu-24.04",
 							"confirmed":      true,
 							"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
-						})
+						}))
 						if reply["reason"] != sc.wantReason {
 							t.Fatalf("mcp reason=%v want=%q (%v)", reply["reason"], sc.wantReason, reply)
 						}
@@ -345,6 +348,43 @@ func TestProvision_CLIWithoutYes_UsesCLICommandName(t *testing.T) {
 	}
 }
 
+// Only polling should advance the VM and MCP deadlines. In particular,
+// persisting the accepted VM must not use up the call before its first GET.
+func runDeployRecovery(t *testing.T, surface string, check func(*testing.T, parityWorld)) {
+	t.Helper()
+	t.Run(surface, func(t *testing.T) {
+		// Deploy calls signal.Notify after VM creation. Start the process-wide
+		// signal watcher outside synctest even when running only the MCP case.
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, os.Interrupt)
+		signal.Stop(ch)
+
+		synctest.Test(t, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			t.Setenv("CLOUDRU_REGION", "ru.AZ-1")
+			writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
+
+			base := toolEngine
+			toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+				e, err := base(opts)
+				if err != nil {
+					return nil, err
+				}
+				e.SSHDial = func(context.Context, string) error {
+					t.Error("unexpected TCP probe before SSH")
+					return nil
+				}
+				e.Deployer = countingParityDeployer{onConnect: func() {
+					t.Error("unexpected SSH connection")
+				}}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = base })
+			check(t, w)
+		})
+	})
+}
+
 // `evo deploy` and MCP `deploy` when the created VM enters `error_creating`
 // must:
 //  1. Always quote non-UUID vm.id (including shell payloads and newlines) so
@@ -376,20 +416,7 @@ func TestDeploy_ErrorCreating_CLIAndMCP_HintsAndQuoting(t *testing.T) {
 	for _, idc := range idCases {
 		t.Run(idc.name, func(t *testing.T) {
 			for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
-				t.Run(surface, func(t *testing.T) {
-					w, _ := withJSONWorld(t)
-					// Allow a slow runner to observe error_creating on the first VM read.
-					base := toolEngine
-					toolEngine = func(opts map[string]any) (*engine.Engine, error) {
-						e, err := base(opts)
-						if err == nil {
-							e.Timings.VMPollTimeout = 5 * time.Second
-						}
-						return e, err
-					}
-					t.Cleanup(func() { toolEngine = base })
-					t.Setenv("CLOUDRU_REGION", "ru.AZ-1")
-					writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
+				runDeployRecovery(t, surface, func(t *testing.T, w parityWorld) {
 					world := w.rt.extra
 					vmIDJSON, _ := json.Marshal(idc.vmID)
 					vmPosts := 0
@@ -597,7 +624,7 @@ func TestProvision_MCP_ErrorCreating_BillingInFinalResult(t *testing.T) {
 			}
 
 			i18n.SetLang(i18n.EN)
-			raw := stdioRaw(t, newParityServer(), "provision", map[string]any{
+			raw := approvedStdioRaw(t, newParityServer(), "provision", map[string]any{
 				"name":           "web-1",
 				"image":          "Ubuntu-24.04",
 				"confirmed":      true,
@@ -706,10 +733,7 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
-				t.Run(surface, func(t *testing.T) {
-					w, _ := withJSONWorld(t)
-					t.Setenv("CLOUDRU_REGION", "ru.AZ-1")
-					writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
+				runDeployRecovery(t, surface, func(t *testing.T, w parityWorld) {
 					world := w.rt.extra
 					vmPosts, fipPuts := 0, 0
 					fipBody := `{"id":"` + fipUUID + `","name":"fip-boot","ip_address":"` + tc.fipIP + `","state":"` + tc.fipState + `"`
@@ -871,13 +895,14 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 	}
 }
 
-func saveTestDeployPlan(t *testing.T, dir, planID string, expiresAt time.Time) *deployplan.Plan {
+func saveTestDeployPlan(t *testing.T, dir, planID string, remaining time.Duration) *deployplan.Plan {
 	t.Helper()
+	now := clock.Now()
 	pub := strings.TrimSpace(vmCreateOwnerKey)
 	plan := &deployplan.Plan{
 		PlanID:             planID,
-		CreatedAt:          time.Now().Add(-time.Minute),
-		ExpiresAt:          expiresAt,
+		CreatedAt:          now.Add(min(0, remaining) - time.Minute),
+		ExpiresAt:          now.Add(remaining),
 		Product:            "vm",
 		Mode:               "auto",
 		ProjectID:          pvProject,
@@ -974,7 +999,7 @@ func TestDeployApply_UnconfirmedFIP_CLIExit5AndMCPPartialZeroSSH(t *testing.T) {
 					}
 					w, _ := withJSONWorld(t)
 					dir := w.dir
-					saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+					saveTestDeployPlan(t, dir, planID, time.Hour)
 					world := w.rt.extra
 					w.rt.extra = func(r *http.Request) (*http.Response, error) {
 						if r.URL.Host == "compute.api.cloud.ru" {
@@ -1228,7 +1253,7 @@ func TestDeployApply_CLIAndMCP_MissingPlanAndFIPReconfirmationSurfaceNames(t *te
 					t.Run(surface, func(t *testing.T) {
 						w, _ := withJSONWorld(t)
 						if tc.seed {
-							saveTestDeployPlan(t, w.dir, tc.planID, time.Now().Add(-time.Minute))
+							saveTestDeployPlan(t, w.dir, tc.planID, -time.Minute)
 						}
 						switch surface {
 						case "cli-ru", "cli-en":
@@ -1284,7 +1309,7 @@ func TestDeployApply_CLIAndMCP_MissingPlanAndFIPReconfirmationSurfaceNames(t *te
 			t.Run(surface, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				dir := w.dir
-				saveTestDeployPlan(t, dir, activePlan, time.Now().Add(time.Hour))
+				saveTestDeployPlan(t, dir, activePlan, time.Hour)
 				sf := &state.File{
 					Version: 1,
 					LostFloatingIPs: []state.LostFloatingIP{{
@@ -1411,7 +1436,7 @@ func TestDeployApply_ContinuationPreview_RenamedVM_DoesNotSayCreateVM(t *testing
 				t.Run(surface, func(t *testing.T) {
 					w, _ := withJSONWorld(t)
 					dir := w.dir
-					saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+					saveTestDeployPlan(t, dir, planID, time.Hour)
 					sf := &state.File{
 						Version: 1,
 						Deployments: []state.DeploymentRecord{{
@@ -1589,7 +1614,7 @@ func TestDeployApply_StoppedVM_PreservesRecordedFIP_AndBlocksSwappedRunningFIP(t
 			deployplan.SSHPortWait = time.Second
 			t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
 			dir := w.dir
-			saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			saveTestDeployPlan(t, dir, planID, time.Hour)
 			sf := &state.File{
 				Version: 1,
 				Deployments: []state.DeploymentRecord{{
@@ -1723,7 +1748,7 @@ func TestDeployApply_CLI_StateContinuationPreview_TOCTOU_NoNewVM(t *testing.T) {
 	w, _ := withJSONWorld(t)
 	unwrapJSONWorldCloud(t)
 	dir := w.dir
-	saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+	saveTestDeployPlan(t, dir, planID, time.Hour)
 	sf := &state.File{
 		Version: 1,
 		Deployments: []state.DeploymentRecord{{
@@ -1804,7 +1829,7 @@ func TestDeployApply_ContinuationPreview_VMIPWithoutFloatingIPID_ShowsFIPCost(t 
 		t.Run(surface, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			dir := w.dir
-			saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			saveTestDeployPlan(t, dir, planID, time.Hour)
 			sf := &state.File{
 				Version: 1,
 				Deployments: []state.DeploymentRecord{{
@@ -1919,7 +1944,7 @@ func TestDeployApply_SecondaryInterfaceConflict_DoesNotPoisonStateAndRecovers(t 
 	w, _ := withJSONWorld(t)
 	unwrapJSONWorldCloud(t)
 	dir := w.dir
-	saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+	saveTestDeployPlan(t, dir, planID, time.Hour)
 
 	secondaryBroken := true
 	vmCreated := false
@@ -2048,7 +2073,7 @@ func TestDeployApply_PersistentContinuationBinding_AllTransports(t *testing.T) {
 			deployplan.SSHPortWait = time.Second
 			t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
 			dir := w.dir
-			saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			saveTestDeployPlan(t, dir, planID, time.Hour)
 			sf := &state.File{
 				Version: 1,
 				Deployments: []state.DeploymentRecord{{
@@ -2215,7 +2240,7 @@ func TestDeployApply_PersistentContinuationBinding_AllTransports(t *testing.T) {
 			deployplan.SSHPortWait = time.Second
 			t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
 			dir := w.dir
-			saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			saveTestDeployPlan(t, dir, planID, time.Hour)
 			sf := &state.File{
 				Version: 1,
 				Deployments: []state.DeploymentRecord{{
@@ -2348,7 +2373,7 @@ func TestDeployApply_ApprovedCreatesEmptyBlocksNewFIPUntilReconfirmed(t *testing
 				deployplan.SSHPortWait = time.Second
 				t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
 				dir := w.dir
-				saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+				saveTestDeployPlan(t, dir, planID, time.Hour)
 				writeStateWithFIP := func(fipID string) {
 					sf := &state.File{
 						Version: 1,
@@ -2710,7 +2735,7 @@ func TestDeployApply_RepeatedPreviewAfterStateClearPreservesContinuation(t *test
 			w, _ := withJSONWorld(t)
 			unwrapJSONWorldCloud(t)
 			dir := w.dir
-			saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			saveTestDeployPlan(t, dir, planID, time.Hour)
 			sf := &state.File{
 				Version: 1,
 				Deployments: []state.DeploymentRecord{{
@@ -3009,7 +3034,7 @@ func TestConsecutiveConfirmedRetriesPreserveExpectedVMIPMismatch(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				unwrapJSONWorldCloud(t)
 				dir := w.dir
-				saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+				saveTestDeployPlan(t, dir, planID, time.Hour)
 				sf := &state.File{Version: state.CurrentVersion}
 				sf.UpsertDeployment(state.DeploymentRecord{
 					ID:           vmUUID,
@@ -3226,7 +3251,7 @@ func TestSavedPlanDuplicateGuard_PreviewOnlyAndExpiredDoNotBlockDeploy(t *testin
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
 		writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n")
-		saveTestDeployPlan(t, dir, planPreview, time.Now().Add(time.Hour))
+		saveTestDeployPlan(t, dir, planPreview, time.Hour)
 
 		world := w.rt.extra
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
@@ -3292,7 +3317,7 @@ func TestSavedPlanDuplicateGuard_PreviewOnlyAndExpiredDoNotBlockDeploy(t *testin
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
 		writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n")
-		saveTestDeployPlan(t, dir, planExpired, time.Now().Add(-time.Hour))
+		saveTestDeployPlan(t, dir, planExpired, -time.Hour)
 		p := &deployplan.Plan{}
 		rawBytes, err := os.ReadFile(filepath.Join(dir, ".evo", "plans", planExpired+".json"))
 		if err != nil {
@@ -3353,7 +3378,7 @@ func TestSavedPlanDuplicateGuard_PreviewOnlyAndExpiredDoNotBlockDeploy(t *testin
 		unwrapJSONWorldCloud(t)
 		dir := w.dir
 		writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n")
-		saveTestDeployPlan(t, dir, planConfirmed, time.Now().Add(time.Hour))
+		saveTestDeployPlan(t, dir, planConfirmed, time.Hour)
 		p, err := deployplan.Load(dir, planConfirmed)
 		if err != nil {
 			t.Fatal(err)

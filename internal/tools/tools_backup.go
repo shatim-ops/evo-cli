@@ -357,13 +357,24 @@ func backupGetNext(id string) map[string]any {
 // first (D69) and the answer names backup_get as the next step.
 var backupWaitLimit = 20 * time.Minute
 
-// backupSourceOf is the source of backup_create as it is before the
+// backupSourceInfo is the source of backup_create as it is before the
 // question: its kind as the API names it, id, name, zone, its size in GB (of
 // a VM, the sum of its disks) and how many disks. A source that is not
 // there is NOT_FOUND, its read's error.
 type backupSourceInfo struct {
 	kind, id, name, zone, state string
 	sizeGB, disks               int
+	sizeKnown                   bool
+}
+
+// diskSizeGB accepts only positive whole GB that fit in an int. The
+// exclusive upper bound is a power of two, exactly representable as float64.
+func diskSizeGB(v any) (int, bool) {
+	f, ok := v.(float64)
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f != math.Trunc(f) || f >= float64(math.MaxInt+1) {
+		return 0, false
+	}
+	return int(f), true
 }
 
 func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any) (*backupSourceInfo, error) {
@@ -381,7 +392,7 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 		if pid, _ := d["project_id"].(string); pid != "" && !sameCallProject(ctx, pid, eng.Config.ProjectID) {
 			return nil, backupSourceElsewhere("disk", "диск", id, eng.Config.ProjectID)
 		}
-		src.sizeGB = int(numberOf(d["size"]))
+		src.sizeGB, src.sizeKnown = diskSizeGB(d["size"])
 		if z, ok := nameOf(d["availability_zone"]).(string); ok {
 			src.zone = z
 		}
@@ -404,18 +415,28 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 	if err != nil {
 		return nil, err
 	}
+	allSizesKnown := true
 	for _, d := range disks {
-		vms, _ := d["vms"].([]any)
-		for _, x := range vms {
-			if v, ok := x.(map[string]any); ok && v["id"] == id {
+		vms, _, err := diskAttachments(d)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range vms {
+			if v["id"] == id {
 				src.disks++
-				src.sizeGB += int(numberOf(d["size"]))
+				size, known := diskSizeGB(d["size"])
+				if !known || size > math.MaxInt-src.sizeGB {
+					allSizesKnown = false
+				} else {
+					src.sizeGB += size
+				}
 				if z, ok := nameOf(d["availability_zone"]).(string); ok && src.zone == "" {
 					src.zone = z
 				}
 			}
 		}
 	}
+	src.sizeKnown = src.disks > 0 && allSizesKnown
 	return src, nil
 }
 
@@ -539,6 +560,9 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		"kept":     i18n.T("until it is deleted: the platform keeps backups with no term", "пока её не удалят: платформа хранит копии бессрочно"),
 		"outlives": i18n.T("the source: a backup stays, and is billed, after its source is deleted", "исходный ресурс: копия остаётся и тарифицируется после его удаления"),
 	}
+	if !src.sizeKnown {
+		will["resource_size_gb"] = i18n.T("unknown", "неизвестно")
+	}
 	if d := req.Description; d != "" {
 		will["description"] = d
 	}
@@ -549,7 +573,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		"preview":     willPreview(engine.ResourceBackup, name, src.zone, will, []string{"resource_type", "resource_state", "type", "resource_id", "resource_name", "resource_size_gb", "resource_disks", "backups_of_resource", "backups_of_resource_size_mb", "kept", "outlives", "description", "wait"}),
 		"will_create": will,
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: req.ProjectID, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		b, err := api.CreateBackup(ctx, req)
 		id := strings.TrimSpace(stringArg(b, "id"))
 		if err != nil || id == "" {
@@ -1021,7 +1045,7 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 			"preview": p,
 		}, nil
 	}
-	return &Plan{provenProject: provenProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: pid, provenProject: provenProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		asked := clock.Now()
 		_, err := api.RestoreBackup(ctx, id, cfg)
 		if err != nil && definiteRefusal(err) {

@@ -31,7 +31,10 @@
    "updating",
    "deleting",
    "attaching",
-   "detaching"
+   "detaching",
+   "reimaging",
+   "backing_up",
+   "image_creating"
   ],
   "compute:FloatingIpState": [
    "available",
@@ -83,7 +86,8 @@
    "stopping",
    "rebooting",
    "deleting",
-   "updating"
+   "updating",
+   "rebuilding"
   ],
   "kafka:cloudru.dbaas.kafka.v1.Cluster.status": [
    "STATUS_UNSPECIFIED",

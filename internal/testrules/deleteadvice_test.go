@@ -75,7 +75,7 @@ var deleteAdviceOwn = map[string]string{
 	"internal/login/texts.go\ttAgentWarn":       "the role lets the agent delete any resources",
 	"internal/login/texts.go\ttAgentWarnLine":   "the role lets the agent delete any resources",
 	"internal/login/texts.go\tTAgentKeyWarning": "the key of evo login lets the agent delete any resources",
-	"internal/cli/main.go\tnewRootCmd":          "--yes and --dry-run: consent to and preview of a delete the person asked for",
+	"internal/cli/main.go\tbuildRootCmd":        "--yes and --dry-run: consent to and preview of a delete the person asked for",
 	"internal/cli/tools.go\tnewToolsCmd":        "tools call runs a delete tool the person names",
 	"internal/cli/tools.go\tnewToolsCallCmd":    "--wait of the delete tools",
 	"internal/cli/tools.go\tapplyWait":          "--wait of the delete tools",

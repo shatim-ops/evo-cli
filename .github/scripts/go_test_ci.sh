@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
 # go test job ci (решения владельца #370, вариант 1, и #493):
-#   - на Windows в pull request — пакеты с кодом Windows (windowsPRPackages)
-#     и windowsPRAlways, затем internal/tools один; иначе — два прохода: все
-#     пакеты, кроме internal/tools, затем
-#     internal/tools один. Сбой рантайма Go приходил только под нагрузкой
-#     параллельных пакетов: 14 из 828 попыток 22–28.10, все в internal/tools;
-#     так — 0 из 300 (проба ci-probe, run 40740766759, #494). Это обход, а
-#     не исправление: причина в рантайме не найдена;
+#   - cli и tools всегда делятся на пары -run / -skip. На Windows
+#     проходы последовательны: сбой рантайма в tools под нагрузкой соседей
+#     (#494, 14 из 828 попыток против 0 из 300 при изоляции).
 #   - сбой рантайма (go_runtime_crash.sh) без падения теста — код 0 и
 #     retry=<пакеты> в GITHUB_OUTPUT: шаг повтора ci.yml запускает их один
 #     раз, второй сбой подряд — красный. Падение теста, гонка, ошибка
@@ -18,22 +14,26 @@
 set -uo pipefail
 
 here=$(dirname "$0")
-# cliHalf — тесты internal/cli первой половины; при запуске проходов
-# выражение не раскрывается как маска файлов (set -f только там).
+# На каждый пакет одно выражение для -run и -skip (set -f ниже
+# запрещает раскрывать его как маску файлов). Границу tools выбираем
+# по сумме Elapsed верхнеуровневых тестов под -race: дорогие обходы
+# реестра на Q, R, T и U остаются во второй половине.
 cliHalf='^Test[A-OR]'
+toolsHalf='^Test[A-P]'
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
-tools=$(go list ./internal/tools)
+tools=$(go list ./internal/tools) || { echo "::error::go list ./internal/tools завершился с ошибкой"; exit 1; }
+[ -n "$tools" ] || { echo "::error::go list ./internal/tools вернул пустой список"; exit 1; }
 
 # windowsPRPackages — пакеты с кодом Windows (*_windows.go, runtime.GOOS):
 # на pull request Windows гоняет только их, всё — main, ночной прогон и
 # выпуск (решение владельца 29.10, аудит #578, п. 10: сбой рантайма Go на
 # Windows — 14 из 828 попыток, а свой код Windows — считаные пакеты). Список
 # держит TestWorkflows_WindowsPRCoversWindowsCode.
-windowsPRPackages=(./internal/cli ./internal/config ./internal/intent ./internal/journal)
+windowsPRPackages=(./internal/cli ./internal/config ./internal/gateway ./internal/intent ./internal/journal)
 
 # windowsPRAlways — пакеты без своего кода Windows, которые PR всё равно
-# гоняет на Windows, и internal/tools — вторым проходом, один, как на main
+# гоняет на Windows, и internal/tools — отдельно от остальных, как на main
 # (сбой рантайма Go приходил под нагрузкой соседних пакетов). Решение
 # владельца 13.11 (план 1.9, строка «internal/engine — на Windows в каждом
 # PR»): тесты границ deploy в internal/engine трижды за сутки красили main
@@ -41,36 +41,37 @@ windowsPRPackages=(./internal/cli ./internal/config ./internal/intent ./internal
 # слэшем (#1473 → #1535); в PR оба пакета на Windows не шли, и падение было
 # видно только после слияния.
 windowsPRAlways=(./internal/engine)
+cli=$(go list ./internal/cli) || { echo "::error::go list ./internal/cli завершился с ошибкой"; exit 1; }
+[ -n "$cli" ] || { echo "::error::go list ./internal/cli вернул пустой список"; exit 1; }
 if [ "${RUNNER_OS:-}" = Windows ] && [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
-	passes=("${windowsPRPackages[*]} ${windowsPRAlways[*]}" "$tools")
-elif [ "${RUNNER_OS:-}" = Windows ]; then
-	# shellcheck disable=SC2207 # import paths have no spaces
-	rest=($(go list ./... | grep -vxF "$tools"))
-	passes=("${rest[*]}" "$tools")
+	rest=()
+	for pkg in "${windowsPRPackages[@]}" "${windowsPRAlways[@]}"; do
+		[ "$pkg" = ./internal/cli ] || rest+=("$pkg")
+	done
 else
-	# internal/cli — две половины по именам тестов, параллельно с остальными
-	# пакетами (17.11, push-прогон 6283: пакет на macOS под -race — 474,
-	# 1049 и больше 1200 с в трёх прогонах утра, предел 20 минут; тесты
-	# пакета идут в одном процессе по очереди, и он один держал job, пока
-	# остальные ядра простаивали). Половина A — cliHalf, B — -skip того же
-	# выражения: ни один тест не выпадает (замер 17.11, Linux -race: A —
-	# 254 с, B — 319 с из 574). На Windows — проходы по очереди (#494).
-	cli=$(go list ./internal/cli)
-	# shellcheck disable=SC2207 # import paths have no spaces
-	rest=($(go list ./... | grep -vxF "$cli"))
-	passes=("${rest[*]}" "$cli -run $cliHalf" "$cli -skip $cliHalf")
-	together=1
+	all_pkgs=$(go list ./...) || { echo "::error::go list ./... завершился с ошибкой"; exit 1; }
+	rest=()
+	while IFS= read -r pkg; do
+		case "$pkg" in "" | "$cli" | "$tools") continue ;; esac
+		rest+=("$pkg")
+	done <<<"$all_pkgs"
+	[ "${#rest[@]}" -gt 0 ] || { echo "::error::go list ./... не вернул остальных пакетов"; exit 1; }
 fi
+passes=("${rest[*]}" "$cli -run $cliHalf" "$cli -skip $cliHalf"
+        "$tools -run $toolsHalf" "$tools -skip $toolsHalf")
 
 set -f
-# Проходы вместе: каждый в свой журнал, журналы — в вывод по порядку
-# после всех; код каждого — в файл рядом с журналом.
-if [ "${together:-}" = 1 ]; then
+# Linux: все проходы вместе. На трёх ядрах macOS не совмещаем тяжёлые
+# -race-процессы разных пакетов (#3026): rest, пара cli, пара tools.
+if [ "${RUNNER_OS:-}" != Windows ]; then
 	i=0
 	for pkgs in "${passes[@]}"; do
 		i=$((i + 1))
-		# shellcheck disable=SC2086 # the package list and the flag are split on purpose
+		# shellcheck disable=SC2086 # split package list and flags, globbing disabled
 		{ "$@" $pkgs >"$logs/$i.log" 2>&1; echo $? >"$logs/$i.rc"; } &
+		if [ "${RUNNER_OS:-}" = macOS ] && (( i == 1 || i == 3 )); then
+			wait
+		fi
 	done
 	wait
 fi
@@ -82,9 +83,9 @@ for pkgs in "${passes[@]}"; do
 	i=$((i + 1))
 	log="$logs/$i.log"
 	# Полный вывод первой попытки остаётся в журнале шага даже при повторе.
-	if [ "${together:-}" = 1 ]; then
+	if [ "${RUNNER_OS:-}" != Windows ]; then
 		cat "$log" || exit 1
-		rc=$(cat "$logs/$i.rc")
+		rc=$(cat "$logs/$i.rc") || exit 1
 	else
 		# shellcheck disable=SC2086 # the package list is split on purpose
 		"$@" $pkgs 2>&1 | tee "$log"

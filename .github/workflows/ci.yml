@@ -195,6 +195,10 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/release_export_test.sh
 
+      - name: заголовок и заметки стабильного выпуска
+        if: runner.os == 'Linux'
+        run: .github/scripts/check_release_notes_test.sh
+
       # Проба фильтров списков 1.8.2 в api-probe (list_filter_probe.sh):
       # вердикты same / ignored / diff и ни одного id в выводе, на заглушке curl.
       - name: проба фильтров списков в api-probe
@@ -665,8 +669,29 @@ jobs:
         run: |
           go install golang.org/x/tools/cmd/deadcode@v0.38.0
           fake="^($(jq -r 'del(._comment) | keys | map(. + "/") | join("|")' scripts/fake-servers.json))"
-          dead="$("$(go env GOPATH)/bin/deadcode" ./... | grep -Ev "$fake" || true)"
+          # Ошибка самого анализатора не скрывается за || true (допускается только пустой grep).
+          raw="$("$(go env GOPATH)/bin/deadcode" ./...)"
+          dead="$(printf '%s\n' "$raw" | grep -Ev "$fake" || true)"
           if [ -n "$dead" ]; then echo "недостижимый код:"; echo "$dead"; exit 1; fi
+
+      - name: Gateway negative controls
+        if: runner.os == 'Linux'
+        run: PATH="$(go env GOPATH)/bin:$PATH" python3 scripts/check-gateway.py
+
+      # При workflow_call событие остаётся событием release.yml (push
+      # или workflow_dispatch). Прямой запуск ci на том же теге пропускаем.
+      - name: Release mutation gate
+        if: runner.os == 'Linux' && github.workflow == 'release' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          git worktree add --quiet --detach "$dir" HEAD
+          trap 'git worktree remove --force "$dir"' EXIT
+          (
+            cd "$dir"
+            .github/scripts/mutate.sh .github/mutations.tsv
+            git diff --exit-code HEAD --
+          )
 
   # Сторож «тест не открывает соединений вне loopback» (строка плана 1.9 о
   # TestDeployApply_DeployKeySSHUnchanged: тест ждал «порт не ответил» от

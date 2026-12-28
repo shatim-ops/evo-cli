@@ -125,7 +125,7 @@ func TestReadOnly_Calls(t *testing.T) {
 		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get pods -f /etc/passwd"}`, "this server runs with --read-only"},
 		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"config view --raw"}`, "k8s_kubectl config is disabled on this --read-only server"},
 		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get secret db -o jsonpath={.data}"}`, "is disabled on this --read-only server"},
-		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get --raw /api/v1/namespaces/default/secrets"}`, "k8s_kubectl on this --read-only server: --raw is disabled"},
+		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get --raw /api/v1/namespaces/default/secrets"}`, "k8s_kubectl is refused: this server runs with --read-only"},
 		{"k8s_kubectl", `{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get secret db -v=8"}`, "at higher verbosity"},
 		{"k8s_helm", `{"cluster_id":"00000000-0000-4000-8000-000000000001","action":"status","release":"web"}`, ""},
 		{"k8s_helm", `{"cluster_id":"00000000-0000-4000-8000-000000000001","action":"uninstall","release":"web","confirmed":true}`, "this server runs with --read-only"},

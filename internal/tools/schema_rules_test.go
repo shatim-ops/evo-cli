@@ -7,6 +7,7 @@ package tools
 import (
 	"errors"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -195,16 +196,16 @@ var idWithoutFormat = map[string]string{}
 // shipped VM reference that keeps taking a name in its id argument
 // (shippedVMRefCalls). Such arguments must not declare format:uuid, which
 // would refuse names before resolution.
-func idAcceptsName(tool, arg string) bool {
-	if takesName(tool, arg) {
+func idAcceptsName(t Tool, arg string) bool {
+	if t.Decl.takesName(arg) {
 		return true
 	}
-	for _, f := range listSpecs[tool].filters {
+	for _, f := range listSpecs[t.Name].filters {
 		if f.arg == arg && f.kind == filterRef {
 			return true
 		}
 	}
-	if call, ok := shippedVMRefCalls[tool]; ok {
+	if call, ok := shippedVMRefCalls[t.Name]; ok {
 		if v, _ := call("name-probe")[arg].(string); v == "name-probe" {
 			return true
 		}
@@ -233,7 +234,7 @@ func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 					continue
 				}
 				key := tl.Name + "." + arg
-				if idAcceptsName(tl.Name, arg) {
+				if idAcceptsName(tl, arg) {
 					if p["format"] == "uuid" {
 						t.Errorf("%s (%s): declared to accept a name, must not set format:uuid", key, mode)
 					}
@@ -522,6 +523,42 @@ func TestOneOf_ConflictingAndBlankIDRefusedWithoutHTTP(t *testing.T) {
 					t.Errorf("%s %s %v: made %d HTTP calls, want 0", mode, tc.tool, tc.args, n)
 				}
 			})
+		}
+	}
+}
+
+func TestToolDescriptions_ReferencedToolsExist(t *testing.T) {
+	r := New(nil)
+	ref := regexp.MustCompile(`(?:^|[ (])(?i:from|call|use|with)\s+([a-z][a-z0-9]*_[a-z0-9_]+)\b`)
+	missing := func(desc string) []string {
+		var bad []string
+		for _, m := range ref.FindAllStringSubmatch(desc, -1) {
+			// These are fields of requests or replies, not tool names.
+			switch m[1] {
+			case "cloud_error", "next_tool", "tariff_url", "available_in_project", "filled_by", "preview_token", "next_args", "subnet_id", "upgrade_versions", "operation_id", "no_public_ip":
+				continue
+			}
+			if _, ok := r.Lookup(m[1]); !ok {
+				bad = append(bad, m[1])
+			}
+		}
+		return bad
+	}
+	for _, tl := range r.Tools() {
+		check := func(desc string) {
+			if bad := missing(desc); len(bad) > 0 {
+				t.Errorf("%s: unknown %v in %q", tl.Name, bad, desc)
+			}
+		}
+		check(tl.Description)
+		for _, v := range tl.InputSchema["properties"].(map[string]any) {
+			prop, _ := v.(map[string]any)
+			check(stringArg(prop, "description"))
+		}
+	}
+	for _, word := range []string{"from", "call", "use", "with"} {
+		if bad := missing(word + " disk_types"); len(bad) != 1 || bad[0] != "disk_types" {
+			t.Errorf("%s missed invalid reference", word)
 		}
 	}
 }

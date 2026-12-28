@@ -66,6 +66,29 @@ func probeSources(t *testing.T) []probeSource {
 	return sources
 }
 
+// Only the standalone linker invocation in build_evo.sh may use -X
+// outside curl. A command prefix would also exempt chained requests.
+const probeGoBuild = `go build -trimpath -ldflags "-s -w -X main.version=${ver} -X main.commit=${commit} -X main.date=${date_iso}" -o "$bin/evo-real" ./cmd/evo`
+
+func probeMethodOutsideCurl(prefix string) bool {
+	isGoBuild := prefix == probeGoBuild
+	return !isGoBuild && probeMethod.MatchString(prefix)
+}
+
+func TestAPIProbeGoBuildRejectsShellCommands(t *testing.T) {
+	if probeMethodOutsideCurl(probeGoBuild) {
+		t.Fatal("standalone linker invocation rejected")
+	}
+	for _, extra := range []string{
+		"; request -X PUT", " | request -X PUT", " & request -X PUT",
+		" && request -X PUT", " || request -X PUT", " `request -X PUT`", " $(request -X PUT)",
+	} {
+		if !probeMethodOutsideCurl(probeGoBuild + extra) {
+			t.Errorf("unexpected build exemption for %q", probeGoBuild+extra)
+		}
+	}
+}
+
 // api-probe runs without the owner's approval on the observer's key: it
 // changes nothing by what it sends, not only by the key's rights. No PUT or
 // PATCH; a POST is the exchange of the key for a token or a price
@@ -118,10 +141,11 @@ func TestWorkflows_APIProbeChangesNothing(t *testing.T) {
 			}
 			// Isolate each curl (including command substitutions). In
 			// particular a later pipe to base64 -d is not a request body.
-			if !probeCurl.MatchString(l) && probeMethod.MatchString(l) {
+			parts := probeCurl.Split(l, -1)
+			if probeMethodOutsideCurl(parts[0]) {
 				t.Errorf("%s: request method outside an explicit curl: %s", src.name, l)
 			}
-			for _, tail := range probeCurl.Split(l, -1)[1:] {
+			for _, tail := range parts[1:] {
 				args, _, _ := strings.Cut(tail, "|")
 				args, _, _ = strings.Cut(args, ";")
 				if !strings.Contains(tail, "--connect-timeout ") || !strings.Contains(tail, "--max-time ") {

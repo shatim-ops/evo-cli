@@ -34,7 +34,7 @@ func previewProject(m map[string]any) (project, note string) {
 func TestPreviewProject_TargetDeclared(t *testing.T) {
 	r := New(nil)
 	for _, tl := range r.Tools() {
-		targets := targetArgs(tl.Name)
+		targets := tl.Decl.targetArgs()
 		// namedProject names the project of one resource: the first target
 		// the call gives. Several targets of one kind are spellings of one
 		// argument (pg_delete: id, cluster_id); targets of different kinds,
@@ -65,7 +65,7 @@ func TestPreviewProject_TargetDeclared(t *testing.T) {
 		if namesItsProject || tl.Decl.Project || len(targets) > 0 {
 			continue
 		}
-		for _, a := range checkedIDArgs(tl.Name) {
+		for _, a := range tl.Decl.checkedIDArgs() {
 			t.Errorf("%s addresses %s by id (%s) and sends no project: declare the argument the write lands in (idArg.target)",
 				tl.Name, a.kind.what, a.name)
 		}

@@ -8,6 +8,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -24,11 +28,12 @@ import (
 type mixedPreviewCloud struct {
 	provision.CloudAPI
 	reads *atomic.Int32
+	err   error
 }
 
 func (c mixedPreviewCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
 	c.reads.Add(1)
-	return []*provision.SGRule{{ID: "external", IPProtocol: "tcp", Direction: "ingress", PortRange: "80:80", Description: "private cloud text"}}, nil
+	return []*provision.SGRule{{ID: "external", IPProtocol: "tcp", Direction: "ingress", PortRange: "80:80", Description: "private cloud text"}}, c.err
 }
 
 func TestD13_TargetedDestroyPortRulesInHumanPreview(t *testing.T) {
@@ -112,7 +117,7 @@ func TestD6_D13_D14_DeployPortPlanAcrossCLIAndMCP(t *testing.T) {
 	toolEngine = func(o map[string]any) (*engine.Engine, error) {
 		e, err := original(o)
 		if err == nil {
-			e.Cloud = mixedPreviewCloud{e.Cloud, &reads}
+			e.Cloud = mixedPreviewCloud{CloudAPI: e.Cloud, reads: &reads}
 		}
 		return e, err
 	}
@@ -161,5 +166,197 @@ func TestD6_D13_D14_DeployPortPlanAcrossCLIAndMCP(t *testing.T) {
 		if q < 0 || !strings.Contains(errOut[:q], tc.add) || !strings.Contains(errOut[:q], tc.keep) || reads.Load() != before+1 {
 			t.Fatalf("D6/D13/D14 %s consent, reads %d: %s", tc.lang, reads.Load()-before, errOut)
 		}
+	}
+}
+
+func TestDeployPortReasonParity(t *testing.T) {
+	const canary = "FOREIGN_PROJECT_CANARY"
+	const body = "raw API error AUTH_FAILED 403 " + canary
+	for _, tc := range []struct {
+		name, reason string
+		update       bool
+		err          error
+	}{
+		{"create cloud failure", "cloud_read_failed", false, errors.New(body)},
+		{"update permission denied", "auth_or_permission", true, fmt.Errorf("list: %w", clerrors.New(clerrors.CodeAuthFailed, body, ""))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := withParityWorld(t)
+			saveProfile(t, "agent", pvProject)
+			t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
+			t.Setenv("CLOUDRU_SECRET", fakeSecret)
+			if tc.update {
+				_, done := recordDeployment(t, w)
+				t.Cleanup(done)
+				path := state.DefaultPath(w.dir)
+				sf, err := state.Read(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sf.ActiveDeployment().SecurityGroupID = "00000000-0000-0000-0000-0000000000c1"
+				if err := state.Write(path, sf); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n    ports: [\"80:80\"]\n")
+			}
+			var reads atomic.Int32
+			original := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := original(o)
+				if err == nil {
+					e.Cloud = mixedPreviewCloud{CloudAPI: e.Cloud, reads: &reads, err: tc.err}
+				}
+				return e, err
+			}
+			t.Cleanup(func() { toolEngine = original })
+			check := func(text string) {
+				t.Helper()
+				if strings.Contains(text, canary) || strings.Contains(text, "raw API error") || strings.Contains(text, "private cloud text") {
+					t.Fatalf("leaked cloud data: %s", text)
+				}
+				if writes := w.rt.takeWrites(); len(writes) != 0 {
+					t.Fatalf("preview wrote to cloud: %v", writes)
+				}
+			}
+			raw := stdioRaw(t, newParityServer(), "deploy", map[string]any{})
+			check(string(raw))
+			mcp := toolTextDetails(t, "deploy", raw)
+			p, ok := mcp["port_rules"].(map[string]any)
+			if !ok || reads.Load() != 1 || p["status"] != "not_checked" || p["reason"] != tc.reason || !reflect.DeepEqual(p["rules"], []any{}) || mcp["update"] != tc.update {
+				t.Fatalf("MCP preview %v, reads %d", mcp, reads.Load())
+			}
+			for _, args := range [][]string{{"deploy", "--dry-run", "--profile", "agent"}, {"tools", "call", "deploy", "--dry-run"}} {
+				newProcess()
+				before := reads.Load()
+				code, out, stderr := runCLI(t, "", append(args, "--json")...)
+				check(out + stderr)
+				got, ok := dryRunDetails(out)
+				if !ok || code != 0 || !reflect.DeepEqual(got["port_rules"], p) || reads.Load() != before+1 {
+					t.Fatalf("%v exit %d, reads %d: %s %s", args, code, reads.Load()-before, out, stderr)
+				}
+				newProcess()
+				code, out, stderr = runCLI(t, "", args...)
+				check(out + stderr)
+				if code != 0 || !strings.Contains(out+stderr, tc.reason) {
+					t.Fatalf("human %v exit %d: %s %s", args, code, out, stderr)
+				}
+			}
+		})
+	}
+}
+
+func TestDeployPortForeignProjectRefusal(t *testing.T) {
+	w := withParityWorld(t)
+	_, done := recordDeployment(t, w)
+	t.Cleanup(done)
+	const canary = "FOREIGN_PROJECT_CANARY"
+	path := state.DefaultPath(w.dir)
+	sf, err := state.Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := sf.ActiveDeployment()
+	d.ID, d.ProjectID, d.VMID, d.VMName, d.SecurityGroupID = canary, canary, canary, canary, canary
+	for _, tc := range []struct {
+		status, reason string
+		exit           int
+	}{
+		{"running", "CONFIG_INVALID", 2},
+		{"destroying", "VM_PROVISION_FAILED", 1},
+		{"error", "VM_PROVISION_FAILED", 1},
+	} {
+		d.Status = tc.status
+		if err := state.Write(path, sf); err != nil {
+			t.Fatal(err)
+		}
+		newProcess()
+		code, out, stderr := runCLI(t, "", "deploy", "--dry-run", "--json")
+		if code != tc.exit || !strings.Contains(out+stderr, tc.reason) || strings.Contains(out+stderr, canary) || len(w.rt.takeWrites()) != 0 {
+			t.Fatalf("foreign %s: exit %d: %s %s", tc.status, code, out, stderr)
+		}
+	}
+}
+
+// Route the list through the real Compute adapter, including error decoding
+// and HTTP retries. The default previewCloud supplies a successful group.
+type portGroupHTTPCloud struct{ parityCloud }
+
+func (c portGroupHTTPCloud) ListSecurityGroups(ctx context.Context, project string) ([]*provision.SecurityGroup, error) {
+	return c.previewCloud.CloudAPI.ListSecurityGroups(ctx, project)
+}
+
+func TestDeployPortGroupListHTTPParity(t *testing.T) {
+	const body = `{"message":"FOREIGN_PROJECT_CANARY_3013","detail":"RAW_CLOUD_SECRET_BODY_3013"}`
+	for _, tc := range []struct {
+		status   int
+		reason   string
+		liveExit int
+	}{
+		{http.StatusForbidden, "auth_or_permission", clerrors.ExitAuth},
+		{http.StatusInternalServerError, "cloud_read_failed", clerrors.ExitAPI},
+		{http.StatusServiceUnavailable, "cloud_read_failed", clerrors.ExitAPI},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			w := withParityWorld(t)
+			t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
+			t.Setenv("CLOUDRU_SECRET", fakeSecret)
+			writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n    ports: [\"80:80\"]\n")
+			original := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := original(o)
+				if err == nil {
+					e.Cloud = portGroupHTTPCloud{e.Cloud.(parityCloud)}
+				}
+				return e, err
+			}
+			t.Cleanup(func() { toolEngine = original })
+			var reads atomic.Int32
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups" && r.URL.Query().Get("project_id") == pvProject {
+					reads.Add(1)
+					return contractRT{status: tc.status, body: body}.RoundTrip(r)
+				}
+				if strings.HasSuffix(r.URL.Path, "/rules") {
+					t.Error("read rules without selecting a security group")
+				}
+				return nil, nil
+			}
+			check := func(surface, text string) int32 {
+				t.Helper()
+				if strings.Contains(text, "FOREIGN_PROJECT_CANARY") || strings.Contains(text, "RAW_CLOUD_SECRET_BODY") {
+					t.Errorf("%s leaked the group list error body", surface)
+				}
+				if writes := w.rt.takeWrites(); len(writes) != 0 {
+					t.Errorf("%s wrote to the cloud: %v", surface, writes)
+				}
+				return reads.Swap(0)
+			}
+			raw := stdioRaw(t, newParityServer(), "deploy", map[string]any{})
+			wantReads := check("MCP", string(raw))
+			mcp := toolTextDetails(t, "deploy", raw)
+			ports, ok := mcp["port_rules"].(map[string]any)
+			if wantReads == 0 || !ok || ports["status"] != "not_checked" || ports["reason"] != tc.reason || !reflect.DeepEqual(ports["rules"], []any{}) {
+				t.Fatalf("MCP group reads %d, port_rules %v", wantReads, ports)
+			}
+			newProcess()
+			code, out, stderr := runCLI(t, "", "deploy", "--dry-run", "--json")
+			got, ok := dryRunDetails(out)
+			if n := check("CLI JSON", out+stderr); code != 0 || !ok || n != wantReads || !reflect.DeepEqual(got["port_rules"], ports) {
+				t.Errorf("CLI JSON exit %d, reads %d (MCP %d), port_rules %v", code, n, wantReads, got["port_rules"])
+			}
+			newProcess()
+			code, out, stderr = runCLI(t, "", "deploy", "--dry-run")
+			if n := check("CLI text", out+stderr); code != 0 || n != wantReads || !strings.Contains(out+stderr, "not checked") || !strings.Contains(out+stderr, tc.reason) {
+				t.Errorf("CLI text exit %d, reads %d (MCP %d), expected unchecked preview with %s", code, n, wantReads, tc.reason)
+			}
+			// Outside dry-run the same read must still stop deployment
+			// before consent, with the original exit code and no API body.
+			newProcess()
+			code, out, stderr = runCLI(t, "", "deploy", "--json")
+			if n := check("live CLI", out+stderr); code != tc.liveExit || n != wantReads {
+				t.Errorf("live CLI exit %d (want %d), reads %d (want %d)", code, tc.liveExit, n, wantReads)
+			}
+		})
 	}
 }

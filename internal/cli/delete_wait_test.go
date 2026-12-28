@@ -114,6 +114,9 @@ func TestCADeleteCLI_InterruptionOnlyContinuesAStartedDelete(t *testing.T) {
 						cancel()
 						return nil, r.Context().Err()
 					}
+					if writes == 0 {
+						return contractRT{200, `{"name":"web","status":"RUNNING"}`}.RoundTrip(r)
+					}
 					return contractRT{200, `{"name":"web","status":"DELETING"}`}.RoundTrip(r)
 				case http.MethodDelete:
 					writes++
@@ -231,6 +234,9 @@ func TestCADeleteCLI_WaitForTwoMinutesOrClientDeadline(t *testing.T) {
 						return contractRT{200, `{"id":"op-web","done":false}`}.RoundTrip(r)
 					case http.MethodGet:
 						reads++
+						if deletes == 0 {
+							return contractRT{200, `{"name":"web","status":"RUNNING"}`}.RoundTrip(r)
+						}
 						now := time.Now()
 						if !stallAt.IsZero() && stalledAt == 0 && !now.Before(stallAt) {
 							stalledAt = now.Sub(accepted)

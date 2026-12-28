@@ -435,7 +435,7 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 	spec := findDbaasSpec(specs, specArg, cpu, ram)
 	if spec == nil {
 		menu, trunc := compactSpecs(specs, specMenuCap)
-		out := map[string]any{"resolved_version_id": versionID, "availability_zone": zone, "available_specifications": menu}
+		out := map[string]any{"resolved_version_id": versionID, "zone_id": zoneID, "availability_zone": zone, "available_specifications": menu}
 		if trunc > 0 {
 			out["specifications_truncated"] = trunc
 		}
@@ -480,7 +480,7 @@ func (s *Registry) planKafkaCreate(ctx context.Context, args map[string]any) (*P
 	if brokersNote != "" {
 		out["warning"] = brokersNote
 	}
-	return &Plan{Preview: out, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), createRequest: zoneID, Preview: out, Execute: func(ctx context.Context) (string, bool) {
 		body := map[string]any{
 			"name": name, "project_id": cli.ProjectID(), "version_id": versionID,
 			"specification_id": specID, "subnet_id": subnetID, "storage_gib": storage, "brokers": brokers,

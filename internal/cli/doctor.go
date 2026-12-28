@@ -63,6 +63,8 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 			if jerr := json.Unmarshal([]byte(text), &answer); jerr != nil {
 				return jerr
 			}
+			checks, _ := cmd.Context().Value(moduleChecksKey{}).([]tools.DoctorCheck)
+			answer.Checks = append(answer.Checks, checks...)
 			if p := cmdPrinter(cmd); p.IsJSON() {
 				// The checks and ok, as since v1.0: the error is the
 				// envelope in stderr.
@@ -98,6 +100,7 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 // checkLabels are the names of doctor's checks in the human column, in the
 // CLI's language (D6; Astra's list #1835): the JSON keeps the machine name.
 var checkLabels = map[string][2]string{
+	"modules":                {"modules", "модули"},
 	"version":                {"version", "версия"},
 	"update":                 {"update", "обновление"},
 	"config":                 {"config", "настройки"},

@@ -34,10 +34,12 @@ var sendCalls = map[string]bool{"CombinedOutput": true, "Output": true, "Run": t
 
 // uncountedClients are the HTTP clients of production code whose requests
 // are not counted as writes of a call: "file<TAB>function" → why; such a
-// function sends GET or HEAD alone. Every
+// function builds only GET or HEAD requests here. The gateway instead
+// counts the mutation RPC at sendMutation (TestGatewaySend). Every
 // other client goes over httpretry.Transport or httpretry.UserAgent, which
 // count (httpretry.CountWrites).
 var uncountedClients = map[string]string{
+	"internal/gateway/client.go\tmoduleHTTP":              "Session setup, discovery, reads and close share this transport. sendMutation counts the sole write with NoteWriteStrict before tools/call. No retries.",
 	"internal/verify/verify.go\tget":                      "a liveness probe of a port: a GET, which is no write",
 	"internal/cli/mcp.go\tnewMCPHealthcheckCmd":           "the healthcheck of evo's own server: a GET of 127.0.0.1",
 	"internal/updatecheck/updatecheck.go\tfetchLatestTag": "a read-only HEAD of github.com/cloud-ru/evo-cmcp/releases/latest (no writes, no retries, no X-Request-Id)",
@@ -181,7 +183,7 @@ func TestSendPoints_EveryWriteIsCounted(t *testing.T) {
 // context.WithoutCancel, which needs no line here.
 var freshContexts = map[string]string{
 	"internal/cli/main.go\trun":                         "the root of the process; the gate adds the counter per call",
-	"internal/cli/main.go\tnewRootCmd":                  "the root when cobra runs without a context (tests); nothing is sent before the gate",
+	"internal/cli/main.go\tbuildRootCmd":                "the root when cobra runs without a context (tests); nothing is sent before the gate",
 	"internal/cli/doctor.go\tdoctorLocal":               "doctor's local checks run no consented call: read-only HEAD of releases/latest bounded to 2s",
 	"internal/cli/completion.go\tcompleteValues":        "shell completion runs no consented call: reads alone",
 	"internal/cli/trees.go\tsecretRef.readRaw":          "reads a secret from the terminal; sends nothing",

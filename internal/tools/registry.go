@@ -32,7 +32,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +69,7 @@ type toolHandler = Handler
 
 // Tool is one registry entry.
 type Tool struct {
+	Title       string         `json:"title,omitempty"`
 	Name        string         `json:"name"`
 	Group       string         `json:"group"`
 	Mutating    bool           `json:"mutating"`
@@ -88,7 +88,7 @@ type Tool struct {
 	UntrustedOutput bool `json:"-"`
 	// CLI is the tool's command in the CLI (cliSpecs).
 	CLI CLISpec `json:"-"`
-	// Decl is the tool's declaration (decls).
+	// Decl belongs to this tool. Only built-ins default to the decls table.
 	Decl    Decl    `json:"-"`
 	Handler Handler `json:"-"`
 }
@@ -1195,14 +1195,9 @@ func supportsPreviewToken(name string) bool {
 }
 
 func declarePreviewToken(t Tool) {
-	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
-	if patterns == nil {
-		patterns = map[string]any{}
-		t.InputSchema["patternProperties"] = patterns
-	}
-	patterns["^preview_token$"] = map[string]any{
-		"type":      "string",
-		"minLength": 1,
+	props := t.InputSchema["properties"].(map[string]any)
+	props["preview_token"] = map[string]any{
+		"type": "string", "minLength": 1, "description": "Pass with confirmed=true",
 	}
 }
 
@@ -1491,6 +1486,12 @@ func (r *Registry) rememberPreviewToken(ctx context.Context, key, sig, token, no
 }
 
 func (r *Registry) checkPreviewSigWithToken(ctx context.Context, key, token string) (string, previewSigStatus) {
+	return r.lookupPreviewSig(ctx, key, token, false)
+}
+
+// Consume a stateless creation token under the same lock as the lookup.
+// Concurrent confirmations must never both authorize a write.
+func (r *Registry) lookupPreviewSig(ctx context.Context, key, token string, consumeStateless bool) (string, previewSigStatus) {
 	if key == "" {
 		return "", previewSigAbsent
 	}
@@ -1514,6 +1515,14 @@ func (r *Registry) checkPreviewSigWithToken(ctx context.Context, key, token stri
 					r.previewTokens[tokKey] = e
 				}
 				return "", previewSigStale
+			}
+			if consumeStateless {
+				e.statelessUntil = time.Time{}
+				if len(e.scopes) == 0 {
+					delete(r.previewTokens, tokKey)
+				} else {
+					r.previewTokens[tokKey] = e
+				}
 			}
 			return e.sig, previewSigValid
 		}
@@ -2040,8 +2049,8 @@ type callRecordsKey struct{}
 // budgeted stamps a call with its start (withCallStart) and notes in its
 // answer what earlier calls left.
 func (r *Registry) budgeted(name string, next Handler) Handler {
-	_, isDelete := deleteOf(name)
-	hardBudget := isDelete || (decls[name].ReserveTarget != nil && decls[name].Irreversible)
+	t, _ := r.Lookup(name)
+	hardBudget := t.Decl.Delete.arg != "" || (t.Decl.ReserveTarget != nil && t.Decl.Irreversible)
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
 			if raw, ok := args["project_id"].(string); ok && !r.argRefused(name, "project_id", raw) {
@@ -2051,7 +2060,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 			}
 		}
 		note := callerOf(ctx) == nil && (!r.projectBound || ctx.Value(callRecordsKey{}) == nil)
-		own := &callRecords{}
+		own := &callRecords{readOnlyPreview: t.Decl.External && !takesConsent(t)}
 		ctx = context.WithValue(r.withCallStart(ctx), callRecordsKey{}, own)
 		if until, bounded := ctx.Value(callUntilKey{}).(time.Time); hardBudget && bounded && !hasDeleteDeadline(ctx) {
 			// Start before project checks and the consent gate. A nested call
@@ -2064,7 +2073,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 		}
 		text, isErr := next(ctx, args)
 		if note {
-			text = r.notePending(ctx, text, own.ids, callOn(name, args))
+			text = r.notePending(ctx, text, own.ids, r.callOn(name, args))
 		}
 		return text, isErr
 	}
@@ -2082,45 +2091,11 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 		idx := make(map[string]int, len(tools))
 		for i := range tools {
 			t := &tools[i]
-			t.Decl = decls[t.Name]
-			t.Group = groupOf(t.Name)
-			t.Mutating = isMutating(*t)
-			t.InputSchema["additionalProperties"] = false
-			if !takesConsent(*t) {
-				// checkArgs accepts and ignores confirmed on these tools. Keep
-				// it outside properties, which declares actual consent gates.
-				t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
-			}
-			if networkCreate(t.Name) || (t.Decl.RetryReview != nil && !t.Decl.Irreversible) {
-				declareRetryConfirmation(*t)
-			}
-			if supportsPreviewToken(t.Name) {
-				declarePreviewToken(*t)
-			}
-			if t.Decl.Irreversible {
-				declarePreviewID(*t)
-			}
-			if takesConsent(*t) && t.Decl.PartialConsent == nil {
-				t.Description += " " + consentText(t.Name)
-			}
-			if t.UntrustedOutput = t.Decl.Untrusted.workload; t.UntrustedOutput {
-				t.Description += " " + untrustedOutputNote
-			}
-			t.CLI = t.Decl.CLI
-			ru := t.Decl.RU
-			t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
-			if t.UntrustedOutput {
-				t.DescriptionRU += " " + untrustedOutputNoteRU
-			}
-			t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
-			spec := listSpecs[t.Name]
-			spec.declare(t)
-			noEmptyValue(t, scopeArgs...)
-			noEmptyValue(t, t.Decl.Place...)
-			noEmptyValue(t, t.Decl.Source...)
-			noEmptyValue(t, t.Decl.Choice...)
-			noEmptyValue(t, spec.own...)
-			declareLegacyAliases(t)
+			// Cache derived schema and text, keeping the original declaration
+			// so each registry binds built-in defaults when it is created.
+			original := t.Decl
+			prepareTemplate(t)
+			t.Decl = original
 			idx[t.Name] = i
 		}
 		toolTemplates = tools
@@ -2129,10 +2104,68 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 	return toolTemplates, toolTemplateIndex
 }
 
+// prepareTemplate derives the same consent schema and descriptions for both
+// sources. The original object-get contract has a closed two-key schema.
+func prepareTemplate(t *Tool) {
+	t.bindDecl()
+	t.Mutating = isMutating(*t)
+	t.InputSchema["additionalProperties"] = false
+	if !takesConsent(*t) && !(t.Decl.External && t.Decl.Op.Kind == "") {
+		// checkArgs accepts and ignores confirmed on these tools. Keep
+		// it outside properties, which declares actual consent gates.
+		t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
+	}
+	if t.Decl.NetworkCreate || (t.Decl.RetryReview != nil && !t.Decl.Irreversible) {
+		declareRetryConfirmation(*t)
+	}
+	if supportsPreviewToken(t.Name) {
+		declarePreviewToken(*t)
+	}
+	if t.Decl.BindCreatePreview || t.Decl.Irreversible || (t.Decl.External && takesConsent(*t)) {
+		declarePreviewID(*t)
+	}
+	if takesConsent(*t) && t.Decl.PartialConsent == nil {
+		t.Description += " " + t.consentText()
+	}
+	t.deriveText()
+	if t.Decl.External {
+		return
+	}
+	spec := listSpecs[t.Name]
+	spec.declare(t)
+	noEmptyValue(t, scopeArgs...)
+	noEmptyValue(t, t.Decl.Place...)
+	noEmptyValue(t, t.Decl.Source...)
+	noEmptyValue(t, t.Decl.Choice...)
+	noEmptyValue(t, spec.own...)
+	declareLegacyAliases(t)
+}
+
+// deriveText is shared by built-ins and external operations. The declaration
+// owns both the CLI translation and the warning attached to both languages.
+func (t *Tool) deriveText() {
+	if t.UntrustedOutput = t.Decl.Untrusted.workload; t.UntrustedOutput {
+		t.Description += " " + untrustedOutputNote
+	}
+	ru := t.Decl.RU
+	t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
+	if t.UntrustedOutput {
+		if t.DescriptionRU != "" {
+			t.DescriptionRU += " "
+		}
+		t.DescriptionRU += untrustedOutputNoteRU
+	}
+	t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
+}
+
 // New builds the registry. factory is called by handlers that need an
 // engine (credentials, project, region).
 func New(factory EngineFactory) *Registry {
-	templates, idx := staticToolTemplates()
+	r, _ := NewWithExternal(factory, nil) // No external declarations can fail.
+	return r
+}
+
+func newRegistry(factory EngineFactory, templates []Tool, idx map[string]int) *Registry {
 	r := &Registry{
 		newEngine: factory,
 		tools:     slices.Clone(templates),
@@ -2142,13 +2175,18 @@ func New(factory EngineFactory) *Registry {
 	r.registerHandlers()
 	for i := range r.tools {
 		t := &r.tools[i]
-		t.Decl = decls[t.Name]
+		t.bindDecl()
 		// Deep-clone every tool's mutable schema tree and arg descriptions so
 		// independent Registry instances share no maps or slices, while
 		// callers that already copied Tool from this Registry still see
 		// in-place SetProjectBound updates.
 		t.InputSchema = deepCloneSchemaMap(t.InputSchema)
 		t.ArgDescriptionsRU = maps.Clone(t.ArgDescriptionsRU)
+		if t.Decl.External && takesConsent(*t) {
+			r.handlers[t.Name] = r.gated(t.Name, r.externalPlanner(*t))
+		} else if t.Handler != nil {
+			r.handlers[t.Name] = t.Handler
+		}
 		if h := r.handlers[t.Name]; h != nil {
 			toolCopy := *t
 			r.uncheckedTool(toolCopy, h)
@@ -2157,12 +2195,12 @@ func New(factory EngineFactory) *Registry {
 			// constructing a registry for one tool does not allocate wrapper
 			// chains for all others.
 			u := r.unchecked[toolCopy.Name]
-			name, schema := toolCopy.Name, toolCopy.InputSchema
+			name := toolCopy.Name
 			var outerOnce sync.Once
 			var outerHandler Handler
 			wrapped := func(ctx context.Context, args map[string]any) (string, bool) {
 				outerOnce.Do(func() {
-					outerHandler = markAlways(r.budgeted(name, outer(name, schema, u)))
+					outerHandler = markAlways(r.budgeted(name, outer(toolCopy, u)))
 				})
 				return outerHandler(ctx, args)
 			}
@@ -2170,11 +2208,24 @@ func New(factory EngineFactory) *Registry {
 		}
 		t.Handler = r.handlers[t.Name]
 	}
+	// The group enum belongs to this registry as well. Build it only after
+	// all declarations have been bound, including any external groups.
+	r.SetServed(nil)
 	return r
 }
 
+// A supplied declaration is complete. Never merge it with a built-in
+// declaration, even if the name happens to have a built-in prefix.
+func (t *Tool) bindDecl() {
+	if reflect.ValueOf(t.Decl).IsZero() {
+		t.Decl = decls[t.Name]
+	}
+	t.Group = t.Decl.group(t.Name)
+	t.CLI = t.Decl.CLI
+}
+
 func (r *Registry) decorateTool(t Tool, h Handler) Handler {
-	if _, ok := createdOf(t.Name); ok || targetArgs(t.Name) != nil {
+	if t.Decl.Created.declared() || t.Decl.targetArgs() != nil {
 		h = r.namedProject(t, h)
 	}
 	if echoed := t.Decl.EchoedArgs; echoed != nil {
@@ -2190,7 +2241,7 @@ func (r *Registry) projectAndRefsTool(t Tool, h Handler) Handler {
 	if refs := t.Decl.RefArgs; refs != nil {
 		h = r.resolveRefs(refs, h)
 	}
-	if t.Decl.Project {
+	if t.Decl.Project && !t.Decl.External {
 		h = r.requireProject(h)
 	}
 	return h
@@ -2233,6 +2284,10 @@ func (r *Registry) buildUncheckedTool(t Tool, h Handler) Handler {
 		}
 		plainOnce.Do(func() {
 			plain = r.intended(t, r.decorateTool(t, r.projectAndRefsTool(t, h)))
+			if t.Decl.External && t.Decl.Project {
+				// The provider needs a project even without --allow-project.
+				plain = r.admitCall(t, plain)
+			}
 		})
 		return plain(ctx, args)
 	}
@@ -2249,7 +2304,7 @@ func (r *Registry) buildUncheckedTool(t Tool, h Handler) Handler {
 			return inner(ctx, args)
 		}
 	}
-	return checkedVMGetSelector(t.Name, checkedCreateName(t.Name, checkedExclusiveArgs(t.Name, next)))
+	return checkedVMGetSelector(t.Name, checkedCreateName(t.Name, checkedExclusiveArgs(t, next)))
 }
 
 // Some handlers return errResult(ctx.Err()) when the caller's deadline
@@ -2305,7 +2360,7 @@ func (r *Registry) Wrap(name string, wrap func(next Handler) Handler) bool {
 	}
 	t, _ := r.Lookup(name)
 	r.unchecked[name] = wrap(next)
-	h := markAlways(r.budgeted(name, outer(name, t.InputSchema, r.unchecked[name])))
+	h := markAlways(r.budgeted(name, outer(t, r.unchecked[name])))
 	r.handlers[name] = h
 	for i := range r.tools {
 		if r.tools[i].Name == name {
@@ -2429,9 +2484,11 @@ func (r *Registry) SetProjectBound() {
 		if t.Name == "stack_plan" {
 			props := t.InputSchema["properties"].(map[string]any)
 			props["project_id"] = withMinLength(uuidProp("Allowed project UUID for this stack. Defaults to the current project."))
-			t.Decl.IDArgs = append(slices.Clone(decls[t.Name].IDArgs), idArg{name: "project_id", why: whyProjectArg})
+			if !slices.ContainsFunc(t.Decl.IDArgs, func(a idArg) bool { return a.name == "project_id" }) {
+				t.Decl.IDArgs = append(slices.Clone(t.Decl.IDArgs), idArg{name: "project_id", why: whyProjectArg})
+			}
 		}
-		if everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0 {
+		if t.Decl.RecordsChange() && len(t.Decl.targetArgs()) != 0 {
 			declareRetryConfirmation(*t)
 		}
 	}
@@ -2456,49 +2513,71 @@ func ErrResult(err error) string { return withoutAPIStatus(errResult(err)) }
 // BoolArg reads a boolean argument, def when it is absent.
 func BoolArg(args map[string]any, key string, def bool) bool { return boolArg(args, key, def) }
 
-// Groups returns the group names in alphabetical order.
+// Groups lists the built-in groups. Registry.Groups also sees the modules
+// of that registry, without adding them to any process-wide table.
 func Groups() []string {
-	seen := map[string]bool{}
-	for _, d := range decls {
-		if d.Group != "" {
-			seen[d.Group] = true
-		}
-	}
-	for _, p := range groupPrefixes {
-		seen[p.group] = true
-	}
-	out := make([]string, 0, len(seen))
-	for g := range seen {
-		out = append(out, g)
-	}
-	sort.Strings(out)
-	return out
+	templates, _ := staticToolTemplates()
+	return groupNames(templates)
 }
 
-// ParseToolsets reads a --toolsets list (evo mcp, evo agent setup): the
-// groups it names, lower-cased, without repeats, in the order given; nil
-// for every group ("all", or no group named). An unknown group is an error.
+func (r *Registry) Groups() []string { return visibleGroups(r.tools, r.served) }
+
+func groupNames(tools []Tool) []string { return visibleGroups(tools, nil) }
+
+func visibleGroups(tools []Tool, served func(string) bool) []string {
+	seen := map[string]bool{}
+	for i := range tools {
+		if tools[i].Decl.External && served != nil && !served(tools[i].Name) {
+			continue
+		}
+		if g := tools[i].Group; g != "" {
+			seen[g] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+// ParseToolsets parses the built-in groups for agent setup.
 func ParseToolsets(groups []string) ([]string, error) {
-	known := map[string]bool{}
-	for _, g := range Groups() {
-		known[g] = true
+	templates, _ := staticToolTemplates()
+	return parseToolsets(groups, templates)
+}
+
+// ParseToolsets accepts explicitly named module groups of this registry.
+// nil selects all built-ins. Keep "all" alongside explicit module groups
+// so callers can distinguish those two selections.
+func (r *Registry) ParseToolsets(groups []string) ([]string, error) {
+	return parseToolsets(groups, r.tools)
+}
+
+func parseToolsets(groups []string, tools []Tool) ([]string, error) {
+	externalGroup := map[string]bool{}
+	for i := range tools {
+		t := &tools[i]
+		externalGroup[t.Group] = externalGroup[t.Group] || t.Decl.External
 	}
 	var want []string
 	seen := map[string]bool{}
+	var external bool
 	for i, g := range groups {
 		g = strings.ToLower(strings.TrimSpace(g))
-		switch {
-		case g == "", seen[g]:
-		case g == "all":
-			return nil, nil
-		case !known[g]:
-			// Named by its place in the list, not repeated: anything typed
-			// may be a secret in the wrong place (Астра, #2371).
-			return nil, fmt.Errorf(i18n.T("unknown toolset (item %d of the list); known: all, %s", "неизвестный набор инструментов (элемент %d списка); допустимые: all, %s"), i+1, strings.Join(Groups(), ", "))
-		default:
-			seen[g] = true
-			want = append(want, g)
+		if g == "" {
+			return nil, fmt.Errorf(i18n.T("empty toolset (item %d of the list)", "пустой набор инструментов (элемент %d списка)"), i+1)
 		}
+		if seen[g] {
+			continue
+		}
+		isExternal, ok := externalGroup[g]
+		if g != "all" && !ok {
+			// Name the position only: a value typed by mistake may be a secret.
+			return nil, fmt.Errorf(i18n.T("unknown toolset (item %d of the list); known: all, %s", "неизвестный набор инструментов (элемент %d списка); допустимые: all, %s"), i+1, strings.Join(groupNames(tools), ", "))
+		}
+		external = external || isExternal
+		seen[g] = true
+		want = append(want, g)
+	}
+	if seen["all"] && !external {
+		return nil, nil
 	}
 	return want, nil
 }
@@ -2529,10 +2608,8 @@ var groupPrefixes = []struct{ prefix, group string }{
 	{"stack_", "stack"},
 }
 
-// groupOf returns the group of a tool, or "" when none matches (a test
-// keeps that from happening).
-func groupOf(name string) string {
-	if g := decls[name].Group; g != "" {
+func (d Decl) group(name string) string {
+	if g := d.Group; g != "" || d.External {
 		return g
 	}
 	for _, p := range groupPrefixes {
@@ -2566,6 +2643,25 @@ func (r *Registry) requireProject(next Handler) Handler {
 // code 2): it is the first step of a new setup, and 'evo configure' sets
 // both, while the project hint alone led to a second refusal.
 func (r *Registry) engineFor(ctx context.Context, overrides map[string]any) (*engine.Engine, error) {
+	required, _ := ctx.Value(needsProject{}).(bool)
+	eng, err := r.resolveProject(ctx, overrides, required)
+	if err != nil {
+		// Only built-ins probe the missing-key diagnostic on a missing
+		// project. Module admission never asks IAM for a token.
+		if eng != nil && (eng.Config.KeyID == "" || eng.Config.Secret == "") && eng.Auth != nil {
+			if _, authErr := eng.Auth.Token(ctx); authErr != nil {
+				return nil, authErr
+			}
+		}
+		return nil, err
+	}
+	return eng, nil
+}
+
+// resolveProject applies the call's project and the local factory policy
+// before authentication. Only a missing required project returns the local
+// engine alongside an error, for engineFor's setup diagnostic.
+func (r *Registry) resolveProject(ctx context.Context, overrides map[string]any, required bool) (*engine.Engine, error) {
 	if project := callProject(ctx); project != "" && overrides["ProjectID"] == nil {
 		overrides = maps.Clone(overrides)
 		if overrides == nil {
@@ -2574,17 +2670,11 @@ func (r *Registry) engineFor(ctx context.Context, overrides map[string]any) (*en
 		overrides["ProjectID"] = project
 	}
 	eng, err := r.newEngine(overrides)
-	if err != nil || eng == nil {
-		return eng, err
+	if err != nil {
+		return nil, err
 	}
-	if marked, _ := ctx.Value(needsProject{}).(bool); marked && eng.Config.ProjectID == "" {
-		if (eng.Config.KeyID == "" || eng.Config.Secret == "") && eng.Auth != nil {
-			// Without a key the IAM provider refuses at once, with no request.
-			if _, err := eng.Auth.Token(ctx); err != nil {
-				return nil, err
-			}
-		}
-		return nil, clierrors.ProjectRequired()
+	if required && (eng == nil || projectscope.Canonical(eng.Config.ProjectID) == "") {
+		return eng, clierrors.ProjectRequired()
 	}
 	return eng, nil
 }
@@ -2816,7 +2906,14 @@ func AlwaysListed(t Tool) bool { return t.Decl.AlwaysListed != "" }
 
 // SetServed tells the registry which tools the server serves (nil: all):
 // the cards of agent_skill mark the rest.
-func (r *Registry) SetServed(served func(name string) bool) { r.served = served }
+func (r *Registry) SetServed(served func(name string) bool) {
+	r.served = served
+	if skill, ok := r.Lookup("agent_skill"); ok {
+		props := skill.InputSchema["properties"].(map[string]any)
+		group := props["group"].(map[string]any)
+		group["enum"] = enumValues(r.Groups())
+	}
+}
 
 // SetStateDir declares the directory this registry works in: the one its
 // engines are built with (engine.StateDir). Every registry built with an
@@ -2854,7 +2951,10 @@ func HasSideEffects(t Tool) bool { return t.Decl.SideEffects != "" }
 // IsDestructive reports whether a mutating tool may delete or overwrite
 // data; the other mutating tools only add or change in place.
 func IsDestructive(t Tool) bool {
-	return t.Mutating && (strings.HasSuffix(t.Name, "_delete") || t.Decl.Destructive)
+	if t.Decl.External {
+		return t.Mutating && (t.Decl.Destructive || t.Decl.Op != nil && t.Decl.Op.MutationKind == "delete")
+	}
+	return t.Mutating && (t.Decl.Delete.arg != "" || t.Decl.Destructive)
 }
 
 // isMutating reports whether the tool changes state in the cloud.

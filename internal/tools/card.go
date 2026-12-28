@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -24,7 +23,12 @@ import (
 // of the evo skill it goes with; the form of consent is said there, once.
 // false for a group that is not.
 func GroupCard(group string) (string, bool) {
-	return groupCard(group, true, nil, false)
+	return New(nil).GroupCard(group)
+}
+
+// GroupCard includes tools mounted in this registry only.
+func (r *Registry) GroupCard(group string) (string, bool) {
+	return r.groupCard(group, true, r.served, false)
 }
 
 // cardLimit is the bytes a card may take: it is read into the context of
@@ -39,30 +43,36 @@ const cardLimit = 6000
 // (--toolsets, --read-only), marks each tool it does not serve.
 // bound, a server bound to its projects (--allow-project), answers a
 // repeat of a delete NOT_FOUND (H9): the card says so.
-func groupCard(group string, terminal bool, served func(string) bool, bound bool) (string, bool) {
-	if !slices.Contains(Groups(), group) {
-		return "", false
-	}
-	r := New(nil)
+func (r *Registry) groupCard(group string, terminal bool, served func(string) bool, bound bool) (string, bool) {
 	var rows, filters []string
+	var groupHelp string
 	missing := false
 	for _, t := range r.Tools() {
 		if t.Group != group {
 			continue
 		}
+		if t.Decl.External {
+			if served != nil && !served(t.Name) {
+				continue
+			}
+			groupHelp = t.Decl.GroupHelpEN
+		}
 		if terminal {
-			rows = append(rows, fmt.Sprintf("| `%s` | `%s` | %s | %s |", t.Name, cliCommand(t.Name), cardDoes(t, bound), cardIDs(t.Name)))
+			rows = append(rows, fmt.Sprintf("| `%s` | `%s` | %s | %s |", t.Name, t.cliCommand(), cardDoes(t, bound), cardIDs(t)))
 		} else {
 			name := "`" + t.Name + "`"
 			if served != nil && !served(t.Name) {
 				name += " (not on this server)"
 				missing = true
 			}
-			rows = append(rows, fmt.Sprintf("| %s | %s | %s |", name, cardDoes(t, bound), cardIDs(t.Name)))
+			rows = append(rows, fmt.Sprintf("| %s | %s | %s |", name, cardDoes(t, bound), cardIDs(t)))
 		}
 		if f := ListFilters(t); f != nil {
 			filters = append(filters, "`"+t.Name+"` — "+strings.Join(f, ", "))
 		}
+	}
+	if len(rows) == 0 {
+		return "", false
 	}
 	if served != nil && !missing {
 		// The other columns, the filters and the notes name tools of other
@@ -72,6 +82,9 @@ func groupCard(group string, terminal bool, served func(string) bool, bound bool
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# evo: the `%s` group\n\n", group)
+	if groupHelp != "" {
+		b.WriteString(groupHelp + "\n\n")
+	}
 	if terminal {
 		fmt.Fprintf(&b, "<!-- Generated from the tool registry of evo: 'evo agent skill --group %s' prints it. -->\n\n", group)
 		fmt.Fprintf(&b, "%d tools. Consent, exit codes and untrusted answers: the rules of the `evo` skill. "+
@@ -137,6 +150,8 @@ var cardNotes = map[string][]string{
 	},
 	"snat": {"After an interrupted `snat_create`, check the gateway name, Public sNAT type and zone ID with `snat_list`. " + networkRetryCard},
 	"vm": {
+		"`provision` creates a bare VM. For docker-compose: use 'deploy'.",
+		"Keep the same working directory across calls. Preserve state_dir (key, state) for this VM.",
 		"Give the owner the relative `access_file` path when present and do not read the password file. Over HTTP, supply the owner’s public SSH key in the image’s key field.",
 		"`provision` fills SSH key, VM name, login and password, refuses missing image/region or undeclared `image_metadata`, and opens `ports` in the zone's shared security group (omitted `cidr` opens to the whole internet; `destroy` deletes evo's rules).",
 		"`provision` `wait`: omitted returns `creating` after ~45 s over MCP and waits in CLI; `wait=false` returns `creating` at once; `wait=true` waits for VM start (may exceed the client's tool timeout).",
@@ -152,10 +167,11 @@ var cardNotes = map[string][]string{
 		"`history` with `check` writes nothing. `would_close`: a read by id with the call's key answers «not found» — removed, or this key no longer sees it. For PostgreSQL and Redis, a matching cluster in ERASED or DELETED is omitted from `live`; `checked.gone` counts the reads that found that state. `check_result: cleanup_unconfirmed` keeps a partial destroy in `live`: a floating IP may still be billed or a port rule may still be open. Check the floating IP and rules listed in the destroy result for that VM. Follow its cleanup hint with the person's approval. If a local receipt is required, ask the person to check it in the original state directory. Other values: `there`, `read_failed` (403, 429, 5xx: not checked), `other_key` (check with that key), `no_key`, `no_read_by_id` (read it with the tool of `check`), `not_by_id` (an outcome not known: read by the name), `no_project`, `in_parent`, `too_new` (made under 10 minutes ago), `later_line`, `over_budget` (call again).",
 	},
 	"ca": {
+		"`ca_start` resumes billing while the app runs.",
 		"A Container App's `name` is an RFC 1123 label: lowercase letters, digits and '-', 1-63 characters.",
 	},
 	"deploy": {
-		"In a `deploy` preview, `port_rules` is an object with `status`, `source`, `rules` and `lines`. A checked rule names its action and cleanup outcome when reused. In a `destroy` preview by `vm_id` or `name`, `port_rules` remains an array of strings describing rules to delete or keep.",
+		"In a `deploy` preview, `port_rules` is an object with `status`, `source`, `rules` and `lines`. A checked rule names its action and cleanup outcome when reused. Only `status: not_checked` adds `reason`. Check in order for `project_boundary`, `invalid_vm_state` (destroying or error) and `compose_unreadable`. No published ports or an accessible update without a recorded group gives `not_applicable`. Otherwise check for `missing_parameters`, then `auth_or_permission` or `cloud_read_failed`. Never infer open ports from an unchecked preview. In a `destroy` preview by `vm_id` or `name`, `port_rules` remains an array of strings describing rules to delete or keep.",
 		"`deploy` reaches the VM over SSH: outbound port 22 must be open from the machine evo runs on.",
 		"`deploy` refuses the compose file of another deployment of its directory; the VM is `evo-<project_name>`: the project name of evo's configuration, else the directory's name.",
 		"One `deploy` at a time in a directory: another answers `STATE_LOCKED`; wait for the first.",
@@ -214,7 +230,10 @@ func cardNotesFor(group string, terminal bool) []string {
 
 // cardDoes is what a tool does, as the declarations say it.
 func cardDoes(t Tool, bound bool) string {
-	if c, ok := createdOf(t.Name); ok {
+	if t.Decl.External && t.Description != "" {
+		return strings.ReplaceAll(t.Description, "|", `\|`)
+	}
+	if c := t.Decl.Created; c.declared() {
 		var parts []string
 		switch {
 		case c.id != "":
@@ -232,7 +251,7 @@ func cardDoes(t Tool, bound bool) string {
 		}
 		return "creates: " + strings.Join(parts, "; ")
 	}
-	if _, ok := deleteOf(t.Name); ok {
+	if t.Decl.Delete.arg != "" {
 		if bound {
 			// alreadyDeleted on a server bound to its projects (H9).
 			return "deletes; a repeat answers `NOT_FOUND`"
@@ -254,9 +273,9 @@ func cardDoes(t Tool, bound bool) string {
 }
 
 // cardIDs are where the id arguments of a tool come from: "`arg` ← `list`".
-func cardIDs(tool string) string {
+func cardIDs(t Tool) string {
 	var out []string
-	for _, a := range decls[tool].IDArgs {
+	for _, a := range t.Decl.IDArgs {
 		listTool := a.listTool
 		if listTool == "" && a.kind != nil {
 			listTool = a.kind.listTool
@@ -278,8 +297,9 @@ func (r *Registry) handleAgentSkill(ctx context.Context, args map[string]any) (s
 			Tools    int    `json:"tools"`
 			OnServer *int   `json:"on_server,omitempty"`
 		}
-		rows := make([]row, 0, len(Groups()))
-		for _, g := range Groups() {
+		groups := r.Groups()
+		rows := make([]row, 0, len(groups))
+		for _, g := range groups {
 			x := row{Name: g}
 			on := 0
 			for _, t := range r.tools {
@@ -300,11 +320,11 @@ func (r *Registry) handleAgentSkill(ctx context.Context, args map[string]any) (s
 	}
 	// The command prints the card of a terminal; the server answers the
 	// one without it.
-	card, ok := groupCard(group, callerOf(ctx) != nil, r.served, r.projectBound)
+	card, ok := r.groupCard(group, callerOf(ctx) != nil, r.served, r.projectBound)
 	if !ok {
 		return errResult(clierrors.New(clierrors.CodeUsage,
 			i18n.T("unknown group", "неизвестная группа"),
-			i18n.Tf("Groups: %s.", "Группы: %s.", strings.Join(Groups(), ", ")))), true
+			i18n.Tf("Groups: %s.", "Группы: %s.", strings.Join(r.Groups(), ", ")))), true
 	}
 	return toJSON(map[string]any{"group": group, "skill": card}), false
 }

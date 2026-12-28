@@ -151,7 +151,7 @@ func (s *Registry) planSnatCreate(ctx context.Context, args map[string]any) (*Pl
 		"will_create": will,
 		"preview":     card,
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: eng.Config.ProjectID, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		gw, err := eng.Cloud.CreateNATGateway(ctx, provision.CreateNATGatewayRequest{
 			Name:               name,

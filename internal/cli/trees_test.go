@@ -737,3 +737,70 @@ func TestSecurityGroups_TableShowsRuleIDs(t *testing.T) {
 		})
 	}
 }
+
+func TestDiskListBareMetalTable(t *testing.T) {
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+	w := withParityWorld(t)
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/disks" {
+			return nil, nil
+		}
+		return consentJSON(http.StatusOK, `{"items":[
+			{"id":"bm-disk","state":"in_use","vms":[],"servers":[{"id":"s1","name":"bm-1"},{"id":"s2"}]},
+			{"id":"vm-disk","state":"in_use","vms":[{"id":"v1","name":"web"}]},
+			{"id":"free-disk","state":"available","vms":[]},
+			{"id":"unknown-disk","state":"available","servers":"bad","vms":[]}
+		],"total":4}`), nil
+	}
+	for _, tc := range []struct {
+		lang, filter, title string
+		want, absent        []string
+	}{
+		{i18n.RU, "", "Серверы Bare Metal", []string{"bm-1,s2", "web", "free-disk", "unknown-disk"}, nil},
+		{i18n.EN, "--attached=true", "SERVERS", []string{"bm-1,s2", "web"}, []string{"free-disk", "unknown-disk"}},
+		{i18n.RU, "--attached=false", "Серверы Bare Metal", []string{"free-disk"}, []string{"vm-disk", "bm-disk", "unknown-disk"}},
+	} {
+		t.Setenv("EVO_LANG", tc.lang)
+		i18n.SetLang(tc.lang)
+		args := []string{"disk", "list"}
+		if tc.filter != "" {
+			args = append(args, tc.filter)
+		}
+		newProcess()
+		code, out, stderr := runCLI(t, "", args...)
+		// A filtered table starts with a selection summary.
+		var header string
+		for line := range strings.SplitSeq(out, "\n") {
+			if strings.HasPrefix(line, "ID ") {
+				header = line
+				break
+			}
+		}
+		if code != 0 || !strings.HasSuffix(strings.TrimSpace(header), tc.title) {
+			t.Fatalf("%v: exit %d, output %q, stderr %q", args, code, out, stderr)
+		}
+		for _, value := range tc.want {
+			if !strings.Contains(out, value) {
+				t.Errorf("%v: missing %q in %s", args, value, out)
+			}
+		}
+		for _, value := range tc.absent {
+			if strings.Contains(out, value) {
+				t.Errorf("%v: unexpected %q in %s", args, value, out)
+			}
+		}
+	}
+}
+
+func TestPreviewTokenFlags(t *testing.T) {
+	for _, path := range [][]string{{"vm", "create"}, {"deploy", "apply"}} {
+		cmd, _, err := newRootCmd().Find(path)
+		if err != nil || cmd.Name() != path[1] {
+			t.Fatalf("find %v: %v", path, err)
+		}
+		if cmd.Flag("preview-token") != nil {
+			t.Errorf("%v exposes a generated --preview-token flag", path)
+		}
+	}
+}

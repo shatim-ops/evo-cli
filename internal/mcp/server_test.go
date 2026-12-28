@@ -200,12 +200,12 @@ func TestToolsList_Annotations(t *testing.T) {
 		sensitive[tl.Name] = tools.IsSensitive(tl)
 		sideEffects[tl.Name] = tools.HasSideEffects(tl)
 	}
-	for _, name := range []string{"stack_status", "k8s_kubeconfig"} {
+	for _, name := range []string{"stack_status"} {
 		if !sideEffects[name] || mutating[name] {
 			t.Errorf("%s: side effects=%v mutating=%v, want a read with side effects", name, sideEffects[name], mutating[name])
 		}
 	}
-	for _, name := range []string{"secret_value", "cert_private_key"} {
+	for _, name := range []string{"secret_value", "cert_private_key", "k8s_kubeconfig"} {
 		if !sensitive[name] || mutating[name] {
 			t.Errorf("%s: sensitive=%v mutating=%v, want a sensitive read", name, sensitive[name], mutating[name])
 		}
@@ -214,7 +214,7 @@ func TestToolsList_Annotations(t *testing.T) {
 		"s3_rm": true, "s3_put": true, "k8s_kubectl": true, "k8s_apply": true, "k8s_helm": true, "k8s_add_addon": true,
 		// vm_stop takes the service down and may lose what the VM held in
 		// memory (D99, §4.3).
-		"vm_stop": true,
+		"ca_stop": true, "vm_stop": true, "disk_detach": true, "close_ports": true,
 		// Unlinking stops DNS resolution in the selected VPC.
 		"dns_zone_unlink": true,
 		// A scale down deletes nodes with the data on their disks (D99).
@@ -383,4 +383,40 @@ func TestRunContext_WriteResponseWrapsCause(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Exercise the wire response as well as ListTools: the project-specific
+// schema must be present, and the complete published list must fit.
+func TestToolsList_AllowProjectFitsBudget(t *testing.T) {
+	s := newTestServer(t)
+	s.SetProjectBound()
+	var out bytes.Buffer
+	if err := s.Run(strings.NewReader(initLine+"\n"+`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	_, payload, _ := bytes.Cut(out.Bytes(), []byte("\n"))
+	var response struct {
+		Result struct{ Tools json.RawMessage }
+	}
+	if err := json.Unmarshal(payload, &response); err != nil {
+		t.Fatal(err)
+	}
+	raw := response.Result.Tools
+	var entries []Tool
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > maxToolsListBytes || len(entries) != len(s.ListTools()) {
+		t.Fatalf("project-bound tools/list: %d bytes, %d tools", len(raw), len(entries))
+	}
+	for _, entry := range entries {
+		if entry.Name == "stack_plan" {
+			props, _ := entry.InputSchema["properties"].(map[string]any)
+			if props["project_id"] == nil {
+				t.Fatal("missing project_id in project-bound stack_plan")
+			}
+			return
+		}
+	}
+	t.Fatal("missing stack_plan")
 }

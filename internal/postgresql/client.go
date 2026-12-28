@@ -309,7 +309,8 @@ func (c *Client) CreateUser(ctx context.Context, clusterID string, body map[stri
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, c.apiError(status, data)
+		// Any error body can echo the password. Classify by status alone.
+		return nil, c.apiError(status, nil)
 	}
 	// The receipt names the user (User.name, required).
 	return receipt.Decode(data, receipt.Text("name"))

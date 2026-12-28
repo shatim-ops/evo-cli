@@ -77,7 +77,7 @@ func TestAccessFileCards_InstructNotToReadPasswordFiles(t *testing.T) {
 		if !strings.Contains(cliCard, "do not read the password file") {
 			t.Errorf("%s CLI card does not tell agent not to read password file:\n%s", group, cliCard)
 		}
-		mcpCard, ok := groupCard(group, false, nil, false)
+		mcpCard, ok := New(nil).groupCard(group, false, nil, false)
 		if !ok {
 			t.Fatalf("missing MCP card for %s", group)
 		}

@@ -78,7 +78,7 @@ func TestWorkflows_QwenScopeCoversSensitiveCode(t *testing.T) {
 			t.Errorf("%s no longer defines %s: update the scope of qwen-review.sh to the file that does", file, strings.TrimSuffix(fn, "("))
 		}
 	}
-	for _, dir := range []string{"internal/auth", "internal/confirm", "internal/config"} {
+	for _, dir := range []string{"internal/auth", "internal/confirm", "internal/config", "internal/gateway"} {
 		if !strings.Contains(s, dir+"/*") {
 			t.Errorf("qwen-review.sh: %s/* is not in the scope of the review", dir)
 		}

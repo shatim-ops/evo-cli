@@ -6,7 +6,6 @@ package sgrules
 
 import (
 	"context"
-
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -52,14 +51,7 @@ func FindLabeled(ctx context.Context, cloud provision.CloudAPI, projectID, vmID,
 	if vmID == "" || cloud == nil {
 		return nil, nil
 	}
-	held := map[[2]string]bool{}
-	if sf != nil {
-		for _, d := range sf.Deployments {
-			for _, r := range d.OpenedRules {
-				held[[2]string{r.SecurityGroupID, r.ID}] = true
-			}
-		}
-	}
+	held := heldRules(sf)
 	groups, err := provision.ReadSecurityGroupsForCleanup(ctx, cloud, projectID)
 	if err != nil {
 		return nil, err
@@ -78,11 +70,14 @@ func FindLabeled(ctx context.Context, cloud provision.CloudAPI, projectID, vmID,
 			continue
 		}
 		for _, r := range rules {
-			if r == nil || r.ID == "" || held[[2]string{g.ID, r.ID}] || r.Direction != "ingress" || labelVM(r.Description) != vmID {
+			if r == nil || r.ID == "" || r.Direction != "ingress" || labelVM(r.Description) != vmID {
 				continue
 			}
 			lo, _, _ := portRange(r.PortRange)
-			out = append(out, Planned{Rule: state.SGRule{ID: r.ID, SecurityGroupID: g.ID, Port: PortKey(strings.ToLower(r.IPProtocol), lo)}, VMID: vmID})
+			rule := state.SGRule{ID: r.ID, SecurityGroupID: g.ID, Port: PortKey(strings.ToLower(r.IPProtocol), lo)}
+			if !held(rule) {
+				out = append(out, Planned{Rule: rule, VMID: vmID})
+			}
 		}
 	}
 	return out, firstErr
@@ -101,29 +96,47 @@ func inZone(g *provision.SecurityGroup, zoneID, zoneName string) bool {
 		(zoneName != "" && (strings.EqualFold(g.AvailabilityZoneName, zoneName) || g.AvailabilityZoneID == zoneName))
 }
 
+// heldRules excludes recorded rules from label discovery, both at preview
+// and under the state lock. A missing group leaves the rule ID protected in
+// every group. Without a rule ID, a port can only veto adoption, never prove
+// ownership. A missing port or group cannot narrow that veto.
+func heldRules(sf *state.File) func(state.SGRule) bool {
+	ids := map[[2]string]bool{}
+	ports := map[[2]string]bool{}
+	if sf != nil {
+		for _, d := range sf.Deployments {
+			for _, r := range d.OpenedRules {
+				if r.ID != "" {
+					ids[[2]string{r.SecurityGroupID, r.ID}] = true
+				} else {
+					ports[[2]string{r.SecurityGroupID, Label(r.Port)}] = true
+				}
+			}
+		}
+	}
+	return func(r state.SGRule) bool {
+		for _, group := range []string{r.SecurityGroupID, ""} {
+			if ids[[2]string{group, r.ID}] || ports[[2]string{group, Label(r.Port)}] || ports[[2]string{group, ""}] {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 // TrackLabeled adds only the approved exact IDs, before issuing a DELETE.
 // The target keeps failed receipts even if its VM came from another folder.
 func TrackLabeled(sf *state.File, rec *state.DeploymentRecord, rules []Planned) {
+	if len(rules) == 0 {
+		return
+	}
+	held := heldRules(sf)
 	for _, p := range rules {
-		if p.VMID == "" || p.VMID != rec.VMID || p.Rule.ID == "" || p.Rule.SecurityGroupID == "" {
+		if p.VMID == "" || p.VMID != rec.VMID || !hasRuleIDs(p.Rule.ID, p.Rule.SecurityGroupID) || held(p.Rule) {
 			continue
 		}
-		held := false
-		for _, d := range sf.Deployments {
-			for _, r := range d.OpenedRules {
-				if r.ID == p.Rule.ID && r.SecurityGroupID == p.Rule.SecurityGroupID {
-					held = true
-					break
-				}
-			}
-			if held {
-				break
-			}
-		}
-		if !held {
-			rule := p.Rule
-			rule.LabelVMID = p.VMID
-			addRule(rec, rule)
-		}
+		rule := p.Rule
+		rule.LabelVMID = p.VMID
+		addRule(rec, rule)
 	}
 }

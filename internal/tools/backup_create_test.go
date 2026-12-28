@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -38,6 +40,8 @@ const (
 // up, the backups already kept, and the backup a POST makes — created after
 // readyAfter reads of its card.
 type createWorld struct {
+	disk       map[string]any
+	disks      []map[string]any
 	mu         sync.Mutex
 	kept       []string // backups of the disk already kept: their JSON
 	posts      []string
@@ -60,14 +64,22 @@ func (w *createWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 	rec := httptest.NewRecorder()
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks/"+bcDisk:
+		if w.disk != nil {
+			_ = json.NewEncoder(rec).Encode(w.disk)
+			break
+		}
 		_, _ = rec.WriteString(`{"id":"` + bcDisk + `","name":"data","size":10,"project_id":"` + raProject + `","availability_zone":{"name":"ru.AZ-1"}}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks/"+bcForeign:
 		_, _ = rec.WriteString(`{"id":"` + bcForeign + `","name":"theirs","size":10,"project_id":"00000000-0000-4000-8000-0000000000f0"}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+bcVM:
 		_, _ = rec.WriteString(`{"id":"` + bcVM + `","name":"web","state":"running"}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks":
+		if w.disks != nil {
+			_ = json.NewEncoder(rec).Encode(map[string]any{"items": w.disks, "total": len(w.disks)})
+			break
+		}
 		_, _ = rec.WriteString(`{"items":[{"id":"x1","name":"boot","size":20,"availability_zone":{"name":"ru.AZ-1"},"vms":[{"id":"` + bcVM + `"}]},` +
-			`{"id":"x2","name":"data","size":30,"vms":[{"id":"` + bcVM + `"}]},{"id":"x3","name":"other","size":99,"vms":[]},` +
+			`{"id":"x2","name":"data","size":30,"vms":[{"id":"` + bcVM + `"}]},{"id":"x3","name":"other","size":99,"state":"available"},` +
 			`{"id":"` + bcDisk + `","name":"data","size":10,"vms":[]}],"total":4}`)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
 		_, _ = rec.WriteString(`{"items":[{"id":"` + bcVM + `","name":"web","state":"running"}],"total":1}`)
@@ -186,11 +198,61 @@ func TestBackupCreate_Preview(t *testing.T) {
 		t.Errorf("the preview sent %v", w.posts)
 	}
 
-	// A VM: its size is the sum of its disks.
+	// Only the VM’s two disks count. The unrelated available disk omits vms.
 	m, text, _ = callNamed(t, createRegistry(t, &createWorld{}), "backup_create", map[string]any{"vm_id": bcVM, "name": "vm-copy"})
 	will, _ = m["will_create"].(map[string]any)
 	if will["resource_type"] != "virtual_machine" || will["resource_size_gb"] != float64(50) || will["resource_disks"] != float64(2) {
 		t.Errorf("a VM: want its two disks and 50 GB: %s", text)
+	}
+}
+
+func TestBackupCreate_UnknownSize(t *testing.T) {
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+	attached := []any{map[string]any{"id": bcVM}}
+	for _, tc := range []struct {
+		name  string
+		disk  map[string]any
+		disks []map[string]any
+	}{
+		{name: "missing", disk: map[string]any{"id": bcDisk}},
+		{name: "null", disk: map[string]any{"id": bcDisk, "size": nil}},
+		{name: "zero", disk: map[string]any{"id": bcDisk, "size": 0}},
+		{name: "partial", disks: []map[string]any{
+			{"id": "x1", "vms": attached, "size": 20},
+			{"id": "x2", "vms": attached},
+		}},
+		{name: "no disks", disks: []map[string]any{}},
+		{name: "overflow", disks: []map[string]any{
+			{"id": "x1", "vms": attached, "size": float64(math.MaxInt/2 + 1)},
+			{"id": "x2", "vms": attached, "size": float64(math.MaxInt/2 + 1)},
+		}},
+	} {
+		for lang, want := range map[string]string{i18n.EN: "unknown", i18n.RU: "неизвестно"} {
+			for _, surface := range []string{"cli", "mcp:stdio"} {
+				t.Run(tc.name+"/"+lang+"/"+surface, func(t *testing.T) {
+					i18n.SetLang(lang)
+					ctx := WithConsentSession(t.Context(), surface)
+					if surface == "cli" {
+						ctx = WithCaller(ctx, &Caller{JSON: true})
+					}
+					w := &createWorld{disk: tc.disk, disks: tc.disks}
+					args := map[string]any{"name": "copy"}
+					count := 1
+					if tc.disk != nil {
+						args["disk_id"] = bcDisk
+					} else {
+						args["vm_id"] = bcVM
+						count = len(tc.disks)
+					}
+					m, text, _ := callNamedWithCtx(t, ctx, createRegistry(t, w), "backup_create", args)
+					will, _ := m["will_create"].(map[string]any)
+					if m["status"] != "confirmation_required" || will["resource_size_gb"] != want || will["resource_disks"] != float64(count) || len(w.posts) != 0 {
+						t.Fatalf("want %d disks, size %q and no writes: %s", count, want, text)
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -441,5 +503,35 @@ func TestBackupCreate_AtTheLimitSaysTheReadsThatFailed(t *testing.T) {
 	m, text, _ = callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"disk_id": bcDisk, "name": "before-change", "confirmed": true, "wait": false})
 	if _, has := m["last_read_at"]; has || m["failed_reads"] != nil {
 		t.Errorf("wait=false: the answer names reads of a wait: %s", text)
+	}
+}
+
+func TestBackupCreateRejectsUnreadableDiskVMs(t *testing.T) {
+	for name, disk := range map[string]map[string]any{
+		"invalid":               {"id": bcDisk, "vms": "bad"},
+		"omitted on Bare Metal": {"id": bcDisk, "state": "in_use", "servers": []any{map[string]any{"id": "bm-1"}}},
+		"omitted in use":        {"id": bcDisk, "state": "in_use"},
+		"null":                  {"id": bcDisk, "state": "available", "vms": nil},
+		"invalid servers":       {"id": bcDisk, "vms": []any{}, "servers": "bad"},
+		"available with server": {"id": bcDisk, "state": "available", "servers": []any{map[string]any{"id": "bm-1"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := &createWorld{disks: []map[string]any{disk}}
+			m, text, failed := callNamed(t, createRegistry(t, w), "backup_create", map[string]any{"name": "copy", "vm_id": bcVM})
+			if !failed || m["reason"] != "API_ERROR" || m["preview"] != nil || len(w.posts) != 0 {
+				t.Fatal(text)
+			}
+		})
+	}
+}
+
+func TestDiskSizeGB(t *testing.T) {
+	if size, ok := diskSizeGB(float64(20)); !ok || size != 20 {
+		t.Fatalf("valid size: %d, %t", size, ok)
+	}
+	for _, v := range []any{nil, "20", 20, false, 0.0, -1.0, 2.5, math.NaN(), math.Inf(1), math.Inf(-1), float64(math.MaxInt + 1)} {
+		if size, ok := diskSizeGB(v); ok || size != 0 {
+			t.Errorf("invalid size %v returned %d, %t", v, size, ok)
+		}
 	}
 }

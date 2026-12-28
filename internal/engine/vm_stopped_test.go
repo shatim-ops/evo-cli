@@ -81,6 +81,22 @@ func stoppedEngine(t *testing.T, cloud *mockCloudAPI) (*Engine, *mockDeployer, s
 	return eng, dep, dir
 }
 
+func TestDestroy_RecordedVMRebuilding(t *testing.T) {
+	cloud := vmIn("rebuilding")
+	cloud.deleteVMFn = func(context.Context, string) error {
+		t.Fatal("DELETE sent during a VM rebuild")
+		return nil
+	}
+	eng, _, _ := stoppedEngine(t, cloud)
+	_, _, previewErr := eng.DestroyPreview(context.Background())
+	destroyErr := eng.Destroy(context.Background(), DestroyOptions{Force: true})
+	for _, err := range []error{previewErr, destroyErr} {
+		if err == nil || clerrors.Reason(err) != clerrors.CodeUsage || !strings.Contains(err.Error(), "rebuilding") {
+			t.Errorf("destroy during rebuild: got %v, want USAGE naming rebuilding", err)
+		}
+	}
+}
+
 func TestLogsVerifyDeploy_RejectVMIdentityErrorBeforeConnecting(t *testing.T) {
 	cloud := &mockCloudAPI{getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
 		return nil, provision.ValidateVMID("other-vm", id)
@@ -214,7 +230,7 @@ func TestLogsVerify_ARunningVMOrAFailedReadIsAsBefore(t *testing.T) {
 	}
 }
 
-// A VM that vm_start or vm_reboot is taking up (starting, rebooting) is
+// A VM that is starting, rebooting or rebuilding is
 // waited for as before — the command goes to SSH and to the probe — but a
 // failure then names the state as its cause and vm_get as the step, with
 // the reason and the exit code the command had: logs and verify used to
@@ -222,7 +238,7 @@ func TestLogsVerify_ARunningVMOrAFailedReadIsAsBefore(t *testing.T) {
 // thing an agent tries is a delete (the interim delta audit of 1.9,
 // FB19I-5; D104 left these states out when vm_reboot came after it).
 func TestLogsVerify_AFailureOnAVMOnItsWayUpNamesTheState(t *testing.T) {
-	for _, status := range []string{"starting", "rebooting"} {
+	for _, status := range []string{"starting", "rebooting", "rebuilding"} {
 		eng, dep, _ := stoppedEngine(t, vmIn(status))
 		err := eng.Logs(context.Background(), LogsOptions{Tail: 10})
 		transitCause(t, "logs", status, clerrors.CodeSSHAuthFailed, err)

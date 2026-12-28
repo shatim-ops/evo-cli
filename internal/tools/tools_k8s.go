@@ -230,44 +230,69 @@ func (p k8sPlan) resolved() map[string]any {
 	return out
 }
 
-// pickK8sFlavor is the flavor of the masters (k8s_create, k8s_plan) or of
-// the nodes (k8s_add_nodepool), one choice for both (FB123-6): want by its
-// name, else the smallest without a GPU with cpu and ram, ties by name and
-// id whatever the order of the catalogue (D27). An explicit name that is
-// not in the catalogue, or one with a GPU, is refused for what it is, not
-// as a want of cpu and ram nobody asked (FB123-7). USAGE either way.
-func pickK8sFlavor(flavors []mk8s.Flavor, want string, cpu, ram int) (mk8s.Flavor, error) {
-	hint := i18n.T("k8s_options lists the flavors.", "Конфигурации — в выводе evo k8s options.")
-	if want != "" {
-		for _, f := range flavors {
+type k8sFlavorPurpose string
+
+const (
+	k8sControlPlane k8sFlavorPurpose = "CONTROLPLANE"
+	k8sDataPlane    k8sFlavorPurpose = "DATAPLANE"
+)
+
+// Older catalogues omit purpose. When present, only the requested role
+// qualifies, in either the short or the full API enum spelling.
+func (p k8sFlavorPurpose) matches(purpose string) bool {
+	return purpose == "" || strings.EqualFold(purpose, string(p)) || strings.EqualFold(purpose, "FLAVOR_PURPOSE_"+string(p))
+}
+
+// pickK8sFlavor resolves both masters and workers (D29). Names can repeat
+// across purposes with different IDs. An explicit name overrides the size
+// constraints, but never the purpose or GPU restrictions.
+func pickK8sFlavor(flavors []mk8s.Flavor, purpose k8sFlavorPurpose, want string, cpu, ram int) (mk8s.Flavor, error) {
+	var best *mk8s.Flavor
+	var named, gpu bool
+	for i := range flavors {
+		f := &flavors[i]
+		if want != "" {
 			if f.Name != want {
 				continue
 			}
-			if f.GPU != 0 {
-				return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-					i18n.Tf("flavor %q has a GPU: evo runs no masters or nodes on a GPU flavor", "у конфигурации %q есть GPU: evo не ставит на GPU мастера и узлы", want), hint)
-			}
-			return f, nil
-		}
-		return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("flavor %q is not in the catalogue of Managed Kubernetes", "конфигурации %q нет в каталоге Managed Kubernetes", want), hint)
-	}
-	var best *mk8s.Flavor
-	for i := range flavors {
-		f := &flavors[i]
-		if f.GPU != 0 || f.CPU < cpu || f.RAM < ram {
+			named = true
+		} else if f.CPU < cpu || f.RAM < ram {
 			continue
 		}
+		if !purpose.matches(f.Purpose) {
+			continue
+		}
+		if f.GPU != 0 {
+			gpu = true
+			continue
+		}
+		// D27: choose the smallest fit, breaking ties by name and ID.
 		if best == nil || cmp.Or(cmp.Compare(f.CPU, best.CPU), cmp.Compare(f.RAM, best.RAM),
 			provision.CompareByNameID(f.Name, f.FlavorID, best.Name, best.FlavorID)) < 0 {
 			best = f
 		}
 	}
-	if best == nil {
-		return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-			i18n.T("no k8s flavor without a GPU matches the requested cpu and ram_gb", "нет конфигурации k8s без GPU для запрошенных cpu и ram_gb"), hint)
+	if best != nil {
+		return *best, nil
 	}
-	return *best, nil
+
+	hint := i18n.T("k8s_options lists the flavors.", "Конфигурации — в выводе evo k8s options.")
+	role := i18n.T("the control plane", "мастер-узлов")
+	if purpose == k8sDataPlane {
+		role = i18n.T("worker nodes", "рабочих узлов")
+	}
+	var msg string
+	switch {
+	case want == "":
+		msg = i18n.Tf("no k8s flavor without a GPU for %s matches the requested cpu and ram_gb", "нет конфигурации k8s без GPU для %s с запрошенными cpu и ram_gb", role)
+	case !named:
+		msg = i18n.Tf("flavor %q is not in the catalogue of Managed Kubernetes", "конфигурации %q нет в каталоге Managed Kubernetes", want)
+	case gpu:
+		msg = i18n.Tf("flavor %q has a GPU: evo runs no masters or nodes on a GPU flavor", "у конфигурации %q есть GPU: evo не ставит на GPU мастера и узлы", want)
+	default:
+		msg = i18n.Tf("flavor %q is not available for %s", "конфигурация %q недоступна для %s", want, role)
+	}
+	return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage, msg, hint)
 }
 
 // resolveK8sPlan resolves the create parameters (version, flavor, zone,
@@ -310,7 +335,7 @@ func (s *Registry) resolveK8sPlan(ctx context.Context, args map[string]any) (k8s
 		}
 	}
 
-	flavor, err := pickK8sFlavor(pc.Flavors, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
+	flavor, err := pickK8sFlavor(pc.Flavors, k8sControlPlane, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
 	if err != nil {
 		return k8sPlan{}, err
 	}
@@ -427,8 +452,7 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	// The preview is built for the question only: its price is a request
-	// a consented call does not make.
+	// Resolve the price for the initial preview and its consent check.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, nil, k8sPreview(engine.ResourceK8sCluster, name, args, plan.resolved()))
 		if err != nil {
@@ -440,7 +464,7 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: plan.req.ProjectID, createRequest: plan.req, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		req := plan.req
 		op, err := cli.CreateCluster(ctx, req)
 		if err != nil || op.ID == "" {
@@ -470,60 +494,76 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 	}}, nil
 }
 
-// handleK8sKubeconfig returns the kubeconfig for a cluster.
-func (s *Registry) handleK8sKubeconfig(ctx context.Context, args map[string]any) (string, bool) {
+func kubeconfigNeedsConsent(args map[string]any) bool { return BoolArg(args, "embed_token", true) }
+
+func (s *Registry) planK8sKubeconfig(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "cluster_id")
 	if id == "" {
-		return usageT("cluster_id is required", "нужен cluster_id"), true
+		return nil, usageErr("cluster_id is required", "нужен cluster_id")
 	}
-	network := stringArg(args, "network") // NETWORK_TYPE_PUBLIC | NETWORK_TYPE_PRIVATE
+	network := stringArg(args, "network")
 	cli, _, _, err := s.k8sClient(ctx)
 	if err != nil {
-		return errResult(err), true
+		return nil, err
 	}
-	cfg, err := cli.GetKubeConfig(ctx, id, network)
-	if err != nil {
-		return errResult(err), true
+	embed := kubeconfigNeedsConsent(args)
+	preview := map[string]any{
+		"cluster_id": id,
+		"reason":     clierrors.CodeConfirmationRequired,
+		"message": i18n.T("evo will request a service account OIDC token and embed it in the returned kubeconfig. The output contains a secret. Do not share it.",
+			"evo получит OIDC-токен сервисного аккаунта и встроит его в kubeconfig. В выводе будет секрет. Не передавайте его другим."),
 	}
-	// The API returns base64; decode for convenience.
-	plain := cfg
-	if b, e := base64.StdEncoding.DecodeString(cfg); e == nil && len(b) > 0 {
-		plain = string(b)
+	var project string
+	if embed {
+		cluster, err := cli.GetCluster(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		project = firstNonEmptyStr(stringArg(cluster, "projectId"), stringArg(cluster, "project_id"))
+		preview["network"] = firstNonEmptyStr(network, "public")
+		preview["target"] = map[string]any{"id": id, "name": stringArg(cluster, "name")}
 	}
+	return &Plan{provenProject: project, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+		cfg, err := cli.GetKubeConfig(ctx, id, network)
+		if err != nil {
+			return errResult(err), true
+		}
+		// The API returns base64; decode for convenience.
+		plain := cfg
+		if b, e := base64.StdEncoding.DecodeString(cfg); e == nil && len(b) > 0 {
+			plain = string(b)
+		}
 
-	// By default embed a static bearer token so the kubeconfig works with a
-	// plain kubectl/helm. The raw Cloud.ru kubeconfig authenticates via a
-	// `cloudlogin` exec-plugin that is NOT installed by default → kubectl fails
-	// "executable cloudlogin not found". embed_token=false returns the raw one.
-	embed := true
-	if v, ok := args["embed_token"].(bool); ok {
-		embed = v
-	}
-	if !embed {
-		return toJSON(map[string]any{"kubeconfig": mk8s.SanitizeKubeconfig(plain), "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
-	}
-	keyID, secret := s.accessKey(ctx)
-	if keyID == "" || secret == "" {
+		// By default embed a static bearer token so the kubeconfig works with a
+		// plain kubectl/helm. The raw Cloud.ru kubeconfig authenticates via a
+		// `cloudlogin` exec-plugin that is NOT installed by default → kubectl fails
+		// "executable cloudlogin not found". embed_token=false returns the raw one.
+		if !embed {
+			return toJSON(map[string]any{"kubeconfig": mk8s.SanitizeKubeconfig(plain), "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
+		}
+		keyID, secret := s.accessKey(ctx)
+		if keyID == "" || secret == "" {
+			return toJSON(map[string]any{
+				"kubeconfig": mk8s.SanitizeKubeconfig(plain),
+				"warning": i18n.T("embed_token requested but no Cloud.ru access key is configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — returned the raw kubeconfig, which needs the 'cloudlogin' exec plugin.",
+					"embed_token запрошен, но ключ доступа Cloud.ru не настроен (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET) — возвращён исходный kubeconfig, которому нужен плагин cloudlogin."),
+			}), false
+		}
+		tok, e := mk8s.FetchOIDCToken(ctx, mk8s.OIDCURLFromKubeconfig(plain), keyID, secret)
+		if e != nil {
+			return errResult(fmt.Errorf(i18n.T("embed_token: OIDC token exchange failed: %w", "embed_token: не удалось получить токен OIDC: %w"), e)), true
+		}
+		embedded, e := mk8s.EmbedToken(mk8s.SanitizeKubeconfig(plain), tok)
+		if e != nil {
+			return errResult(fmt.Errorf(i18n.T("embed_token: %w", "embed_token: %w"), e)), true
+		}
 		return toJSON(map[string]any{
-			"kubeconfig": mk8s.SanitizeKubeconfig(plain),
-			"warning": i18n.T("embed_token requested but no Cloud.ru access key is configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — returned the raw kubeconfig, which needs the 'cloudlogin' exec plugin.",
-				"embed_token запрошен, но ключ доступа Cloud.ru не настроен (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET) — возвращён исходный kubeconfig, которому нужен плагин cloudlogin."),
+			"kubeconfig": embedded,
+			"auth":       i18n.T("embedded bearer token (no cloudlogin needed)", "встроенный bearer-токен (cloudlogin не нужен)"),
+			"note": i18n.T("Token TTL ~1h — re-fetch the kubeconfig if kubectl starts returning 401.",
+				"Токен действует около часа — получите kubeconfig заново, если kubectl начнёт отвечать 401."),
 		}), false
-	}
-	tok, e := mk8s.FetchOIDCToken(ctx, mk8s.OIDCURLFromKubeconfig(plain), keyID, secret)
-	if e != nil {
-		return errResult(fmt.Errorf(i18n.T("embed_token: OIDC token exchange failed: %w", "embed_token: не удалось получить токен OIDC: %w"), e)), true
-	}
-	embedded, e := mk8s.EmbedToken(mk8s.SanitizeKubeconfig(plain), tok)
-	if e != nil {
-		return errResult(fmt.Errorf(i18n.T("embed_token: %w", "embed_token: %w"), e)), true
-	}
-	return toJSON(map[string]any{
-		"kubeconfig": embedded,
-		"auth":       i18n.T("embedded bearer token (no cloudlogin needed)", "встроенный bearer-токен (cloudlogin не нужен)"),
-		"note": i18n.T("Token TTL ~1h — re-fetch the kubeconfig if kubectl starts returning 401.",
-			"Токен действует около часа — получите kubeconfig заново, если kubectl начнёт отвечать 401."),
-	}), false
+	}}, nil
 }
 
 // planK8sDelete plans the delete of a cluster (gate.go). Async.
@@ -1189,7 +1229,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	flavor, err := pickK8sFlavor(pc.Flavors, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
+	flavor, err := pickK8sFlavor(pc.Flavors, k8sDataPlane, stringArg(args, "flavor"), intArg(args, "cpu", 2), intArg(args, "ram_gb", 4))
 	if err != nil {
 		return nil, err
 	}
@@ -1250,8 +1290,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	// preview names them, defaults included (FB15-41).
 	count := intArg(args, "count", 2)
 	diskSize := intArg(args, "disk_gb", 20)
-	// The preview is built for the question only: its price is a request
-	// a consented call does not make.
+	// Resolve the price for the initial preview and its consent check.
 	preview := func(ctx context.Context) (map[string]any, error) {
 		preview, err := s.completePreview(ctx, nil, k8sPreview(engine.ResourceK8sNodePool, name, args,
 			map[string]any{"flavor": flavor.Name, "flavor_id": flavor.FlavorID, "cpu": flavor.CPU, "ram_gb": flavor.RAM, "count": count, "disk_gb": diskSize,
@@ -1268,7 +1307,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{provenProject: clusterProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: firstNonEmptyStr(clusterProject, pid), provenProject: clusterProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		req := mk8s.CreateNodePoolReq{
 			ClusterID:            clusterID,
 			Name:                 name,

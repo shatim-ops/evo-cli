@@ -1740,7 +1740,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					}
 				}
 				if st.StartedAt.IsZero() {
-					st.StartedAt = time.Now()
+					st.StartedAt = clock.Now()
 				}
 				args := substituteRefs(st.Args, job.Outputs)
 				// stack_apply was confirmed for the whole stack. Jobs planned

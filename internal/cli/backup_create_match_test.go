@@ -214,9 +214,8 @@ func TestBackupCreate_CLIMCP_IncompleteSourceAndPost408NoDuplicatePost(t *testin
 			t.Setenv("EVO_LANG", i18n.EN)
 			i18n.SetLang(i18n.EN)
 
-			var listCalls atomic.Int32
 			bw.listHandler = func() string {
-				if listCalls.Add(1) == 1 {
+				if bw.posts.Load() == 0 {
 					return `{"items":[],"total":0}`
 				}
 				return `{"items":[` + tc.itemJSON + `],"total":1}`
@@ -225,12 +224,12 @@ func TestBackupCreate_CLIMCP_IncompleteSourceAndPost408NoDuplicatePost(t *testin
 			bw.postBody = `{"message":"request timeout"}`
 
 			// 1. Confirmed MCP call hits HTTP 408; post-408 list returns incomplete source.
-			ans1 := callStdioTool(t, "backup_create", map[string]any{
+			ans1, _ := roDecode(t, approvedStdioRaw(t, newParityServer(), "backup_create", map[string]any{
 				"disk_id":   diskUUIDUpper,
 				"name":      "mycopy",
 				"confirmed": true,
 				"wait":      false,
-			})
+			}))
 			if !ans1.isErr {
 				t.Fatalf("call 1 after 408: expected error, got %s", ans1.text)
 			}

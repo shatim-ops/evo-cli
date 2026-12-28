@@ -185,6 +185,9 @@ func sameConsent(stderr string) string {
 			continue
 		}
 		delete(p, "summary")
+		if d, _ := p["details"].(map[string]any); d != nil {
+			delete(d, "preview_id")
+		}
 		b, _ := json.Marshal(rec)
 		lines[i] = string(b)
 	}

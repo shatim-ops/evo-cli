@@ -131,7 +131,7 @@ func safeRetryStop(going bool) string {
 func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, token string, confirmed bool, preview Handler) (answer string, guarded bool) {
 	// A continuation can still reserve a public address. Provision checks
 	// its own receipts under the target lock, including on continuations.
-	if listsCreatedVM(t.Name) && t.Decl.RetryReview == nil || t.Decl.RepeatCard == kindDisk {
+	if r.listsCreatedVM(t.Name) && t.Decl.RetryReview == nil || t.Decl.RepeatCard == kindDisk {
 		if root, ok := r.stateDir(); ok {
 			pending, err := intent.PendingForCheckedReadOnly(intent.Dir(root), r.admitRecordProject)
 			if err != nil {
@@ -162,7 +162,7 @@ func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, t
 	if err != nil {
 		return errResult(err), true
 	}
-	changesEachTime := everySendIsAChange[t.Name].read != ""
+	changesEachTime := t.Decl.changeRule().read != ""
 	if !proven.matches(target) {
 		if changesEachTime {
 			return safeRetryStop(false), true
@@ -206,7 +206,7 @@ func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, t
 		return "", false
 	}
 	if going := r.callsGoingOn(ctx, t.Name, args); len(going) > 0 {
-		return goingOnAnswer(ctx, t.Name, going), true
+		return r.goingOnAnswer(ctx, t.Name, going), true
 	}
 	for _, in := range r.cutCalls(ctx, t.Name, args) {
 		sources = append(sources, in.Dir+"\x00"+in.ID)
@@ -233,7 +233,7 @@ func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, t
 	if text, _ := preview(ctx, withoutConsent(args)); answerStatus(text) == "confirmation_required" {
 		_ = json.Unmarshal([]byte(text), &out)
 	}
-	readTool := everySendIsAChange[t.Name].read
+	readTool := t.Decl.changeRule().read
 	out["interrupted"] = map[string]any{"read_tool": readTool, "retry_confirmation": next}
 	out["message"] = i18n.Tf(
 		"The earlier request may have taken effect. Check the resource with %s, ask the person whether to send one additional change, and proceed with the supplied retry_confirmation only after their explicit yes.",
@@ -256,7 +256,7 @@ func (r *Registry) retryDecision(project, fingerprint, tool, name, target string
 
 func declareRetryConfirmation(t Tool) {
 	props := t.InputSchema["properties"].(map[string]any)
-	props["retry_confirmation"] = map[string]any{"type": "string", "minLength": 1, "description": "One-use; explicit person approval."}
+	props["retry_confirmation"] = map[string]any{"type": "string", "minLength": 1, "description": "One use. Explicit user consent."}
 }
 
 // Install the hook after initialization. Reading the list of a cut call
@@ -273,7 +273,7 @@ func diskRetryReview(ctx context.Context, r *Registry, t Tool, args map[string]a
 // to this key, project, exact arguments and the set of unresolved sends.
 func reviewDiskRetry(ctx context.Context, r *Registry, t Tool, args map[string]any, token string, confirmed bool, preview Handler) string {
 	if going := r.callsGoingOn(ctx, t.Name, args); len(going) > 0 {
-		return goingOnAnswer(ctx, t.Name, going)
+		return r.goingOnAnswer(ctx, t.Name, going)
 	}
 	mine := r.cutCalls(ctx, t.Name, args)
 	if len(mine) == 0 {
@@ -313,7 +313,7 @@ func reviewDiskRetry(ctx context.Context, r *Registry, t Tool, args map[string]a
 		out["interrupted"] = map[string]any{"read_tool": t.Decl.Created.list, "blocked": true}
 		return toJSON(out)
 	}
-	warning, interrupted := cutCallWarning(ctx, t.Name, mine)
+	warning, interrupted := r.cutCallWarning(ctx, t.Name, mine)
 	interrupted["retry_confirmation"] = r.retries.issue(binding)
 	if callerOf(ctx) == nil {
 		warning += i18n.T(" Pass retry_confirmation only with that approval.", " Передавайте retry_confirmation только после этого согласия.")

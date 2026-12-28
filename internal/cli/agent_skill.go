@@ -80,7 +80,7 @@ func agentSkill(root *cobra.Command, readOnly bool) string {
 // agentSkillBody is the rules without the front matter: the evo section of
 // AGENTS.md.
 func agentSkillBody(root *cobra.Command, readOnly bool) string {
-	reg := tools.New(nil)
+	reg := registryOf(root)
 	var untrusted, raw []string
 	for _, t := range reg.Tools() {
 		if t.UntrustedOutput {
@@ -240,7 +240,7 @@ of a group before its first change.
 		clerrors.ExitAPI, clerrors.ExitInterrupted, strings.Join(defaultToolsets, ","))
 
 	commands := toolCommandsByGroup(root, reg)
-	for _, g := range tools.Groups() {
+	for _, g := range reg.Groups() {
 		n, changing := 0, 0
 		for _, t := range reg.Tools() {
 			if t.Group == g {
