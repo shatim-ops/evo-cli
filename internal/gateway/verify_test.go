@@ -18,8 +18,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 const (
@@ -97,7 +95,7 @@ func newFixture(t *testing.T, files ...[]byte) fixture {
 	k := key(t)
 	var names []string
 	commands := []string{"configure", "cfg"}
-	for _, tool := range tools.New(nil).Tools() {
+	for _, tool := range testBuiltins(t).Tools() {
 		names = append(names, tool.Name)
 		commands = append(commands, tool.Group, tool.CLI.Group)
 		if tool.CLI.Group == "" {

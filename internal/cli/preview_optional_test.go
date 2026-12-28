@@ -314,6 +314,13 @@ func fullOptionalArgs(tl tools.Tool, base map[string]any, used map[string]bool) 
 			used[key] = true
 			continue
 		}
+		// Gateways prove membership against the project in the request.
+		// The world cannot serve a different project for this second case.
+		if tl.Decl.Embedded && k == "project_id" {
+			full[k] = pvProject
+			set = append(set, k)
+			continue
+		}
 		v, ok := optionalArgs[tl.Name][k]
 		if ok {
 			used[key] = true

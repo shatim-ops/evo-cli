@@ -266,7 +266,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 			if r.newEngine == nil {
 				// A file or environment credential has no Cloud.ru engine.
 				// Still require an explicit, admitted project before preflight.
-				if op := t.Decl.Op; op != nil && op.keyless() && projectscope.IsUUID(id) && r.admitRecordProject(id) {
+				if op := t.Decl.Op; op != nil && op.Keyless() && projectscope.IsUUID(id) && r.admitRecordProject(id) {
 					return next(withCallProject(ctx, id), args)
 				}
 				return errResult(clierrors.ProjectRequired()), true
@@ -279,7 +279,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 				// credentials for its ownership lookup even without a default.
 				overrides = map[string]any{"ProjectID": r.projects.First()}
 			}
-			if t.Decl.External {
+			if t.Decl.External && !t.Decl.Embedded {
 				if overrides == nil {
 					overrides = map[string]any{}
 				}
@@ -292,7 +292,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 			if eng == nil || !r.admitRecordProject(eng.Config.ProjectID) || (id != "" && projectscope.Canonical(eng.Config.ProjectID) != projectscope.Canonical(id)) {
 				return errResult(clierrors.ProjectRequired()), true
 			}
-			if !t.Decl.External {
+			if !t.Decl.External || t.Decl.Embedded {
 				callAuthPinOf(ctx).setEngineIfEmpty(eng)
 			}
 			ctx = withCallProject(ctx, eng.Config.ProjectID)

@@ -110,12 +110,23 @@ type Field struct {
 }
 
 func (m Manifest) validate() error {
+	return m.validateFor("EVO_MODULE_" + strings.ToUpper(m.Group) + "_TOKEN")
+}
+
+func (m Manifest) validateEmbedded() error {
+	if !IsEmbedded(m.Group) || m.Group != m.Module || m.Contract != currentContract || !isPlatformHost(m.Endpoint) {
+		return errBinding
+	}
+	return m.validateFor("profile")
+}
+
+func (m Manifest) validateFor(auth string) error {
 	if (m.Contract != legacyContract && m.Contract != currentContract) || m.Contract == legacyContract && len(m.Tools) > maxLegacyTools || !moduleName.MatchString(m.Module) || !validVersion(m.Version) ||
 		!bounded(m.Owner, 128, 256) || !bounded(m.OnCall, 128, 256) || !prefix.MatchString(m.Prefix) || m.Prefix != m.Group+"_" ||
 		!m.GroupHelp.valid(256, 512) || len(m.Tools) == 0 || len(m.Tools) > maxTools {
 		return errManifest
 	}
-	if m.Auth != "EVO_MODULE_"+strings.ToUpper(m.Group)+"_TOKEN" {
+	if m.Auth != auth {
 		return errAuth
 	}
 	if !validEndpoint(m.Endpoint) {

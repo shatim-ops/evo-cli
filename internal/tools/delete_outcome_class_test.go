@@ -62,7 +62,8 @@ func TestDeleteOutcome_EveryAsyncDeleteReadsItsOperation(t *testing.T) {
 		if _, ok := noOperationOutcome[name]; ok {
 			continue
 		}
-		reg := contractReg(t, &contractRT{kind: "200"}) // done: true, no error
+		rt := &contractRT{kind: "200"}
+		reg := contractReg(t, rt) // done: true, no error
 		tl, ok := reg.Lookup(name)
 		if !ok {
 			t.Errorf("Decl.Delete names %s, which is not a tool of the registry", name)
@@ -71,7 +72,16 @@ func TestDeleteOutcome_EveryAsyncDeleteReadsItsOperation(t *testing.T) {
 		args := contractArgs(tl)
 		args["confirmed"] = true
 		delete(args, "wait") // the default: wait for the outcome
-		text, refused, _ := contractCall(tl, args, 5*time.Second)
+		limit := 5 * time.Second
+		if tl.Decl.Embedded {
+			// Supply a real consent token and the gateway's dispatch budget.
+			approveEmbeddedDelete(t, reg, name, args)
+			if writes := contractWrites(rt.take()); writes != 0 {
+				t.Fatalf("%s preview sent %d writes", name, writes)
+			}
+			limit = 45 * time.Second
+		}
+		text, refused, _ := contractCall(tl, args, limit)
 		var m map[string]any
 		_ = json.Unmarshal([]byte(text), &m)
 		if _, declared := unreachedDeletes[name]; declared {
@@ -85,6 +95,12 @@ func TestDeleteOutcome_EveryAsyncDeleteReadsItsOperation(t *testing.T) {
 			// to its delete, and the class did not see the tool.
 			t.Errorf("%s is refused in the world of the contract, so the class cannot tell whether its delete reads an operation: give the world what the call needs (contractArgs, the body of contractRT): %.300s", name, text)
 			continue
+		}
+		if tl.Decl.Embedded {
+			reqs := rt.take()
+			if contractWrites(reqs) != 1 || m["status"] != "deletion_requested" || m["next_tool"] != tl.Decl.Op.ReadAfter || m["operation_id"] != nil {
+				t.Errorf("%s requires one DELETE followed by an explicit read step: %v %s", name, reqs, text)
+			}
 		}
 		if _, ok := m["operation_id"]; !ok {
 			continue // a delete the cloud ends in its answer: nothing to read

@@ -535,11 +535,9 @@ func (h *HTTPHandler) dispatch(ctx context.Context, scope string, req *rpcReques
 	_ = json.Unmarshal(req.Params, &p)
 	// H18 applies to every HTTP call, including stateless, batch and SSE.
 	// Refuse before entering any handler, regardless of server flags.
-	if t, ok := h.srv.reg.Lookup(p.Name); ok && t.Decl.External {
+	if t, ok := h.srv.reg.Lookup(p.Name); ok && gatewayTool(t) {
 		if !req.isNotification() {
-			resp = h.srv.toolResult(req, tools.ErrResult(clierrors.New(clierrors.CodeUsage,
-				i18n.T("External modules are disabled over MCP HTTP (H18).", "Внешние модули отключены по MCP HTTP (H18)."),
-				i18n.T("Ask the server operator about access.", "Уточните доступ у администратора сервера."))), true)
+			resp = h.srv.toolResult(req, httpModuleRefusal(), true)
 		}
 	} else {
 		resp = h.srv.handle(ctx, scope, req)
@@ -556,6 +554,12 @@ func (h *HTTPHandler) dispatch(ctx context.Context, scope string, req *rpcReques
 		)
 	}
 	return resp, false
+}
+
+func httpModuleRefusal() string {
+	return tools.ErrResult(clierrors.New(clierrors.CodeUsage,
+		i18n.T("Gateway modules are disabled over MCP HTTP (H18).", "Модули шлюза отключены по MCP HTTP (H18)."),
+		i18n.T("Ask the server operator about access.", "Уточните доступ у администратора сервера.")))
 }
 
 // logTool is the tool of a call as the log names it: a name of the

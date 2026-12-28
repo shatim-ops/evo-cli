@@ -24,6 +24,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -405,7 +406,7 @@ func TestExternalRejectedRetryAtCancellation(t *testing.T) {
 			f.replyAfterSend(func() (string, bool) {
 				cancel()
 				if reason == clierrors.CodeAPIError {
-					return ExternalRefusal("refused"), true
+					return gateway.ExternalRefusal("refused"), true
 				}
 				return errResult(clierrors.New(reason, "rejected", "")), true
 			})

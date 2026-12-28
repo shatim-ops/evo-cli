@@ -62,13 +62,20 @@ func checkedCreateName(name string, next Handler) Handler {
 		}
 	}
 	return func(ctx context.Context, args map[string]any) (string, bool) {
-		for _, a := range c.args {
-			if v, ok := args[a].(string); ok && v != "" {
-				if err := plainName(i18n.T(c.what, c.whRU), a, v); err != nil {
-					return errResult(err), true
-				}
-			}
+		if err := c.checkPlain(args); err != nil {
+			return errResult(err), true
 		}
 		return next(ctx, args)
 	}
+}
+
+func (c createName) checkPlain(args map[string]any) error {
+	for _, a := range c.args {
+		if v, ok := args[a].(string); ok && v != "" {
+			if err := plainName(i18n.T(c.what, c.whRU), a, v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -191,6 +191,38 @@ func migrationItems(text string) map[string]string {
 	return out
 }
 
+// A public fragment can name its decision by title without exposing an
+// internal number. Bind the bold heading to exactly one breaking row, also
+// after the release folds the fragment into CHANGELOG.md.
+func migrationByTitle(table, item string) bool {
+	m := itemTitle.FindStringSubmatch(item)
+	if m == nil || !strings.HasPrefix(item, m[0]) || decisionRef.MatchString(item) {
+		return false
+	}
+	found := false
+	for _, row := range decisionRowAny.FindAllStringSubmatch(table, -1) {
+		if strings.Contains(row[0], "Миграция «"+m[1]+"»") {
+			if found || !breakingDecisions(row[0])[row[1]] {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
+func TestDocs_MigrationTitleIsUnambiguous(t *testing.T) {
+	const decision = "| D90 | x | ломающее, Миграция «Обновите настройки» |\n"
+	const item = "**Обновите настройки**. Укажите группу."
+	if !migrationByTitle(decision, item) ||
+		migrationByTitle(decision, "**Обновите**") ||
+		migrationByTitle(decision, item+" (D91)") ||
+		migrationByTitle(decision+decision, item) ||
+		migrationByTitle(strings.Replace(decision, "ломающее", "не ломающее", 1), item) {
+		t.Fatal("a public migration needs a unique, exact, breaking decision")
+	}
+}
+
 // migrationsWithoutBreakingDecision are the items of «Миграция» known to
 // cite no decision marked breaking, title → what is missing; each is a
 // line to «релиз» (#2472, 1–2). Only shrinks. Closes by 1.9, before the
@@ -239,7 +271,7 @@ func TestDocs_MigrationCitesABreakingDecision(t *testing.T) {
 	found := map[string]bool{}
 	for src, text := range sources {
 		for title, item := range migrationItems(text) {
-			ok := false
+			ok := migrationByTitle(string(table), item)
 			for _, m := range decisionRef.FindAllStringSubmatch(item, -1) {
 				ok = ok || breaking[m[1]]
 			}

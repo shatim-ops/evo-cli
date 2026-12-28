@@ -35,6 +35,8 @@ const (
 	ruleLogin = "evo login: the page of the loopback, the world of B-2"
 )
 
+type writeRule struct{ world, why, item string }
+
 // writeRules are the 4xx answers to a write that evo handles
 // (scripts/api-contract.json, "statuses"), "METHOD path STATUS" → the
 // variant of consentWorlds that models the rule, or why none does
@@ -42,7 +44,7 @@ const (
 // question). The list is closed both ways: a status the contract adds
 // fails the test, and so does a line the contract no longer has, or a
 // variant consentWorlds no longer has.
-var writeRules = map[string]struct{ world, why, item string }{
+var writeRules = map[string]writeRule{
 	"POST /api/v1.1/vms 401": {why: ruleOfKey},
 	"POST /api/v1.1/vms 403": {why: ruleOfKey},
 	"POST /api/v1.1/vms 404": {world: "image not in the catalogue"},
@@ -107,11 +109,44 @@ var writeRules = map[string]struct{ world, why, item string }{
 	"POST /api/v1/auth/token 403":                                                    {why: ruleOfKey},
 }
 
+// These eight routes share the same declared rejection set. Keep this
+// inventory independent of both the adapters and api-contract.json.
+func gatewayWriteRules() map[string]writeRule {
+	rules := make(map[string]writeRule)
+	for _, route := range []string{
+		"POST /project/{project_id}/application",
+		"PATCH /project/{project_id}/application/{id}",
+		"DELETE /project/{project_id}/application/{id}",
+		"POST /project/{project_id}/application/{id}/deployment",
+		"POST /project/{project_id}/pipeline/{id}/run",
+		"POST /project/{project_id}/run/{id}/stop",
+		"POST /project/{project_id}/repository",
+		"DELETE /project/{project_id}/repository/{id}",
+	} {
+		rules[route+" 401"] = writeRule{why: ruleOfKey}
+		rules[route+" 403"] = writeRule{why: ruleOfKey}
+		rules[route+" 404"] = writeRule{why: "the object or reference may disappear or become hidden after its preflight GET"}
+		rules[route+" 409"] = writeRule{why: "conflict with a concurrent change after the last state check"}
+		rules[route+" 429"] = writeRule{why: ruleOfRate}
+		for _, status := range []string{" 400", " 422"} {
+			rules[route+status] = writeRule{why: "schema and known state restrictions checked before consent, provider may reject a stale state or a server-only constraint"}
+		}
+	}
+	return rules
+}
+
 // Each 4xx a write of evo handles is a rule of the consent world
 // (TestConsent_RefusalWithoutWriteComesBeforeTheQuestion), or says why it
 // is none: release plan 1.5, «миры 4xx из api-contract.json»; K1 (G13-3):
 // a rule the world did not model asked for consent and then failed.
 func TestConsent_EveryHandled4xxIsARuleOfTheWorld(t *testing.T) {
+	rules := gatewayWriteRules()
+	for key, rule := range writeRules {
+		if _, duplicate := rules[key]; duplicate {
+			t.Fatalf("duplicate write rule %s", key)
+		}
+		rules[key] = rule
+	}
 	b, err := os.ReadFile(filepath.Join("..", "..", "scripts", "api-contract.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +182,7 @@ func TestConsent_EveryHandled4xxIsARuleOfTheWorld(t *testing.T) {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		rule, ok := writeRules[k]
+		rule, ok := rules[k]
 		switch {
 		case !ok:
 			t.Errorf("%s: a 4xx evo handles and no line in writeRules — model it in consentWorlds or say why it is no rule of the call", k)
@@ -161,7 +196,7 @@ func TestConsent_EveryHandled4xxIsARuleOfTheWorld(t *testing.T) {
 			t.Errorf("%s: writeRules gives neither a world nor a reason", k)
 		}
 	}
-	for k := range writeRules {
+	for k := range rules {
 		if !handled[k] {
 			t.Errorf("writeRules names %q, which scripts/api-contract.json no longer handles: remove the line", k)
 		}

@@ -29,10 +29,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 BASE = "https://cloud.ru"
 
-# API reference pages of the services evo calls (one per *.api.cloud.ru
-# host in internal/), from the registry of Cloud.ru APIs:
+# API reference pages of the services evo calls, from the registry of Cloud.ru APIs:
 # https://cloud.ru/docs/console_api/ug/topics/overview__reestr_api
 START_PAGES = {
+    "cnapp": "/docs/protection-platform/ug/topics/api-ref__protection-platform",
+    "wf": "/docs/pipeline/ug/topics/api-ref",
+    "repo": "/docs/repo-evolution/ug/topics/api-ref",
     "compute": "/docs/virtual-machines/ug/topics/api-ref",
     "vpc": "/docs/evolution-vpc/ug/topics/api-ref",
     "dns": "/docs/evolution-dns/ug/topics/api-ref",

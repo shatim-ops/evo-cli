@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -45,6 +46,21 @@ func setJournal(t *testing.T, mode journalMode) {
 	journal.Begin(journal.SurfaceCLI, "test")
 }
 
+// Use distinctive values in the byte-level leak check. The ordinary
+// embedded examples also occur inside argument names such as domain,
+// project_id and private_key that the journal is required to record.
+func journalArgs(tl Tool) map[string]any {
+	args := contractArgs(tl)
+	if tl.Decl.Embedded {
+		for key, value := range map[string]string{"branch": "audit-ref", "name": "audit-sample", "visibility": "shadow"} {
+			if _, ok := args[key]; ok {
+				args[key] = value
+			}
+		}
+	}
+	return args
+}
+
 // answersIn calls every tool of the contract world once with its contract
 // arguments: "tool" → the answer and whether it is an error.
 func answersIn(t *testing.T, mode journalMode) map[string]string {
@@ -57,7 +73,7 @@ func answersIn(t *testing.T, mode journalMode) map[string]string {
 		if contractHTTPSkip[tl.Name] {
 			continue
 		}
-		text, isErr, pan := contractCall(tl, contractArgs(tl), contractCallLimit)
+		text, isErr, pan := contractCall(tl, journalArgs(tl), contractCallLimit)
 		rt.take()
 		if pan != "" {
 			// A panic is an answer too: one in a mode of the journal and not
@@ -69,6 +85,33 @@ func answersIn(t *testing.T, mode journalMode) map[string]string {
 			text = "isError " + text
 		}
 		out[tl.Name] = text
+	}
+	return out
+}
+
+var journalPreviewID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+// Each embedded write must issue a fresh approval in every mode. Compare
+// all other bytes, including every resource ID and the entire preview.
+func journalAnswers(t *testing.T, mode journalMode, issued map[string]bool) map[string]string {
+	t.Helper()
+	out := answersIn(t, mode)
+	for _, tl := range New(nil).Tools() {
+		if !tl.Decl.Embedded || !takesConsent(tl) {
+			continue
+		}
+		text := out[tl.Name]
+		raw, failed := strings.CutPrefix(text, "isError ")
+		var answer struct {
+			Status    string `json:"status"`
+			PreviewID string `json:"preview_id"`
+		}
+		if !failed || json.Unmarshal([]byte(raw), &answer) != nil || answer.Status != "confirmation_required" ||
+			!journalPreviewID.MatchString(answer.PreviewID) || issued[answer.PreviewID] || strings.Count(raw, answer.PreviewID) != 1 {
+			t.Fatalf("%s: missing or reused preview_id with journal %s", tl.Name, mode)
+		}
+		issued[answer.PreviewID] = true
+		out[tl.Name] = strings.Replace(text, answer.PreviewID, "<fresh approval>", 1)
 	}
 	return out
 }
@@ -85,12 +128,13 @@ func TestJournal_AnswerSameOnOffAndBroken(t *testing.T) {
 	old := clock.Now
 	clock.Now = func() time.Time { return stopped }
 	t.Cleanup(func() { clock.Now = old })
-	off := answersIn(t, journalOff)
+	issued := map[string]bool{}
+	off := journalAnswers(t, journalOff, issued)
 	if len(off) == 0 {
 		t.Fatal("no tool answered")
 	}
 	for _, mode := range []journalMode{journalOnMode, journalBroken} {
-		got := answersIn(t, mode)
+		got := journalAnswers(t, mode, issued)
 		names := make([]string, 0, len(off))
 		for n := range off {
 			names = append(names, n)
@@ -126,7 +170,8 @@ func TestJournal_OffLeavesNoTrace(t *testing.T) {
 // record names the version of evo and its session (owner's decision
 // 27.10: one file for the whole dogfood, each record with both).
 func TestJournal_NoValueOfAnyTool(t *testing.T) {
-	answersIn(t, journalOnMode)
+	issued := map[string]bool{}
+	journalAnswers(t, journalOnMode, issued)
 	data, err := os.ReadFile(journal.Path())
 	if err != nil {
 		t.Fatal(err)
@@ -137,13 +182,16 @@ func TestJournal_NoValueOfAnyTool(t *testing.T) {
 	// What the cloud of the contract world answers (contractRT, kind 200):
 	// its id and its status — nothing of an answer goes in either.
 	values := map[string]string{contractID: "the cloud's id", "ACTIVE": "the cloud's status"}
+	for id := range issued {
+		values[id] = "one-use preview_id"
+	}
 	for _, tl := range reg.Tools() {
 		names[tl.Name] = true
 		props, _ := tl.InputSchema["properties"].(map[string]any)
 		for k := range props {
 			names[k] = true
 		}
-		for k, v := range contractArgs(tl) {
+		for k, v := range journalArgs(tl) {
 			if s, ok := v.(string); ok && len(s) >= 4 {
 				values[s] = tl.Name + "." + k
 			}

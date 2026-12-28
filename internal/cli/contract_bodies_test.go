@@ -58,6 +58,7 @@ var bodiesNotSent = map[string]string{}
 // of its path, its code site, and the fields of its body.
 type inventoryRequest struct {
 	service, method, path, code string
+	host                        string
 	body                        []string
 	hasBody                     bool
 }
@@ -67,6 +68,7 @@ func inventoryWrites(t *testing.T) []inventoryRequest {
 	var contract struct {
 		Services []struct {
 			Name     string `json:"name"`
+			BaseURL  string `json:"base_url"`
 			Requests []struct {
 				Method string    `json:"method"`
 				Path   string    `json:"path"`
@@ -80,11 +82,17 @@ func inventoryWrites(t *testing.T) []inventoryRequest {
 	}
 	var out []inventoryRequest
 	for _, s := range contract.Services {
+		// A fixed base_url can have a different first label and a path
+		// prefix that the OpenAPI path template does not include.
+		base, err := url.Parse(s.BaseURL)
+		if err != nil || s.BaseURL != "" && (base.Scheme != "https" || base.Host == "") {
+			t.Fatalf("invalid base_url for %s: %q", s.Name, s.BaseURL)
+		}
 		for _, r := range s.Requests {
 			if r.Method == "GET" {
 				continue
 			}
-			req := inventoryRequest{service: s.Name, method: r.Method, path: r.Path, code: r.Code}
+			req := inventoryRequest{service: s.Name, host: base.Host, method: r.Method, path: strings.TrimSuffix(base.Path, "/") + r.Path, code: r.Code}
 			if r.Body != nil {
 				req.body, req.hasBody = *r.Body, true
 			}
@@ -666,7 +674,9 @@ func checkContractWrite(cw contractWrite, inventory []inventoryRequest, found ma
 	key := cw.method + " " + service + " "
 	var matches []*inventoryRequest
 	for i := range inventory {
-		if e := &inventory[i]; e.service == service && e.method == cw.method && pathMatches(e.path, cw.path) {
+		e := &inventory[i]
+		sameHost := e.host == cw.host || e.host == "" && e.service == service
+		if sameHost && e.method == cw.method && pathMatches(e.path, cw.path) {
 			matches = append(matches, e)
 		}
 	}

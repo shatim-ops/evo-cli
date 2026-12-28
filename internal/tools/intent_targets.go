@@ -189,8 +189,17 @@ func partyFloatingIP(ctx context.Context, r *Registry, ref string) (string, erro
 func validExternalReview(in intent.Intent, project string) bool {
 	group, _, _ := strings.Cut(in.Tool, "_")
 	arg, id, ok := strings.Cut(in.Target, "=")
+	if d, known := decls[in.Tool]; known {
+		op := d.Op
+		if !d.Embedded || op == nil || op.Kind != "mutation" || op.Module != in.Module || op.Version != in.Version ||
+			!ok || op.TargetArg != arg || !projectscope.IsNonZeroUUID(id) {
+			return false
+		}
+	} else if !validOfflineExternalTool(group, in.Tool) {
+		return false
+	}
 	if in.TokenSource != "profile" || in.Module == "" || in.Version == "" || in.Name != "" ||
-		in.Operation != in.Tool || !validOfflineExternalTool(group, in.Tool) ||
+		in.Operation != in.Tool ||
 		!projectscope.IsNonZeroUUID(in.ProjectID) || !projectscope.SameExactID(in.ProjectID, project) ||
 		!ok || arg == "project_id" || !historyIdent.MatchString(arg) ||
 		in.TargetID != canonicalExternalTarget(id) {
@@ -217,10 +226,13 @@ func CheckManualIntentScope(in intent.Intent, cfg config.Config) error {
 	}
 	d, ok := decls[in.Tool]
 	if in.External {
-		if !ok && validExternalReview(in, cfg.ProjectID) {
+		if validExternalReview(in, cfg.ProjectID) {
 			return nil
 		}
 		return errors.New(i18n.T("Cannot verify the project and target of the external operation.", "Не удалось подтвердить проект и цель внешней операции."))
+	}
+	if d.Embedded {
+		return errors.New(i18n.T("Missing module receipt.", "Нет квитанции модуля."))
 	}
 	// VM deletion can retain an address after the call has ended. Its
 	// receipt carries the exact project, VM and retained addresses. Never

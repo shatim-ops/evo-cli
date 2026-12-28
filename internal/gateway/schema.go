@@ -15,7 +15,6 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 const (
@@ -164,7 +163,11 @@ func (s Schema) registrySchema() map[string]any {
 			v["maxLength"] = p.MaxLength
 		}
 		if p.Enum != nil {
-			v["enum"] = slices.Clone(p.Enum)
+			enum := make([]any, len(p.Enum))
+			for i, value := range p.Enum {
+				enum[i] = value
+			}
+			v["enum"] = enum
 		}
 		if p.Minimum != nil {
 			v["minimum"] = *p.Minimum
@@ -259,7 +262,7 @@ func (s Schema) Decode(b []byte) (map[string]any, error) {
 		return nil, errSize
 	}
 	if s.input {
-		if err := tools.CheckExternalJSON(b, s.secrets...); err != nil {
+		if err := CheckExternalJSON(b, s.secrets...); err != nil {
 			return nil, err
 		}
 	}
@@ -352,7 +355,7 @@ func (p Property) valid(v any) bool {
 			return false
 		}
 		raw, err := json.Marshal(map[string]any{"arg": obj})
-		return err == nil && tools.CheckExternalJSON(raw) == nil
+		return err == nil && CheckExternalJSON(raw) == nil
 	case "string":
 		str, ok := v.(string)
 		return ok && p.validText(str) && (p.Format == "" || p.Format == "uuid" && projectscope.IsUUID(str) || p.Format == "https_url" && httpsURL(str)) &&

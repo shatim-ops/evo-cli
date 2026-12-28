@@ -53,6 +53,9 @@ var statusGoingOn = map[string]bool{
 	"resizing": true,
 	// k8s_upgrade / k8s_nodepool_upgrade: the cluster or node pool is upgrading.
 	"upgrading": true,
+	// Gateway actions and deletes are acknowledged before they settle.
+	// Updating an application may still be deploying the new revision.
+	"accepted": true, "deletion_requested": true, "updated": true,
 }
 
 // statusOver are the statuses of a change that is over, as far as the

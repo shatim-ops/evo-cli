@@ -46,10 +46,22 @@ CONTROLS = [
     input, err := json.Marshal(visible)""")],
      "gateway", "TestLedgerConsent", "isError=false, want true"),
     ("duplicate", "gateway/mount.go", [(SEND, SEND + "\n\t\t" + SEND)],
-     "testrules", "TestGatewaySend", "unexpected gateway edge mount.exchange sendMutation"),
+     "testrules", "TestGatewaySend", "unexpected gateway edge catalogTransport.invoke sendMutation"),
     ("exchange", "gateway/mutation.go",
      [(EXCHANGE, EXCHANGE + "\n\tresult, err = " + EXCHANGE)],
      "testrules", "TestGatewaySend", "unexpected gateway edge mount.send exchange write"),
+    ("reserve", "gateway/verify.go",
+     [("IsEmbedded(m.Group) || IsEmbedded(m.Module) || IsEmbeddedTool(m.Module)", "false")],
+     "gateway", "TestEmbeddedReservation", "reserved namespace admitted"),
+    ("source", "cli/modules.go",
+     [('if source == "profile" && !directory {', 'if source == "env" || source == "profile" && !directory {')],
+     "cli", "TestEmbeddedSourceAndHTTPRefusals", "catalog opened before checking server selection"),
+    ("rest-write", "gateway/adapter_transport.go",
+     [("if err := begin(); err != nil {", "if err := error(nil); err != nil {")],
+     "testrules", "TestGatewaySend", "unsafe adapter path adapter.roundTrip"),
+    ("rest-read", "gateway/adapter_transport.go",
+     [("req.Method != http.MethodGet", "req.Method == http.MethodGet")],
+     "testrules", "TestGatewaySend", "unsafe adapter path adapter.roundTrip"),
     ("dialer", "gateway/client.go",
      [("dialer.DialContext", "(&net.Dialer{Timeout: dialer.Timeout}).DialContext")],
      "testrules", "TestGatewaySend", "indirect send at client.go"),
@@ -107,6 +119,11 @@ def main():
             dst = clean / name
             dst.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(src, dst)
+        expected = {f"packs/{group}/{kind}.json" for group in ("cnapp", "wf", "repo")
+                    for kind in ("adapter", "manifest")}
+        actual = json.loads(output("go", "list", "-json", "./internal/gateway", cwd=clean))
+        if set(actual.get("EmbedFiles", [])) != expected:
+            raise ValueError("unexpected or missing embedded gateway files")
         for package, test in sorted({(c[3], c[4]) for c in CONTROLS}):
             check(clean, package, test)
         for label, path, edits, package, test, diagnostic in CONTROLS:

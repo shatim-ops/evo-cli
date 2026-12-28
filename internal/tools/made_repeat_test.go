@@ -201,6 +201,21 @@ func TestCreate_EveryCreateWhoseAnswerGoesOnIsInTheMigration(t *testing.T) {
 			continue
 		}
 		t.Run(c.tool, func(t *testing.T) {
+			if decls[c.tool].Embedded {
+				// D43: read_after names the accepted resource. A repeat of
+				// the create still needs a fresh preview and a new decision.
+				w, first, dir, r := faultRun(t, c, 0, "")
+				id, next, args, goesOn := madeGoesOn(c.tool, first)
+				if !goesOn || next != decls[c.tool].Op.ReadAfter || args["id"] != id || id == "" {
+					t.Fatal(first)
+				}
+				again, _ := r.handlers[c.tool](context.Background(), maps.Clone(c.args))
+				w.(*faultEmbedded).checkRepeat(t, c, r, dir, again)
+				if contractWrites(w.callLog()) != 1 {
+					t.Fatal("repeat sent another create")
+				}
+				return
+			}
 			_, r, _, _, _ := paidCreateWorld(t, c, 1000)
 			first, _ := r.handlers[c.tool](context.Background(), maps.Clone(c.args))
 			_, _, _, goesOn := madeGoesOn(c.tool, first)

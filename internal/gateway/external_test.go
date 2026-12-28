@@ -13,8 +13,6 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
-	"github.com/shatim-ops/evo-cli/internal/mcp"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 func TestExternalReadRegistration(t *testing.T) {
@@ -37,7 +35,7 @@ func TestExternalReadRegistration(t *testing.T) {
 		return eng, nil
 	}
 	note := op.Fields[1].Note
-	read := tools.ExternalRead{
+	read := ExternalOp{
 		External: true, Name: op.Name, Group: m.Group, GroupHelpEN: m.GroupHelp.EN, GroupHelpRU: m.GroupHelp.RU,
 		Verb: op.CLI.Verb, Title: op.Title, DescriptionEN: op.Description.EN, DescriptionRU: op.Description.RU,
 		IDArgName: "id", IDDescriptionRU: op.ID.RU, FieldNotesRU: []string{note.RU}, FieldNotesEN: []string{note.EN},
@@ -53,7 +51,7 @@ func TestExternalReadRegistration(t *testing.T) {
 	}
 	other := read
 	other.Name, other.Verb, other.Title = m.Group+"_details", "details", "Read details"
-	r, err := tools.NewWithExternal(factory, []tools.ExternalRead{read, other})
+	r, err := NewTestRegistry(factory, []ExternalOp{read, other})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,16 +89,16 @@ func TestExternalReadRegistration(t *testing.T) {
 	if calls != 2 || factories != 2 {
 		t.Fatalf("calls=%d factories=%d", calls, factories)
 	}
-	server := mcp.NewWithRegistry(r, "test")
-	listed := func(tool mcp.Tool) bool { return tool.Name == op.Name || tool.Name == other.Name }
+	server := r.Server("test")
+	listed := func(tool MCPTool) bool { return tool.Name == op.Name || tool.Name == other.Name }
 	if slices.ContainsFunc(server.ListTools(), listed) {
 		t.Fatal("module enabled by default")
 	}
 	if err := server.SetToolsets([]string{m.Group}); err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range []tools.ExternalRead{read, other} {
-		i := slices.IndexFunc(server.ListTools(), func(t mcp.Tool) bool { return t.Name == e.Name })
+	for _, e := range []ExternalOp{read, other} {
+		i := slices.IndexFunc(server.ListTools(), func(t MCPTool) bool { return t.Name == e.Name })
 		if i < 0 || server.ListTools()[i].Title != e.Title || server.ListTools()[i].Description != tool.Description {
 			t.Fatalf("MCP lost registered read %s", e.Name)
 		}

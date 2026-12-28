@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -254,6 +255,15 @@ var parityArgs = map[string]map[string]any{
 	"agent_skill": {"group": "pg"},
 	"doctor":      {},
 	"history":     {"since": "2026-01-01"},
+}
+
+func init() {
+	for name, args := range gatewayworld.EmbeddedArgs() {
+		if _, exists := parityArgs[name]; exists {
+			panic("duplicate parity fixture: " + name)
+		}
+		parityArgs[name] = args
+	}
 }
 
 // paritySetup prepares what a preview reads from disk; it returns the
@@ -638,6 +648,9 @@ func (p *parityRT) answer(r *http.Request) (*http.Response, error) {
 		if resp, err := p.extra(r); resp != nil || err != nil {
 			return resp, err
 		}
+	}
+	if resp, ok := gatewayworld.EmbeddedResponse(r, pvProject); ok {
+		return resp, nil
 	}
 	switch r.URL.Host {
 	case "mk8s.api.cloud.ru":

@@ -39,6 +39,7 @@ var sendCalls = map[string]bool{"CombinedOutput": true, "Output": true, "Run": t
 // other client goes over httpretry.Transport or httpretry.UserAgent, which
 // count (httpretry.CountWrites).
 var uncountedClients = map[string]string{
+	"internal/gateway/adapter_transport.go\tadapterHTTP":  "TestGatewaySend requires the sole adapter roundTrip to consume NoteWriteStrict immediately before Do, or prove GET.",
 	"internal/gateway/client.go\tmoduleHTTP":              "Session setup, discovery, reads and close share this transport. sendMutation counts the sole write with NoteWriteStrict before tools/call. No retries.",
 	"internal/verify/verify.go\tget":                      "a liveness probe of a port: a GET, which is no write",
 	"internal/cli/mcp.go\tnewMCPHealthcheckCmd":           "the healthcheck of evo's own server: a GET of 127.0.0.1",
@@ -83,6 +84,37 @@ func TestSendPoints_EveryWriteIsCounted(t *testing.T) {
 			rel, _ := filepath.Rel(root, path)
 			rel = filepath.ToSlash(rel)
 			local := importNames(f)
+			// The offline HTTP worlds substitute a fake RoundTripper.
+			// A production assignment would also replace the gateway's
+			// guarded adapter dialer. Forbid writes and address-taking.
+			ast.Inspect(f, func(n ast.Node) bool {
+				check := func(e ast.Expr) {
+					e = ast.Unparen(e)
+					if star, ok := e.(*ast.SelectorExpr); ok {
+						pkg, _ := star.X.(*ast.Ident)
+						if star.Sel.Name == "DefaultBase" && pkg != nil && local[pkg.Name] == "github.com/shatim-ops/evo-cli/internal/httpretry" {
+							bad = append(bad, fset.Position(e.Pos()).String()+": attempted replacement of guarded transport")
+						}
+					}
+					if id, ok := e.(*ast.Ident); ok && id.Name == "DefaultBase" && filepath.ToSlash(filepath.Dir(rel)) == "internal/httpretry" {
+						bad = append(bad, fset.Position(e.Pos()).String()+": attempted replacement of HTTP base")
+					}
+				}
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					for _, lhs := range x.Lhs {
+						check(lhs)
+					}
+				case *ast.UnaryExpr:
+					if x.Op == token.AND {
+						check(x.X)
+					}
+				case *ast.RangeStmt:
+					check(x.Key)
+					check(x.Value)
+				}
+				return true
+			})
 			sender := false
 			for _, p := range local {
 				sender = sender || p == "os/exec" || p == "golang.org/x/crypto/ssh"

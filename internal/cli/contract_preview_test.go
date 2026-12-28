@@ -320,7 +320,14 @@ func comparePreviews(t *testing.T, name string, pc parityCommand, srv parityMCP,
 	got["stdio"] = stdioDetails(t, srv.stdio, pc.tool.Name, pc.args)
 	got["http --allow-secret-export"] = httpDetails(t, srv.export, pc.tool.Name, pc.args)
 	h := httpDetails(t, srv.http, pc.tool.Name, pc.args)
-	if httpDisabled()[pc.tool.Name] || pc.tool.Name == "k8s_kubeconfig" && tools.NeedsConsent(pc.tool, pc.args) {
+	if pc.tool.Decl.Embedded {
+		for surface, answer := range map[string]map[string]any{"http": h, "http --allow-secret-export": got["http --allow-secret-export"]} {
+			if !h18Refused(answer) {
+				lines = append(lines, name+": "+surface+": expected H18 refusal before preview: "+clipLine(fmt.Sprint(answer)))
+			}
+		}
+		delete(got, "http --allow-secret-export")
+	} else if httpDisabled()[pc.tool.Name] || pc.tool.Name == "k8s_kubeconfig" && tools.NeedsConsent(pc.tool, pc.args) {
 		// H5: disabled over HTTP, before its preview.
 		if msg, _ := h["error"].(string); h["status"] != "error" || !strings.Contains(msg, "is disabled over HTTP") {
 			lines = append(lines, name+": http: not the refusal of H5: "+clipLine(fmt.Sprint(h)))
@@ -777,6 +784,9 @@ func withParityWorld(t *testing.T) parityWorld {
 	t.Setenv("CLOUDRU_IMAGE_ID", pvImage)
 	t.Setenv("CLOUDRU_FLAVOR", "")
 	t.Setenv("CLOUDRU_DISK_SIZE", "")
+	// The gateway pins previews to a credential snapshot, even with fake IAM.
+	t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
+	t.Setenv("CLOUDRU_SECRET", "00000000000000000000000000000000")
 	t.Setenv("EVO_LANG", "en")
 	// Object Storage: the previews of s3_rm and s3_bucket_delete look the
 	// object and the bucket up (D26).

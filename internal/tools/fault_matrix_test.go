@@ -122,7 +122,7 @@ func apiCase(tool string, args map[string]any, made ...faultResource) faultMatri
 		}}
 }
 
-var faultMatrixCases = []faultMatrixCase{
+var faultMatrixCases = append([]faultMatrixCase{
 	// The backup of a disk in the world that carries the backups
 	// (backupCloud, fault_backup_world_test.go).
 	backupCase("backup_create", map[string]any{"disk_id": faultDisk, "name": "before-change", "confirmed": true}),
@@ -170,7 +170,7 @@ var faultMatrixCases = []faultMatrixCase{
 	apiCase("cert_import", map[string]any{"name": "evo-crt", "server_certificate": "Y2VydA==", "private_key": "a2V5", "confirmed": true}),
 	apiCase("image_create", map[string]any{"name": "evo-img", "disk_id": faultDisk, "zone": "ru.AZ-1", "confirmed": true}),
 	apiCase("k8s_add_nodepool", map[string]any{"cluster_id": faultK8sCluster, "name": "evo-np", "confirmed": true}),
-}
+}, embeddedFaultCases()...)
 
 const (
 	faultClusterSA = "00000000-0000-4000-8000-00000000f001"
@@ -215,7 +215,12 @@ func faultRun(t *testing.T, c faultMatrixCase, k int, kind string) (faultWorld, 
 		w.failAt(k, kind)
 	}
 	start := time.Now()
-	text, _ := r.handlers[c.tool](ctx, c.args)
+	var text string
+	if module, ok := w.(*faultEmbedded); ok {
+		text = module.run(t, ctx, c, r, dir)
+	} else {
+		text, _ = r.handlers[c.tool](ctx, c.args)
+	}
 	checkNoTerminalCodes(t, c.tool, text)
 	// The world's Timings are milliseconds.
 	// wall-clock: half the production floating IP poll (fipPollWait).
@@ -284,7 +289,14 @@ func TestFault_Matrix(t *testing.T) {
 						}
 						checkCreatedID(t, c.tool, text, w)
 						w.disarm()
+						before := contractWrites(w.callLog())
 						again, _ := r.handlers[c.tool](context.Background(), c.args)
+						if module, ok := w.(*faultEmbedded); ok {
+							if contractWrites(w.callLog()) != before {
+								t.Fatal("repeat sent another write")
+							}
+							module.checkRepeat(t, c, r, dir, again)
+						}
 						if n := len(w.billed()); n > clean {
 							t.Errorf("(b) the repeat left %d billable objects; one clean call leaves %d\nfirst: %s\nagain: %s", n, clean, text, again)
 						}

@@ -90,6 +90,9 @@ type Server struct {
 	// advertises when it is not every tool (relist).
 	listed  []Tool
 	enabled map[string]bool
+	// httpModulesDisabled is monotonic. Relisting or selecting a new
+	// toolset must never re-enable a gateway tool over HTTP.
+	httpModulesDisabled bool
 
 	// readOnly: SetReadOnly was called. gated holds, per tool, the handler
 	// under its H11 gate: a restriction applied after SetReadOnly (those of
@@ -175,13 +178,13 @@ func (s *Server) ListTools() []Tool {
 func (s *Server) relist() {
 	s.listed = nil
 	s.reg.SetServed(nil)
-	if s.enabled == nil && !s.readOnly {
+	if s.enabled == nil && !s.readOnly && !s.httpModulesDisabled {
 		return
 	}
 	s.listed = []Tool{}
 	served := map[string]bool{}
 	for i, t := range s.reg.Tools() {
-		if (s.enabled != nil && !s.enabled[t.Name]) || (s.readOnly && tools.AlwaysNeedsConsent(t)) {
+		if s.httpModulesDisabled && gatewayTool(t) || (s.enabled != nil && !s.enabled[t.Name]) || (s.readOnly && tools.AlwaysNeedsConsent(t)) {
 			continue
 		}
 		s.listed = append(s.listed, s.tools[i])
@@ -189,6 +192,15 @@ func (s *Server) relist() {
 	}
 	// The cards of agent_skill mark the tools this server does not serve.
 	s.reg.SetServed(func(name string) bool { return served[name] })
+}
+
+// Both gateway transports use the operator's credentials and are stdio-only.
+func gatewayTool(t tools.Tool) bool {
+	return t.Decl.External || t.Decl.Embedded
+}
+
+func directoryTool(t tools.Tool) bool {
+	return t.Decl.External && !t.Decl.Embedded
 }
 
 // SetToolsets limits tools/list and tools/call to the tools of the named
@@ -216,7 +228,7 @@ func (s *Server) externalBudget(want []string) error {
 	total := 1
 	sizes := map[string]int{}
 	for i, t := range s.reg.Tools() {
-		if !t.Decl.External || !slices.Contains(want, t.Group) || (s.readOnly && tools.AlwaysNeedsConsent(t)) {
+		if !directoryTool(t) || !slices.Contains(want, t.Group) || (s.readOnly && tools.AlwaysNeedsConsent(t)) {
 			continue
 		}
 		b, err := json.Marshal(s.tools[i])
@@ -240,12 +252,15 @@ func (s *Server) externalBudget(want []string) error {
 func (s *Server) selectToolsets(want []string) {
 	s.enabled = nil
 	registry := s.reg.Tools()
-	if len(want) > 0 || slices.ContainsFunc(registry, func(t tools.Tool) bool { return t.Decl.External }) {
+	if len(want) > 0 || s.httpModulesDisabled || slices.ContainsFunc(registry, directoryTool) {
 		all := len(want) == 0 || slices.Contains(want, "all")
 		s.enabled = map[string]bool{}
 		for _, t := range registry {
+			if s.httpModulesDisabled && gatewayTool(t) {
+				continue
+			}
 			explicit := t.Group != "all" && slices.Contains(want, t.Group)
-			if explicit || (!t.Decl.External && (all || tools.AlwaysListed(t))) {
+			if explicit || (!directoryTool(t) && (all || tools.AlwaysListed(t))) {
 				s.enabled[t.Name] = true
 			}
 		}
@@ -774,6 +789,9 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 		// numbers and recursive validation before map decoding.
 		rawErr := json.Unmarshal(req.Params, &raw)
 		t, _ := s.reg.Lookup(raw.Name)
+		if s.httpModulesDisabled && gatewayTool(t) {
+			return s.toolResult(req, httpModuleRefusal(), true)
+		}
 		if op := t.Decl.Op; rawErr == nil && op != nil && op.Kind != "" && (s.enabled == nil || s.enabled[raw.Name]) {
 			p.Name, p.Meta = raw.Name, raw.Meta
 			if raw.Arguments != nil {

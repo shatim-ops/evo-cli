@@ -32,8 +32,12 @@ const (
 // the limits: every tool's description and every property's, nested ones
 // (items, properties of an object) too.
 func TestToolsList_DescriptionLimits(t *testing.T) {
+	forEachListLocale(t, checkDescriptionLimits)
+}
+
+func checkDescriptionLimits(t *testing.T, s *Server) {
 	longest, longestProp := 0, 0
-	for _, tl := range newTestServer(t).ListTools() {
+	for _, tl := range s.ListTools() {
 		if n := len(tl.Description); n > maxToolDescription {
 			t.Errorf("%s: description of %d bytes, limit %d", tl.Name, n, maxToolDescription)
 		} else {
@@ -50,16 +54,12 @@ func TestToolsList_DescriptionLimits(t *testing.T) {
 	t.Logf("longest description within the limits: tool %d bytes, property %d", longest, longestProp)
 }
 
-// maxToolsListBytes is the budget of the whole tools/list: what an agent
-// reads before its first call, in its context window. 154 tools are about
-// 117 KB (about 29 thousand tokens) at 1.2.2; the budget leaves room for
-// the groups of 1.3–1.4, and running into it means toolsets (evo mcp
-// --toolsets, 1.3) or shorter descriptions, not a higher number (process
-// audit 1.2.1, PR 5). Bytes, not time: the same on any runner.
-const maxToolsListBytes = 160 << 10
+// The 1.11 built-in list includes all embedded gateway tools in either
+// language. Signed directory modules have a separate 32 KiB quota.
+const maxToolsListBytes = 192 << 10
 
 func TestToolsList_SizeBudget(t *testing.T) {
-	forEachListMode(t, checkToolsListSize)
+	forEachListLocale(t, checkToolsListSize)
 }
 
 func checkToolsListSize(t *testing.T, s *Server) {

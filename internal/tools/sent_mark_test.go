@@ -44,7 +44,7 @@ func TestIntent_ACallThatSentNoWriteLeavesNoRecord(t *testing.T) {
 			continue // these arguments ask nothing: no record
 		}
 		ran := false
-		r.intended(tl, func(ctx context.Context, _ map[string]any) (string, bool) {
+		probeIntent(t, r, tl, func(ctx context.Context, _ map[string]any) (string, bool) {
 			ran = true
 			return cut, true
 		})(context.Background(), args())
@@ -56,7 +56,7 @@ func TestIntent_ACallThatSentNoWriteLeavesNoRecord(t *testing.T) {
 			t.Errorf("%s: a cut call that sent no write left %+v", tl.Name, left)
 		}
 		marked := false
-		r.intended(tl, func(ctx context.Context, _ map[string]any) (string, bool) {
+		probeIntent(t, r, tl, func(ctx context.Context, _ map[string]any) (string, bool) {
 			if err := httpretry.NoteWrite(ctx); err != nil {
 				t.Fatal(err)
 			}

@@ -75,7 +75,7 @@ func TestA02NoCredentialOrNetworkDependency(t *testing.T) {
 		t.Fatal("gateway sources missing")
 	}
 	for _, p := range paths {
-		if strings.HasSuffix(p, "_test.go") || p == "client.go" || p == "mount.go" || p == "token.go" || p == "store.go" || strings.HasPrefix(p, "store_") {
+		if strings.HasSuffix(p, "_test.go") || p == "adapter_transport.go" || p == "client.go" || p == "mount.go" || p == "token.go" || p == "store.go" || strings.HasPrefix(p, "store_") {
 			continue
 		}
 		file, err := parser.ParseFile(token.NewFileSet(), p, nil, 0)
@@ -98,5 +98,34 @@ func TestA02NoCredentialOrNetworkDependency(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+// Even a partial caller-supplied namespace must not expose a reserved
+// module. Reject it before grouping candidates so a valid peer survives.
+func TestEmbeddedReservation(t *testing.T) {
+	old, base := http.DefaultTransport, httpretry.DefaultBase
+	guard := &blockedTransport{}
+	http.DefaultTransport, httpretry.DefaultBase = guard, guard
+	t.Cleanup(func() { http.DefaultTransport, httpretry.DefaultBase = old, base })
+	for _, group := range embeddedGroups() {
+		b := sample(t)
+		byGroup := rename(t, b, group)
+		for _, bad := range [][]byte{
+			byGroup,
+			change(t, byGroup, `"module": "`+group+`"`, `"module": "other"`),
+			change(t, b, `"module": "sample"`, `"module": "`+group+`"`),
+			change(t, b, `"module": "sample"`, `"module": "`+group+`_get"`),
+		} {
+			f := newFixture(t, bad, ledger(t))
+			f.names = NewNamespace([]string{"vm_get"}, []string{"vm"})
+			got, err := f.verify(f.sign(t, "first"))
+			if err != nil || len(got.Rejected) != 1 || got.Rejected[0].Cause != errCollision || len(got.Modules) != 1 || got.Modules[0].Group != "ledger" {
+				t.Fatalf("reserved namespace admitted or peer lost for %s: %d active, %v, %v", group, len(got.Modules), got.Rejected, err)
+			}
+		}
+	}
+	if guard.calls.Load() != 0 {
+		t.Fatal("reserved endpoint contacted")
 	}
 }

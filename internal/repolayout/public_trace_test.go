@@ -47,6 +47,10 @@ var brandHost = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+
 // the inventories, each with why it is public; "*." names every host under
 // a suffix — a name a user chooses, in a format the documentation gives.
 var publicHosts = map[string]string{
+	"cnapp.api.cloud.ru":             "Protection Platform API 1.0.1 — https://cloud.ru/docs/protection-platform/ug/topics/api-ref__protection-platform",
+	"pipeline.cloud.ru":              "Workflow Studio public API — https://cloud.ru/docs/pipeline/ug/topics/api-ref",
+	"repo.cloud.ru":                  "Evolution Repo — verified client endpoint /api/v1 for the operations in https://cloud.ru/docs/repo-evolution/ug/topics/api-ref (the OpenAPI server URL differs)",
+	"devtools.api.cloud.ru":          "published server in https://cloud.ru/docs/api/specs/repo-evolution/ug/_specs/api-2.yaml — checked only as OpenAPI metadata",
 	"dataplatform.api.cloud.ru":      "an API with a published specification (scripts/cloudru-specs.py), outside the inventories",
 	"foundation-models.api.cloud.ru": "the API of Foundation Models in the published documentation",
 	"cdn.cloud.ru":                   "the public files of the site (offers, documents)",
@@ -68,7 +72,10 @@ func inventoryServices(t *testing.T, root string) map[string]bool {
 	t.Helper()
 	out := map[string]bool{}
 	var contract struct {
-		Services []struct{ Name string } `json:"services"`
+		Services []struct {
+			Name    string
+			BaseURL string `json:"base_url"`
+		} `json:"services"`
 	}
 	var probes struct {
 		Probes []struct {
@@ -85,7 +92,11 @@ func inventoryServices(t *testing.T, root string) map[string]bool {
 		}
 	}
 	for _, s := range contract.Services {
-		out[s.Name] = true
+		// Services with an explicit origin must use publicHosts. Never infer
+		// another hostname from the directory name of an embedded pack.
+		if s.BaseURL == "" {
+			out[s.Name] = true
+		}
 	}
 	for _, p := range probes.Probes {
 		for _, r := range p.Requests {
@@ -346,6 +357,7 @@ func TestPublicTrace_Rules(t *testing.T) {
 		want       []string // rule:match
 	}{
 		{"a.md", "https://compute.api.cloud.ru/api/v1/vms", nil},
+		{"a.md", "cnapp.api.cloud.ru pipeline.cloud.ru repo.cloud.ru", nil},
 		{"a.md", "the brand Cloud.ru, the site cloud.ru", nil},
 		{"a.md", "a bucket b.s3.cloud.ru, a registry r.cr.cloud.ru", nil},
 		{"a.md", "a mirror m-1.ar.cloud.ru and an API other.api.cloud.ru", []string{"host:m-1.ar.cloud.ru", "host:other.api.cloud.ru"}},
@@ -365,6 +377,15 @@ func TestPublicTrace_Rules(t *testing.T) {
 		}
 		if strings.Join(got, " ") != strings.Join(c.want, " ") {
 			t.Errorf("%s %q: found %v, want %v", c.file, c.text, got, c.want)
+		}
+	}
+}
+
+func TestPublicTrace_EmbeddedHostsAreExact(t *testing.T) {
+	services := inventoryServices(t, filepath.Join("..", ".."))
+	for _, host := range []string{"wf.api.cloud.ru", "repo.api.cloud.ru", "sub.pipeline.cloud.ru", "sub.repo.cloud.ru", "sub.cnapp.api.cloud.ru"} {
+		if publicHost(host, services) {
+			t.Errorf("unexpected host %q allowed", host)
 		}
 	}
 }

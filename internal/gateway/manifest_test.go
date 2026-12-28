@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 func TestA03OneChange(t *testing.T) {
@@ -128,7 +127,7 @@ func TestA03Endpoint(t *testing.T) {
 func TestA06Collisions(t *testing.T) {
 	b := sample(t)
 	good := rename(t, b, "widget")
-	reg := tools.New(nil)
+	reg := testBuiltins(t)
 	if _, ok := reg.Lookup("sample_get"); ok || slices.Contains(reg.Groups(), "sample") {
 		t.Fatal("sample namespace is taken")
 	}

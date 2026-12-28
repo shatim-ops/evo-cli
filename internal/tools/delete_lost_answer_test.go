@@ -21,6 +21,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -145,7 +146,9 @@ var lostDeleteSaysNeverExisted = map[string]string{}
 //     it alive, and what removed it was this call (the misses are
 //     lostDeleteSaysNeverExisted);
 //   - the same call again ends without an error — the resource is gone,
-//     already_deleted or deleted (D26) — and sends no write.
+//     already_deleted or deleted (D26) — and sends no write. An embedded
+//     module retains an open receipt and returns NOT_FOUND (D43): a 404
+//     can also hide a resource after a permission change.
 //
 // The world is the registry's, not a list: a new delete is in the class
 // or in lostDeleteUnreached with why.
@@ -194,6 +197,12 @@ func TestDeleteLostAnswer_TheRepeatConverges(t *testing.T) {
 			}, nil
 		})
 		r.SetStateDir(dir)
+		if decls[name].Embedded {
+			approveEmbeddedDelete(t, r, name, args)
+			if len(w.sent()) != 0 {
+				t.Fatalf("%s: preview sent a write", name)
+			}
+		}
 		first, firstText, firstErr := callNamed(t, r, name, args)
 		sent := w.sent()
 		again, againText, againErr := callNamed(t, r, name, args)
@@ -223,7 +232,14 @@ func TestDeleteLostAnswer_TheRepeatConverges(t *testing.T) {
 		case !never && lostDeleteSaysNeverExisted[name] != "":
 			t.Errorf("%s: lostDeleteSaysNeverExisted names a delete that answers its own delete truly now: remove the line (the list only shrinks): %s", name, firstText)
 		}
-		if againErr || (again["status"] != "already_deleted" && again["status"] != "deleted") {
+		if decls[name].Embedded {
+			pending := intent.Pending(intent.Dir(dir))
+			if len(sent) != 1 || !firstErr || !externalOutcomeUnknown(firstText) || len(pending) != 1 ||
+				pending[0].Tool != name || !pending[0].Sent || pending[0].TargetID != liveID {
+				t.Errorf("%s: lost answer must retain one unknown receipt, got %d after %v: %s", name, len(pending), sent, firstText)
+			}
+			checkHiddenDelete(t, name, again, againText, againErr)
+		} else if againErr || (again["status"] != "already_deleted" && again["status"] != "deleted") {
 			t.Errorf("%s: the repeat of a delete whose answer was lost does not end as «the resource is gone»:\nfirst: %s\nagain: %s", name, firstText, againText)
 		}
 		if len(repeated) != 0 {

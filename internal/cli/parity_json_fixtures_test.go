@@ -540,9 +540,6 @@ func withJSONWorld(t *testing.T) (parityWorld, *jsonFake) {
 	t.Setenv("CLOUDRU_S3_ACCESS_KEY", "parity-access")
 	t.Setenv("CLOUDRU_S3_SECRET_KEY", "parity-secret")
 	t.Setenv("CLOUDRU_AGREEMENT_ID", parityVM)
-	// kubectl and helm get a kubeconfig whose token evo mints from the key.
-	t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
-	t.Setenv("CLOUDRU_SECRET", "00000000000000000000000000000000")
 	putFakeKube(t, "echo ok")
 	oldWait := deployplan.SSHPortWait
 	deployplan.SSHPortWait = 0 // no TCP to the fake address

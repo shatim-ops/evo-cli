@@ -19,7 +19,6 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 const maxTokenBytes = 8192
@@ -59,6 +58,9 @@ func ProfileFingerprint(sa, keyID, secret string) string {
 }
 
 func (m *mount) sourceKind() string {
+	if m.embedded != nil {
+		return "profile"
+	}
 	switch m.tokens.(type) {
 	case profileSource:
 		return "profile"
@@ -72,7 +74,8 @@ func (m *mount) sourceKind() string {
 // Resolve only the local credential. No IAM request or reusable bearer
 // escapes into the planner, including for a create without a preflight.
 func (m *mount) fingerprint(ctx context.Context, mod Module) (string, error) {
-	if source, ok := m.tokens.(profileSource); ok {
+	tokens, _ := m.credentials(ctx)
+	if source, ok := tokens.(profileSource); ok {
 		if !isPlatformHost(mod.Endpoint) {
 			return "", failureError(mod, "", errProfileHost)
 		}
@@ -85,7 +88,7 @@ func (m *mount) fingerprint(ctx context.Context, mod Module) (string, error) {
 		}
 		return fp, nil
 	}
-	token, err := m.tokens.Token(ctx, mod.Auth)
+	token, err := tokens.Token(ctx, mod.Auth)
 	if _, invalid := checkToken(token); err != nil || invalid != nil {
 		return "", failureError(mod, "", errToken)
 	}
@@ -116,7 +119,7 @@ func (s ProfileResolver) Token(ctx context.Context, ref string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if err := tools.CheckExternalCaller(ctx, fp); err != nil {
+	if err := CheckExternalCaller(ctx, fp); err != nil {
 		return "", err
 	}
 	return source.Token(ctx, ref)
@@ -222,3 +225,44 @@ func checkToken(s string) (string, error) {
 	}
 	return s, nil
 }
+
+func (m *mount) credentials(ctx context.Context) (TokenSource, [16]byte) {
+	if m.embedded == nil {
+		return m.tokens, [16]byte{}
+	}
+	if m.resolve == nil {
+		return ProfileResolver(nil), [16]byte{}
+	}
+	return m.resolve(ctx)
+}
+
+// ExternalOp is verified by the module loader. Plan only reads the current
+// object (nil for a create without a parent). Send owns discovery and must
+// open the receipt after local admission, before discovery, and call
+// httpretry.NoteWriteStrict immediately before the mutation RPC.
+type ExternalOp struct {
+	IDLists                                                      map[string]string
+	DeleteOperation, ListOperation                               string
+	Kind, Module, Version, ManifestSHA256, Address, TokenSource  string
+	ObjectKind, MutationKind, TargetArg, ProjectProof, ReadAfter string
+	Destructive                                                  bool
+	Cost, CostSource, EffectsEN, EffectsRU                       string
+	NoDeleteReasonEN, NoDeleteReasonRU                           string
+	SecretArgs, ObjectArgs                                       []string
+	ArgDescriptionsRU                                            map[string]string
+	Already                                                      func(map[string]any) string
+	CallerFingerprint                                            func(context.Context) (string, error) `json:"-"`
+	Plan                                                         func(context.Context, map[string]any) (map[string]any, error)
+	Send                                                         func(ctx context.Context, args map[string]any, begin func() error) (string, bool)
+	External                                                     bool
+	Name, Group, Verb, Title                                     string
+	GroupHelpRU, GroupHelpEN                                     string
+	DescriptionRU, DescriptionEN                                 string
+	FieldNotesRU, FieldNotesEN                                   []string
+	IDArgName, IDDescriptionRU                                   string
+	InputSchema                                                  map[string]any
+	ValidateArgs                                                 func(map[string]any) error
+	Handler                                                      func(context.Context, map[string]any) (string, bool)
+}
+
+func (e ExternalOp) Keyless() bool { return e.TokenSource == "env" || e.TokenSource == "file" }

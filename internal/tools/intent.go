@@ -6,6 +6,7 @@ package tools
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,12 +18,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -73,7 +76,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	// «Риск», conclusion 177, У9).
 	var eng *engine.Engine
 	var noEngine error
-	if !d.External || !d.Op.keyless() {
+	if !d.External || !d.Op.Keyless() {
 		eng, noEngine = r.engineOfProjectCall(ctx, args)
 		if d.External && noEngine != nil {
 			return nil, noEngine
@@ -109,6 +112,16 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		in.TokenSource, in.TargetID = op.TokenSource, canonicalExternalTarget(stringArg(args, op.TargetArg))
 		in.ProjectID = firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"))
 		in.ExternalCanon = in.Canon
+		if d.Embedded {
+			// Only persist evidence required to review the operation. The
+			// full input is bound to consent in memory, including branch,
+			// related IDs and every other non-target argument.
+			proof := map[string]any{"project_id": in.ProjectID}
+			if op.TargetArg != "" {
+				proof[op.TargetArg] = args[op.TargetArg]
+			}
+			in.ExternalCanon = marshalArgs(proof)
+		}
 	} else {
 		if d.RepeatCard != nil {
 			in.MadeFingerprint = madeFingerprint(name, in.Canon, in.Name, in.Target)
@@ -2653,7 +2666,11 @@ func (r *Registry) resourceOf(ctx context.Context, name string, args map[string]
 }
 
 func (r *Registry) intentResource(name string, args map[string]any) (string, string) {
-	if op := r.declOf(name).Op; op != nil {
+	d := r.declOf(name)
+	if op := d.Op; op != nil {
+		if d.Embedded && op.MutationKind == "create" {
+			return stringArg(args, "name"), ""
+		}
 		if op.TargetArg == "" {
 			return "", ""
 		}
@@ -2663,9 +2680,12 @@ func (r *Registry) intentResource(name string, args map[string]any) (string, str
 }
 
 // externalCalls reads only the admitted project. A partial scan cannot
-// authorize a write. A create has no target, regardless of its name.
+// authorize a write. A directory create has no target. The embedded
+// create contract also distinguishes names, never adopting an object
+// found by that name as proof of a previous write.
 func (r *Registry) externalCalls(ctx context.Context, name string, args map[string]any) (cut, running []intent.Intent, err error) {
-	op := r.declOf(name).Op
+	d := r.declOf(name)
+	op := d.Op
 	project := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"))
 	root, ok := r.stateDir()
 	if !ok {
@@ -2683,13 +2703,31 @@ func (r *Registry) externalCalls(ctx context.Context, name string, args map[stri
 		if !in.External || in.Module != op.Module || in.Operation != op.Name || in.ProjectID != project || (op.MutationKind != "create" && canonicalExternalTarget(in.TargetID) != target) {
 			continue
 		}
+		if d.Embedded && op.MutationKind == "create" && in.Name != stringArg(args, "name") {
+			continue
+		}
 		if in.InFlight() {
 			running = append(running, in)
+			continue
+		}
+		// A live reservation serializes writers even across profiles.
+		// Only the owner of a completed attempt may replace its receipt.
+		if d.Embedded && !ownsEmbeddedReceipt(ctx, op, in) {
 			continue
 		}
 		cut = append(cut, in)
 	}
 	return cut, running, nil
+}
+
+func ownsEmbeddedReceipt(ctx context.Context, op *ExternalOp, in intent.Intent) bool {
+	eng := callAuthPinOf(ctx).pinnedEngine()
+	if eng == nil || in.TokenSource != "profile" || in.Tool != op.Name || in.Version != op.Version || in.KeyAuthDigest == "" {
+		return false
+	}
+	digest := intent.KeyAuthDigest(eng.Config.KeyID, eng.Config.Secret)
+	return hmac.Equal([]byte(digest), []byte(in.KeyAuthDigest)) &&
+		!in.DifferentMaker(pinnedMaker(ctx, eng), makerFingerprint(eng))
 }
 
 func (r *Registry) closeExternal(ctx context.Context, cut []intent.Intent) error {
@@ -3574,7 +3612,7 @@ func intentTarget(in intent.Intent) (a idArg, id string, ok bool) {
 // answer (withoutAPIStatus).
 const apiStatusField = "_api_status"
 
-const apiRefusedField = "_api_refused"
+const apiRefusedField = gateway.RefusedField
 
 const rulesOnlyDestroyField = "_rules_only_destroy"
 
@@ -5265,4 +5303,21 @@ func dnsZoneMatchDeletedScope(in intent.Intent, deletedVis string, deletedVPCIDs
 		return true
 	}
 	return !slices.Contains(in.Args, "type")
+}
+
+// Use the admitted engine for both the receipt owner and the stable, domain-separated cursor key.
+func embeddedProfile(ctx context.Context) (gateway.ProfileResolver, [16]byte) {
+	eng := callAuthPinOf(ctx).pinnedEngine()
+	if eng == nil || eng.Auth == nil || eng.Config.KeyID == "" || eng.Config.Secret == "" {
+		return func() (gateway.ProfileTokenSource, string, error) { return nil, "", auth.ErrNoCredentials() }, [16]byte{}
+	}
+	cfg := eng.Config
+	digest := intent.KeyAuthDigest(cfg.KeyID, cfg.Secret)
+	mac := hmac.New(sha256.New, []byte(digest))
+	mac.Write([]byte("evo-page-v1\x00" + cfg.Profile + "\x00" + cfg.ServiceAccountID))
+	key := [16]byte(mac.Sum(nil)[:16])
+	fp := gateway.ProfileFingerprint(cfg.ServiceAccountID, cfg.KeyID, cfg.Secret)
+	return func() (gateway.ProfileTokenSource, string, error) {
+		return eng.Auth.Token, fp, nil
+	}, key
 }

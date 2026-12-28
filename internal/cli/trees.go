@@ -124,7 +124,7 @@ var (
 // commands at the root.
 func treeGroupsOf(reg *tools.Registry) []treeGroup {
 	// Signed descriptions and groups belong only to their registry.
-	external := slices.ContainsFunc(reg.Tools(), func(t tools.Tool) bool { return t.Decl.External })
+	external := slices.ContainsFunc(reg.Tools(), func(t tools.Tool) bool { return t.Decl.External && !t.Decl.Embedded })
 	lang := i18n.Lang()
 	if !external {
 		treeGroupsStaticMu.RLock()
@@ -163,6 +163,7 @@ func treeGroupsOf(reg *tools.Registry) []treeGroup {
 		first, _ := reg.Lookup(cmds[0].Tool)
 		switch {
 		case first.Decl.External:
+			// Both transports carry translated group titles in the declaration.
 			g.Short = i18n.T(first.Decl.GroupHelpEN, first.Decl.GroupHelpRU)
 		case name == "":
 		case engineToolAt("evo "+name) != "":
@@ -1227,6 +1228,9 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 		delete(m, "_untrusted")
 		if answer, ok := m["module_answer"].(map[string]any); ok {
 			if items, ok := answer["items"].([]any); ok {
+				// Module lists already contain the schema's projection.
+				// Keep all its fields, including those past the default cap.
+				view.Columns = scalarColumns(items)
 				renderList(p, w, items, view)
 				if token, _ := answer["next_page_token"].(string); token != "" {
 					fmt.Fprintln(w, "next_page_token:", output.SanitizeCell(token))
@@ -1578,6 +1582,17 @@ func renderGroupRules(p *output.Printer, groups []any) {
 // ensures heterogeneous lists (e.g. accepted keys followed by rejected rows
 // with an "error" field) keep their diagnostic column.
 func autoColumns(rows []any) []string {
+	cols := scalarColumns(rows)
+	if len(cols) <= maxAutoColumns {
+		return cols
+	}
+	if slices.Contains(cols[maxAutoColumns:], "error") {
+		cols[maxAutoColumns-1] = "error"
+	}
+	return cols[:maxAutoColumns]
+}
+
+func scalarColumns(rows []any) []string {
 	scalar := map[string]bool{}
 	for _, r := range rows {
 		m, ok := r.(map[string]any)
@@ -1608,24 +1623,6 @@ func autoColumns(rows []any) []string {
 	}
 	sort.Strings(rest)
 	cols = append(cols, rest...)
-	if len(cols) > maxAutoColumns {
-		hasError := false
-		for _, c := range cols[:maxAutoColumns] {
-			if c == "error" {
-				hasError = true
-				break
-			}
-		}
-		if !hasError {
-			for _, c := range cols[maxAutoColumns:] {
-				if c == "error" {
-					cols[maxAutoColumns-1] = "error"
-					break
-				}
-			}
-		}
-		cols = cols[:maxAutoColumns]
-	}
 	return cols
 }
 

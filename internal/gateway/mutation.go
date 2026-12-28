@@ -6,11 +6,11 @@ package gateway
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 const (
@@ -36,19 +36,40 @@ func (m *mount) plan(ctx context.Context, mod Module, op Operation, args map[str
 	if parent := mu.ParentPreflight; parent != nil {
 		name, arg = parent.Operation, parent.Arg
 	}
+	owner := mod
+	a := m.embedded[mod.Group]
+	if a != nil {
+		if other, field := a.preflight(op); other != "" {
+			group, _, _ := strings.Cut(other, "_")
+			dest := m.embedded[group]
+			if dest == nil || dest.mod.operation(other).Profile != getProfile {
+				return nil, errBinding
+			}
+			owner, name, arg = dest.mod, other, field
+		}
+	}
 	if name == "" {
 		if err := m.checkLocal(ctx, mod); err != nil {
 			return nil, failureError(mod, "", err)
 		}
-		return nil, nil
+		return nil, m.checkName(ctx, mod, op, args)
 	}
-	read := mod.operation(name)
+	read := owner.operation(name)
 	input := map[string]any{"project_id": args["project_id"], "id": args[arg]}
-	result, err := m.exchange(ctx, mod, read, input, op.secrets(args), readBudget, nil)
+	result, err := m.exchange(ctx, owner, read, input, op.secrets(args), readBudget, nil)
 	if err != nil {
 		return nil, failureError(mod, result.token, err)
 	}
-	return result.out["module_answer"].(map[string]any), nil
+	proof, ok := result.out["module_answer"].(map[string]any)
+	if !ok {
+		return nil, failureError(owner, result.token, errIdentity)
+	}
+	if a != nil {
+		if err := a.checkState(op, proof); err != nil {
+			return nil, err
+		}
+	}
+	return proof, m.checkName(ctx, mod, op, args)
 }
 
 func (mu Mutation) unknownOutcome() string {
@@ -67,7 +88,7 @@ func (m *mount) send(ctx context.Context, mod Module, op Operation, args map[str
 		ce := failureError(mod, result.token, err)
 		if result.sent {
 			if err == errRefused {
-				return tools.ExternalRefusal(ce.Message), true
+				return ExternalRefusal(ce.Message), true
 			}
 			if !mutationRejected(err) {
 				ce.Message = op.Mutation.unknownOutcome()
@@ -109,8 +130,54 @@ func (m *mount) send(ctx context.Context, mod Module, op Operation, args map[str
 		// A read cannot distinguish deletion from revoked access.
 		out["status"] = "deletion_requested"
 	}
+	if a := m.embedded[mod.Group]; a != nil {
+		if hint := a.hint(op); hint != "" {
+			out["hint"] = hint
+		}
+	}
 	if reflected(out, result.token, secrets) {
 		return failureReply(clerrors.CodeAPIError, mu.unknownOutcome())
 	}
 	return moduleAnswer(mod, result.token, out)
+}
+
+// A name match never proves that a previous create succeeded. Check the
+// provider's scoped search before consent and again when confirming. A
+// truncated result cannot prove the name was free.
+func (m *mount) checkName(ctx context.Context, mod Module, op Operation, args map[string]any) error {
+	name, _ := args["name"].(string)
+	if m.embedded == nil || op.Mutation.Kind != "create" || name == "" {
+		return nil
+	}
+	read := mod.listFor(op.ObjectKind)
+	if read.Profile != listProfile || read.ObjectKind != op.ObjectKind {
+		return errBinding
+	}
+	input := map[string]any{"project_id": args["project_id"]}
+	for _, arg := range read.Args {
+		if arg.Name == "search" && arg.MaxLength != nil {
+			chars := []rune(name)
+			input[arg.Name] = string(chars[:min(len(chars), *arg.MaxLength)])
+		}
+	}
+	result, err := m.exchange(ctx, mod, read, input, op.secrets(args), readBudget, nil)
+	if err != nil {
+		return failureError(mod, result.token, err)
+	}
+	page, _ := result.out["module_answer"].(map[string]any)
+	items, ok := page["items"].([]any)
+	if !ok {
+		return failureError(mod, result.token, errIdentity)
+	}
+	for _, item := range items {
+		row, _ := item.(map[string]any)
+		existing, _ := row["name"].(string)
+		if strings.EqualFold(existing, name) {
+			return clerrors.New(clerrors.CodeUsage, i18n.T("An object with this name already exists", "Объект с таким именем уже существует"), "")
+		}
+	}
+	if page["next_page_token"] != nil {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("Cannot verify the name on a partial page. Choose a more specific name.", "Не удалось проверить имя по неполной странице. Выберите более точное имя."), "")
+	}
+	return nil
 }

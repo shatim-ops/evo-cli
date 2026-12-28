@@ -44,19 +44,61 @@ func sourceUsage() error {
 	return clerrors.New(clerrors.CodeUsage, i18n.T("--module-token-source takes profile, file or env", "--module-token-source принимает profile, file или env"), "")
 }
 
-func checkModuleFlags(cmd *cobra.Command) error {
+func checkModuleFlags(cmd *cobra.Command, args []string) error {
 	if cmd.CommandPath() == "evo mcp" {
 		if err := checkHTTPModules(cmd); err != nil {
 			return err
 		}
 	}
+	source := "profile"
 	if cmd.Flags().Changed("module-token-source") {
-		source, _ := cmd.Flags().GetString("module-token-source")
+		source, _ = cmd.Flags().GetString("module-token-source")
 		if source != "profile" && source != "file" && source != "env" {
 			return sourceUsage()
 		}
 	}
-	return nil
+	// A directory selection must never silently resolve an embedded tool
+	// against the potentially more powerful login of the current profile.
+	directory := cmd.Flags().Changed("modules")
+	if source == "profile" && !directory {
+		return nil
+	}
+	if cmd.CommandPath() == "evo mcp" {
+		if directory && source == "file" {
+			dir, _ := cmd.Flags().GetString("modules")
+			if _, err := moduleFileSource(dir); err != nil {
+				return err
+			}
+		}
+		groups, _ := cmd.Flags().GetStringSlice("toolsets")
+		if (source == "profile" || !includesAll(groups)) && !selectsEmbedded(groups) {
+			return nil
+		}
+	} else if !gateway.IsEmbeddedTool(commandTool(cmd, args)) && !(cmd.Parent() == cmd.Root() && gateway.IsEmbedded(cmd.Name())) {
+		return nil
+	}
+	return clerrors.New(clerrors.CodeUsage,
+		i18n.T("Embedded tools use the login profile. Remove --modules and --module-token-source to use them.",
+			"Встроенные инструменты используют профиль входа. Уберите --modules и --module-token-source для их вызова."),
+		i18n.T("For directory modules, select their groups explicitly with --toolsets, without all.",
+			"Для модулей из каталога явно выберите их группы через --toolsets без all."))
+}
+
+func commandTool(cmd *cobra.Command, args []string) string {
+	if cmd.CommandPath() == "evo tools call" && len(args) > 0 {
+		return args[0]
+	}
+	return cmd.Annotations[toolAnnotation]
+}
+
+func includesAll(groups []string) bool {
+	return len(groups) == 0 || slices.ContainsFunc(groups, func(g string) bool {
+		return strings.EqualFold(strings.TrimSpace(g), "all")
+	})
+}
+
+func selectsEmbedded(groups []string) bool {
+	return slices.ContainsFunc(groups, gateway.IsEmbedded)
 }
 
 // Resolve the last occurrence without running flag callbacks or consuming
@@ -71,7 +113,7 @@ func earlyModules(root *cobra.Command, args []string) moduleOptions {
 	if target == nil {
 		target = root
 	}
-	if inMCPCommandTree(target) || target.CommandPath() == "evo agent setup" {
+	if inMCPCommandTree(target) || target.CommandPath() == "evo agent setup" || gateway.IsEmbeddedTool(target.Annotations[toolAnnotation]) {
 		return moduleOptions{}
 	}
 	target.InitDefaultHelpFlag()
@@ -143,6 +185,17 @@ func moduleNamespace(root *cobra.Command) gateway.Namespace {
 	return gateway.NewNamespace(names, commands)
 }
 
+func moduleFileSource(directory string) (gateway.FileTokenSource, error) {
+	var path string
+	if base := config.DefaultDir(); base != "" {
+		path = filepath.Join(base, "module-tokens")
+	}
+	if dir, err := filepath.Abs(directory); err == nil && path == dir {
+		return gateway.FileTokenSource{}, clerrors.New(clerrors.CodeUsage, i18n.T("separate token and module directories required", "для токенов и модулей нужны разные каталоги"), "")
+	}
+	return gateway.FileTokenSource{Dir: path}, nil
+}
+
 func (o moduleOptions) load(root *cobra.Command) (gateway.Result, []tools.ExternalRead, error) {
 	dir, err := filepath.Abs(o.dir)
 	if err != nil || o.dir == "" {
@@ -166,14 +219,10 @@ func (o moduleOptions) load(root *cobra.Command) (gateway.Result, []tools.Extern
 			}, gateway.ProfileFingerprint(cfg.ServiceAccountID, cfg.KeyID, cfg.Secret), nil
 		})
 	case "file":
-		var path string
-		if base := config.DefaultDir(); base != "" {
-			path = filepath.Join(base, "module-tokens")
+		tokens, err = moduleFileSource(dir)
+		if err != nil {
+			return gateway.Result{}, nil, err
 		}
-		if path == dir {
-			return gateway.Result{}, nil, clerrors.New(clerrors.CodeUsage, i18n.T("separate token and module directories required", "для токенов и модулей нужны разные каталоги"), "")
-		}
-		tokens = gateway.FileTokenSource{Dir: path}
 	case "env":
 		tokens = gateway.EnvTokenSource{}
 	default:
@@ -219,10 +268,7 @@ func mountCLI(root *cobra.Command, opts moduleOptions) (*tools.Registry, []tools
 }
 
 func isExternalCommand(reg *tools.Registry, cmd *cobra.Command, args []string) bool {
-	name := cmd.Annotations[toolAnnotation]
-	if cmd.CommandPath() == "evo tools call" && len(args) > 0 {
-		name = args[0]
-	}
+	name := commandTool(cmd, args)
 	external := func(name string) bool {
 		if name == "" {
 			return false

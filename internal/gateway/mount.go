@@ -20,7 +20,6 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 const (
@@ -76,31 +75,57 @@ var newMount = func(dir, core string, names Namespace, tokens TokenSource) *moun
 }
 
 type mount struct {
-	catalog *catalog
-	tokens  TokenSource
-	client  *http.Client
-	limits  *slots
+	catalog  *catalog
+	tokens   TokenSource
+	client   *http.Client
+	limits   *slots
+	embedded map[string]*adapter
+	resolve  EmbeddedProfile
 }
 
 // Mount is offline. Only a handler entered after validation and project
 // admission can resolve a credential or contact a provider.
-func Mount(dir, core string, names Namespace, tokens TokenSource) (Result, []tools.ExternalRead, error) {
+func Mount(dir, core string, names Namespace, tokens TokenSource) (Result, []ExternalOp, error) {
 	return newMount(dir, core, names, tokens).register()
 }
 
-func (m *mount) register() (Result, []tools.ExternalRead, error) {
-	snapshot, err := m.catalog.snapshot()
-	if err != nil {
-		return Result{}, nil, err
+func (m *mount) register() (Result, []ExternalOp, error) {
+	var snapshot Result
+	if m.embedded != nil {
+		for _, group := range embeddedGroups() {
+			snapshot.Modules = append(snapshot.Modules, m.embedded[group].mod)
+		}
+	} else {
+		var err error
+		snapshot, err = m.catalog.snapshot()
+		if err != nil {
+			return Result{}, nil, err
+		}
 	}
-	var ops []tools.ExternalOp
+	var ops []ExternalOp
 	for _, mod := range snapshot.Modules {
 		for _, op := range mod.Tools {
 			e := mod.Declaration(op)
+			if a := m.embedded[mod.Group]; a != nil {
+				e.IDLists = map[string]string{}
+				for _, arg := range op.Args {
+					if arg.Ref != "" {
+						e.IDLists[arg.Name] = mod.listFor(mod.operation(arg.Ref).ObjectKind).Name
+					}
+				}
+				if parent, field := a.preflight(op); parent != "" {
+					group, _, _ := strings.Cut(parent, "_")
+					target := m.embedded[group].mod
+					e.IDLists[field] = target.listFor(target.operation(parent).ObjectKind).Name
+				}
+			}
 			if mod.Contract == currentContract {
 				e.TokenSource = m.sourceKind()
 			}
 			if op.Profile == mutationProfile {
+				if a := m.embedded[mod.Group]; a != nil {
+					e.Already = func(proof map[string]any) string { return a.already(op, proof) }
+				}
 				e.CallerFingerprint = func(ctx context.Context) (string, error) {
 					return m.fingerprint(ctx, mod)
 				}
@@ -122,6 +147,13 @@ func (m *mount) register() (Result, []tools.ExternalRead, error) {
 // Keep the advertised contract and destination fixed for this registry.
 // A new release with unchanged declarations may renew it in place.
 func (m *mount) admitted(mod Module) (Module, Result, error) {
+	if m.embedded != nil {
+		a := m.embedded[mod.Group]
+		if a == nil || a.mod.ManifestSHA256 != mod.ManifestSHA256 || a.mod.Endpoint != mod.Endpoint {
+			return Module{}, Result{}, errBinding
+		}
+		return a.mod, Result{}, nil
+	}
 	snap, err := m.catalog.snapshot()
 	if err != nil {
 		if err == errSize {
@@ -187,7 +219,7 @@ func (m *mount) checkLocal(ctx context.Context, mod Module) error {
 	if err != nil {
 		return err
 	}
-	return tools.CheckExternalCaller(ctx, fp)
+	return CheckExternalCaller(ctx, fp)
 }
 
 func (m *mount) exchange(parent context.Context, mod Module, op Operation, args map[string]any, secrets []string, timeout time.Duration, begin func() error) (exchangeResult, error) {
@@ -209,11 +241,12 @@ func (m *mount) exchange(parent context.Context, mod Module, op Operation, args 
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
-	_, profile := m.tokens.(profileSource)
+	tokens, pageKey := m.credentials(ctx)
+	_, profile := tokens.(profileSource)
 	if profile && !isPlatformHost(current.Endpoint) {
 		return result, errProfileHost
 	}
-	token, err := m.tokens.Token(ctx, current.Auth)
+	token, err := tokens.Token(ctx, current.Auth)
 	result.token = token
 	if parent.Err() != nil {
 		return result, parent.Err()
@@ -234,46 +267,20 @@ func (m *mount) exchange(parent context.Context, mod Module, op Operation, args 
 	// The resolver checks the key bound to its IAM provider. For file
 	// and env compare the exact bytes selected for this HTTP exchange.
 	if !profile {
-		if err := tools.CheckExternalCaller(ctx, callerMAC(m.sourceKind(), current.Auth, token)); err != nil {
+		if err := CheckExternalCaller(ctx, callerMAC(m.sourceKind(), current.Auth, token)); err != nil {
 			return result, err
 		}
 	}
-	started := clock.Now()
-	if !admission.validAt(started) {
-		return result, errTime
+	var transport providerTransport = catalogTransport{m, admission, current, secrets}
+	if a := m.embedded[current.Group]; a != nil {
+		transport = a
 	}
-	if op.Profile == mutationProfile {
-		if begin == nil {
-			return result, errOperation
-		}
-		if err := begin(); err != nil {
-			return result, err
-		}
+	if (op.Profile == mutationProfile) != (begin != nil) {
+		return result, errOperation
 	}
-	budget := min(sessionLifetime, admission.ExpiresAt.Sub(started))
-	sessionCtx, stop := context.WithTimeout(ctx, budget)
-	defer stop()
-	s := session{ctx: sessionCtx, client: m.client, endpoint: current.Endpoint, version: m.catalog.core, token: token, end: started.Add(budget)}
-	defer s.close()
-	if err := s.open(current, op); err != nil {
-		if parent.Err() != nil {
-			err = parent.Err()
-		}
-		return result, err
-	}
-	s.secrets = secrets
-	if op.Profile == mutationProfile {
-		// A signed catalog can change while discovery is in progress.
-		if _, _, err := m.admitted(mod); err != nil {
-			return result, err
-		}
-		result.out, err = s.sendMutation(op, args)
-		result.sent = s.sent
-	} else {
-		result.out, err = s.read(op, args)
-	}
+	result.out, result.sent, err = transport.invoke(ctx, op, args, token, pageKey, begin)
 	// Cancellation cannot undo a verified success or rejection.
-	if canceled := parent.Err(); canceled != nil && (!s.sent || err != nil && !mutationRejected(err)) {
+	if canceled := parent.Err(); canceled != nil && (!result.sent || err != nil && !mutationRejected(err)) {
 		err = canceled
 	}
 	if err == nil && reflected(result.out, token, secrets) {
@@ -360,7 +367,7 @@ func failureError(mod Module, token string, err error) *clerrors.CLIError {
 		code, why = clerrors.CodeConfigInvalid, err.Error()
 	}
 	message := why + " (" + mod.Module + ")"
-	if code != clerrors.CodeConfigInvalid {
+	if code != clerrors.CodeConfigInvalid && !IsEmbedded(mod.Group) {
 		// The contact labels are the literal keys in the signed manifest.
 		message = i18n.Tf("External module — %s (%s, owner %s, on_call %s)",
 			"Внешний модуль — %s (%s, owner %s, on_call %s)", why, mod.Module, mod.Owner, mod.OnCall)
@@ -374,4 +381,70 @@ func failureError(mod Module, token string, err error) *clerrors.CLIError {
 func failureReply(code, message string) (string, bool) {
 	data, _ := json.Marshal(map[string]string{"error": message, "reason": code})
 	return string(data), true
+}
+
+// The registry supplies an in-memory resolver for the admitted call. Its
+// second result is a profile-specific key for opaque page cursors.
+type EmbeddedProfile func(context.Context) (ProfileResolver, [16]byte)
+
+// Embedded is the only mount that can select a direct REST transport.
+// The directory loader cannot pass manifests, adapters or tokens into it.
+func Embedded(resolve EmbeddedProfile) ([]ExternalOp, error) {
+	adapters, err := loadAdapters()
+	if err != nil {
+		return nil, err
+	}
+	m := mount{embedded: adapters, limits: &processSlots, resolve: resolve}
+	_, ops, err := m.register()
+	return ops, err
+}
+
+type providerTransport interface {
+	invoke(context.Context, Operation, map[string]any, string, [16]byte, func() error) (map[string]any, bool, error)
+}
+
+type catalogTransport struct {
+	*mount
+	admission Result
+	current   Module
+	secrets   []string
+}
+
+func (m catalogTransport) invoke(ctx context.Context, op Operation, args map[string]any, token string, _ [16]byte, begin func() error) (map[string]any, bool, error) {
+	admission, current, secrets := m.admission, m.current, m.secrets
+	var result exchangeResult
+	var err error
+	started := clock.Now()
+	if !admission.validAt(started) {
+		return nil, false, errTime
+	}
+	if op.Profile == mutationProfile {
+		if begin == nil {
+			return nil, false, errOperation
+		}
+		if err := begin(); err != nil {
+			return nil, false, err
+		}
+	}
+	budget := min(sessionLifetime, admission.ExpiresAt.Sub(started))
+	sessionCtx, stop := context.WithTimeout(ctx, budget)
+	defer stop()
+	s := session{ctx: sessionCtx, client: m.client, endpoint: current.Endpoint, version: m.catalog.core, token: token, end: started.Add(budget)}
+	defer s.close()
+	if err := s.open(current, op); err != nil {
+		return nil, false, err
+	}
+	s.secrets = secrets
+	if op.Profile == mutationProfile {
+		// A signed catalog can change while discovery is in progress.
+		if _, _, err := m.admitted(current); err != nil {
+			return nil, false, err
+		}
+		result.out, err = s.sendMutation(op, args)
+		result.sent = s.sent
+	} else {
+		result.out, err = s.read(op, args)
+	}
+
+	return result.out, result.sent, err
 }

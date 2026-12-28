@@ -1,0 +1,299 @@
+{
+  "contract": "1.1",
+  "module": "repo",
+  "version": "1.1.0",
+  "owner": "Evolution Repo",
+  "on_call": "Cloud.ru",
+  "prefix": "repo_",
+  "group": "repo",
+  "group_help": {
+    "ru": "Git-репозитории Evolution Repo.",
+    "en": "Evolution Repo Git repositories."
+  },
+  "endpoint": "https://repo.cloud.ru/api/v1",
+  "auth": "profile",
+  "tools": [
+    {
+      "name": "repo_git_list",
+      "profile": "object-list/1",
+      "object_kind": "git",
+      "upstream_name": "git.list",
+      "cli": {
+        "verb": "git-list"
+      },
+      "title": "List Git repositories",
+      "description": {
+        "ru": "Git-репозитории.",
+        "en": "List Git repositories."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "search",
+          "type": "string",
+          "ru": "Поиск",
+          "en": "Search",
+          "max_length": 128,
+          "min_length": 1
+        }
+      ],
+      "item": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 256
+          },
+          {
+            "name": "description",
+            "type": "string",
+            "ru": "Описание",
+            "en": "Description",
+            "maxLength": 1024,
+            "optional": true
+          },
+          {
+            "name": "visibility_level",
+            "type": "string",
+            "ru": "Видимость",
+            "en": "Visibility level",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "default_branch",
+            "type": "string",
+            "ru": "Главная ветка",
+            "en": "Default branch",
+            "maxLength": 256,
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "repo_git_get",
+      "profile": "object-get/1",
+      "object_kind": "git",
+      "upstream_name": "git.get",
+      "cli": {
+        "verb": "git-get"
+      },
+      "title": "Get repository details and counts",
+      "description": {
+        "ru": "Получить репозиторий и счётчики по ID.",
+        "en": "Get repository details and counts."
+      },
+      "project_proof": "object",
+      "id": {
+        "ru": "ID объекта",
+        "en": "Object ID",
+        "minLength": 36,
+        "maxLength": 36,
+        "format": "uuid"
+      },
+      "fields": [
+        {
+          "name": "name",
+          "type": "string",
+          "ru": "Имя",
+          "en": "Name",
+          "maxLength": 256
+        },
+        {
+          "name": "description",
+          "type": "string",
+          "ru": "Описание",
+          "en": "Description",
+          "maxLength": 1024,
+          "optional": true
+        },
+        {
+          "name": "visibility_level",
+          "type": "string",
+          "ru": "Видимость",
+          "en": "Visibility level",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "default_branch",
+          "type": "string",
+          "ru": "Главная ветка",
+          "en": "Default branch",
+          "maxLength": 256,
+          "optional": true
+        },
+        {
+          "name": "size",
+          "type": "integer",
+          "ru": "Размер",
+          "en": "Size"
+        },
+        {
+          "name": "branches_count",
+          "type": "integer",
+          "ru": "Веток",
+          "en": "Branches count"
+        },
+        {
+          "name": "commits_count",
+          "type": "integer",
+          "ru": "Коммитов",
+          "en": "Commits count"
+        }
+      ]
+    },
+    {
+      "name": "repo_git_create",
+      "profile": "mutation/1",
+      "object_kind": "git",
+      "upstream_name": "git.create",
+      "cli": {
+        "verb": "git-create"
+      },
+      "title": "Create a Git repository",
+      "description": {
+        "ru": "Создать Git-репозиторий. Возможна плата.",
+        "en": "Create a Git repository. May be billable."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "name",
+          "type": "string",
+          "ru": "Имя",
+          "en": "Name",
+          "required": true,
+          "max_length": 100,
+          "min_length": 1
+        },
+        {
+          "name": "description",
+          "type": "string",
+          "ru": "Описание",
+          "en": "Description",
+          "max_length": 350,
+          "min_length": 1
+        },
+        {
+          "name": "visibility",
+          "type": "string",
+          "ru": "Видимость",
+          "en": "Visibility",
+          "max_length": 128,
+          "min_length": 1,
+          "enum": [
+            "private",
+            "shadow"
+          ]
+        }
+      ],
+      "mutation": {
+        "kind": "create",
+        "destructive": false,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Создаёт type=git без передачи user_id. Видимость по умолчанию выбирает сервис.",
+          "en": "Creates type=git without user_id. The service sets default visibility."
+        },
+        "result_mode": "object",
+        "delete_operation": "repo_git_delete",
+        "read_after": "repo_git_get"
+      },
+      "result": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 256
+          },
+          {
+            "name": "description",
+            "type": "string",
+            "ru": "Описание",
+            "en": "Description",
+            "maxLength": 1024,
+            "optional": true
+          },
+          {
+            "name": "visibility_level",
+            "type": "string",
+            "ru": "Видимость",
+            "en": "Visibility level",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "default_branch",
+            "type": "string",
+            "ru": "Главная ветка",
+            "en": "Default branch",
+            "maxLength": 256,
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "repo_git_delete",
+      "profile": "mutation/1",
+      "object_kind": "git",
+      "upstream_name": "git.delete",
+      "cli": {
+        "verb": "git-delete"
+      },
+      "title": "Delete a Git repository permanently",
+      "description": {
+        "ru": "Удалить Git-репозиторий навсегда.",
+        "en": "Delete a Git repository permanently."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "id",
+          "type": "string",
+          "ru": "ID репозитория",
+          "en": "ID",
+          "required": true,
+          "max_length": 36,
+          "min_length": 36,
+          "ref": "repo_git_get",
+          "position": true,
+          "format": "uuid"
+        }
+      ],
+      "mutation": {
+        "kind": "delete",
+        "destructive": true,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Удаление уничтожит ветки и историю коммитов.",
+          "en": "Permanently deletes branches and commit history."
+        },
+        "result_mode": "empty",
+        "target_arg": "id",
+        "preflight_get": "repo_git_get",
+        "read_after": "repo_git_get"
+      }
+    }
+  ]
+}

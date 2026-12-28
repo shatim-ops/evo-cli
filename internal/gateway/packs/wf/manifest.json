@@ -1,0 +1,942 @@
+{
+  "contract": "1.1",
+  "module": "wf",
+  "version": "1.1.0",
+  "owner": "Workflow Studio",
+  "on_call": "Cloud.ru",
+  "prefix": "wf_",
+  "group": "wf",
+  "group_help": {
+    "ru": "Приложения, конвейеры и запуски Workflow Studio.",
+    "en": "Workflow Studio applications, pipelines and runs."
+  },
+  "endpoint": "https://pipeline.cloud.ru/public-api/v1",
+  "auth": "profile",
+  "tools": [
+    {
+      "name": "wf_app_list",
+      "profile": "object-list/1",
+      "object_kind": "app",
+      "upstream_name": "app.list",
+      "cli": {
+        "verb": "app-list"
+      },
+      "title": "List apps",
+      "description": {
+        "ru": "Приложения проекта.",
+        "en": "List apps."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "search",
+          "type": "string",
+          "ru": "Поиск",
+          "en": "Search",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "space_id",
+          "type": "string",
+          "ru": "Пространство",
+          "en": "Space id",
+          "max_length": 36,
+          "min_length": 36,
+          "format": "uuid"
+        }
+      ],
+      "item": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 256
+          },
+          {
+            "name": "branch",
+            "type": "string",
+            "ru": "Ветка",
+            "en": "Branch",
+            "maxLength": 255
+          },
+          {
+            "name": "port",
+            "type": "integer",
+            "ru": "Порт",
+            "en": "Port",
+            "optional": true
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "ru": "Статус",
+            "en": "Status",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "run_id",
+            "type": "string",
+            "ru": "ID запуска",
+            "en": "Run id",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "pipeline_id",
+            "type": "string",
+            "ru": "ID конвейера",
+            "en": "Pipeline id",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "space_id",
+            "type": "string",
+            "ru": "ID пространства",
+            "en": "Space id",
+            "maxLength": 128,
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "wf_app_get",
+      "profile": "object-get/1",
+      "object_kind": "app",
+      "upstream_name": "app.get",
+      "cli": {
+        "verb": "app-get"
+      },
+      "title": "Check application readiness by ID",
+      "description": {
+        "ru": "Проверить состояние приложения по ID.",
+        "en": "Check application readiness by ID."
+      },
+      "project_proof": "object",
+      "id": {
+        "ru": "ID объекта",
+        "en": "Object ID",
+        "minLength": 36,
+        "maxLength": 36,
+        "format": "uuid"
+      },
+      "fields": [
+        {
+          "name": "name",
+          "type": "string",
+          "ru": "Имя",
+          "en": "Name",
+          "maxLength": 256
+        },
+        {
+          "name": "branch",
+          "type": "string",
+          "ru": "Ветка",
+          "en": "Branch",
+          "maxLength": 255
+        },
+        {
+          "name": "port",
+          "type": "integer",
+          "ru": "Порт",
+          "en": "Port",
+          "optional": true
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "ru": "Статус",
+          "en": "Status",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "run_id",
+          "type": "string",
+          "ru": "ID запуска",
+          "en": "Run id",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "pipeline_id",
+          "type": "string",
+          "ru": "ID конвейера",
+          "en": "Pipeline id",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "space_id",
+          "type": "string",
+          "ru": "ID пространства",
+          "en": "Space id",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "run_status",
+          "type": "string",
+          "ru": "Статус запуска",
+          "en": "Run status",
+          "maxLength": 128,
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "wf_app_create",
+      "profile": "mutation/1",
+      "object_kind": "app",
+      "upstream_name": "app.create",
+      "cli": {
+        "verb": "app-create"
+      },
+      "description": {
+        "ru": "Создать приложение с автодеплоем. Возможна плата.",
+        "en": "Create and auto-deploy an app. May be billable."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "branch",
+          "type": "string",
+          "ru": "Ветка",
+          "en": "Branch",
+          "required": true,
+          "max_length": 255,
+          "min_length": 1
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "ru": "Имя",
+          "en": "Name",
+          "max_length": 255,
+          "min_length": 1
+        },
+        {
+          "name": "port",
+          "type": "integer",
+          "ru": "Порт",
+          "en": "Port",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        {
+          "name": "space_id",
+          "type": "string",
+          "ru": "Пространство",
+          "en": "Space ID",
+          "max_length": 36,
+          "min_length": 36,
+          "format": "uuid"
+        },
+        {
+          "name": "repository_id",
+          "type": "string",
+          "ru": "ID репозитория",
+          "en": "Repository ID",
+          "max_length": 36,
+          "min_length": 36,
+          "format": "uuid",
+          "required": true
+        }
+      ],
+      "mutation": {
+        "kind": "create",
+        "destructive": false,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Сразу запустит сборку и деплой. Возможны публикация приложения и плата за ресурсы.",
+          "en": "Starts a build and deployment immediately. The app may be published and resources may incur charges."
+        },
+        "result_mode": "object",
+        "delete_operation": "wf_app_delete",
+        "read_after": "wf_app_get"
+      },
+      "result": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 256
+          },
+          {
+            "name": "branch",
+            "type": "string",
+            "ru": "Ветка",
+            "en": "Branch",
+            "maxLength": 255
+          },
+          {
+            "name": "port",
+            "type": "integer",
+            "ru": "Порт",
+            "en": "Port",
+            "optional": true
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "ru": "Статус",
+            "en": "Status",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "run_id",
+            "type": "string",
+            "ru": "ID запуска",
+            "en": "Run id",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "pipeline_id",
+            "type": "string",
+            "ru": "ID конвейера",
+            "en": "Pipeline id",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "space_id",
+            "type": "string",
+            "ru": "ID пространства",
+            "en": "Space id",
+            "maxLength": 128,
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "wf_app_update",
+      "profile": "mutation/1",
+      "object_kind": "app",
+      "upstream_name": "app.update",
+      "cli": {
+        "verb": "app-update"
+      },
+      "title": "Update an app and branch",
+      "description": {
+        "ru": "Изменить приложение и ветку. Повторный запрос запускает ещё один деплой. Возможна плата.",
+        "en": "Update an app and branch. Each repeat starts a new deployment. May be billable."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "id",
+          "type": "string",
+          "ru": "ID приложения",
+          "en": "ID",
+          "required": true,
+          "max_length": 36,
+          "min_length": 36,
+          "ref": "wf_app_get",
+          "position": true,
+          "format": "uuid"
+        },
+        {
+          "name": "branch",
+          "type": "string",
+          "ru": "Ветка",
+          "en": "Branch",
+          "required": true,
+          "max_length": 255,
+          "min_length": 1
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "ru": "Имя",
+          "en": "Name",
+          "max_length": 255,
+          "min_length": 1
+        },
+        {
+          "name": "port",
+          "type": "integer",
+          "ru": "Порт",
+          "en": "Port",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        {
+          "name": "space_id",
+          "type": "string",
+          "ru": "Пространство",
+          "en": "Space id",
+          "max_length": 36,
+          "min_length": 36,
+          "format": "uuid"
+        }
+      ],
+      "mutation": {
+        "kind": "update",
+        "destructive": false,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Запустит новую сборку и деплой ветки {branch}. Возможна плата за ресурсы.",
+          "en": "Starts a new build and deployment of branch {branch}. Resources may incur charges."
+        },
+        "result_mode": "object",
+        "target_arg": "id",
+        "preflight_get": "wf_app_get",
+        "read_after": "wf_app_get"
+      },
+      "result": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 256
+          },
+          {
+            "name": "branch",
+            "type": "string",
+            "ru": "Ветка",
+            "en": "Branch",
+            "maxLength": 255
+          },
+          {
+            "name": "port",
+            "type": "integer",
+            "ru": "Порт",
+            "en": "Port",
+            "optional": true
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "ru": "Статус",
+            "en": "Status",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "run_id",
+            "type": "string",
+            "ru": "ID запуска",
+            "en": "Run id",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "pipeline_id",
+            "type": "string",
+            "ru": "ID конвейера",
+            "en": "Pipeline id",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "space_id",
+            "type": "string",
+            "ru": "ID пространства",
+            "en": "Space id",
+            "maxLength": 128,
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "wf_app_delete",
+      "profile": "mutation/1",
+      "object_kind": "app",
+      "upstream_name": "app.delete",
+      "cli": {
+        "verb": "app-delete"
+      },
+      "title": "Delete an app",
+      "description": {
+        "ru": "Удалить приложение.",
+        "en": "Delete an app."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "id",
+          "type": "string",
+          "ru": "ID приложения",
+          "en": "ID",
+          "required": true,
+          "max_length": 36,
+          "min_length": 36,
+          "ref": "wf_app_get",
+          "position": true,
+          "format": "uuid"
+        }
+      ],
+      "mutation": {
+        "kind": "delete",
+        "destructive": true,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Приложение перестанет быть доступно.",
+          "en": "The application will become unavailable."
+        },
+        "result_mode": "empty",
+        "target_arg": "id",
+        "preflight_get": "wf_app_get",
+        "read_after": "wf_app_get"
+      }
+    },
+    {
+      "name": "wf_app_deploy",
+      "profile": "mutation/1",
+      "object_kind": "app",
+      "upstream_name": "app.deploy",
+      "cli": {
+        "verb": "app-deploy"
+      },
+      "title": "Deploy an app",
+      "description": {
+        "ru": "Запустить деплой. При первом 404 повторите evo wf run-get через секунду. Не повторяйте POST. Повторный запрос запускает ещё один деплой. Возможна плата.",
+        "en": "Deploy an app. On the first 404, retry wf_run_get after one second. Do not repeat POST. Each repeat starts a new deployment. May be billable."
+      },
+      "project_proof": "parent",
+      "args": [
+        {
+          "name": "id",
+          "type": "string",
+          "ru": "ID приложения",
+          "en": "ID",
+          "required": true,
+          "max_length": 36,
+          "min_length": 36,
+          "ref": "wf_app_get",
+          "position": true,
+          "format": "uuid"
+        }
+      ],
+      "mutation": {
+        "kind": "action",
+        "destructive": false,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Запустит деплой. Статус done не гарантирует готовность, проверьте app-get.",
+          "en": "Starts deployment. A done run does not prove readiness, check app-get."
+        },
+        "result_mode": "object",
+        "target_arg": "id",
+        "preflight_get": "wf_app_get",
+        "result_object_kind": "run",
+        "read_after": "wf_run_get"
+      },
+      "result": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": []
+      }
+    },
+    {
+      "name": "wf_app_deployments",
+      "profile": "object-list/1",
+      "object_kind": "deployment",
+      "upstream_name": "app.deployments",
+      "cli": {
+        "verb": "app-deployments"
+      },
+      "title": "List deployments",
+      "description": {
+        "ru": "Деплои приложения.",
+        "en": "List deployments."
+      },
+      "project_proof": "parent",
+      "args": [
+        {
+          "name": "app_id",
+          "type": "string",
+          "ru": "ID приложения",
+          "en": "ID",
+          "required": true,
+          "max_length": 36,
+          "min_length": 36,
+          "ref": "wf_app_get",
+          "position": true,
+          "format": "uuid"
+        }
+      ],
+      "item": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "run_id",
+            "type": "string",
+            "ru": "ID запуска",
+            "en": "Run id",
+            "maxLength": 128
+          }
+        ]
+      }
+    },
+    {
+      "name": "wf_pipeline_list",
+      "profile": "object-list/1",
+      "object_kind": "pipeline",
+      "upstream_name": "pipeline.list",
+      "cli": {
+        "verb": "pipeline-list"
+      },
+      "title": "List pipelines",
+      "description": {
+        "ru": "Конвейеры проекта.",
+        "en": "List pipelines."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "search",
+          "type": "string",
+          "ru": "Поиск",
+          "en": "Search",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "type",
+          "type": "string",
+          "ru": "Тип",
+          "en": "Type",
+          "max_length": 128,
+          "min_length": 1
+        }
+      ],
+      "item": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 256
+          },
+          {
+            "name": "type",
+            "type": "string",
+            "ru": "Тип",
+            "en": "Type",
+            "maxLength": 128
+          }
+        ]
+      }
+    },
+    {
+      "name": "wf_pipeline_get",
+      "profile": "object-get/1",
+      "object_kind": "pipeline",
+      "upstream_name": "pipeline.get",
+      "cli": {
+        "verb": "pipeline-get"
+      },
+      "title": "Get a pipeline by ID",
+      "description": {
+        "ru": "Получить конвейер по ID.",
+        "en": "Get a pipeline by ID."
+      },
+      "project_proof": "object",
+      "id": {
+        "ru": "ID объекта",
+        "en": "Object ID",
+        "minLength": 36,
+        "maxLength": 36,
+        "format": "uuid"
+      },
+      "fields": [
+        {
+          "name": "name",
+          "type": "string",
+          "ru": "Имя",
+          "en": "Name",
+          "maxLength": 256
+        },
+        {
+          "name": "type",
+          "type": "string",
+          "ru": "Тип",
+          "en": "Type",
+          "maxLength": 128
+        }
+      ]
+    },
+    {
+      "name": "wf_pipeline_run",
+      "profile": "mutation/1",
+      "object_kind": "pipeline",
+      "upstream_name": "pipeline.run",
+      "cli": {
+        "verb": "pipeline-run"
+      },
+      "title": "Run a pipeline",
+      "description": {
+        "ru": "Запустить конвейер. При первом 404 повторите evo wf run-get через секунду. Не повторяйте POST. Повторный запрос создаёт новый запуск. Возможна плата.",
+        "en": "Run a pipeline. On the first 404, retry wf_run_get after one second. Do not repeat POST. Each repeat starts a new run. May be billable."
+      },
+      "project_proof": "parent",
+      "args": [
+        {
+          "name": "id",
+          "type": "string",
+          "ru": "ID конвейера",
+          "en": "ID",
+          "required": true,
+          "max_length": 36,
+          "min_length": 36,
+          "ref": "wf_pipeline_get",
+          "position": true,
+          "format": "uuid"
+        },
+        {
+          "name": "branch",
+          "type": "string",
+          "ru": "Ветка",
+          "en": "Branch",
+          "required": true,
+          "max_length": 255,
+          "min_length": 1
+        }
+      ],
+      "mutation": {
+        "kind": "action",
+        "destructive": false,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Начнётся запуск для указанной ветки. Готовность приложения проверьте через app-get.",
+          "en": "Starts the specified branch. Check app readiness with app-get."
+        },
+        "result_mode": "object",
+        "target_arg": "id",
+        "preflight_get": "wf_pipeline_get",
+        "result_object_kind": "run",
+        "read_after": "wf_run_get"
+      },
+      "result": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": []
+      }
+    },
+    {
+      "name": "wf_run_list",
+      "profile": "object-list/1",
+      "object_kind": "run",
+      "upstream_name": "run.list",
+      "cli": {
+        "verb": "run-list"
+      },
+      "title": "List pipeline runs",
+      "description": {
+        "ru": "Запуски конвейера.",
+        "en": "List pipeline runs."
+      },
+      "project_proof": "parent",
+      "args": [
+        {
+          "name": "pipeline_id",
+          "type": "string",
+          "ru": "ID конвейера",
+          "en": "ID",
+          "required": true,
+          "max_length": 36,
+          "min_length": 36,
+          "ref": "wf_pipeline_get",
+          "position": true,
+          "format": "uuid"
+        }
+      ],
+      "item": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "status",
+            "type": "string",
+            "ru": "Статус",
+            "en": "Status",
+            "maxLength": 128,
+            "enum": [
+              "pending",
+              "running",
+              "done",
+              "canceled",
+              "failed",
+              "internal_error"
+            ]
+          },
+          {
+            "name": "pipeline_id",
+            "type": "string",
+            "ru": "ID конвейера",
+            "en": "Pipeline id",
+            "maxLength": 128
+          },
+          {
+            "name": "branch",
+            "type": "string",
+            "ru": "Ветка",
+            "en": "Branch",
+            "maxLength": 255,
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "wf_run_get",
+      "profile": "object-get/1",
+      "object_kind": "run",
+      "upstream_name": "run.get",
+      "cli": {
+        "verb": "run-get"
+      },
+      "title": "Get a run",
+      "description": {
+        "ru": "Получить запуск. При done проверьте готовность через app-get.",
+        "en": "Get a run. Even if done, check readiness with app-get."
+      },
+      "project_proof": "parent",
+      "id": {
+        "ru": "ID объекта",
+        "en": "Object ID",
+        "minLength": 36,
+        "maxLength": 36,
+        "format": "uuid"
+      },
+      "fields": [
+        {
+          "name": "status",
+          "type": "string",
+          "ru": "Статус",
+          "en": "Status",
+          "maxLength": 128,
+          "enum": [
+            "pending",
+            "running",
+            "done",
+            "canceled",
+            "failed",
+            "internal_error"
+          ]
+        },
+        {
+          "name": "pipeline_id",
+          "type": "string",
+          "ru": "ID конвейера",
+          "en": "Pipeline id",
+          "maxLength": 128
+        },
+        {
+          "name": "branch",
+          "type": "string",
+          "ru": "Ветка",
+          "en": "Branch",
+          "maxLength": 255,
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "wf_run_stop",
+      "profile": "mutation/1",
+      "object_kind": "run",
+      "upstream_name": "run.stop",
+      "cli": {
+        "verb": "run-stop"
+      },
+      "title": "Stop a run",
+      "description": {
+        "ru": "Остановить запуск.",
+        "en": "Stop a run."
+      },
+      "project_proof": "parent",
+      "args": [
+        {
+          "name": "id",
+          "type": "string",
+          "ru": "ID запуска",
+          "en": "ID",
+          "required": true,
+          "max_length": 36,
+          "min_length": 36,
+          "ref": "wf_run_get",
+          "position": true,
+          "format": "uuid"
+        }
+      ],
+      "mutation": {
+        "kind": "action",
+        "destructive": true,
+        "cost": "unknown",
+        "effects": {
+          "ru": "Остановит запуск. Уже выполненные шаги не откатываются.",
+          "en": "Stops the run. Completed steps are not rolled back."
+        },
+        "result_mode": "empty",
+        "target_arg": "id",
+        "preflight_get": "wf_run_get",
+        "read_after": "wf_run_get"
+      }
+    }
+  ]
+}

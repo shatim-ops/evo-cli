@@ -91,6 +91,17 @@
 | `cert_private_key` | `evo cert private-key` | нет, секрет | `certificate_id` | Return the SECRET private key of a certificate version: privateKey is PEM text, decoded from the API's Base64 (key_format: pem; base64 if the API's value is … | Закрытый ключ версии сертификата — открытым текстом |
 | `cert_operation` | `evo cert operation` | нет | `operation_id` | Poll a certificate operation (issue/renew) by id until done=true. | Состояние асинхронной операции Certificate Manager |
 
+## cnapp
+
+| Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
+|---|---|---|---|---|---|
+| `cnapp_finding_list` | `evo cnapp finding-list` | нет | — | List findings. | Проблемы. Страницы не образуют снимок |
+| `cnapp_finding_get` | `evo cnapp finding-get` | нет | `id` | Get a finding by ID. | Получить проблему по ID. Закрытие не доказывает исправление. Проверьте close_reason |
+| `cnapp_resource_list` | `evo cnapp resource-list` | нет | — | List resources. | Ресурсы проекта. Страницы не образуют снимок |
+| `cnapp_resource_get` | `evo cnapp resource-get` | нет | `id` | Get a resource by ID. | Получить ресурс по ID |
+| `cnapp_exception_list` | `evo cnapp exception-list` | нет | — | List exceptions. | Исключения проекта. Страницы не образуют снимок |
+| `cnapp_exception_get` | `evo cnapp exception-get` | нет | `id` | Get an exception by ID. | Получить исключение по ID |
+
 ## deploy
 
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
@@ -248,6 +259,15 @@
 | `redis_delete` | `evo redis delete` | удаляет | `cluster_id` | Delete a Managed Redis cluster by id AND its data. | Удалить кластер Redis вместе с данными (асинхронно) |
 | `redis_operation` | `evo redis operation` | нет | `operation_id` | Poll a Managed Redis async operation by id (from redis_create/redis_delete). | Состояние асинхронной операции Redis |
 
+## repo
+
+| Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
+|---|---|---|---|---|---|
+| `repo_git_list` | `evo repo git-list` | нет | — | List Git repositories. | Git-репозитории. Страницы не образуют снимок |
+| `repo_git_get` | `evo repo git-get` | нет | `id` | Get repository details and counts. | Получить репозиторий и счётчики по ID |
+| `repo_git_create` | `evo repo git-create` | да | `name` | Create a Git repository. | Создать Git-репозиторий. Возможна плата |
+| `repo_git_delete` | `evo repo git-delete` | удаляет | `id` | Delete a Git repository permanently. | Удалить Git-репозиторий навсегда |
+
 ## s3
 
 | Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
@@ -327,3 +347,21 @@
 | `vpc_routes` | `evo vpc routes` | нет | `vpc_id` | List static routes of a VPC (id, subnet, next_hop_type, status). | Статические маршруты VPC |
 | `vpc_route_create` | `evo vpc route-create` | да | `vpc_id`, `subnet`, `next_hop_vip_id` или `next_hop_vm_id` или `next_hop_magic_router_id` | Add a static route to a VPC (async). | Добавить статический маршрут в VPC (асинхронно) |
 | `vpc_route_delete` | `evo vpc route-delete` | удаляет | `vpc_id`, `route_id` | Delete a static route from a VPC by id (from vpc_routes) (async). | Удалить статический маршрут из VPC (асинхронно) |
+
+## wf
+
+| Инструмент | Команда CLI | Меняет | Обязательные аргументы | Описание | Описание (RU) |
+|---|---|---|---|---|---|
+| `wf_app_list` | `evo wf app-list` | нет | — | List apps. | Приложения проекта. Страницы не образуют снимок |
+| `wf_app_get` | `evo wf app-get` | нет | `id` | Check application readiness by ID. | Проверить состояние приложения по ID |
+| `wf_app_create` | `evo wf app-create` | да | `branch`, `repository_id` | Create and auto-deploy an app. | Создать приложение с автодеплоем. Возможна плата |
+| `wf_app_update` | `evo wf app-update` | да | `id`, `branch` | Update an app and branch. | Изменить приложение и ветку. Повторный запрос запускает ещё один деплой. Возможна плата |
+| `wf_app_delete` | `evo wf app-delete` | удаляет | `id` | Delete an app. | Удалить приложение |
+| `wf_app_deploy` | `evo wf app-deploy` | да | `id` | Deploy an app. | Запустить деплой. При первом 404 повторите evo wf run-get через секунду. Не повторяйте POST. Повторный запрос запускает ещё один деплой. Возможна плата |
+| `wf_app_deployments` | `evo wf app-deployments` | нет | `app_id` | List deployments. | Деплои приложения. Страницы не образуют снимок |
+| `wf_pipeline_list` | `evo wf pipeline-list` | нет | — | List pipelines. | Конвейеры проекта. Страницы не образуют снимок |
+| `wf_pipeline_get` | `evo wf pipeline-get` | нет | `id` | Get a pipeline by ID. | Получить конвейер по ID |
+| `wf_pipeline_run` | `evo wf pipeline-run` | да | `id`, `branch` | Run a pipeline. | Запустить конвейер. При первом 404 повторите evo wf run-get через секунду. Не повторяйте POST. Повторный запрос создаёт новый запуск. Возможна плата |
+| `wf_run_list` | `evo wf run-list` | нет | `pipeline_id` | List pipeline runs. | Запуски конвейера. Страницы не образуют снимок |
+| `wf_run_get` | `evo wf run-get` | нет | `id` | Get a run. | Получить запуск. При done проверьте готовность через app-get |
+| `wf_run_stop` | `evo wf run-stop` | удаляет | `id` | Stop a run. | Остановить запуск |

@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -50,6 +51,7 @@ type contractRT struct {
 	// body replaces the answer of kind "200" when set; writeBody replaces
 	// it for a write (not GET or HEAD), when set.
 	body, writeBody string
+	embeddedTaken   string // ID of a pre-existing object for the name preflight
 }
 
 func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -59,6 +61,7 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	c.mu.Lock()
 	c.reqs = append(c.reqs, r.Method+" "+r.URL.Host+r.URL.Path)
 	kind, override, s3Host := c.kind, c.body, c.s3Host
+	taken := c.embeddedTaken
 	if c.writeBody != "" && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		override = c.writeBody
 	}
@@ -128,6 +131,11 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 			code = 500
 		}
 		if code == 200 {
+			if override == "" || taken != "" && r.Method == http.MethodGet {
+				if resp, ok := gatewayworld.EmbeddedTakenResponse(r, contractID, taken); ok {
+					return resp, nil
+				}
+			}
 			// clusterId: a node pool names its cluster, which its delete
 			// reads the other pools of.
 			body = `{"items":[],"total":0,"id":"` + contractID + `","clusterId":"` + contractID + `","name":"web","done":true,"status":"ACTIVE"}`
@@ -343,6 +351,13 @@ func schemaProps(tl Tool) map[string]any {
 // contractArgs fills the schema with values that pass the type check.
 // Names are "web": a UUID is rejected by the Cloud.ru name rule before the gate.
 func contractArgs(tl Tool) map[string]any {
+	if tl.Decl.Embedded {
+		// Parent and child IDs differ. Cursors and approvals can only
+		// come from an earlier call.
+		args := gatewayworld.EmbeddedArgs()[tl.Name]
+		args["project_id"] = contractID
+		return args
+	}
 	args := map[string]any{}
 	for k, raw := range schemaProps(tl) {
 		p, _ := raw.(map[string]any)
@@ -591,6 +606,7 @@ func TestContract_APIStatusReason(t *testing.T) {
 		if takesConsent(tl) {
 			args["confirmed"] = true
 		}
+		var hidden string
 		for _, kind := range kinds {
 			rt.kind = kind
 			rt.take()
@@ -605,6 +621,9 @@ func TestContract_APIStatusReason(t *testing.T) {
 				continue
 			}
 			if len(reqs) == 0 {
+				if tl.Decl.Embedded && (kind == "403" || kind == "404") {
+					t.Errorf("%s %s: missing denied-request check: %.200s", tl.Name, kind, text)
+				}
 				continue
 			}
 			if tl.Name == "org_projects" && strings.Contains(text, "Not an error") {
@@ -623,6 +642,21 @@ func TestContract_APIStatusReason(t *testing.T) {
 				continue // пустой 2xx — успех по построению, см. contractAPIBreak.
 			}
 			reached++
+			// A module must not disclose whether an object in another
+			// project exists. A hidden target does not prove deletion.
+			if tl.Decl.Embedded && (kind == "403" || kind == "404") {
+				reason, _ := contractReason(text)
+				if !isErr || reason != clerrors.CodeNotFound || strings.Contains(text, "access_denied") ||
+					strings.Contains(text, "http_status") || strings.Contains(text, "refused") {
+					t.Errorf("%s %s: want opaque NOT_FOUND: %.300s", tl.Name, kind, text)
+				}
+				if kind == "403" {
+					hidden = text
+				} else if hidden != text {
+					t.Errorf("%s: 403 and 404 differ: %.300s / %.300s", tl.Name, hidden, text)
+				}
+				continue
+			}
 			if contractRecordGone400[tl.Name] && kind == "400" {
 				// The DNS API answers a record id it has no record for with
 				// 400 (NET-15): no such record, as its 404 (D40).

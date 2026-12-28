@@ -1,0 +1,155 @@
+{
+  "schema": "adapter/2",
+  "module": "repo",
+  "upstream": {
+    "base_url": "https://repo.cloud.ru/api/v1",
+    "credential": "caller_bearer"
+  },
+  "operations": [
+    {
+      "name": "git.list",
+      "request": {
+        "method": "GET",
+        "path": "/project/{project_id}/repositories",
+        "query": {
+          "type": {
+            "const": "git"
+          },
+          "search": {
+            "arg": "search"
+          }
+        },
+        "page": {
+          "mode": "offset",
+          "limit": "limit",
+          "offset": "offset",
+          "total": "/total"
+        }
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/project_id"
+        },
+        "fields": {
+          "id": "/id",
+          "name": "/name",
+          "description": "/description",
+          "visibility_level": "/visibility_level",
+          "default_branch": "/default_branch"
+        },
+        "assert_equals": {
+          "/type": "git"
+        },
+        "items": "/repositories"
+      }
+    },
+    {
+      "name": "git.get",
+      "request": {
+        "method": "GET",
+        "path": "/project/{project_id}/repository/{id}"
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/project_id"
+        },
+        "fields": {
+          "id": "/id",
+          "name": "/name",
+          "description": "/description",
+          "visibility_level": "/visibility_level",
+          "default_branch": "/default_branch",
+          "size": "/size",
+          "branches_count": "/branches_count",
+          "commits_count": "/commits_count"
+        },
+        "assert_equals": {
+          "/type": "git"
+        }
+      }
+    },
+    {
+      "name": "git.create",
+      "request": {
+        "method": "POST",
+        "path": "/project/{project_id}/repository",
+        "body": {
+          "/name": {
+            "arg": "name"
+          },
+          "/description": {
+            "arg": "description"
+          },
+          "/visibility": {
+            "arg": "visibility"
+          },
+          "/type": {
+            "const": "git"
+          }
+        },
+        "attempt_header": "X-Request-Id",
+        "timeout_ms": 9000
+      },
+      "rejected": {
+        "400": "invalid",
+        "409": "conflict",
+        "422": "invalid",
+        "403": "forbidden"
+      },
+      "response": {
+        "success": [
+          200,
+          201
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/project_id"
+        },
+        "fields": {
+          "id": "/id",
+          "name": "/name",
+          "description": "/description",
+          "visibility_level": "/visibility_level",
+          "default_branch": "/default_branch"
+        },
+        "assert_equals": {
+          "/type": "git"
+        }
+      },
+      "no_external_refs": true
+    },
+    {
+      "name": "git.delete",
+      "request": {
+        "method": "DELETE",
+        "path": "/project/{project_id}/repository/{id}",
+        "attempt_header": "X-Request-Id",
+        "timeout_ms": 9000
+      },
+      "guard": "git.get",
+      "rejected": {
+        "400": "invalid",
+        "409": "conflict",
+        "422": "invalid"
+      },
+      "response": {
+        "success": [
+          200,
+          204
+        ],
+        "project": {
+          "kind": "object"
+        },
+        "empty": true
+      }
+    }
+  ]
+}
