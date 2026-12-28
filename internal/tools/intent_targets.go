@@ -187,21 +187,37 @@ func partyFloatingIP(ctx context.Context, r *Registry, ref string) (string, erro
 // project to agree with the arguments saved before the write. Eligible
 // independently checks the profile owner and the receipt lifecycle.
 func validExternalReview(in intent.Intent, project string) bool {
+	if in.TokenSource != "profile" || in.Module == "" || in.Version == "" || in.Operation != in.Tool ||
+		!projectscope.IsNonZeroUUID(in.ProjectID) || !projectscope.SameExactID(in.ProjectID, project) {
+		return false
+	}
+	var args map[string]any
+	if CheckExternalJSON(in.ExternalCanon) != nil || json.Unmarshal(in.ExternalCanon, &args) != nil ||
+		args["project_id"] != in.ProjectID {
+		return false
+	}
 	group, _, _ := strings.Cut(in.Tool, "_")
 	arg, id, ok := strings.Cut(in.Target, "=")
 	if d, known := decls[in.Tool]; known {
 		op := d.Op
-		if !d.Embedded || op == nil || op.Kind != "mutation" || op.Module != in.Module || op.Version != in.Version ||
-			!ok || op.TargetArg != arg || !projectscope.IsNonZeroUUID(id) {
+		if !d.Embedded || op == nil || op.Kind != "mutation" || op.Module != in.Module || op.Version != in.Version {
+			return false
+		}
+		if op.MutationKind == "create" {
+			// A create has no object ID before the send. Its name is stored
+			// separately. The only other evidence is the admitted project
+			// and, if repeated in the proof, the exact same name.
+			_, invalid := provision.NameDefect(in.Name, maxPlainNameLen)
+			return op.TargetArg == "" && in.Target == "" && in.TargetID == "" && !invalid &&
+				(len(args) == 1 || len(args) == 2 && args["name"] == in.Name)
+		}
+		if op.TargetArg != arg || !projectscope.IsNonZeroUUID(id) {
 			return false
 		}
 	} else if !validOfflineExternalTool(group, in.Tool) {
 		return false
 	}
-	if in.TokenSource != "profile" || in.Module == "" || in.Version == "" || in.Name != "" ||
-		in.Operation != in.Tool ||
-		!projectscope.IsNonZeroUUID(in.ProjectID) || !projectscope.SameExactID(in.ProjectID, project) ||
-		!ok || arg == "project_id" || !historyIdent.MatchString(arg) ||
+	if in.Name != "" || !ok || arg == "project_id" || !historyIdent.MatchString(arg) ||
 		in.TargetID != canonicalExternalTarget(id) {
 		return false
 	}
@@ -212,9 +228,7 @@ func validExternalReview(in intent.Intent, project string) bool {
 			return false
 		}
 	}
-	var args map[string]any
-	return CheckExternalJSON(in.ExternalCanon) == nil && json.Unmarshal(in.ExternalCanon, &args) == nil &&
-		args["project_id"] == in.ProjectID && args[arg] == id
+	return args[arg] == id
 }
 
 // CheckManualIntentScope uses the project and repeat rules of the exact tool.

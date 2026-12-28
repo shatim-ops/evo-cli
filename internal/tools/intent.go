@@ -2703,7 +2703,7 @@ func (r *Registry) externalCalls(ctx context.Context, name string, args map[stri
 		if !in.External || in.Module != op.Module || in.Operation != op.Name || in.ProjectID != project || (op.MutationKind != "create" && canonicalExternalTarget(in.TargetID) != target) {
 			continue
 		}
-		if d.Embedded && op.MutationKind == "create" && in.Name != stringArg(args, "name") {
+		if d.Embedded && op.MutationKind == "create" && !strings.EqualFold(in.Name, stringArg(args, "name")) {
 			continue
 		}
 		if in.InFlight() {
@@ -4173,8 +4173,10 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 			action = (Tool{Name: in.Tool, Decl: d, CLI: d.CLI}).cliCommand()
 		}
 		note = i18n.Tf("Outcome of %s in project %s is unknown.", "Исход %s в проекте %s неизвестен.", quoteCloud(action), quoteCloud(in.ProjectID))
-		if d.Op != nil && d.Op.ReadAfter != "" {
-			note += i18n.Tf(" Check with %s.", " Проверьте через %s.", quoteCloud(d.Op.ReadAfter))
+		if d.Op != nil {
+			if read := d.Op.RecoveryRead(); read != "" {
+				note += i18n.Tf(" Check with %s.", " Проверьте через %s.", quoteCloud(read))
+			}
 		}
 		return note, false
 	}
@@ -4366,14 +4368,13 @@ func deleteByID(in intent.Intent) (a idArg, k *ownerKind, id string, ok bool) {
 }
 
 // checkPending is what doctor finds out about the intent in and whether
-// its outcome is now known (the record closes): a delete of a resource
-// addressed by id is checked by a read of that id (checkByID), any other
-// by the list of what it names (checkByList).
+// its outcome is now known. Gateway receipts require manual review.
+// For other receipts doctor checks a delete by ID or reads the list.
 func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string, row map[string]any) {
-	_, k, id, byID := deleteByID(in)
-	if in.InFlight() {
+	if in.External || in.InFlight() {
 		return "", false, "", nil
 	}
+	_, k, id, byID := deleteByID(in)
 	if r.projectBound {
 		// Disk cards verify the key for both diagnostics in readSkipOf.
 		if k != kindDisk && !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
@@ -4643,6 +4644,11 @@ func (r *Registry) checkListedResourceDetailExt(ctx context.Context, in intent.I
 }
 
 func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.Intent, recordedVMID string) (found string, settled bool, listedID, listedStatus string, row map[string]any, confirmedAbsent, nameMatchedUnusable bool) {
+	// A gateway list cannot establish the outcome of an earlier write,
+	// even when a caller other than doctor asks for list evidence.
+	if in.External {
+		return "", false, "", "", nil, false, false
+	}
 	c, isCreate := createdOf(in.Tool)
 	if isCreate && c.list == "" && r.listsCreatedVM(in.Tool) {
 		c.list = r.listToolOf(in.Tool)
@@ -4964,7 +4970,7 @@ func backupSourceTypeForArg(targetArg string) string {
 // list or the delete target's list, then the tool's own preview.
 func (r *Registry) listToolOf(tool string) string {
 	if op := r.declOf(tool).Op; op != nil {
-		return op.ReadAfter
+		return op.RecoveryRead()
 	}
 	if list := r.declOf(tool).IntentListTool; list != "" {
 		return list

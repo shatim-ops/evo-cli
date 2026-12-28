@@ -87,6 +87,16 @@ func compileAdapter(group string, manifest, routes []byte) (adapterPlan, error) 
 		}
 		a.routes[r.Name] = r
 	}
+	for _, op := range m.Tools {
+		if op.Mutation == nil {
+			continue
+		}
+		list, err := a.recoveryList(op)
+		if err != nil {
+			return adapterPlan{}, err
+		}
+		op.Mutation.recoveryList = list
+	}
 	return a, nil
 }
 
@@ -102,6 +112,38 @@ func (a *adapter) hint(op Operation) string {
 		return i18n.T(h.EN, h.RU)
 	}
 	return ""
+}
+
+// A lost response hides the new ID. Creates can be checked in the
+// object's own list. For a child action we know only its parent, so
+// use the list guarded by the same parent GET as the action. Never
+// guess between lists or require an argument the caller does not have.
+func (a *adapterPlan) recoveryList(op Operation) (string, error) {
+	mu := op.Mutation
+	if mu.Kind != "create" && mu.ResultObjectKind == "" {
+		return "", nil
+	}
+	guard := a.routes[op.UpstreamName].Guard
+	var name string
+	for _, read := range a.mod.Tools {
+		if read.Profile != listProfile || guard == "" && read.ObjectKind != op.ObjectKind {
+			continue
+		}
+		route := a.routes[read.UpstreamName]
+		if route.Guard != guard || slices.ContainsFunc(read.Args, func(arg Argument) bool {
+			return arg.Required && arg.Name != route.GuardArg
+		}) {
+			continue
+		}
+		if name != "" {
+			return "", errBinding
+		}
+		name = read.Name
+	}
+	if name == "" {
+		return "", errBinding
+	}
+	return name, nil
 }
 
 func (a *adapter) already(op Operation, proof map[string]any) string {

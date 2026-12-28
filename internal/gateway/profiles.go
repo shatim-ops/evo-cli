@@ -64,6 +64,9 @@ type Mutation struct {
 	Effects          Text             `json:"effects"`
 	ResultMode       string           `json:"result_mode"`
 	ResultObjectKind string           `json:"result_object_kind,omitempty"`
+
+	// Derived only from validated embedded routes, never supplied by a catalog.
+	recoveryList string
 }
 
 func rule(name string) error {

@@ -374,6 +374,32 @@ func TestAdapterRedirectAndSendBoundary(t *testing.T) {
 	}
 }
 
+func TestAdapterRecoveryListRequiresUniqueUsableRead(t *testing.T) {
+	plans, err := adapterPlans()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := plans["wf"]
+	run, list := a.ops["pipeline.run"], a.ops["run.list"]
+	if got, err := a.recoveryList(run); err != nil || got != list.Name {
+		t.Fatalf("recovery read %q: %v", got, err)
+	}
+	other := list
+	other.Name = "other_list"
+	blocked := list
+	blocked.Args = append(slices.Clone(list.Args), Argument{Name: "result_id", Required: true})
+	for label, candidates := range map[string][]Operation{
+		"different parent": {a.ops["app.deployments"]},
+		"missing argument": {blocked},
+		"ambiguous":        {list, other},
+	} {
+		a.mod.Tools = candidates
+		if got, err := a.recoveryList(run); err != errBinding || got != "" {
+			t.Errorf("%s: recovery read %q, error %v", label, got, err)
+		}
+	}
+}
+
 func TestAdapterInvalidBindings(t *testing.T) {
 	manifest, err := packFiles.ReadFile("packs/wf/manifest.json")
 	if err != nil {

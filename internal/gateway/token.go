@@ -5,6 +5,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -241,6 +242,7 @@ func (m *mount) credentials(ctx context.Context) (TokenSource, [16]byte) {
 // open the receipt after local admission, before discovery, and call
 // httpretry.NoteWriteStrict immediately before the mutation RPC.
 type ExternalOp struct {
+	recoveryList                                                 string
 	IDLists                                                      map[string]string
 	DeleteOperation, ListOperation                               string
 	Kind, Module, Version, ManifestSHA256, Address, TokenSource  string
@@ -266,3 +268,7 @@ type ExternalOp struct {
 }
 
 func (e ExternalOp) Keyless() bool { return e.TokenSource == "env" || e.TokenSource == "file" }
+
+// RecoveryRead names the check possible without the provider's reply.
+// ReadAfter still names the follow-up with the returned ID on success.
+func (e ExternalOp) RecoveryRead() string { return cmp.Or(e.recoveryList, e.ReadAfter) }

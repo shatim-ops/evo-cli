@@ -77,6 +77,7 @@ func (mod Module) Declaration(op Operation) ExternalOp {
 		e.DeleteOperation = mu.DeleteOperation
 		e.Kind, e.MutationKind, e.Destructive = "mutation", mu.Kind, *mu.Destructive
 		e.TargetArg, e.ReadAfter = mu.TargetArg, mu.readAfter()
+		e.recoveryList = mu.recoveryList
 		e.Cost, e.CostSource = mu.Cost, mu.CostSource
 		e.EffectsEN, e.EffectsRU = mu.Effects.EN, mu.Effects.RU
 		if reason := mu.NoDeleteReason; reason != nil {

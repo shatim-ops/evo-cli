@@ -28,6 +28,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 	"golang.org/x/sys/unix"
 )
 
@@ -335,6 +336,62 @@ func TestIntentCloseUnixTerminal(t *testing.T) {
 		}
 		checkReceipt(t, 1)
 	})
+}
+
+func TestIntentCloseEmbeddedCreates(t *testing.T) {
+	setupCLI(t)
+	clearCIEnv(t)
+	defer i18n.SetLang(i18n.Lang())
+	i18n.SetLang(i18n.EN)
+	root, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveProfile("default", config.Profile{ProjectID: pvProject}, config.Credentials{KeyID: fakeKeyID, Secret: fakeSecret}); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := json.Marshal(map[string]string{"project_id": pvProject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checked int
+	for _, tool := range tools.New(nil).Tools() {
+		op := tool.Decl.Op
+		if !tool.Decl.Embedded || op.MutationKind != "create" {
+			continue
+		}
+		checked++
+		for _, ended := range []bool{true, false} {
+			// A crashed sender left a durable send mark but no live owner lock.
+			rec, err := intent.Open(intent.Dir(root), intent.Intent{
+				Tool: tool.Name, Operation: tool.Name, Module: op.Module, Version: op.Version,
+				External: true, ExternalCanon: proof, ProjectID: pvProject, TokenSource: "profile",
+				Name: "review-sample", StartedAt: time.Now(), Surface: "cli", PID: 99999999,
+				Counts: true, Sent: true, Ended: ended, Key: state.NewMaker("", fakeKeyID),
+				KeyFingerprint: intent.KeyFingerprint(fakeKeyID), KeyAuthDigest: intent.KeyAuthDigest(fakeKeyID, fakeSecret),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, text := runIntentClosePTY(t, []string{"intent", "close", rec.ID}, rec.ID, "same terminal")
+			if code != 0 || !strings.Contains(text, rec.Name) || !strings.Contains(text, tool.Name) ||
+				!strings.Contains(text, "Local review closed. The cloud outcome is unknown.") {
+				t.Fatalf("%s ended=%t: exit %d: %s", tool.Name, ended, code, text)
+			}
+			snap, err := intent.PreviewManual(root, rec.ID, "default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			marked, err := snap.Marked()
+			snap.Close()
+			if err != nil || !marked || snap.Record.Ended != ended || !snap.Record.Sent {
+				t.Fatalf("%s ended=%t: receipt or review lost: %v", tool.Name, ended, err)
+			}
+		}
+	}
+	if checked != 2 {
+		t.Fatalf("checked %d embedded creates, want 2", checked)
+	}
 }
 
 func TestIntentCloseUnixSIGINT(t *testing.T) {

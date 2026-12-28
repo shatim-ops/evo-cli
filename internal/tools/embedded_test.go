@@ -117,7 +117,7 @@ func TestEmbeddedPreviewAndManualReview(t *testing.T) {
 	for name, args := range gatewayworld.EmbeddedArgs() {
 		tool, _ := r.Lookup(name)
 		op := tool.Decl.Op
-		if !tool.Mutating || op.TargetArg == "" {
+		if !tool.Mutating {
 			continue
 		}
 		args["project_id"] = contractID
@@ -137,13 +137,30 @@ func TestEmbeddedPreviewAndManualReview(t *testing.T) {
 		if name == "wf_app_update" && !strings.Contains(reply.Preview.Effects, args["branch"].(string)) {
 			t.Errorf("%s: missing branch in effects: %s", name, reply.Preview.Effects)
 		}
-		target := args[op.TargetArg].(string)
 		in := intent.Intent{Tool: name, Operation: name, External: true, Module: op.Module, Version: op.Version, TokenSource: "profile",
-			ProjectID: contractID, Target: op.TargetArg + "=" + target, TargetID: target,
-			ExternalCanon: marshalArgs(map[string]any{"project_id": contractID, op.TargetArg: target})}
+			ProjectID: contractID, Counts: true, Sent: true, Ended: true}
+		proof := map[string]any{"project_id": contractID}
+		if op.MutationKind == "create" {
+			in.Name = args["name"].(string)
+		} else {
+			in.TargetID = args[op.TargetArg].(string)
+			in.Target = op.TargetArg + "=" + in.TargetID
+			proof[op.TargetArg] = in.TargetID
+		}
+		in.ExternalCanon = marshalArgs(proof)
 		cfg := config.Config{ProjectID: contractID}
 		if err := CheckManualIntentScope(in, cfg); err != nil {
 			t.Errorf("%s: %v", name, err)
+		}
+		if op.MutationKind == "create" {
+			checkEmbeddedCreateScope(t, in, cfg)
+		} else {
+			bad := in
+			bad.Target, bad.TargetID, bad.Name = "", "", "sample"
+			bad.ExternalCanon = marshalArgs(map[string]any{"project_id": contractID})
+			if CheckManualIntentScope(bad, cfg) == nil {
+				t.Errorf("%s accepted a create receipt without a target", name)
+			}
 		}
 		for _, mutate := range []func(*intent.Intent){
 			func(in *intent.Intent) { in.TokenSource = "env" },
@@ -152,7 +169,10 @@ func TestEmbeddedPreviewAndManualReview(t *testing.T) {
 			func(in *intent.Intent) { in.ExternalCanon = nil },
 			func(in *intent.Intent) { in.TargetID = "other" },
 			func(in *intent.Intent) { in.Version = "other" },
-			func(in *intent.Intent) { in.Target = "other=" + target },
+			func(in *intent.Intent) { in.Target = "other=" + in.TargetID },
+			func(in *intent.Intent) { in.Operation = "other" },
+			func(in *intent.Intent) { in.ProjectID = "" },
+			func(in *intent.Intent) { in.Target, in.TargetID, in.Name = "", "", "" },
 		} {
 			bad := in
 			mutate(&bad)
@@ -160,6 +180,44 @@ func TestEmbeddedPreviewAndManualReview(t *testing.T) {
 				t.Errorf("%s accepted changed receipt", name)
 			}
 		}
+	}
+}
+
+func checkEmbeddedCreateScope(t *testing.T, in intent.Intent, cfg config.Config) {
+	t.Helper()
+	in.Ended = false
+	if err := CheckManualIntentScope(in, cfg); err != nil {
+		t.Errorf("%s: interrupted create: %v", in.Tool, err)
+	}
+	withName := in
+	withName.ExternalCanon = marshalArgs(map[string]any{"project_id": in.ProjectID, "name": in.Name})
+	if err := CheckManualIntentScope(withName, cfg); err != nil {
+		t.Errorf("%s: matching name: %v", in.Tool, err)
+	}
+	const foreign = "00000000-0000-4000-8000-000000000999"
+	for label, mutate := range map[string]func(*intent.Intent){
+		"blank name":      func(in *intent.Intent) { in.Name = " " },
+		"target":          func(in *intent.Intent) { in.Target = "id=" + contractID },
+		"foreign project": func(in *intent.Intent) { in.ProjectID = foreign },
+		"foreign proof":   func(in *intent.Intent) { in.ExternalCanon = marshalArgs(map[string]any{"project_id": foreign}) },
+		"unsupported data": func(in *intent.Intent) {
+			in.ExternalCanon = marshalArgs(map[string]any{"project_id": contractID, "id": contractID})
+		},
+		"mismatched name": func(in *intent.Intent) {
+			in.ExternalCanon = marshalArgs(map[string]any{"project_id": contractID, "name": strings.ToUpper(in.Name)})
+		},
+		"duplicate key": func(in *intent.Intent) {
+			in.ExternalCanon = []byte(`{"project_id":"` + foreign + `","project_id":"` + contractID + `"}`)
+		},
+	} {
+		bad := in
+		mutate(&bad)
+		if CheckManualIntentScope(bad, cfg) == nil {
+			t.Errorf("%s accepted %s", in.Tool, label)
+		}
+	}
+	if CheckManualIntentScope(in, config.Config{ProjectID: foreign}) == nil {
+		t.Errorf("%s accepted a different profile project", in.Tool)
 	}
 }
 
@@ -211,5 +269,78 @@ func TestEmbeddedReceiptOwner(t *testing.T) {
 	}
 	if left := intent.Pending(dir); len(left) != 1 || left[0].ID != first[0].ID {
 		t.Fatal("foreign receipt was closed")
+	}
+}
+
+// Lose the provider's answer after a real preview and a single dispatch.
+func interruptedEmbeddedWrite(t *testing.T, name string) (*Registry, *contractRT, intent.Intent) {
+	t.Helper()
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	rt := &contractRT{kind: "200", writeBody: `{"id":`}
+	r, dir := newContractWorld(t, rt).newReg(t, nil)
+	tool, _ := r.Lookup(name)
+	args := contractArgs(tool)
+	if tool.Decl.Op.MutationKind == "create" {
+		args["name"] = "review-sample"
+	}
+	preview, _ := tool.Handler(t.Context(), args)
+	args["confirmed"], args["preview_id"] = true, previewIDOf(t, preview)
+	out, failed := tool.Handler(t.Context(), args)
+	records := intent.Pending(dir)
+	if !failed || contractWrites(rt.take()) != 1 || len(records) != 1 || !records[0].External ||
+		!records[0].Sent || !records[0].Ended || records[0].Tool != name {
+		t.Fatalf("expected one interrupted %s receipt: %s", name, out)
+	}
+	return r, rt, records[0]
+}
+
+func TestDoctor_EmbeddedReceiptsNeedManualReview(t *testing.T) {
+	for _, name := range []string{"wf_app_create", "repo_git_create", "wf_app_delete", "repo_git_delete"} {
+		t.Run(name, func(t *testing.T) {
+			r, rt, in := interruptedEmbeddedWrite(t, name)
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checks, _ := r.doctorRecords(t.Context(), eng.StateDir, eng, eng.Config.ProjectID)
+			note, _ := r.pendingNote(in, eng)
+			i := slices.IndexFunc(checks, func(c DoctorCheck) bool { return c.Name == "pending operation" })
+			if i < 0 || checks[i].Status != CheckWarn || checks[i].Detail != note ||
+				strings.Contains(toJSON(checks), "returned an incomplete list") {
+				t.Errorf("unexpected pending operation warning: %+v", checks)
+			}
+			if requests := rt.take(); len(requests) != 0 {
+				t.Errorf("doctor queried the provider: %v", requests)
+			}
+			if left := intent.Pending(in.Dir); len(left) != 1 || left[0].ID != in.ID {
+				t.Fatal("doctor did not preserve the interrupted receipt")
+			}
+			if err := CheckManualIntentScope(in, eng.Config); err != nil {
+				t.Fatalf("cannot review the actual receipt: %v", err)
+			}
+			if detail, settled, id := r.checkByList(t.Context(), in, in.ProjectID); detail != "" || settled || id != "" || len(rt.take()) != 0 {
+				t.Fatalf("list fallback attempted to settle a gateway receipt: %s", detail)
+			}
+		})
+	}
+}
+
+func TestEmbeddedCreate_RepeatNameCase(t *testing.T) {
+	for name := range repeatViaGateway {
+		t.Run(name, func(t *testing.T) {
+			r, rt, in := interruptedEmbeddedWrite(t, name)
+			tool, _ := r.Lookup(name)
+			args := contractArgs(tool)
+			args["name"] = strings.ToUpper(in.Name)
+			out, failed := tool.Handler(t.Context(), args)
+			var reply struct {
+				Status      string
+				Interrupted struct{ IDs []string }
+			}
+			if !failed || json.Unmarshal([]byte(out), &reply) != nil || reply.Status != "confirmation_required" ||
+				!slices.Equal(reply.Interrupted.IDs, []string{in.ID}) || contractWrites(rt.take()) != 0 {
+				t.Fatalf("case-only repeat lost its receipt or sent a write: %s", out)
+			}
+		})
 	}
 }

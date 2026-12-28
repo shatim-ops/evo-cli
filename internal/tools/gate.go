@@ -535,7 +535,7 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 			out["message"] = preview["effects"]
 		}
 		if len(cut) > 0 {
-			out["interrupted"] = map[string]any{"ids": ids, "tool": t.Name, "calls": len(ids), "read_tool": op.ReadAfter}
+			out["interrupted"] = map[string]any{"ids": ids, "tool": t.Name, "calls": len(ids), "read_tool": op.RecoveryRead()}
 			out["message"] = i18n.T("The earlier call may have succeeded. Check its outcome before approving another change.", "Предыдущий вызов мог пройти. Проверьте исход перед согласием на ещё одно изменение.")
 		}
 		return &Plan{Preview: out, PreviewSession: session, PreviewBinding: binding, Execute: func(ctx context.Context) (string, bool) {

@@ -16,8 +16,22 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 )
+
+// A successful response names the result. Losing it may leave only
+// the parent or the name of the requested object to check.
+var embeddedReads = map[string]struct{ success, lost string }{
+	"wf_app_create":   {"wf_app_get", "wf_app_list"},
+	"wf_app_update":   {"wf_app_get", "wf_app_get"},
+	"wf_app_delete":   {"wf_app_get", "wf_app_get"},
+	"wf_app_deploy":   {"wf_run_get", "wf_app_deployments"},
+	"wf_pipeline_run": {"wf_run_get", "wf_run_list"},
+	"wf_run_stop":     {"wf_run_get", "wf_run_get"},
+	"repo_git_create": {"repo_git_get", "repo_git_list"},
+	"repo_git_delete": {"repo_git_get", "repo_git_get"},
+}
 
 // Include every module mutation, even the operations that change or stop
 // an existing object. Count each accepted change, including a second send
@@ -25,12 +39,7 @@ import (
 func embeddedFaultCases() []faultMatrixCase {
 	inputs := gatewayworld.EmbeddedArgs()
 	var cases []faultMatrixCase
-	results := map[string]string{
-		"wf_app_create": "wf_app_get", "wf_app_update": "wf_app_get", "wf_app_delete": "wf_app_get",
-		"wf_app_deploy": "wf_run_get", "wf_pipeline_run": "wf_run_get", "wf_run_stop": "wf_run_get",
-		"repo_git_create": "repo_git_get", "repo_git_delete": "repo_git_get",
-	}
-	for _, tool := range slices.Sorted(maps.Keys(results)) {
+	for _, tool := range slices.Sorted(maps.Keys(embeddedReads)) {
 		args := inputs[tool]
 		args["confirmed"] = true
 		cases = append(cases, faultMatrixCase{tool: tool, args: args, world: func(t *testing.T, cancel context.CancelFunc) (faultWorld, *Registry, string) {
@@ -40,7 +49,8 @@ func embeddedFaultCases() []faultMatrixCase {
 			if op.MutationKind == "create" {
 				name = stringArg(args, "name")
 			}
-			w := &faultEmbedded{faultAPI: faultAPI{cancel: cancel}, effect: faultBilled{what: tool, names: []string{stringArg(inputs[results[tool]], "id"), name}}}
+			id := stringArg(inputs[embeddedReads[tool].success], "id")
+			w := &faultEmbedded{faultAPI: faultAPI{cancel: cancel}, effect: faultBilled{what: tool, names: []string{id, name}}}
 			r := waitingRegistry(t, w)
 			dir, _ := r.stateDir()
 			return w, r, dir
@@ -140,7 +150,9 @@ func (w *faultEmbedded) run(t *testing.T, ctx context.Context, c faultMatrixCase
 			}
 		}
 		want := map[string]string{"action": "accepted", "create": "created", "update": "updated", "delete": "deletion_requested"}
-		if failed || sent != 1 || answer["status"] != want[op.MutationKind] || answer["id"] != w.effect.names[0] || answer["next_tool"] != op.ReadAfter {
+		next, _ := answer["next_args"].(map[string]any)
+		if failed || sent != 1 || answer["status"] != want[op.MutationKind] || answer["id"] != w.effect.names[0] || answer["next_tool"] != op.ReadAfter ||
+			op.ReadAfter != embeddedReads[c.tool].success || next["id"] != answer["id"] {
 			t.Fatalf("unexpected successful dispatch: %v %s", log, text)
 		}
 	} else if !failed || stringArg(answer, "error") == "" || stringArg(answer, "reason") == "" || answer["id"] != nil ||
@@ -155,8 +167,8 @@ func (w *faultEmbedded) run(t *testing.T, ctx context.Context, c faultMatrixCase
 		}
 		return text
 	}
-	if w.n > 0 && !strings.Contains(stringArg(answer, "error"), op.ReadAfter) {
-		t.Fatalf("unknown outcome has no recovery read: %s", text)
+	if w.n > 0 {
+		checkEmbeddedRecoveryHint(t, c.tool, stringArg(answer, "error"))
 	}
 	if len(records) != 1 {
 		t.Fatalf("expected one open receipt after %v: %s", log, text)
@@ -181,8 +193,11 @@ func (w *faultEmbedded) checkRepeat(t *testing.T, c faultMatrixCase, r *Registry
 		if json.Unmarshal([]byte(text), &out) != nil || out["status"] != "confirmation_required" || stringArg(out, "preview_id") == "" || out["preview_id"] == w.approval {
 			t.Fatalf("expected a fresh preview: %s", text)
 		}
-		if len(records) == 1 && !strings.Contains(toJSON(out["interrupted"]), records[0].ID) {
-			t.Fatalf("missing prior receipt: %s", text)
+		if len(records) == 1 {
+			interrupted, _ := out["interrupted"].(map[string]any)
+			if !strings.Contains(toJSON(interrupted), records[0].ID) || interrupted["read_tool"] != embeddedReads[c.tool].lost {
+				t.Fatalf("missing prior receipt or wrong recovery read: %s", text)
+			}
 		}
 	}
 	check(again)
@@ -196,5 +211,33 @@ func (w *faultEmbedded) checkRepeat(t *testing.T, c faultMatrixCase, r *Registry
 		if contractWrites(w.callLog()) != 1 || len(intent.Pending(intent.Dir(dir))) != len(records) {
 			t.Fatal("a stale approval sent another write or changed the receipt")
 		}
+	}
+}
+
+func checkEmbeddedRecoveryHint(t *testing.T, tool, text string) {
+	t.Helper()
+	want := embeddedReads[tool]
+	if !strings.Contains(text, want.lost) || want.lost != want.success && strings.Contains(text, want.success) {
+		t.Fatalf("%s: expected a recovery hint for %s, got %s", tool, want.lost, text)
+	}
+}
+
+func TestEmbeddedUnknownOutcomeHints(t *testing.T) {
+	for _, c := range embeddedFaultCases() {
+		t.Run(c.tool, func(t *testing.T) {
+			happy, _, _, _ := faultRun(t, c, 0, "")
+			n := len(happy.callLog())
+			w, _, dir, r := faultRun(t, c, n, faultLost)
+			if len(w.billed()) != 1 {
+				t.Fatal("fault did not lose the applied write's response")
+			}
+			rec := intent.Pending(intent.Dir(dir))[0]
+			note, _ := r.pendingNote(rec, nil)
+			checkEmbeddedRecoveryHint(t, c.tool, note)
+			line := r.historyLineOf(history.Line{Tool: c.tool, Outcome: history.Unknown})
+			if line.Check != embeddedReads[c.tool].lost || len(w.callLog()) != n {
+				t.Fatalf("unexpected history check %q or extra provider call", line.Check)
+			}
+		})
 	}
 }

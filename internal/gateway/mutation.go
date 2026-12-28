@@ -5,6 +5,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"strings"
 	"time"
@@ -73,7 +74,8 @@ func (m *mount) plan(ctx context.Context, mod Module, op Operation, args map[str
 }
 
 func (mu Mutation) unknownOutcome() string {
-	return i18n.Tf("Outcome unknown. Check with %s. Do not retry blindly.", "Исход неизвестен. Проверьте через %s. Не повторяйте вслепую.", mu.readAfter())
+	read := cmp.Or(mu.recoveryList, mu.readAfter())
+	return i18n.Tf("Outcome unknown. Check with %s. Do not retry blindly.", "Исход неизвестен. Проверьте через %s. Не повторяйте вслепую.", read)
 }
 
 // Only explicit provider rejections establish that a sent write had no effect.
