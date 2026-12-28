@@ -26,7 +26,7 @@ const (
 var (
 	pageToken   = regexp.MustCompile(`^[A-Za-z0-9._~=-]{1,512}$`)
 	errPageSize = i18n.Err("list exceeds 64 KiB, reduce limit", "список больше 64 КиБ, уменьшите limit")
-	errObject   = i18n.Err("invalid object-get/1 data", "данные не соответствуют object-get/1")
+	errObject   = i18n.Err("invalid operation data", "некорректные данные операции")
 	errIdentity = i18n.Err("unexpected project or object", "проект или объект не совпадает с запросом")
 )
 
