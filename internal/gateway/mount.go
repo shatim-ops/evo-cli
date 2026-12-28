@@ -272,8 +272,9 @@ func (m *mount) exchange(parent context.Context, mod Module, op Operation, args 
 	} else {
 		result.out, err = s.read(op, args)
 	}
-	if parent.Err() != nil && (err != nil || !s.sent) {
-		err = parent.Err()
+	// Cancellation cannot undo a verified success or rejection.
+	if canceled := parent.Err(); canceled != nil && (!s.sent || err != nil && !mutationRejected(err)) {
+		err = canceled
 	}
 	if err == nil && reflected(result.out, token, secrets) {
 		err = errProvider

@@ -94,7 +94,7 @@ func (w *World) ledgerCall(rw http.ResponseWriter, r *http.Request, id json.RawM
 		return
 	}
 	project, _ := args["project_id"].(string)
-	if !evaluate(subject, connection, project) || v.Reject == "not_found_or_hidden" && write {
+	if !evaluate(subject, connection, project) || !write && v.HideReads || v.Reject == "not_found_or_hidden" && write {
 		ledgerAbsent(rw, id, v)
 		return
 	}
@@ -102,7 +102,7 @@ func (w *World) ledgerCall(rw http.ResponseWriter, r *http.Request, id json.RawM
 		ledgerReply(rw, id, message{"isError": true, "content": []message{}, "_meta": message{"cloud.ru/outcome": "rejected_before_effect", "cloud.ru/reason": v.Reject}}, v)
 		return
 	}
-	out := w.applyLedger(subject, project, name, args)
+	out := w.applyLedger(subject, project, name, args, v.DeferDelete)
 	if out == nil {
 		ledgerAbsent(rw, id, v)
 		return
@@ -164,7 +164,7 @@ func ledgerAbsent(rw http.ResponseWriter, id json.RawMessage, v Variant) {
 
 // Check the subject and apply a change in one critical section. No
 // credential, settings or secret argument is ever saved in the world.
-func (w *World) applyLedger(subject, project, name string, args message) message {
+func (w *World) applyLedger(subject, project, name string, args message, deferDelete bool) message {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.tokens[subject] == "" || !evaluate(subject, C, project) {
@@ -219,7 +219,9 @@ func (w *World) applyLedger(subject, project, name string, args message) message
 		w.serial++
 		row = message{"project_id": project, "id": "r-" + strconv.Itoa(w.serial)}
 	case "entry.delete":
-		delete(rows, id)
+		if !deferDelete {
+			delete(rows, id)
+		}
 		// A 204 from the storage service becomes an empty MCP projection.
 		row = message{"project_id": project}
 	default:

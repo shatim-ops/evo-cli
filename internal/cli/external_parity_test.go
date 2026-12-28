@@ -82,7 +82,7 @@ func parityLedger(t *testing.T) *ledgerFixture {
 					}
 					return tools.ErrResult(clerrors.New(f.reason, "failed", "")), true
 				}
-				status := map[string]string{"create": "created", "update": "updated", "action": "accepted", "delete": "deleted"}[e.MutationKind]
+				status := map[string]string{"create": "created", "update": "updated", "action": "accepted", "delete": "deletion_requested"}[e.MutationKind]
 				return fmt.Sprintf(`{"status":%q,"id":"X"}`, status), false
 			}
 		} else {
@@ -234,6 +234,8 @@ func TestParity_ExternalMutation(t *testing.T) {
 			}
 			check()
 			for _, argv := range [][]string{tree, generic} {
+				// Each surface starts with the same empty receipt directory.
+				t.Chdir(t.TempDir())
 				code, stdout, stderr := ledgerCLI(t, argv, "--yes")
 				if code != 0 {
 					t.Fatalf("%d: stdout=%q stderr=%q", code, stdout, stderr)
@@ -241,6 +243,13 @@ func TestParity_ExternalMutation(t *testing.T) {
 				check()
 				if status, ok := out["status"].(string); ok && !strings.Contains(stdout, status) {
 					t.Fatalf("missing status %q in stdout=%q stderr=%q", status, stdout, stderr)
+				}
+				if e.MutationKind == "delete" {
+					before := f.writes
+					code, stdout, stderr = ledgerCLI(t, argv, "--yes")
+					if code != 3 || !strings.Contains(stdout, `"interrupted"`) || !strings.Contains(stderr, "CONFIRMATION_REQUIRED") || f.writes != before {
+						t.Fatalf("unsafe repeat: exit %d, stdout=%q stderr=%q", code, stdout, stderr)
+					}
 				}
 			}
 		})

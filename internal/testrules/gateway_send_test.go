@@ -36,7 +36,6 @@ func gatewaySends(files map[string][]byte) error {
 		"mount.call exchange read":                        1,
 		"mount.plan exchange read":                        1,
 		"mount.send exchange write":                       1,
-		"mount.send exchange read":                        1,
 		"mount.exchange sendMutation":                     1,
 		"mount.exchange read":                             1,
 	}
@@ -94,8 +93,8 @@ func gatewaySends(files map[string][]byte) error {
 				}
 				switch sel.Sel.Name {
 				case "exchange":
-					// The write receives the receipt opener. Preflight and
-					// read-back must never carry this capability.
+					// The write receives the receipt opener. Only the
+					// preflight and standalone call may issue reads.
 					if len(c.Args) != 7 {
 						err = fmt.Errorf("invalid exchange at %v", fs.Position(c.Pos()))
 						return false
@@ -277,6 +276,11 @@ func TestGatewaySend(t *testing.T) {
 		t.Fatal("looped exchange in send passed")
 	}
 	const exchange = "m.exchange(ctx, mod, op, args, secrets, mutationBudget, begin)"
+	extraRead := maps.Clone(files)
+	extraRead["mutation.go"] = bytes.Replace(files["mutation.go"], []byte(exchange), []byte(exchange+"; m.exchange(ctx, mod, op, args, secrets, readBudget, nil)"), 1)
+	if err := gatewaySends(extraRead); err == nil || !strings.Contains(err.Error(), "unexpected gateway edge mount.send exchange read") {
+		t.Fatalf("unexpected read after mutation: %v", err)
+	}
 	closure := "run := func() (exchangeResult, error) { return " + exchange + " }; result, err := run(); result, err = run()"
 	wrapped := maps.Clone(files)
 	wrapped["mutation.go"] = bytes.Replace(files["mutation.go"], []byte("result, err := "+exchange), []byte(closure), 1)

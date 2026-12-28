@@ -8,14 +8,70 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 )
+
+// Close runs after post has consumed the reply and before exchange returns.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b cancelOnClose) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
+func TestExchangeCancellationAfterMutationReply(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v    variant
+		want error
+	}{
+		{"hidden", variant{Reject: NotFoundOrHidden}, errAbsent},
+		{"forbidden", variant{Reject: "forbidden"}, errForbidden},
+		{"limited", variant{Reject: "rate_limited"}, errRate},
+		{"invalid", variant{Reject: "invalid"}, errRefused},
+		{"conflict", variant{Reject: "conflict"}, errRefused},
+		{"http401", variant{MutationHTTP: 401}, errRefused},
+		{"http403", variant{MutationHTTP: 403}, errRefused},
+		{"http429", variant{MutationHTTP: 429}, errRate},
+		{"unknown", variant{AfterStatus: 503}, context.Canceled},
+		{"success", variant{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, _ := newLedger(t)
+			mod := x.f.valid(t).Modules[0]
+			tc.v.Ledger = true
+			x.Configure(tc.v)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = httpretry.CountWrites(ctx, nil)
+			base := x.client.Transport
+			x.client.Transport = transportFunc(func(req *http.Request) (*http.Response, error) {
+				resp, err := base.RoundTrip(req)
+				if n, _ := httpretry.Writes(req.Context()); err == nil && n == 1 && req.Method == http.MethodPost {
+					resp.Body = cancelOnClose{resp.Body, cancel}
+				}
+				return resp, err
+			})
+			op := mod.operation("ledger_entry_create")
+			args := doc{"project_id": gatewayworld.A, "name": "one"}
+			result, err := x.exchange(ctx, mod, op, args, nil, mutationBudget, func() error { return nil })
+			if !result.sent || ctx.Err() != context.Canceled || err != tc.want || x.Snapshot().Mutations != 1 {
+				t.Fatalf("sent=%v cancel=%v error=%v want %v", result.sent, ctx.Err(), err, tc.want)
+			}
+		})
+	}
+}
 
 func TestMutationCountedBeforeCall(t *testing.T) {
 	op := newFixture(t, ledger(t)).valid(t).Modules[0].Tools[2]

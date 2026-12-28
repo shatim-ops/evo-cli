@@ -121,6 +121,7 @@ func sampleFixture(t *testing.T, kind, source string) *sampleCall {
 	if source == "profile" {
 		factory = func(map[string]any) (*engine.Engine, error) {
 			e := &engine.Engine{}
+			e.Config.Profile = "default"
 			e.Config.ProjectID = sampleProject
 			e.Config.KeyID = "sample"
 			e.Config.Secret = "sample-profile"
@@ -321,7 +322,7 @@ func TestExternalDeleteAfterCut(t *testing.T) {
 		f.interrupt()
 		f.missing = true
 		out := f.call("")
-		if out["reason"] != "NOT_FOUND" || !strings.Contains(strings.ToLower(toJSON(out)), i18n.T("previous deletion may have succeeded", "предыдущее удаление могло пройти")) || len(f.pending()) != 0 {
+		if out["reason"] != "NOT_FOUND" || !strings.Contains(strings.ToLower(toJSON(out)), i18n.T("remain open", "остаются открытыми")) || !strings.Contains(toJSON(out), "evo intent close") || len(f.pending()) != 1 {
 			t.Fatalf("missing delete: %v", out)
 		}
 	}
@@ -378,6 +379,54 @@ func TestExternalPreviewBinding(t *testing.T) {
 	f.args["settings"] = map[string]any{"a": 1, "z": "nested-sample"}
 	if f.call(id)["status"] != "updated" || f.call(id)["status"] != "confirmation_required" || f.sent != 1 {
 		t.Fatal("order or reuse")
+	}
+}
+
+// Override the reply only after the fixture has sent a counted write.
+func (f *sampleCall) replyAfterSend(reply func() (string, bool)) {
+	send := f.tl.Decl.Op.Send
+	f.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
+		if text, failed := send(ctx, args, begin); failed {
+			return text, true
+		}
+		return reply()
+	}
+}
+
+func TestExternalRejectedRetryAtCancellation(t *testing.T) {
+	for _, reason := range []string{clierrors.CodeNotFound, clierrors.CodeAuthFailed, clierrors.CodeAPIRateLimited, clierrors.CodeAPIError} {
+		t.Run(reason, func(t *testing.T) {
+			f := sampleFixture(t, "update", "env")
+			f.interrupt()
+			old := f.record.ID
+			ctx, cancel := context.WithCancel(f.ctx)
+			defer cancel()
+			f.ctx = ctx
+			f.replyAfterSend(func() (string, bool) {
+				cancel()
+				if reason == clierrors.CodeAPIError {
+					return ExternalRefusal("refused"), true
+				}
+				return errResult(clierrors.New(reason, "rejected", "")), true
+			})
+			f.call(f.preview())
+			if left := f.pending(); f.sent != 2 || len(left) != 1 || left[0].ID != old {
+				t.Fatal("a concurrent cancellation must not replace the earlier receipt on rejection")
+			}
+		})
+	}
+}
+
+func TestExternalSuccessWithoutEvidence(t *testing.T) {
+	for kind, answer := range map[string]string{"create": `{"status":"created"}`, "delete": `{"status":"deletion_requested","id":"a"}`} {
+		t.Run(kind, func(t *testing.T) {
+			f := sampleFixture(t, kind, "profile")
+			f.replyAfterSend(func() (string, bool) { return answer, false })
+			f.call(f.preview())
+			if left := f.pending(); len(left) != 1 || left[0].ID != f.record.ID || !left[0].Ended || left[0].InFlight() {
+				t.Fatal("unknown outcome must leave an ended, open receipt")
+			}
+		})
 	}
 }
 
@@ -960,8 +1009,15 @@ func TestExternalCutMissingTarget(t *testing.T) {
 			f.interrupt()
 			f.missing = true
 			got := f.call("")
-			if got["reason"] != "NOT_FOUND" || f.sent != 1 || (len(f.pending()) == 1) != (kind == "action") {
+			if left := f.pending(); got["reason"] != "NOT_FOUND" || f.sent != 1 || len(left) != 1 || left[0].ID != f.record.ID {
 				t.Fatal("wrong settlement for missing target")
+			}
+			if kind != "action" && !strings.Contains(toJSON(got), "evo intent close") {
+				t.Fatalf("missing review instructions: %v", got)
+			}
+			f.missing = false
+			if !strings.Contains(toJSON(f.call("")["interrupted"]), f.record.ID) {
+				t.Fatal("lost warning after access was restored")
 			}
 		})
 	}

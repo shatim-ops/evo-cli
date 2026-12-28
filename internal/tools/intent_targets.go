@@ -6,6 +6,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"sort"
@@ -182,6 +183,31 @@ func partyFloatingIP(ctx context.Context, r *Registry, ref string) (string, erro
 	return fip.ID, nil
 }
 
+// Offline review has no module catalog. Require the recorded target and
+// project to agree with the arguments saved before the write. Eligible
+// independently checks the profile owner and the receipt lifecycle.
+func validExternalReview(in intent.Intent, project string) bool {
+	group, _, _ := strings.Cut(in.Tool, "_")
+	arg, id, ok := strings.Cut(in.Target, "=")
+	if in.TokenSource != "profile" || in.Module == "" || in.Version == "" || in.Name != "" ||
+		in.Operation != in.Tool || !validOfflineExternalTool(group, in.Tool) ||
+		!projectscope.IsNonZeroUUID(in.ProjectID) || !projectscope.SameExactID(in.ProjectID, project) ||
+		!ok || arg == "project_id" || !historyIdent.MatchString(arg) ||
+		in.TargetID != canonicalExternalTarget(id) {
+		return false
+	}
+	// External IDs can be namespaced. Validate each component without
+	// cleaning or rewriting the provider's opaque identifier.
+	for part := range strings.SplitSeq(id, "/") {
+		if _, valid := projectscope.ValidStrictResourceID(part); !valid || part == "." || part == ".." {
+			return false
+		}
+	}
+	var args map[string]any
+	return CheckExternalJSON(in.ExternalCanon) == nil && json.Unmarshal(in.ExternalCanon, &args) == nil &&
+		args["project_id"] == in.ProjectID && args[arg] == id
+}
+
 // CheckManualIntentScope uses the project and repeat rules of the exact tool.
 // In particular, a manual review cannot change the evidence for a network retry
 // or accept a receipt whose target form does not match the tool's rules.
@@ -190,6 +216,12 @@ func CheckManualIntentScope(in intent.Intent, cfg config.Config) error {
 		return errors.New(i18n.T("This receipt protects a network create from being repeated. Verify its target with the original key.", "Эта квитанция защищает от повторного создания сетевого ресурса. Проверьте цель исходным ключом."))
 	}
 	d, ok := decls[in.Tool]
+	if in.External {
+		if !ok && validExternalReview(in, cfg.ProjectID) {
+			return nil
+		}
+		return errors.New(i18n.T("Cannot verify the project and target of the external operation.", "Не удалось подтвердить проект и цель внешней операции."))
+	}
 	// VM deletion can retain an address after the call has ended. Its
 	// receipt carries the exact project, VM and retained addresses. Never
 	// suppress an ongoing operation or a still unidentified address.

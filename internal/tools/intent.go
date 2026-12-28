@@ -197,7 +197,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			switch {
 			case !rec.Sent && !callSent(ctx):
 				intent.Discard(rec)
-			case isErr && externalOutcomeUnknown(ctx, answer):
+			case out.Result == history.Unknown:
 				intent.End(rec, out)
 			default:
 				intent.Close(rec, out)
@@ -3830,8 +3830,10 @@ func answerLocalTimeout(answer string) bool {
 	return json.Unmarshal([]byte(answer), &a) == nil && a.LocalTimeout
 }
 
-func externalOutcomeUnknown(ctx context.Context, answer string) bool {
-	return callerErr(ctx) != nil || answerOutcomeUnknown(answer) || answerReason(answer) == ""
+// A verified rejection settles only this attempt, even when the caller
+// cancels while the reply is arriving. Missing evidence stays unknown.
+func externalOutcomeUnknown(answer string) bool {
+	return answerReason(answer) == "" || answerOutcomeUnknown(answer)
 }
 
 func answerOutcomeUnknown(answer string) bool {
@@ -3993,8 +3995,9 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	var named []intent.Intent
 	engines := map[string]*engine.Engine{}
+	hasDecisions := intent.HasManualDecisions()
 	engineFor := func(in intent.Intent) *engine.Engine {
-		if in.External {
+		if in.External && (!hasDecisions || in.TokenSource != "profile") {
 			return nil
 		}
 		project := ""
@@ -4008,7 +4011,6 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 		}
 		return eng
 	}
-	hasDecisions := intent.HasManualDecisions()
 	manuallyClosed := 0
 	retained := false
 	for _, in := range records {

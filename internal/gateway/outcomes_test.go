@@ -86,7 +86,7 @@ var outcomes = []outcome{
 	{15, "secret", "API_ERROR", 5, 1, 1, true, variant{ReflectSecret: true}},
 	{15, "bearer", "API_ERROR", 5, 1, 1, true, variant{ReflectBearer: true}},
 	{16, "created", "", 0, 1, 1, false, variant{}},
-	{16, "read-back", "", 0, 1, 1, false, variant{ReadFault: gatewayworld.Drop}},
+	{16, "reads-unavailable", "", 0, 1, 1, false, variant{ReadFault: gatewayworld.Drop}},
 }
 
 func TestLedgerOutcomes(t *testing.T) {
@@ -354,7 +354,7 @@ func (tc outcome) check(t *testing.T, surface string) {
 	if tc.attempts == 1 {
 		expected = append(expected, "entry.create")
 	}
-	if tc.exit == 0 || surface == "stdio" && tc.row == 11 {
+	if surface == "stdio" && tc.row == 11 {
 		expected = append(expected, "entry.get")
 	}
 	if !slices.Equal(calls, expected) || snapshot.ToolCalls != len(expected) {
