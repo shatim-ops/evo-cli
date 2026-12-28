@@ -189,13 +189,19 @@ func partyFloatingIP(ctx context.Context, r *Registry, ref string) (string, erro
 func validExternalReview(in intent.Intent, project string) bool {
 	group, _, _ := strings.Cut(in.Tool, "_")
 	arg, id, ok := strings.Cut(in.Target, "=")
-	_, validID := projectscope.ValidStrictResourceID(id)
-	if !in.Ended || in.TokenSource != "profile" || in.Module == "" || in.Version == "" || in.Name != "" ||
+	if in.TokenSource != "profile" || in.Module == "" || in.Version == "" || in.Name != "" ||
 		in.Operation != in.Tool || !validOfflineExternalTool(group, in.Tool) ||
 		!projectscope.IsNonZeroUUID(in.ProjectID) || !projectscope.SameExactID(in.ProjectID, project) ||
-		!ok || arg == "project_id" || !historyIdent.MatchString(arg) || !validID ||
+		!ok || arg == "project_id" || !historyIdent.MatchString(arg) ||
 		in.TargetID != canonicalExternalTarget(id) {
 		return false
+	}
+	// External IDs can be namespaced. Validate each component without
+	// cleaning or rewriting the provider's opaque identifier.
+	for part := range strings.SplitSeq(id, "/") {
+		if _, valid := projectscope.ValidStrictResourceID(part); !valid || part == "." || part == ".." {
+			return false
+		}
 	}
 	var args map[string]any
 	return CheckExternalJSON(in.ExternalCanon) == nil && json.Unmarshal(in.ExternalCanon, &args) == nil &&

@@ -580,7 +580,7 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 		}
 		return openErr
 	}
-	// The gateway bounds discovery and the write to 22s. Keep 8s for read-back.
+	// Keep the dispatch budget checked above. The gateway bounds discovery and the write to 22s.
 	send, cancel := context.WithTimeout(httpretry.Once(ctx), 30*time.Second)
 	defer cancel()
 	op.noteSecrets(send)
@@ -597,7 +597,7 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 	// A definite rejection settles only the new attempt. An unknown
 	// outcome replaces the earlier receipt while the new owner lock is held.
 	sent := callSent(ctx)
-	if sent && len(cut) != 0 && (!failed || externalOutcomeUnknown(ctx, text)) {
+	if sent && len(cut) != 0 && (!failed || externalOutcomeUnknown(text)) {
 		if err := r.closeExternal(ctx, cut); err != nil {
 			config.Warn(i18n.T("Could not close a previous module call. Check the history before retrying.",
 				"Не удалось закрыть прежний вызов модуля. Проверьте историю перед повтором."))

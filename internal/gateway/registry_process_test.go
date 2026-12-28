@@ -262,7 +262,7 @@ func (step step) run(h *harness, surface string, s *stdio) doc {
 			expected = append(expected, "entry.get", "entry.get")
 		}
 	}
-	expected = append(expected, "entry."+verb, "entry."+step.follow)
+	expected = append(expected, "entry."+verb)
 	if !slices.Equal(calls, expected) || after.Mutations-before.Mutations != 1 || after.Writes-before.Writes != 1 {
 		t.Fatalf("%s calls %v", verb, calls)
 	}

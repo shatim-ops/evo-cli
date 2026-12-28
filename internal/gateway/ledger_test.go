@@ -105,7 +105,7 @@ func TestMutationOutcomeMatrix(t *testing.T) {
 		{"bearer", gatewayworld.Variant{ReflectBearer: true}, "API_ERROR", 1, 1, 1},
 		{"cut before", gatewayworld.Variant{MutationFault: gatewayworld.Drop}, "API_UNREACHABLE", 1, 0, 1},
 		{"cut after", gatewayworld.Variant{AfterWrite: gatewayworld.Drop}, "API_UNREACHABLE", 1, 1, 1},
-		{"read back", gatewayworld.Variant{ReadFault: gatewayworld.Drop}, "", 1, 1, 0},
+		{"reads unavailable", gatewayworld.Variant{ReadFault: gatewayworld.Drop}, "", 1, 1, 0},
 		{"cancel", gatewayworld.Variant{MutationFault: gatewayworld.Drop}, "INTERRUPTED", 1, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -377,7 +377,7 @@ func TestMutationTimeoutAfterCount(t *testing.T) {
 	}
 }
 
-func TestDeleteReadBack(t *testing.T) {
+func TestDeleteFollowUp(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		live, hidden bool
@@ -398,12 +398,17 @@ func TestDeleteReadBack(t *testing.T) {
 			if bad || out["status"] != "deletion_requested" || out["next_tool"] != "ledger_entry_get" || !maps.Equal(next, out["next_args"].(doc)) {
 				t.Errorf("unconfirmed deletion: %s", text)
 			}
-			if got := x.Snapshot(); got.ToolCalls != 4 || got.Writes != 1 || (x.Entry(gatewayworld.A, "X") != nil) != tc.live {
+			if got := x.Snapshot(); got.ToolCalls != 3 || got.Writes != 1 || (x.Entry(gatewayworld.A, "X") != nil) != tc.live {
 				t.Fatalf("wrong provider state: %+v", got)
 			}
 			pending := intent.Pending(intent.Dir(r.StateDir()))
 			if len(pending) != 1 || !pending[0].Sent || !pending[0].Ended || pending[0].TargetID != "X" {
 				t.Fatal("missing open delete receipt")
+			}
+			get, _ := r.Lookup("ledger_entry_get")
+			card, failed := get.Handler(t.Context(), next)
+			if failed != (tc.hidden || !tc.live) || failed && parseDoc(t, card)["reason"] != "NOT_FOUND" {
+				t.Fatal(card)
 			}
 			if tc.hidden {
 				if text, bad := h(t.Context(), next); !bad || parseDoc(t, text)["reason"] != "NOT_FOUND" {
@@ -470,8 +475,15 @@ func TestDeleteVerification(t *testing.T) {
 			t.Fatal(text)
 		}
 		if !interrupted {
-			if !strings.Contains(text, "deletion_requested") || !strings.Contains(text, "ledger_entry_get") || x.Snapshot().ToolCalls != 4 {
+			if !strings.Contains(text, "deletion_requested") || !strings.Contains(text, "ledger_entry_get") || x.Snapshot().ToolCalls != 3 {
 				t.Fatal(text, x.Snapshot())
+			}
+			get, _ := r.Lookup("ledger_entry_get")
+			if reply, failed := get.Handler(t.Context(), parseDoc(t, text)["next_args"].(doc)); !failed || parseDoc(t, reply)["reason"] != "API_UNREACHABLE" {
+				t.Fatal(reply)
+			}
+			if len(intent.Pending(intent.Dir(r.StateDir()))) != 1 {
+				t.Fatal("failed follow-up lost the original receipt")
 			}
 			continue
 		}
@@ -684,10 +696,10 @@ func TestScalarSecretCorrelation(t *testing.T) {
 				if json.Unmarshal([]byte(text), &reply) != nil || got.Mutations != 1 || got.Writes != 1 || got.LastMutationID != id {
 					t.Fatalf("expected one applied call, got %+v", got)
 				}
-				// Successful writes open a second session for read-after.
+				// A follow-up is advertised without opening another session.
 				pages := id - 2
 				if mode == "honest" {
-					if bad || reply.Status != "created" || reply.Reason != "" || len(pending) != 0 || got.DiscoveryCalls != 2*pages || got.ToolCalls != 2 {
+					if bad || reply.Status != "created" || reply.Reason != "" || len(pending) != 0 || got.DiscoveryCalls != pages || got.ToolCalls != 1 {
 						t.Fatalf("honest reply: status=%s reason=%s pending=%d calls=%d", reply.Status, reply.Reason, len(pending), got.ToolCalls)
 					}
 				} else if !bad || reply.Reason != "API_ERROR" || reply.Error != (Mutation{ReadAfter: "ledger_entry_get"}).unknownOutcome() || len(pending) != 1 || !pending[0].Sent || got.DiscoveryCalls != pages || got.ToolCalls != 1 {

@@ -7,6 +7,8 @@
 package tools
 
 import (
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -205,16 +207,71 @@ func TestPendingNotes_ManualReviewSummaryCount_StaticKey(t *testing.T) {
 }
 
 func TestExternalManualReview(t *testing.T) {
+	const childRoot = "EVO_TEST_EXTERNAL_REVIEW_ROOT"
 	t.Setenv(config.EnvConfigDir, t.TempDir())
-	f := sampleFixture(t, "delete", "profile")
-	f.interrupt()
+	if root := os.Getenv(childRoot); root != "" {
+		f := sampleFixture(t, "update", "profile")
+		f.root = root
+		f.reg.SetStateDir(root)
+		f.replyAfterSend(func() (string, bool) {
+			// Exit before the handler can mark the sent receipt as ended.
+			os.Exit(0)
+			return "", true
+		})
+		f.call(f.preview())
+		t.Fatal("child did not reach the write")
+	}
+	for _, tc := range []struct{ name, verb, id string }{
+		{"interrupted", "delete", "a"},
+		{"accepted", "delete", "a"},
+		{"slash", "delete", "org/repo"},
+		{"crash", "update", "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvConfigDir, t.TempDir())
+			f := sampleFixture(t, tc.verb, "profile")
+			f.args["id"], f.current["id"] = tc.id, tc.id
+			switch tc.name {
+			case "crash":
+				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestExternalManualReview$")
+				cmd.Env = []string{childRoot + "=" + f.root, "TMPDIR=" + f.root, "GORACE=atexit_sleep_ms=0"}
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("child: %v %s", err, out)
+				}
+			case "interrupted":
+				f.interrupt()
+			default:
+				f.replyAfterSend(func() (string, bool) {
+					return toJSON(map[string]any{"id": tc.id, "status": "deletion_requested"}), false
+				})
+				if out := f.call(f.preview()); out["status"] != "deletion_requested" {
+					t.Fatal(out)
+				}
+			}
+			left := f.pending()
+			if len(left) != 1 || !left[0].Sent || !left[0].OwnerLock || left[0].InFlight() || left[0].Ended == (tc.name == "crash") {
+				t.Fatal("wrong receipt lifecycle")
+			}
+			checkExternalManualReview(t, f, left[0].ID)
+		})
+	}
+}
+
+func checkExternalManualReview(t *testing.T, f *sampleCall, receipt string) {
+	t.Helper()
+	sent := f.sent
+	f.missing = true
+	if out := f.call(""); out["reason"] != "NOT_FOUND" || !strings.Contains(toJSON(out), "evo intent close") {
+		t.Fatal(out)
+	}
+	f.missing = false
 	eng, err := f.reg.newEngine(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := eng.Config
 	load := func() (*intent.ManualSnapshot, error) {
-		return intent.PreviewManual(f.root, f.record.ID, cfg.Profile)
+		return intent.PreviewManual(f.root, receipt, cfg.Profile)
 	}
 	snap, err := load()
 	if err != nil {
@@ -230,7 +287,7 @@ func TestExternalManualReview(t *testing.T) {
 	for name, change := range map[string]func(*intent.Intent){
 		"target":    func(in *intent.Intent) { in.TargetID = "b" },
 		"project":   func(in *intent.Intent) { in.ProjectID = "" },
-		"operation": func(in *intent.Intent) { in.Operation = "sample_update" },
+		"operation": func(in *intent.Intent) { in.Operation = "sample_action" },
 		"builtin": func(in *intent.Intent) {
 			in.Tool, in.Operation, in.Name, in.Target = "redis_create", "redis_create", "cache", ""
 		},
@@ -246,13 +303,34 @@ func TestExternalManualReview(t *testing.T) {
 			t.Errorf("accepted invalid %s", name)
 		}
 	}
+	for _, id := range []string{"", " org", "org ", "org\nrepo", "org\\repo", ".", "..", "org/../repo", "org/./repo", "/org", "org/", "org//repo"} {
+		in := snap.Record
+		in.Target, in.TargetID = "id="+id, id
+		in.ExternalCanon = []byte(toJSON(map[string]any{"project_id": sampleProject, "id": id}))
+		if CheckManualIntentScope(in, cfg) == nil {
+			t.Errorf("accepted unsafe target %q", id)
+		}
+	}
 	if err := snap.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
+	}
+	checks, _ := f.reg.doctorRecords(t.Context(), f.root, eng, cfg.ProjectID)
+	reviews := 0
+	for _, check := range checks {
+		if check.Name == "pending operation" {
+			t.Fatal("reviewed receipt still pending in doctor")
+		}
+		if check.Name == "manual intent review" && check.Status == CheckWarn && check.Detail == manualClosedSummary(1, false) {
+			reviews++
+		}
+	}
+	if reviews != 1 {
+		t.Fatalf("unexpected doctor summary: %v", checks)
 	}
 	if notes := f.reg.PendingNotes(f.root); len(notes) != 1 || notes[0] != manualClosedSummary(1, false) {
 		t.Fatalf("review not reflected in diagnostics: %v", notes)
 	}
-	if !strings.Contains(toJSON(f.call("")["interrupted"]), f.record.ID) || f.sent != 1 {
+	if !strings.Contains(toJSON(f.call("")["interrupted"]), receipt) || f.sent != sent {
 		t.Fatal("local review bypassed repeat protection")
 	}
 }

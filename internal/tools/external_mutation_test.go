@@ -382,24 +382,38 @@ func TestExternalPreviewBinding(t *testing.T) {
 	}
 }
 
-func TestExternalRejectedRetryAtCancellation(t *testing.T) {
-	f := sampleFixture(t, "update", "env")
-	f.interrupt()
-	old := f.record.ID
-	var cancel context.CancelFunc
-	f.ctx, cancel = context.WithCancel(f.ctx)
-	defer cancel()
+// Override the reply only after the fixture has sent a counted write.
+func (f *sampleCall) replyAfterSend(reply func() (string, bool)) {
 	send := f.tl.Decl.Op.Send
 	f.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
 		if text, failed := send(ctx, args, begin); failed {
 			return text, true
 		}
-		cancel()
-		return errResult(clierrors.New(clierrors.CodeNotFound, "hidden", "")), true
+		return reply()
 	}
-	f.call(f.preview())
-	if left := f.pending(); f.sent != 2 || len(left) != 1 || left[0].ID != old {
-		t.Fatal("a concurrent cancellation must not replace the earlier receipt on rejection")
+}
+
+func TestExternalRejectedRetryAtCancellation(t *testing.T) {
+	for _, reason := range []string{clierrors.CodeNotFound, clierrors.CodeAuthFailed, clierrors.CodeAPIRateLimited, clierrors.CodeAPIError} {
+		t.Run(reason, func(t *testing.T) {
+			f := sampleFixture(t, "update", "env")
+			f.interrupt()
+			old := f.record.ID
+			ctx, cancel := context.WithCancel(f.ctx)
+			defer cancel()
+			f.ctx = ctx
+			f.replyAfterSend(func() (string, bool) {
+				cancel()
+				if reason == clierrors.CodeAPIError {
+					return ExternalRefusal("refused"), true
+				}
+				return errResult(clierrors.New(reason, "rejected", "")), true
+			})
+			f.call(f.preview())
+			if left := f.pending(); f.sent != 2 || len(left) != 1 || left[0].ID != old {
+				t.Fatal("a concurrent cancellation must not replace the earlier receipt on rejection")
+			}
+		})
 	}
 }
 
@@ -407,13 +421,7 @@ func TestExternalSuccessWithoutEvidence(t *testing.T) {
 	for kind, answer := range map[string]string{"create": `{"status":"created"}`, "delete": `{"status":"deletion_requested","id":"a"}`} {
 		t.Run(kind, func(t *testing.T) {
 			f := sampleFixture(t, kind, "profile")
-			send := f.tl.Decl.Op.Send
-			f.tl.Decl.Op.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
-				if text, failed := send(ctx, args, begin); failed {
-					return text, true
-				}
-				return answer, false
-			}
+			f.replyAfterSend(func() (string, bool) { return answer, false })
 			f.call(f.preview())
 			if left := f.pending(); len(left) != 1 || left[0].ID != f.record.ID || !left[0].Ended || left[0].InFlight() {
 				t.Fatal("unknown outcome must leave an ended, open receipt")

@@ -197,7 +197,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			switch {
 			case !rec.Sent && !callSent(ctx):
 				intent.Discard(rec)
-			case isErr && externalOutcomeUnknown(ctx, answer), !isErr && out.Result == history.Unknown:
+			case out.Result == history.Unknown:
 				intent.End(rec, out)
 			default:
 				intent.Close(rec, out)
@@ -3830,14 +3830,10 @@ func answerLocalTimeout(answer string) bool {
 	return json.Unmarshal([]byte(answer), &a) == nil && a.LocalTimeout
 }
 
-func externalOutcomeUnknown(ctx context.Context, answer string) bool {
-	// An explicit rejection concerns only this attempt, even if the caller
-	// cancelled while the reply was arriving.
-	reason := answerReason(answer)
-	if reason == clierrors.CodeNotFound {
-		return false
-	}
-	return callerErr(ctx) != nil || answerOutcomeUnknown(answer) || reason == ""
+// A verified rejection settles only this attempt, even when the caller
+// cancels while the reply is arriving. Missing evidence stays unknown.
+func externalOutcomeUnknown(answer string) bool {
+	return answerReason(answer) == "" || answerOutcomeUnknown(answer)
 }
 
 func answerOutcomeUnknown(answer string) bool {

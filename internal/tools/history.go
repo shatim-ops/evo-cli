@@ -31,7 +31,7 @@ func (r *Registry) historyOutcome(name string, args map[string]any, answer strin
 	switch {
 	case isErr:
 		out.Reason = answerReason(answer)
-		if out.Reason != "" && !answerOutcomeUnknown(answer) {
+		if !externalOutcomeUnknown(answer) {
 			out.Result = history.Error
 		}
 	case op.MutationKind == "delete":

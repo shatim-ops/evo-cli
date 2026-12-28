@@ -55,18 +55,21 @@ func (mu Mutation) unknownOutcome() string {
 	return i18n.Tf("Outcome unknown. Check with %s. Do not retry blindly.", "Исход неизвестен. Проверьте через %s. Не повторяйте вслепую.", mu.readAfter())
 }
 
+// Only explicit provider rejections establish that a sent write had no effect.
+func mutationRejected(err error) bool {
+	return err == errAbsent || err == errForbidden || err == errRate || err == errRefused
+}
+
 func (m *mount) send(ctx context.Context, mod Module, op Operation, args map[string]any, begin func() error) (string, bool) {
 	secrets := op.secrets(args)
 	result, err := m.exchange(ctx, mod, op, args, secrets, mutationBudget, begin)
 	if err != nil {
 		ce := failureError(mod, result.token, err)
 		if result.sent {
-			switch err {
-			case errRefused:
+			if err == errRefused {
 				return tools.ExternalRefusal(ce.Message), true
-			case errAbsent, errForbidden, errRate:
-			// Only an explicit rejection can retire a failed attempt.
-			default:
+			}
+			if !mutationRejected(err) {
 				ce.Message = op.Mutation.unknownOutcome()
 			}
 		}
@@ -95,9 +98,6 @@ func (m *mount) send(ctx context.Context, mod Module, op Operation, args map[str
 		}
 	}
 	out["next_tool"], out["next_args"] = read.Name, next
-	// The mutation has already succeeded. The follow-up gets its own
-	// session and deadline, and cannot turn success into a retry.
-	m.exchange(ctx, mod, read, next, secrets, readBudget, nil)
 	switch mu.Kind {
 	case "create":
 		out["status"] = "created"
