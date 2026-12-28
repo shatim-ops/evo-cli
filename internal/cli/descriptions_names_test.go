@@ -19,6 +19,7 @@ import (
 // platform's own words, which evo passes on as they are.
 var descriptionWords = map[string]string{
 	"access_ru":                           "part of a group name, SSH-access_ru.AZ-2",
+	"close_reason":                        "a finding's closure reason, returned when present",
 	"connection_string":                   "a field of the PostgreSQL API answer, passed on as is",
 	"cpu_usage":                           "a metric of Cloud.ru Monitoring",
 	"free_tier_disk_resize_is_prohibited": "an error code of the compute API",

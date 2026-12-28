@@ -12,7 +12,6 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 const (
@@ -65,6 +64,9 @@ type Mutation struct {
 	Effects          Text             `json:"effects"`
 	ResultMode       string           `json:"result_mode"`
 	ResultObjectKind string           `json:"result_object_kind,omitempty"`
+
+	// Derived only from validated embedded routes, never supplied by a catalog.
+	recoveryList string
 }
 
 func rule(name string) error {
@@ -126,7 +128,7 @@ func httpsURL(s string) bool {
 }
 
 func (a Argument) validate(target string, write bool) error {
-	if tools.ReservedExternalCLIArg(a.Name) || a.Name == "limit" || a.Name == "page_token" || a.Name == "wait" || a.Name == "wait_seconds" {
+	if ReservedExternalCLIArg(a.Name) || a.Name == "limit" || a.Name == "page_token" || a.Name == "wait" || a.Name == "wait_seconds" {
 		return rule("args.reserved")
 	}
 	if !fieldName.MatchString(a.Name) || len(a.Name) > 64 || reservedFields[a.Name] && (a.Name != "id" || target != "id") ||

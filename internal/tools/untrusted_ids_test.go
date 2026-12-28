@@ -240,6 +240,10 @@ func TestAlreadyDeleted_MarksTargetIDConsistently(t *testing.T) {
 				args["confirmed"] = true
 			}
 			m, text, isErr := callNamed(t, r, name, args)
+			if decls[name].Embedded {
+				checkHiddenDelete(t, name, m, text, isErr)
+				continue
+			}
 			if isErr || m["status"] != "already_deleted" {
 				t.Fatalf("%s confirmed=%v: expected already_deleted, got %s", name, confirmed, text)
 			}

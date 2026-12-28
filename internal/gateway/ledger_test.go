@@ -22,16 +22,14 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
-	"github.com/shatim-ops/evo-cli/internal/mcp"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
-func newLedger(t *testing.T) (*bench, *tools.Registry) {
+func newLedger(t *testing.T) (*bench, *TestRegistry) {
 	t.Helper()
 	return newLedgerModule(t, "example.invalid", ledger(t))
 }
 
-func newLedgerModule(t *testing.T, host string, b []byte) (*bench, *tools.Registry) {
+func newLedgerModule(t *testing.T, host string, b []byte) (*bench, *TestRegistry) {
 	t.Helper()
 	x := newBenchForHost(t, host)
 	b = change(t, b, "example.invalid/mcp", host+"/connections/"+gatewayworld.C)
@@ -44,7 +42,7 @@ func newLedgerModule(t *testing.T, host string, b []byte) (*bench, *tools.Regist
 	if err != nil || len(ops) != 6 {
 		t.Fatalf("admission %v %v", snap.Rejected, err)
 	}
-	r, err := tools.NewWithExternal(nil, ops)
+	r, err := NewTestRegistry(nil, ops)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +56,7 @@ func compactLedger(text string) string {
 	return b.String()
 }
 
-func ledgerPreview(t *testing.T, r *tools.Registry, verb string, args map[string]any) (tools.Handler, map[string]any) {
+func ledgerPreview(t *testing.T, r *TestRegistry, verb string, args map[string]any) (testHandler, map[string]any) {
 	t.Helper()
 	tl, ok := r.Lookup("ledger_entry_" + verb)
 	if !ok {
@@ -228,10 +226,10 @@ func TestReadOnly_ExternalMutation(t *testing.T) {
 	baseWrites := x.Snapshot().Writes
 	baseMutations := x.Snapshot().Mutations
 
-	sRW := mcp.NewWithRegistry(r, core)
-	sRO := mcp.NewWithRegistry(r, core)
+	sRW := r.Server(core)
+	sRO := r.Server(core)
 	sRO.SetReadOnly()
-	for _, s := range []*mcp.Server{sRW, sRO} {
+	for _, s := range []TestServer{sRW, sRO} {
 		if err := s.SetToolsets([]string{"ledger"}); err != nil {
 			t.Fatal(err)
 		}
@@ -246,6 +244,12 @@ func TestReadOnly_ExternalMutation(t *testing.T) {
 	checked := 0
 	for _, tl := range r.Tools() {
 		if !tl.Decl.External {
+			continue
+		}
+		if tl.Decl.Embedded {
+			if strings.Contains(listed, tl.Name) || strings.Contains(string(encode(t, sRW.ListTools())), tl.Name) {
+				t.Errorf("directory-only selection exposed %s", tl.Name)
+			}
 			continue
 		}
 		if strings.Contains(listed, tl.Name) == tl.Mutating {
@@ -525,7 +529,7 @@ func TestLedgerParentPreview(t *testing.T) {
 
 func TestLedgerStdioToTLS(t *testing.T) {
 	x, r := newLedger(t)
-	s := mcp.NewWithRegistry(r, core)
+	s := r.Server(core)
 	if err := s.SetToolsets([]string{"ledger"}); err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +657,7 @@ func TestCreateWithoutParentRefusesForeignProfileHostBeforeConsent(t *testing.T)
 	if err != nil || len(ops) != 6 {
 		t.Fatalf("admission %v %v", snap.Rejected, err)
 	}
-	r2, err := tools.NewWithExternal(nil, ops)
+	r2, err := NewTestRegistry(nil, ops)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,7 +821,7 @@ func TestModulePreviewCaller(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r, err := tools.NewWithExternal(func(map[string]any) (*engine.Engine, error) {
+			r, err := NewTestRegistry(func(map[string]any) (*engine.Engine, error) {
 				e := &engine.Engine{}
 				e.Config.ProjectID, e.Config.KeyID, e.Config.Secret, e.Config.ServiceAccountID = gatewayworld.A, key, secret, sa
 				return e, nil

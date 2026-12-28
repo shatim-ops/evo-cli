@@ -1,5 +1,5 @@
 {
- "_comment": "Перечни состояний ресурсов из опубликованных спецификаций Cloud.ru (scripts/cloudru-specs.py): ключ — «сервис:схема» или «сервис:схема.поле», значение — значения enum как в спецификации. Только ресурсы, которые evo создаёт, меняет или удаляет. Читает TestStates_EveryChangeHasAWorldForEveryStateOfTheSpec (internal/tools): мир изменяющего инструмента несёт ресурс в каждом из этих состояний. Сверяет со спецификациями job contract (scripts/api-contract-check.py: state-new, state-enum-missing); новое состояние в спецификации — обновить флагом --update-states и дописать строку мира.",
+ "_comment": "Перечни состояний ресурсов из опубликованных спецификаций Cloud.ru (scripts/cloudru-specs.py): ключ — «сервис:схема», «сервис:схема.поле» или «сервис:GET путь поле.ответа», значение — значения enum как в спецификации. Только ресурсы, которые evo создаёт, меняет или удаляет. Читает TestStates_EveryChangeHasAWorldForEveryStateOfTheSpec (internal/tools): мир изменяющего инструмента несёт ресурс в каждом из этих состояний. Сверяет со спецификациями job contract (scripts/api-contract-check.py: state-new, state-enum-missing); новое состояние в спецификации — обновить флагом --update-states и дописать строку мира.",
  "states": {
   "ar:v1RegistryStatus": [
    "CREATING",
@@ -237,6 +237,22 @@
    "ROUTE_STATUS_DELETING",
    "ROUTE_STATUS_DELETED",
    "ROUTE_STATUS_FAILED_DELETE"
+  ],
+  "wf:GET /project/{project_id}/application/{id} run.status": [
+   "pending",
+   "running",
+   "done",
+   "canceled",
+   "failed",
+   "internal_error"
+  ],
+  "wf:GET /project/{project_id}/run/{id} status": [
+   "pending",
+   "running",
+   "done",
+   "canceled",
+   "failed",
+   "internal_error"
   ]
  }
 }

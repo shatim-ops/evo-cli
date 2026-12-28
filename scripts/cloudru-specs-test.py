@@ -56,6 +56,19 @@ class FakeSite:
 
 
 class Download(unittest.TestCase):
+    def test_embedded_api_pages(self):
+        for service, page, filename in (
+            ("cnapp", "protection-platform/ug/topics/api-ref__protection-platform", "openapi-v3.yaml"),
+            ("wf", "pipeline/ug/topics/api-ref", "api-definition-2.yaml"),
+            ("repo", "repo-evolution/ug/topics/api-ref", "api-2.yaml"),
+        ):
+            with self.subTest(service=service):
+                self.assertEqual(specs.START_PAGES[service], "/docs/" + page)
+                self.assertIn(service + "/" + filename, specs.contract_specs())
+                path = f'/docs/api/specs/{page.split("/")[0]}/ug/_specs/{filename}'
+                with mock.patch.object(specs, "get", return_value=("200", f'href="{path}"')):
+                    self.assertEqual(specs.spec_urls(specs.START_PAGES[service]), ([specs.BASE + path], []))
+
     def run_main(self, site, needs=()):
         out = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, out)

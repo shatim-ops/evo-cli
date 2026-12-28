@@ -7,11 +7,20 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
+
+func (mod Module) listFor(kind string) Operation {
+	for _, candidate := range mod.Tools {
+		if candidate.Profile == listProfile && candidate.ObjectKind == kind {
+			return candidate
+		}
+	}
+	return Operation{}
+}
 
 func (mod Module) checkEntrySize(op Operation) error {
 	e := mod.Declaration(op)
@@ -30,14 +39,14 @@ func (mod Module) checkEntrySize(op Operation) error {
 
 // Declaration builds the offline registry metadata for an admitted operation.
 // Only register attaches handlers with access to the module transport.
-func (mod Module) Declaration(op Operation) tools.ExternalOp {
+func (mod Module) Declaration(op Operation) ExternalOp {
 	input := op.UserInputSchema()
-	e := tools.ExternalOp{
+	e := ExternalOp{
 		External: true, Name: op.Name, Group: mod.Group, Verb: op.CLI.Verb, Title: op.Title,
 		GroupHelpRU: mod.GroupHelp.RU, GroupHelpEN: mod.GroupHelp.EN,
 		DescriptionRU: op.Description.RU, DescriptionEN: op.Description.EN,
 		ProjectProof: op.ProjectProof, ArgDescriptionsRU: map[string]string{},
-		InputSchema: input.registrySchema(),
+		input: &input, InputSchema: input.registrySchema(),
 		ValidateArgs: func(args map[string]any) error {
 			if err := input.Validate(args); err != nil {
 				return clerrors.New(clerrors.CodeUsage, err.Error(), "")
@@ -49,6 +58,7 @@ func (mod Module) Declaration(op Operation) tools.ExternalOp {
 		e.Module, e.Version, e.ManifestSHA256, e.Address = mod.Module, mod.Version, mod.ManifestSHA256, mod.Endpoint
 		e.ObjectKind = op.ObjectKind
 	}
+	e.ListOperation = mod.listFor(op.ObjectKind).Name
 	fields := op.Fields
 	switch op.Profile {
 	case getProfile:
@@ -65,8 +75,10 @@ func (mod Module) Declaration(op Operation) tools.ExternalOp {
 		e.ArgDescriptionsRU["page_token"] = "Токен страницы"
 	case mutationProfile:
 		mu := op.Mutation
+		e.DeleteOperation = mu.DeleteOperation
 		e.Kind, e.MutationKind, e.Destructive = "mutation", mu.Kind, *mu.Destructive
 		e.TargetArg, e.ReadAfter = mu.TargetArg, mu.readAfter()
+		e.recoveryList = mu.recoveryList
 		e.Cost, e.CostSource = mu.Cost, mu.CostSource
 		e.EffectsEN, e.EffectsRU = mu.Effects.EN, mu.Effects.RU
 		if reason := mu.NoDeleteReason; reason != nil {
@@ -101,6 +113,18 @@ func (mod Module) Declaration(op Operation) tools.ExternalOp {
 		}
 	}
 	return e
+}
+
+// ValidCreateReceiptName checks the recorded name against the same typed
+// input as ValidateArgs. An empty receipt field represents an omitted argument.
+func (e ExternalOp) ValidCreateReceiptName(name string) bool {
+	if e.MutationKind != "create" || e.input == nil {
+		return false
+	}
+	if name == "" {
+		return !slices.Contains(e.input.Required, "name")
+	}
+	return e.input.Properties["name"].valid(name)
 }
 
 func (mu Mutation) readAfter() string {

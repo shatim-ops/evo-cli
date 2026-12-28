@@ -125,6 +125,9 @@ closing stdin does not (calls already sent finish and are answered). Add it to C
 
 Experimental --modules DIR requires an explicit --toolsets <group> over stdio.
 H18 forbids --modules and --module-token-source with --http.
+HTTP excludes embedded gateway groups even with --toolsets all and --read-only.
+Over stdio, file and env tokens require an explicit selection without all
+or embedded groups.
 
 With --http ADDR it serves the MCP Streamable HTTP transport on
 http://ADDR/mcp (and an unauthenticated liveness probe on /healthz):
@@ -188,6 +191,9 @@ notifications/cancelled отменяют выполняемые вызовы; з
 
 Экспериментальный --modules DIR работает по stdio с явным --toolsets <группа>.
 По правилу H18 флаги --modules и --module-token-source запрещены с --http.
+По HTTP встроенные группы шлюза недоступны даже с --toolsets all и --read-only.
+По stdio с токенами file и env укажите группы явно, без all и встроенных
+групп шлюза.
 
 С --http ADDR сервер работает по MCP Streamable HTTP на http://ADDR/mcp
 (и отвечает на проверку живости без аутентификации на /healthz):
@@ -243,10 +249,28 @@ cert_private_key), и не отдаёт секреты (ни токена кла
 func checkHTTPModules(cmd *cobra.Command) error {
 	flags := cmd.Flags()
 	httpAddr, _ := flags.GetString("http")
-	if httpAddr != "" && (flags.Changed("modules") || flags.Changed("module-token-source")) {
+	if httpAddr == "" {
+		return nil
+	}
+	if flags.Changed("modules") || flags.Changed("module-token-source") {
 		return clerrors.New(clerrors.CodeUsage, i18n.T("H18: --http does not allow --modules or --module-token-source", "H18: с --http нельзя использовать --modules и --module-token-source"), "")
 	}
+	groups, _ := flags.GetStringSlice("toolsets")
+	return checkHTTPGroups(groups)
+}
+
+// Check the raw selection before parsing can fold "all,group" into "all".
+func checkHTTPGroups(groups []string) error {
+	if selectsEmbedded(groups) {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("H18: embedded gateway groups are disabled over HTTP, including --read-only.",
+			"H18: встроенные группы шлюза отключены по HTTP, в том числе с --read-only."),
+			i18n.T("Use MCP stdio or select other groups.", "Используйте MCP по stdio или выберите другие группы."))
+	}
 	return nil
+}
+
+func embeddedGroups() []string {
+	return slices.DeleteFunc(tools.Groups(), func(g string) bool { return !gateway.IsEmbedded(g) })
 }
 
 // Keep only explicitly requested built-ins. An empty selection would
@@ -314,6 +338,15 @@ func runMCP(cmd *cobra.Command, httpAddr, authMode string, allowSecretExport, re
 	srv, err := moduleServer(allowProjects, reads)
 	if err != nil {
 		return err
+	}
+	if httpAddr != "" {
+		srv.DisableHTTPModules()
+		if includesAll(toolsets) {
+			groups := embeddedGroups()
+			clog.New(cmd.ErrOrStderr(), flagVerbose).Warn(i18n.Tf(
+				"H18: HTTP excludes embedded gateway groups (%s), including in read-only mode.",
+				"H18: по HTTP недоступны встроенные группы шлюза (%s), даже в режиме чтения.", strings.Join(groups, ", ")))
+		}
 	}
 	if err := configureMCPToolsets(srv, readOnly, toolsets); err != nil {
 		return err

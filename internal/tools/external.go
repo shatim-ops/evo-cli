@@ -5,52 +5,38 @@
 package tools
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"maps"
-	"math"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
-	"unicode"
-	"unicode/utf8"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
-	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
 // ExternalRead preserves the object-get/1 registration API. An empty Kind
 // selects that contract, including its original schema and validation.
 type ExternalRead = ExternalOp
+type ExternalOp = gateway.ExternalOp
 
-// ExternalOp is verified by the module loader. Plan only reads the current
-// object (nil for a create without a parent). Send owns discovery and must
-// open the receipt after local admission, before discovery, and call
-// httpretry.NoteWriteStrict immediately before the mutation RPC.
-type ExternalOp struct {
-	Kind, Module, Version, ManifestSHA256, Address, TokenSource  string
-	ObjectKind, MutationKind, TargetArg, ProjectProof, ReadAfter string
-	Destructive                                                  bool
-	Cost, CostSource, EffectsEN, EffectsRU                       string
-	NoDeleteReasonEN, NoDeleteReasonRU                           string
-	SecretArgs, ObjectArgs                                       []string
-	ArgDescriptionsRU                                            map[string]string
-	CallerFingerprint                                            func(context.Context) (string, error) `json:"-"`
-	Plan                                                         func(context.Context, map[string]any) (map[string]any, error)
-	Send                                                         func(ctx context.Context, args map[string]any, begin func() error) (string, bool)
-	External                                                     bool
-	Name, Group, Verb, Title                                     string
-	GroupHelpRU, GroupHelpEN                                     string
-	DescriptionRU, DescriptionEN                                 string
-	FieldNotesRU, FieldNotesEN                                   []string
-	IDArgName, IDDescriptionRU                                   string
-	InputSchema                                                  map[string]any
-	ValidateArgs                                                 func(map[string]any) error
-	Handler                                                      Handler
+func canonicalExternalTarget(target string) string {
+	if projectscope.IsUUID(target) {
+		return strings.ToLower(target)
+	}
+	return target
+}
+
+// CheckExternalSource preserves object-get/1 errors: the original validator
+// handles invalid scalar values, the transport handles duplicate keys.
+func (t Tool) CheckExternalSource(raw []byte) error {
+	if op := t.Decl.Op; op != nil {
+		return gateway.CheckSource(raw, op.Kind == "", op.SecretArgs)
+	}
+	return CheckExternalJSON(raw)
 }
 
 var (
@@ -61,174 +47,7 @@ var (
 // CheckExternalJSON inspects each source before decoding can drop duplicate
 // keys. Each object argument has its own structural and byte budgets.
 func CheckExternalJSON(raw []byte, secretArgs ...string) error {
-	return checkExternalJSON(raw, false, secretArgs)
-}
-
-// CheckExternalSource preserves object-get/1 errors: the original validator
-// handles invalid scalar values, the transport handles duplicate keys.
-func (t Tool) CheckExternalSource(raw []byte) error {
-	if op := t.Decl.Op; op != nil {
-		return checkExternalJSON(raw, op.Kind == "", op.SecretArgs)
-	}
-	return CheckExternalJSON(raw)
-}
-
-func checkExternalJSON(raw []byte, legacy bool, secretArgs []string) error {
-	invalid := clierrors.New(clierrors.CodeUsage, i18n.T("expected a single JSON object with unique arguments", "ожидается один объект JSON без повторяющихся аргументов"), "")
-	if len(raw) > 64<<10 || !utf8.Valid(raw) || !json.Valid(raw) {
-		return invalid
-	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	if start, err := d.Token(); err != nil || start != json.Delim('{') {
-		return invalid
-	}
-	seen := map[string]bool{}
-	for d.More() {
-		k, err := d.Token()
-		name, ok := k.(string)
-		if err != nil || !ok || seen[name] || (!legacy && (strings.TrimSpace(name) == "" || !externalText(name, false))) {
-			return invalid
-		}
-		seen[name] = true
-		var v json.RawMessage
-		if d.Decode(&v) != nil {
-			return invalid
-		}
-		if legacy {
-			continue
-		}
-		obj := v[0] == '{'
-		if obj && len(v) > 16<<10 {
-			return invalid
-		}
-		check := externalValue{problem: invalid, d: json.NewDecoder(bytes.NewReader(v)), multiline: obj || slices.Contains(secretArgs, name), inObject: obj}
-		check.d.UseNumber()
-		if err := check.walk(1); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func externalText(s string, multiline bool) bool {
-	if utf8.RuneCountInString(s) > 4096 {
-		return false
-	}
-	for _, r := range s {
-		if multiline && (r == '\n' || r == '\t') {
-			continue
-		}
-		if r == utf8.RuneError || r == '\u2800' || unicode.IsControl(r) ||
-			unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) {
-			return false
-		}
-	}
-	return true
-}
-
-type externalValue struct {
-	d           *json.Decoder
-	problem     error
-	nodes, keys int
-	multiline   bool
-	inObject    bool
-}
-
-func canonicalExternalTarget(target string) string {
-	if projectscope.IsUUID(target) {
-		return strings.ToLower(target)
-	}
-	return target
-}
-
-func externalSecretKey(key string) bool {
-	if secretsent.HasRoot(key) || secretsent.PairNameSecret("", key, false) {
-		return true
-	}
-	n := secretsent.NormKey(key)
-	switch n {
-	case "dsn", "pass", "pwd", "auth", "пароль":
-		return true
-	}
-	if strings.Contains(n, "пароль") || strings.HasSuffix(n, "dsn") {
-		return true
-	}
-	words := secretsent.KeyWords(key)
-	for len(words) > 1 && isAllASCIIDigits(words[len(words)-1]) {
-		words = words[:len(words)-1]
-	}
-	if len(words) == 0 {
-		return false
-	}
-	if slices.Contains(words, "dsn") {
-		return true
-	}
-	last := strings.TrimRight(words[len(words)-1], "0123456789")
-	return last == "dsn" || last == "auth"
-}
-
-func isAllASCIIDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := range len(s) {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func (v *externalValue) walk(depth int) error {
-	v.nodes++
-	x, err := v.d.Token()
-	if err != nil || x == nil || v.nodes > 256 {
-		return v.problem
-	}
-	switch token := x.(type) {
-	case json.Number:
-		if _, err := token.Int64(); err != nil {
-			f, err := token.Float64()
-			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-				return v.problem
-			}
-		}
-	case string:
-		if !externalText(token, v.multiline) {
-			return v.problem
-		}
-		if v.inObject && secretsent.HasURLUserinfo(token) {
-			return clierrors.New(clierrors.CodeUsage, i18n.T("Secret value in object", "Секретное значение в объекте"), "")
-		}
-	case json.Delim:
-		if depth > 4 {
-			return v.problem
-		}
-		seen := map[string]bool{}
-		for i := 0; v.d.More(); i++ {
-			if token == '{' {
-				k, err := v.d.Token()
-				key, ok := k.(string)
-				v.keys++
-				if err != nil || !ok || strings.TrimSpace(key) == "" || v.keys > 64 || seen[key] || !externalText(key, false) {
-					return v.problem
-				}
-				if externalSecretKey(key) {
-					return clierrors.New(clierrors.CodeUsage, i18n.Tf("Secret key %q in object", "Секретный ключ %q в объекте", key), "")
-				}
-				seen[key] = true
-			} else if i >= 64 {
-				return v.problem
-			}
-			if err := v.walk(depth + 1); err != nil {
-				return err
-			}
-		}
-		if _, err := v.d.Token(); err != nil {
-			return v.problem
-		}
-	}
-	return nil
+	return gateway.CheckExternalJSON(raw, secretArgs...)
 }
 
 // BuiltinNames snapshots the namespace before an instance is built. No
@@ -277,7 +96,7 @@ func NewWithExternal(factory EngineFactory, ext []ExternalOp) (*Registry, error)
 	for _, e := range ext {
 		help := groupHelp{firstNonEmptyStr(e.Module, e.Group), e.GroupHelpRU, e.GroupHelpEN}
 		prior, registered := externalGroups[e.Group]
-		if _, exists := idx[e.Name]; exists || builtinGroups[e.Group] || !e.valid() || (registered && prior != help) {
+		if _, exists := idx[e.Name]; exists || builtinGroups[e.Group] || gateway.IsEmbedded(e.Module) || gateway.IsEmbeddedTool(e.Module) || !validExternal(e) || (registered && prior != help) {
 			if e.Kind == "" {
 				return nil, i18n.Err("invalid or conflicting external read", "неполная или конфликтующая декларация внешнего чтения")
 			}
@@ -285,27 +104,12 @@ func NewWithExternal(factory EngineFactory, ext []ExternalOp) (*Registry, error)
 		}
 		externalGroups[e.Group] = help
 		idx[e.Name] = len(templates)
-		templates = append(templates, e.tool())
+		templates = append(templates, externalTool(e, false))
 	}
 	return newRegistry(factory, templates, idx), nil
 }
 
-func (e ExternalOp) keyless() bool { return e.TokenSource == "env" || e.TokenSource == "file" }
-
-// ReservedExternalCLIArg protects root and tools call flags in both
-// signed manifests and directly registered operations. Cobra spells
-// underscores as hyphens. A file input named args would claim --args-file.
-func ReservedExternalCLIArg(name string) bool {
-	switch strings.ReplaceAll(name, "-", "_") {
-	case "dry_run", "yes", "json", "verbose", "no_color", "help", "version",
-		"region", "profile", "wait", "wait_seconds", "modules", "module_token_source", "module_tokens_dir",
-		"arg", "args", "args_json", "args_file", "confirm_preview":
-		return true
-	}
-	return false
-}
-
-func (e ExternalOp) valid() bool {
+func validExternal(e ExternalOp) bool {
 	if !e.External || e.ValidateArgs == nil ||
 		!externalGroup.MatchString(e.Group) || !externalVerb.MatchString(e.Verb) || e.Verb == "help" ||
 		e.Name != e.Group+"_"+strings.ReplaceAll(e.Verb, "-", "_") || len(e.Name) > 64 ||
@@ -333,7 +137,7 @@ func (e ExternalOp) valid() bool {
 		return false
 	}
 	if e.Kind == "mutation" {
-		if e.Handler != nil || e.CallerFingerprint == nil || e.Send == nil || e.Plan == nil || e.Module == "" || e.Version == "" || e.ManifestSHA256 == "" || e.Address == "" || e.ObjectKind == "" || (!e.keyless() && e.TokenSource != "profile") {
+		if e.Handler != nil || e.CallerFingerprint == nil || e.Send == nil || e.Plan == nil || e.Module == "" || e.Version == "" || e.ManifestSHA256 == "" || e.Address == "" || e.ObjectKind == "" || (!e.Keyless() && e.TokenSource != "profile") {
 			return false
 		}
 		switch e.MutationKind {
@@ -368,7 +172,7 @@ func (e ExternalOp) valid() bool {
 		}
 	}
 	for name, raw := range props {
-		if ReservedExternalCLIArg(name) {
+		if gateway.ReservedExternalCLIArg(name) {
 			return false
 		}
 		prop, _ := raw.(map[string]any)
@@ -395,29 +199,31 @@ func (e ExternalOp) valid() bool {
 	return false
 }
 
-func (e ExternalOp) tool() Tool {
+func externalTool(e ExternalOp, embedded bool) Tool {
 	e.InputSchema = deepCloneSchemaMap(e.InputSchema)
 	e.SecretArgs = slices.Clone(e.SecretArgs)
 	e.ObjectArgs = slices.Clone(e.ObjectArgs)
 	cli := CLISpec{Group: e.Group, Verb: e.Verb}
 	ru := map[string]string{"project_id": "Идентификатор проекта"}
 	maps.Copy(ru, e.ArgDescriptionsRU)
-	enNote, ruNote := "Arguments go to an external module. Its provider declares this operation read-only.", "Аргументы передаются внешнему модулю. Поставщик заявляет операцию как чтение."
+	enNote, ruNote := e.Notices(embedded)
 	fields := []string{"module_answer"}
 	validate := e.ValidateArgs
+	if embedded || e.Kind == "mutation" {
+		validate = func(args map[string]any) error { return e.ValidateArgs(externalArgs(args)) }
+	}
 	if e.Kind == "mutation" {
-		enNote, ruNote = "Arguments go to an external module.", "Аргументы передаются внешнему модулю. Требуется согласие."
 		fields = append(fields, "preview")
+		if embedded {
+			// The message may repeat an input value. The result ID also
+			// appears outside module_answer in follow-up instructions.
+			fields = append(fields, "message", "id", "next_args")
+		}
 		cli.SecretFiles = map[string]bool{}
 		for _, k := range e.SecretArgs {
 			cli.SecretFiles[k] = true
 		}
 		declareExternalConsent(e.InputSchema)
-		validate = func(args map[string]any) error { return e.ValidateArgs(externalArgs(args)) }
-	}
-	if e.ProjectProof == "path_only" {
-		enNote += " The provider does not confirm project ownership."
-		ruNote += " Принадлежность проекту поставщик не подтверждает."
 	}
 	if e.IDArgName != "" {
 		cli.Args = []string{e.IDArgName}
@@ -430,9 +236,9 @@ func (e ExternalOp) tool() Tool {
 
 	t := Tool{
 		Name: e.Name, Title: e.Title, InputSchema: e.InputSchema,
-		Description: strings.Join(append([]string{e.DescriptionEN, enNote}, e.FieldNotesEN...), " "),
+		Description: strings.TrimSpace(strings.Join(append([]string{e.DescriptionEN, enNote}, e.FieldNotesEN...), " ")),
 		Decl: Decl{
-			External: true, Op: &e, Destructive: e.Destructive || e.MutationKind == "delete", Project: true, Group: e.Group, GroupHelpEN: e.GroupHelpEN, GroupHelpRU: e.GroupHelpRU,
+			External: true, Embedded: embedded, Op: &e, Destructive: e.Destructive || e.MutationKind == "delete", Project: true, Group: e.Group, GroupHelpEN: e.GroupHelpEN, GroupHelpRU: e.GroupHelpRU,
 			CLI: cli,
 			RU: toolRU{Short: strings.TrimSuffix(e.DescriptionRU, "."), Long: strings.Join(append([]string{ruNote}, e.FieldNotesRU...), " "),
 				Args: ru},
@@ -453,10 +259,32 @@ func (e ExternalOp) tool() Tool {
 			return e.Handler(ctx, input)
 		},
 	}
-	if e.IDArgName != "" {
-		t.Decl.IDArgs = append(t.Decl.IDArgs, idArg{name: e.IDArgName, why: whyInProject})
+	for _, name := range slices.Sorted(maps.Keys(e.InputSchema["properties"].(map[string]any))) {
+		if name == "project_id" || name != e.IDArgName && name != "id" && !strings.HasSuffix(name, "_id") && !strings.HasSuffix(name, "_ids") {
+			continue
+		}
+		arg := idArg{name: name, why: whyInProject}
+		if embedded {
+			arg.listTool = e.IDLists[name]
+			if name == "id" {
+				arg.listTool = e.ListOperation
+			}
+		}
+		t.Decl.IDArgs = append(t.Decl.IDArgs, arg)
+	}
+	if embedded {
+		switch e.MutationKind {
+		case "create":
+			t.Decl.Created = created{id: "id", list: e.ListOperation, field: "module_answer.items", delete: e.DeleteOperation, read: e.ReadAfter}
+			t.Decl.CreateName = createName{args: []string{"name"}, what: "resource", whRU: "ресурса"}
+		case "delete":
+			t.Decl.Delete = deleteTarget{arg: e.TargetArg, what: "resource", whRU: "ресурс"}
+		}
 	}
 	if e.Kind == "mutation" {
+		t.Decl.IDArgs = append(t.Decl.IDArgs, idArg{name: "preview_id", why: "one-use consent token, not a cloud resource"})
+		t.Decl.NoCompletion["preview_id"] = "one-use consent token, not a cloud resource"
+		t.Decl.CLI.Omit = map[string]bool{"preview_id": true}
 		t.Handler = nil
 	}
 	prepareTemplate(&t)
@@ -464,10 +292,4 @@ func (e ExternalOp) tool() Tool {
 		t.ArgDescriptionsRU["preview_id"] = "Из одобренного превью"
 	}
 	return t
-}
-
-// ExternalRefusal preserves a definite refusal until the intent is
-// settled. The outer handler removes the private marker before delivery.
-func ExternalRefusal(message string) string {
-	return toJSON(map[string]any{"error": message, "reason": clierrors.CodeAPIError, apiRefusedField: true})
 }

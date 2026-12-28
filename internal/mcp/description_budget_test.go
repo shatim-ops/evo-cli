@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/gateway"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -41,7 +42,7 @@ var toolsOverBudget = map[string]int{}
 // that does not fit goes into the card or the built-in skill (D68's
 // invariant of coverage), not into a longer entry.
 func TestToolsList_EachToolWithinItsBudget(t *testing.T) {
-	forEachListMode(t, checkEachToolBudget)
+	forEachListLocale(t, checkEachToolBudget)
 	t.Run("external", func(t *testing.T) {
 		// Largest fixed overhead: a 64-byte name, title present and a
 		// formatted UUID with a non-redundant ID label. Fill the entire
@@ -97,6 +98,20 @@ func TestToolsList_EachToolWithinItsBudget(t *testing.T) {
 	})
 }
 
+func forEachListLocale(t *testing.T, check func(*testing.T, *Server)) {
+	t.Helper()
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			defer i18n.SetLang(i18n.Lang())
+			i18n.SetLang(lang)
+			forEachListMode(t, func(t *testing.T, s *Server) {
+				checkEmbeddedList(t, s)
+				check(t, s)
+			})
+		})
+	}
+}
+
 func forEachListMode(t *testing.T, check func(*testing.T, *Server)) {
 	t.Helper()
 	for _, tc := range []struct {
@@ -129,11 +144,14 @@ func checkEachToolBudget(t *testing.T, s *Server) {
 			t.Fatal(err)
 		}
 		n := len(b)
+		t.Logf("%s: %d bytes", tl.Name, n)
 		if n > largest {
 			largest, label = n, tl.Name
 		}
+		if tl.Name == findingList && i18n.Lang() == i18n.RU && n > toolBudget-60 {
+			t.Errorf("%s needs at least 60 spare bytes in Russian", tl.Name)
+		}
 		if tl.Name == "k8s_add_nodepool" {
-			t.Logf("%s: %d bytes", tl.Name, n)
 			if n > 1470 {
 				t.Errorf("%s exceeds 1470 bytes", tl.Name)
 			}

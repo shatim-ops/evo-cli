@@ -5,11 +5,15 @@
 package testrules
 
 import (
+	"bytes"
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"net"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -119,6 +123,61 @@ func TestOutbound_OnlyCloudRuOrDeclaredLinks(t *testing.T) {
 	for k := range allowedOutbound {
 		if !seen[k] {
 			t.Errorf("allowedOutbound names %q, which production code no longer spells: remove the line", k)
+		}
+	}
+}
+
+// JSON is executable routing data. Both sides of every binding must
+// carry the exact approved origin and base path, with no secondary URLs.
+func TestOutbound_EmbeddedBases(t *testing.T) {
+	approved := map[string]string{
+		"cnapp": "https://cnapp.api.cloud.ru",
+		"wf":    "https://pipeline.cloud.ru/public-api/v1",
+		"repo":  "https://repo.cloud.ru/api/v1",
+	}
+	files, err := filepath.Glob("../gateway/packs/*/*.json")
+	if err != nil || len(files) != 2*len(approved) {
+		t.Fatalf("unexpected packs %v: %v", files, err)
+	}
+	for group, base := range approved {
+		for _, name := range []string{"manifest", "adapter"} {
+			file := filepath.Join("..", "gateway", "packs", group, name+".json")
+			data, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(data, &obj); err != nil {
+				t.Fatal(err)
+			}
+			endpoint := obj["endpoint"]
+			if name == "adapter" {
+				up, _ := obj["upstream"].(map[string]any)
+				endpoint = up["base_url"]
+			}
+			if obj["module"] != group || endpoint != base {
+				t.Errorf("unapproved binding in %s", file)
+			}
+			d := json.NewDecoder(bytes.NewReader(data))
+			urls := 0
+			for {
+				tok, err := d.Token()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if s, ok := tok.(string); ok && strings.Contains(s, "://") {
+					urls++
+					if s != base {
+						t.Errorf("unexpected URL in %s", file)
+					}
+				}
+			}
+			if urls != 1 {
+				t.Errorf("expected one base URL in %s", file)
+			}
 		}
 	}
 }

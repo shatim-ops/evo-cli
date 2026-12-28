@@ -249,15 +249,117 @@ var repeatNotAsked = map[string]string{
 	"s3_put": repeatOutside, "secret_create": repeatOutside, "subnet_create": repeatOutside,
 }
 
+// Each module create needs a new approval bound to its own interrupted
+// receipt. Keep the preflight list independent of the declaration.
+var repeatViaGateway = map[string]string{
+	"wf_app_create":   "wf_app_list",
+	"repo_git_create": "repo_git_list",
+}
+
+// An interrupted named create stays open even when the next list shows
+// an object of the same name. Reading the list cannot establish who made
+// it. A different name or project must not consume this receipt either.
+func TestEmbeddedCreate_RepeatConsent(t *testing.T) {
+	for name, listName := range repeatViaGateway {
+		t.Run(name, func(t *testing.T) {
+			rt := &contractRT{kind: "200", writeBody: `{"id":`}
+			r, dir := newContractWorld(t, rt).newReg(t, nil)
+			tl, ok := r.Lookup(name)
+			if !ok || !tl.Decl.Embedded || tl.Decl.Op == nil || tl.Decl.Op.MutationKind != "create" || tl.Decl.Created.list != listName {
+				t.Fatal("expected an embedded create")
+			}
+			args := contractArgs(tl)
+			ctx := WithConsentSession(t.Context(), "mcp:stdio")
+			call := func(approval string, writes int) map[string]any {
+				t.Helper()
+				input := maps.Clone(args)
+				if approval != "" {
+					input["confirmed"], input["preview_id"] = true, approval
+				}
+				text, failed := tl.Handler(ctx, input)
+				var out map[string]any
+				if json.Unmarshal([]byte(text), &out) != nil || failed != (out["status"] != "created") {
+					t.Fatal(text)
+				}
+				if requests := rt.take(); contractWrites(requests) != writes {
+					t.Fatalf("expected %d write(s), got %v: %s", writes, requests, text)
+				}
+				return out
+			}
+			first := call("", 0)
+			id := stringArg(first, "preview_id")
+			if first["status"] != "confirmation_required" || id == "" || first["interrupted"] != nil {
+				t.Fatalf("first preview: %v", first)
+			}
+			if out := call(id, 1); out["reason"] != "API_ERROR" {
+				t.Fatalf("truncated response: %v", out)
+			}
+			records := intent.Pending(dir)
+			if len(records) != 1 {
+				t.Fatalf("interrupted receipts: %d", len(records))
+			}
+			rec := records[0]
+			if !rec.External || rec.TokenSource != "profile" || rec.Module != tl.Group || rec.Operation != name ||
+				rec.Name != args["name"] || rec.ProjectID != contractID || rec.TargetID != "" || !rec.Sent || rec.InFlight() {
+				t.Fatal("wrong receipt or owner after lost response")
+			}
+			for k, v := range map[string]string{"name": "other", "project_id": "00000000-0000-4000-8000-000000000077"} {
+				other := maps.Clone(args)
+				other[k] = v
+				cut, running, err := r.externalCalls(ctx, name, other)
+				if err != nil || len(cut)+len(running) > 0 {
+					t.Fatalf("receipt crossed %s: %v", k, err)
+				}
+			}
+			list, ok := r.Lookup(listName)
+			if !ok {
+				t.Fatal("no list")
+			}
+			text, failed := list.Handler(ctx, contractArgs(list))
+			_, rows, err := listRows(text, tl.Decl.Created.field)
+			if failed || err != nil || len(rows) != 1 || contractWrites(rt.take()) != 0 {
+				t.Fatalf("expected the name in its list: %s", text)
+			}
+			if row, _ := rows[0].(map[string]any); row["name"] != rec.Name {
+				t.Fatalf("the list did not show a matching name: %s", text)
+			}
+			again := call(id, 0)
+			fresh := stringArg(again, "preview_id")
+			if again["status"] != "confirmation_required" || fresh == "" || fresh == id ||
+				!strings.Contains(toJSON(again["interrupted"]), rec.ID) || len(intent.Pending(dir)) != 1 {
+				t.Fatalf("the same approval must not repeat or settle a create: %v", again)
+			}
+			rt.writeBody = ""
+			if out := call(fresh, 1); out["status"] != "created" || len(intent.Pending(dir)) != 0 {
+				t.Fatalf("new approval: %v", out)
+			}
+		})
+	}
+}
+
 func TestPaidCreate_EveryCreateIsDeclaredOrNamedWithAReason(t *testing.T) {
 	for tool := range allCreated() {
 		_, asked := everySendIsAChange[tool]
+		_, gateway := repeatViaGateway[tool]
 		reason := repeatNotAsked[tool]
 		switch {
+		case gateway != decls[tool].Embedded:
+			t.Errorf("%s: repeatViaGateway must cover exactly the embedded creates", tool)
+		case gateway && (asked || reason != ""):
+			t.Errorf("%s: a module create has more than one repeat policy", tool)
+		case gateway:
+			if d := decls[tool]; d.Op == nil || d.Op.ListOperation != repeatViaGateway[tool] || d.Created.list == "" || d.Created.list != d.Op.ListOperation {
+				t.Errorf("%s: a module create must check its declared list before consent", tool)
+			}
 		case !asked && reason == "":
 			t.Errorf("%s creates a resource and declares nothing of its repeat after a lost answer: add it to everySendIsAChange (paidCreate, when it is billed at the price of a cluster) or to repeatNotAsked with the reason", tool)
 		case asked && reason != "":
 			t.Errorf("%s is in everySendIsAChange and in repeatNotAsked: remove the line of the list", tool)
+		}
+	}
+	for tool := range repeatViaGateway {
+		if _, ok := createdOf(tool); !ok {
+			t.Errorf("repeatViaGateway names %s, which creates nothing (Decl.Created)", tool)
 		}
 	}
 	for tool := range repeatNotAsked {

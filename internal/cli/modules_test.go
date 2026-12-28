@@ -579,7 +579,7 @@ func TestModulesStdioCatalogFailure(t *testing.T) {
 			for _, tool := range srv.ListTools() {
 				want = append(want, tool.Name)
 			}
-			if !slices.Equal(got, want) || !slices.Contains(got, "vm_get") || slices.Contains(got, f.read.Name) || group == "all" && len(got) != 182 {
+			if !slices.Equal(got, want) || !slices.Contains(got, "vm_get") || slices.Contains(got, f.read.Name) || group == "all" && len(got) != 205 {
 				t.Fatalf("%s %s: got %d tools, want %d built-ins", dir, group, len(got), len(want))
 			}
 		}

@@ -2098,6 +2098,13 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 			t.Decl = original
 			idx[t.Name] = i
 		}
+		for _, t := range embeddedTemplates {
+			if _, dup := idx[t.Name]; dup {
+				panic("duplicate embedded tool: " + t.Name)
+			}
+			idx[t.Name] = len(tools)
+			tools = append(tools, t)
+		}
 		toolTemplates = tools
 		toolTemplateIndex = idx
 	})
@@ -2182,6 +2189,20 @@ func newRegistry(factory EngineFactory, templates []Tool, idx map[string]int) *R
 		// in-place SetProjectBound updates.
 		t.InputSchema = deepCloneSchemaMap(t.InputSchema)
 		t.ArgDescriptionsRU = maps.Clone(t.ArgDescriptionsRU)
+		if t.Decl.Embedded {
+			op := *t.Decl.Op
+			op.InputSchema = t.InputSchema
+			op.IDLists = maps.Clone(op.IDLists)
+			op.ArgDescriptionsRU = maps.Clone(op.ArgDescriptionsRU)
+			op.FieldNotesEN = slices.Clone(op.FieldNotesEN)
+			op.FieldNotesRU = slices.Clone(op.FieldNotesRU)
+			t.Decl.Op = &op
+			t.Decl.IDArgs = slices.Clone(t.Decl.IDArgs)
+			t.Decl.NoCompletion = maps.Clone(t.Decl.NoCompletion)
+			t.Decl.CLI.Omit = maps.Clone(t.Decl.CLI.Omit)
+			t.Decl.CLI.Args = slices.Clone(t.Decl.CLI.Args)
+			t.CLI = t.Decl.CLI
+		}
 		if t.Decl.External && takesConsent(*t) {
 			r.handlers[t.Name] = r.gated(t.Name, r.externalPlanner(*t))
 		} else if t.Handler != nil {
@@ -2554,7 +2575,7 @@ func parseToolsets(groups []string, tools []Tool) ([]string, error) {
 	externalGroup := map[string]bool{}
 	for i := range tools {
 		t := &tools[i]
-		externalGroup[t.Group] = externalGroup[t.Group] || t.Decl.External
+		externalGroup[t.Group] = externalGroup[t.Group] || (t.Decl.External && !t.Decl.Embedded)
 	}
 	var want []string
 	seen := map[string]bool{}

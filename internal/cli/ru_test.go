@@ -140,12 +140,17 @@ func TestTrees_RussianFlags(t *testing.T) {
 
 // Every tree command has a Russian summary: a new tool in a tree must get one.
 func TestTrees_RussianShorts(t *testing.T) {
+	russian(t)
 	reg := newRegistry()
 	for _, g := range allTreeGroups() {
 		// evo deploy: the commands of the deploy wizard are under the
 		// engine command, whose summary is its own.
-		if treeGroupShortRU[g.Name] == "" && engineToolAt("evo "+g.Name) == "" {
-			t.Errorf("tree %s: no Russian summary in treeGroupShortRU", g.Name)
+		want := treeGroupShortRU[g.Name]
+		if first, _ := reg.Lookup(g.Cmds[0].Tool); first.Decl.Embedded {
+			want = first.Decl.GroupHelpRU
+		}
+		if engineToolAt("evo "+g.Name) == "" && (want == "" || g.Short != want) {
+			t.Errorf("tree %s: Russian summary %q, want a non-empty %q", g.Name, g.Short, want)
 		}
 		for _, c := range g.Cmds {
 			tl, _ := reg.Lookup(c.Tool)

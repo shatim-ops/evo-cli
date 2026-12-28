@@ -51,6 +51,7 @@ type declSnap struct {
 	StrictVMRef               bool             `json:"strict_vm_ref,omitempty"`
 	BindCreatePreview         bool             `json:"bind_create_preview,omitempty"`
 	Change                    string           `json:"change,omitempty"`
+	Embedded                  bool             `json:"embedded,omitempty"`
 	External                  bool             `json:"external,omitempty"`
 	Group                     string           `json:"group,omitempty"`
 	Project                   bool             `json:"project,omitempty"`
@@ -141,6 +142,7 @@ func declsSnapshot() map[string]declSnap {
 			BindCreatePreview:         tl.Decl.BindCreatePreview,
 			Change:                    changeSnap(tl.Decl.Change),
 			External:                  tl.Decl.External,
+			Embedded:                  tl.Decl.Embedded,
 			Group:                     tl.Decl.Group,
 			Project:                   tl.Decl.Project,
 			RequiredOneOf:             tl.Decl.RequiredOneOf,
@@ -411,7 +413,7 @@ func sampleReceipt(t *testing.T, r *Registry, tool Tool) string {
 		}
 		return len(records) == 1
 	}
-	handler := r.intended(tool, func(ctx context.Context, _ map[string]any) (string, bool) {
+	handler := probeIntent(t, r, tool, func(ctx context.Context, _ map[string]any) (string, bool) {
 		receipt = "none"
 		if current() {
 			receipt = "before-handler"

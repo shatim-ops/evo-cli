@@ -230,6 +230,20 @@ func cardNotesFor(group string, terminal bool) []string {
 
 // cardDoes is what a tool does, as the declarations say it.
 func cardDoes(t Tool, bound bool) string {
+	if t.Decl.Embedded {
+		op := t.Decl.Op
+		if !t.Mutating {
+			return "reads"
+		}
+		text := op.DescriptionEN
+		if op.DeleteOperation != "" {
+			text += " Delete with `" + op.DeleteOperation + "`."
+		}
+		if op.MutationKind != "" {
+			text += " " + op.EffectsEN
+		}
+		return strings.ReplaceAll(text, "|", `\|`)
+	}
 	if t.Decl.External && t.Description != "" {
 		return strings.ReplaceAll(t.Description, "|", `\|`)
 	}

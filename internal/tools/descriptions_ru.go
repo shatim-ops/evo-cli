@@ -4,6 +4,8 @@
 
 package tools
 
+import "github.com/shatim-ops/evo-cli/internal/gateway"
+
 import "github.com/shatim-ops/evo-cli/internal/engine"
 
 // A tool is described twice, from one place: in English for the agent
@@ -35,7 +37,7 @@ type toolRU struct {
 }
 
 // confirmedDescRU is confirmedDesc in Russian.
-const confirmedDescRU = "Должно быть true; ставится только после согласия пользователя"
+const confirmedDescRU = gateway.ConfirmedDescRU
 
 // argDescriptionsRU is Tool.ArgDescriptionsRU: the Russian texts of ru, and
 // confirmedDescRU for a confirmed argument with the common English text.

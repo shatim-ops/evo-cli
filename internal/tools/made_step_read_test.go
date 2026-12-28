@@ -287,6 +287,7 @@ var madeSteps = map[string][]string{
 	"pg_user_create":    {"pg_operation", "pg_users"},
 	"provision":         {"vm_list"},
 	"redis_create":      {"redis_list", "redis_operation"},
+	"repo_git_create":   {"repo_git_get", "repo_git_list"},
 	"s3_bucket_create":  nil,
 	"s3_put":            nil,
 	"secret_create":     {"secret_list"},
@@ -296,6 +297,7 @@ var madeSteps = map[string][]string{
 	"tg_create":         {"lb_operation", "tg_list"},
 	"vpc_create":        {"vpc_list", "vpc_operation"},
 	"vpc_route_create":  {"vpc_operation", "vpc_routes"},
+	"wf_app_create":     {"wf_app_get", "wf_app_list"},
 }
 
 // The steps a file of made/ runs are a closed list per create, over the

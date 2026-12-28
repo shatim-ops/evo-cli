@@ -1223,6 +1223,8 @@ func TestDestroyLive_RulesOnlyDoesNotRecordVMDeletionInJournal(t *testing.T) {
 
 // Every tool declaring Decl.Created.delete settles its own target on a
 // confirmed delete and leaves another target's open create receipt untouched.
+// Embedded modules cannot prove settlement from a paired delete (D43).
+// Their accepted DELETE must retain both creates and its own open receipt.
 func TestSettleCreatedByDelete_AllDeclaredCreatedDeletePairs(t *testing.T) {
 	const (
 		proj  = "00000000-0000-4000-8000-000000000a11"
@@ -1279,6 +1281,11 @@ func TestSettleCreatedByDelete_AllDeclaredCreatedDeletePairs(t *testing.T) {
 					Tool: createTool, ProjectID: proj,
 					Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
 					PID: gone, StartedAt: t0, Ended: true, Sent: true,
+				}
+				if decls[createTool].Embedded {
+					op := decls[createTool].Op
+					in.External, in.Module, in.Version, in.Operation = true, op.Module, op.Version, op.Name
+					in.TokenSource, in.AcceptedID = op.TokenSource, id
 				}
 				if isS3 {
 					in.S3Endpoint = s3.CanonicalEndpoint(s3Cfg.Endpoint)
@@ -1337,6 +1344,47 @@ func TestSettleCreatedByDelete_AllDeclaredCreatedDeletePairs(t *testing.T) {
 			delTool, ok := r.Lookup(c.delete)
 			if !ok {
 				t.Fatalf("delete tool %q not registered", c.delete)
+			}
+			if delTool.Decl.Embedded {
+				// Exercise the actual gate: module receipts open only in the
+				// execute step after a bound preview and a final guard read.
+				fake := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					if !strings.HasSuffix(req.URL.Path, "/"+idA) {
+						t.Errorf("wrong target: %s", req.URL.Path)
+					}
+					switch req.Method {
+					case http.MethodGet:
+						embeddedDeleteCard(w, idA, proj, "deployed", delTool.Decl.Op.ObjectKind == "git")
+					case http.MethodDelete:
+						w.WriteHeader(http.StatusNoContent)
+					default:
+						t.Errorf("unexpected method %s", req.Method)
+					}
+					return true
+				}}
+				old := httpretry.DefaultBase
+				httpretry.DefaultBase = fake
+				t.Cleanup(func() { httpretry.DefaultBase = old })
+				approveEmbeddedDelete(t, r, c.delete, delArgs)
+				answer, text, failed := callNamed(t, r, c.delete, delArgs)
+				if failed || answer["status"] != "deletion_requested" || contractWrites(fake.calls) != 1 {
+					t.Fatalf("expected exactly one accepted DELETE: %v %s", fake.calls, text)
+				}
+				left := intent.Pending(dir)
+				creates := map[string]bool{}
+				seenDelete := false
+				for _, rec := range left {
+					if rec.Tool == createTool {
+						creates[rec.ID] = true
+					}
+					if rec.Tool == c.delete && rec.TargetID == idA && rec.Sent && rec.External {
+						seenDelete = true
+					}
+				}
+				if len(left) != 3 || !creates[ownRec.ID] || !creates[otherRec.ID] || !seenDelete {
+					t.Fatalf("expected both creates and the open DELETE, got %d intents", len(left))
+				}
+				return
 			}
 			r.intended(delTool, func(ctx context.Context, _ map[string]any) (string, bool) {
 				_ = httpretry.NoteWrite(ctx)

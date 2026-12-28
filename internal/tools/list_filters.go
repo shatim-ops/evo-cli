@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -121,6 +122,26 @@ type listSpec struct {
 	noIDs string
 	// none is why a list takes no filter.
 	none string
+}
+
+// A module lists a page at a time. Its optional selectors are applied by
+// the adapter. Page controls and required parent IDs do not filter a list.
+func declareEmbeddedList(t Tool) {
+	if t.Decl.Op.Kind != "list" {
+		return
+	}
+	s := listSpec{rows: "module_answer.items"}
+	required, _ := t.InputSchema["required"].([]string)
+	for arg := range t.InputSchema["properties"].(map[string]any) {
+		if arg != "limit" && arg != "page_token" && arg != "project_id" && !slices.Contains(required, arg) {
+			s.own = append(s.own, arg)
+		}
+	}
+	sort.Strings(s.own)
+	if len(s.own) == 0 {
+		s.none = "the module exposes no optional selector"
+	}
+	listSpecs[t.Name] = s
 }
 
 func textFilter(arg, en, ru string, fields ...string) listFilter {
@@ -699,7 +720,8 @@ func (r *Registry) filtered(s listSpec, next Handler) Handler {
 				applied[a] = args[a]
 			}
 		}
-		m[s.rows] = kept
+		container, field := listContainer(m, s.rows)
+		container[field] = kept
 		m["filters"] = applied
 		m["count"] = len(kept)
 		m["filtered_by"] = by
@@ -855,6 +877,16 @@ func (s listSpec) args() []string {
 	return append(out, s.own...)
 }
 
+// A module keeps its items inside the untrusted answer. Keep the
+// envelope intact when counting rows or attaching a selection hint.
+func listContainer(m map[string]any, key string) (map[string]any, string) {
+	if outer, inner, ok := strings.Cut(key, "."); ok {
+		container, _ := m[outer].(map[string]any)
+		return container, inner
+	}
+	return m, key
+}
+
 // listRows is the answer of a list tool and its items.
 func listRows(text, key string) (map[string]any, []any, error) {
 	var m map[string]any
@@ -863,7 +895,8 @@ func listRows(text, key string) (map[string]any, []any, error) {
 	if err := dec.Decode(&m); err != nil {
 		return nil, nil, fmt.Errorf(i18n.T("read the list to select from: %w", "чтение списка для отбора: %w"), err)
 	}
-	rows, ok := m[key].([]any)
+	container, field := listContainer(m, key)
+	rows, ok := container[field].([]any)
 	if !ok {
 		return nil, nil, fmt.Errorf(i18n.T("the list to select from has no %q", "в списке для отбора нет %q"), key)
 	}
@@ -876,7 +909,8 @@ func noList(text, key string) bool {
 	if json.Unmarshal([]byte(text), &m) != nil {
 		return false
 	}
-	v, has := m[key]
+	container, field := listContainer(m, key)
+	v, has := container[field]
 	return has && v == nil
 }
 

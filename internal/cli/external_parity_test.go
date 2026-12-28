@@ -75,7 +75,7 @@ func parityLedger(t *testing.T) *ledgerFixture {
 				f.sent = maps.Clone(args)
 				if f.reason != "" {
 					if f.reason == clerrors.CodeAPIError {
-						return tools.ExternalRefusal("refused"), true
+						return gateway.ExternalRefusal("refused"), true
 					}
 					if f.reason == clerrors.ReasonInterrupted {
 						return tools.ErrResult(context.Canceled), true

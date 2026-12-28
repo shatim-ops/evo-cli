@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 )
 
 // SEC-4: secret_value отдаёт расшифрованный секрет только с confirmed=true —
@@ -81,6 +83,10 @@ func TestUntrustedOutputNote(t *testing.T) {
 	// vm_history: task action and status strings come from Compute Tasks and
 	// carry the untrusted-data warning note without expanding untrustedMarkerOnly.
 	want := map[string]bool{"logs": true, "ca_logs": true, "s3_get": true, "k8s_kubectl": true, "k8s_apply": true, "k8s_helm": true, "k8s_upgrade": true, "k8s_nodepool_upgrade": true, "deploy": true, "history": true, "vm_history": true, "list_interfaces": true, "interface_get": true}
+	// Every embedded operation returns cloud text in module_answer.
+	for name := range gatewayworld.EmbeddedArgs() {
+		want[name] = true
+	}
 	for _, tl := range New(nil).Tools() {
 		if tl.UntrustedOutput != want[tl.Name] {
 			t.Errorf("%s: UntrustedOutput=%v, want %v", tl.Name, tl.UntrustedOutput, want[tl.Name])

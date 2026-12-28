@@ -24,11 +24,31 @@ import (
 // (release plan 1.6, «храповики со сроком»; TestMisses_HaveADeadline).
 var bareRefs = map[string]string{}
 
+const (
+	spaceIDOnly    = "the response supplies only the space ID and the module exposes no space lookup"
+	pipelineIDOnly = "the projection carries only the pipeline ID; use wf_pipeline_get for its name without an extra lookup per row"
+)
+
 // unnamedRefs are the references whose name evo does not read, each with
 // why (release plan 1.6, «Линия CLI»: «не прочитано — объявлено»). A
 // person sees the bare id, and the declaration says why it stays so. A
 // line no output carries fails the test, as in bareRefs.
 var unnamedRefs = map[string]string{
+	"wf_app_create pipeline_id": pipelineIDOnly,
+	"wf_app_delete pipeline_id": pipelineIDOnly,
+	"wf_app_delete space_id":    spaceIDOnly,
+	"wf_app_deploy pipeline_id": pipelineIDOnly,
+	"wf_app_deploy space_id":    spaceIDOnly,
+	"wf_app_deployments run_id": "a run has an ID and a state, no name",
+	"wf_app_get pipeline_id":    pipelineIDOnly,
+	"wf_app_get space_id":       spaceIDOnly,
+	"wf_app_list pipeline_id":   pipelineIDOnly,
+	"wf_app_list space_id":      spaceIDOnly,
+	"wf_app_update pipeline_id": pipelineIDOnly,
+	"wf_app_update space_id":    spaceIDOnly,
+	"wf_run_get pipeline_id":    pipelineIDOnly,
+	"wf_run_stop pipeline_id":   pipelineIDOnly,
+
 	"* project_id":                       "the name of a project is read by the Organization API with a key of the organization; a project's key gets 400 there (handleOrgProjects), and every tool would pay that call for a name",
 	"k8s_nodepool_get nodes_subnet_id":   "the name is a read of the VPC API at every call, and an operation of a pool reads the card at every poll (operationReads); the card's note names list_subnets",
 	"k8s_nodepool_get security_group_id": "the name is a read of the Compute API at every call, and an operation of a pool reads the card at every poll (operationReads); the card's note names list_security_groups",

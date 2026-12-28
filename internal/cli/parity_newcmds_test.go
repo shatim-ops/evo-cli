@@ -56,10 +56,10 @@ func newParityCommands(t *testing.T) []parityCommand {
 	var out []parityCommand
 	for _, g := range allTreeGroups() {
 		for _, c := range g.Cmds {
-			if !parityTrees[g.Name] && !parityVerbs[g.Name+" "+c.Verb] {
+			tl, _ := reg.Lookup(c.Tool)
+			if !parityTrees[g.Name] && !parityVerbs[g.Name+" "+c.Verb] && !tl.Decl.Embedded {
 				continue
 			}
-			tl, _ := reg.Lookup(c.Tool)
 			args, ok := parityArgs[c.Tool]
 			if !ok {
 				t.Fatalf("%s: no entry in parityArgs", c.Tool)

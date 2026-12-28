@@ -44,10 +44,14 @@ const modelToolLimit = 128
 var listSizeClaims = map[string][]*regexp.Regexp{
 	"all": {
 		regexp.MustCompile(`Это около (\d+) КБ`),
+	},
+	"--http": {
 		regexp.MustCompile(`без него — более \d+, ~(\d+) КБ`),
 	},
 	"--read-only": {
 		regexp.MustCompile(`остаётся около \d+ инструментов \(~(\d+) КБ\)`),
+	},
+	"--http --read-only": {
 		regexp.MustCompile(`` + "`--read-only`" + ` — около \d+, ~(\d+) КБ схем`),
 	},
 	"--toolsets deploy,vm,vpc":                 {regexp.MustCompile(`# около \d+ инструментов, ~(\d+) КБ`)},
@@ -156,7 +160,7 @@ func TestDocsExamples_Counts(t *testing.T) {
 	}
 
 	// The sizes of tools/list, as a server in each mode answers it.
-	measure := func(readOnly bool, toolsets ...string) float64 {
+	measure := func(overHTTP, readOnly bool, toolsets ...string) float64 {
 		s := mcp.New(nil, "test")
 		if readOnly {
 			s.SetReadOnly()
@@ -166,6 +170,18 @@ func TestDocsExamples_Counts(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if overHTTP {
+			// H18 changes both toolsets and agent_skill's schema.
+			h := mcp.NewHTTPHandler(s, mcp.HTTPOptions{BearerToken: "docs-token"})
+			defer h.Close()
+			if readOnly {
+				if want := fmt.Sprintf("`--read-only` — около %d,", nearest10(len(s.ListTools()))); !strings.Contains(mcpDoc, want) {
+					t.Errorf("docs/mcp.md: missing HTTP count %q", want)
+				}
+			} else if want := fmt.Sprintf("без него — более %d,", len(s.ListTools())/50*50); !strings.Contains(mcpDoc, want) {
+				t.Errorf("docs/mcp.md: missing HTTP count %q", want)
+			}
+		}
 		b, err := json.Marshal(s.ListTools())
 		if err != nil {
 			t.Fatal(err)
@@ -173,10 +189,12 @@ func TestDocsExamples_Counts(t *testing.T) {
 		return float64(len(b)) / 1024
 	}
 	sizes := map[string]float64{
-		"all":                      measure(false),
-		"--read-only":              measure(true),
-		"--toolsets deploy,vm,vpc": measure(false, "deploy", "vm", "vpc"),
-		"--read-only --toolsets vm,vpc,disk,image": measure(true, "vm", "vpc", "disk", "image"),
+		"all":                      measure(false, false),
+		"--read-only":              measure(false, true),
+		"--http":                   measure(true, false),
+		"--http --read-only":       measure(true, true),
+		"--toolsets deploy,vm,vpc": measure(false, false, "deploy", "vm", "vpc"),
+		"--read-only --toolsets vm,vpc,disk,image": measure(false, true, "vm", "vpc", "disk", "image"),
 	}
 	for mode, claims := range listSizeClaims {
 		for _, re := range claims {

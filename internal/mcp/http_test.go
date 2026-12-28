@@ -429,9 +429,19 @@ func TestHTTPPolicy_KubeBinariesMissing(t *testing.T) {
 			t.Errorf("%s: %s", tool, text)
 		}
 	}
-	// Tools/list is unchanged: the policy never removes tools.
-	if len(s.ListTools()) != len(s.handlers) {
-		t.Errorf("tools %d, handlers %d", len(s.ListTools()), len(s.handlers))
+	// H1 never removes a tool. Only H18 excludes tools from the HTTP list.
+	listed := map[string]bool{}
+	for _, tool := range s.ListTools() {
+		listed[tool.Name] = true
+	}
+	for name := range s.handlers {
+		tool, ok := s.reg.Lookup(name)
+		if !ok || listed[name] == gatewayTool(tool) {
+			t.Errorf("unexpected HTTP listing for %s: %v", name, listed[name])
+		}
+	}
+	if len(listed) != len(s.ListTools()) || len(listed)+23 != len(s.handlers) {
+		t.Errorf("tools %d, handlers %d, want only the 23 embedded tools excluded", len(s.ListTools()), len(s.handlers))
 	}
 }
 

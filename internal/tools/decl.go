@@ -36,6 +36,8 @@ type Decl struct {
 	// built-in name prefix nor a declaration of read-only behavior grants
 	// it access to cloud completions or to the HTTP transport.
 	External bool
+	// Embedded marks a module compiled into the binary and served by default over stdio.
+	Embedded bool
 	// Op is an instance-local copy of a verified external declaration.
 	Op *ExternalOp
 	// Group help comes from the same signed declaration as the descriptions.
@@ -280,6 +282,7 @@ var decls map[string]Decl
 // after package variables, then derive all indexes before the first call.
 func init() {
 	decls = builtinDecls()
+	declareEmbedded(cliSpecs, toolsRU)
 	declareTexts()
 	everySendIsAChange = changeIndex(decls)
 }

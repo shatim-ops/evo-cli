@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -82,8 +83,12 @@ func newEveryArrayAPI(t *testing.T) *everyArrayAPI {
 	return &everyArrayAPI{body: b}
 }
 
-func (a *everyArrayAPI) RoundTrip(*http.Request) (*http.Response, error) {
+func (a *everyArrayAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	a.requests.Add(1)
+	// Module pages must prove the actual project and parent of every row.
+	if resp, ok := gatewayworld.EmbeddedResponse(r, raProject); ok {
+		return resp, nil
+	}
 	rec := httptest.NewRecorder()
 	rec.Header().Set("Content-Type", "application/json")
 	rec.WriteHeader(http.StatusOK)
@@ -91,10 +96,15 @@ func (a *everyArrayAPI) RoundTrip(*http.Request) (*http.Response, error) {
 	return rec.Result(), nil
 }
 
-// listItems are the item arrays of an answer: top-level arrays of objects
-// with an id or a name, by key.
+// listItems are the item arrays of an answer, including those inside a
+// module's untrusted envelope: objects with an id or a name, by key.
 func listItems(m map[string]any) map[string]map[string]any {
 	out := map[string]map[string]any{}
+	if answer, ok := m["module_answer"].(map[string]any); ok {
+		for key, row := range listItems(answer) {
+			out["module_answer."+key] = row
+		}
+	}
 	for k, v := range m {
 		arr, ok := v.([]any)
 		if !ok || len(arr) == 0 {
@@ -147,6 +157,10 @@ func TestListFilters_EveryListHasFiltersOrAReason(t *testing.T) {
 		for _, a := range schemaRequired(tl) {
 			args[a] = sampleArg(props[a])
 		}
+		if tl.Decl.Embedded {
+			args = gatewayworld.EmbeddedArgs()[tl.Name]
+			args["project_id"] = raProject
+		}
 		text, isErr := tl.Handler(context.Background(), args)
 		if isErr {
 			continue
@@ -161,6 +175,9 @@ func TestListFilters_EveryListHasFiltersOrAReason(t *testing.T) {
 		}
 		found[tl.Name] = true
 		s, declared := listSpecs[tl.Name]
+		if tl.Decl.Embedded && (!declared || items[s.rows] == nil) {
+			t.Errorf("%s: module list missing its declared row path %q", tl.Name, s.rows)
+		}
 		if declared && s.none != "" {
 			continue
 		}

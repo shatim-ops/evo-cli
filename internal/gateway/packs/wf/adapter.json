@@ -1,0 +1,504 @@
+{
+  "schema": "adapter/2",
+  "module": "wf",
+  "upstream": {
+    "base_url": "https://pipeline.cloud.ru/public-api/v1",
+    "credential": "caller_bearer"
+  },
+  "operations": [
+    {
+      "name": "app.list",
+      "request": {
+        "method": "GET",
+        "path": "/project/{project_id}/application/list",
+        "query": {
+          "search": {
+            "arg": "search"
+          },
+          "space_id": {
+            "arg": "space_id"
+          }
+        },
+        "page": {
+          "mode": "offset",
+          "limit": "limit",
+          "offset": "offset",
+          "total": "/total"
+        }
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/project_id"
+        },
+        "fields": {
+          "id": "/id",
+          "name": "/name",
+          "branch": "/branch",
+          "port": "/port",
+          "status": "/status",
+          "run_id": "/run_id",
+          "pipeline_id": "/pipeline_id",
+          "space_id": "/space_id"
+        },
+        "items": "/applications"
+      }
+    },
+    {
+      "name": "app.get",
+      "request": {
+        "method": "GET",
+        "path": "/project/{project_id}/application/{id}"
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/project_id"
+        },
+        "fields": {
+          "id": "/id",
+          "name": "/name",
+          "branch": "/branch",
+          "port": "/port",
+          "status": "/status",
+          "run_id": "/run_id",
+          "pipeline_id": "/pipeline_id",
+          "space_id": "/space_id",
+          "run_status": "/run/status"
+        }
+      }
+    },
+    {
+      "name": "app.create",
+      "request": {
+        "method": "POST",
+        "path": "/project/{project_id}/application",
+        "body": {
+          "/branch": {
+            "arg": "branch"
+          },
+          "/name": {
+            "arg": "name"
+          },
+          "/port": {
+            "arg": "port"
+          },
+          "/space_id": {
+            "arg": "space_id"
+          },
+          "/repository_id": {
+            "arg": "repository_id"
+          }
+        },
+        "attempt_header": "X-Request-Id",
+        "timeout_ms": 9000
+      },
+      "rejected": {
+        "400": "invalid",
+        "409": "conflict",
+        "422": "invalid"
+      },
+      "response": {
+        "success": [
+          200,
+          201
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/project_id"
+        },
+        "fields": {
+          "id": "/id",
+          "name": "/name",
+          "branch": "/branch",
+          "port": "/port",
+          "status": "/status",
+          "run_id": "/run_id",
+          "pipeline_id": "/pipeline_id",
+          "space_id": "/space_id"
+        }
+      },
+      "preflight": {
+        "arg": "repository_id",
+        "operation": "repo_git_get"
+      }
+    },
+    {
+      "name": "app.update",
+      "request": {
+        "method": "PATCH",
+        "path": "/project/{project_id}/application/{id}",
+        "body": {
+          "/branch": {
+            "arg": "branch"
+          },
+          "/name": {
+            "arg": "name"
+          },
+          "/port": {
+            "arg": "port"
+          },
+          "/space_id": {
+            "arg": "space_id"
+          }
+        },
+        "attempt_header": "X-Request-Id",
+        "timeout_ms": 9000
+      },
+      "guard": "app.get",
+      "rejected": {
+        "400": "invalid",
+        "409": "conflict",
+        "422": "invalid"
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/project_id"
+        },
+        "fields": {
+          "id": "/id",
+          "name": "/name",
+          "branch": "/branch",
+          "port": "/port",
+          "status": "/status",
+          "run_id": "/run_id",
+          "pipeline_id": "/pipeline_id",
+          "space_id": "/space_id"
+        }
+      },
+      "state": {
+        "field": "status",
+        "reject": [
+          "for_create",
+          "creating",
+          "for_update",
+          "updating",
+          "for_deploy",
+          "deploying",
+          "building",
+          "running",
+          "pending",
+          "queued",
+          "in_progress",
+          "deleting",
+          "for_delete",
+          "starting",
+          "stopping",
+          "restarting",
+          "provisioning"
+        ],
+        "message": {
+          "ru": "Проверьте состояние приложения и дождитесь завершения текущей операции.",
+          "en": "Check application status and wait for the current operation to finish."
+        },
+        "also_check": "run_status",
+        "also_allow": [
+          "done",
+          "canceled",
+          "failed",
+          "internal_error"
+        ]
+      }
+    },
+    {
+      "name": "app.delete",
+      "request": {
+        "method": "DELETE",
+        "path": "/project/{project_id}/application/{id}",
+        "attempt_header": "X-Request-Id",
+        "timeout_ms": 9000
+      },
+      "guard": "app.get",
+      "rejected": {
+        "400": "invalid",
+        "409": "conflict",
+        "422": "invalid"
+      },
+      "response": {
+        "success": [
+          200,
+          204
+        ],
+        "project": {
+          "kind": "object"
+        },
+        "empty": true
+      },
+      "state": {
+        "field": "status",
+        "already": {
+          "deleting": "already_deleting",
+          "for_delete": "already_deleting"
+        },
+        "message": {
+          "ru": "Проверьте состояние приложения перед удалением.",
+          "en": "Check application status before deletion."
+        }
+      }
+    },
+    {
+      "name": "app.deploy",
+      "request": {
+        "method": "POST",
+        "path": "/project/{project_id}/application/{id}/deployment",
+        "attempt_header": "X-Request-Id",
+        "timeout_ms": 9000
+      },
+      "guard": "app.get",
+      "rejected": {
+        "400": "invalid",
+        "409": "conflict",
+        "422": "invalid"
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "parent",
+          "link": "/deployment/application_id"
+        },
+        "fields": {
+          "id": "/deployment/run_id"
+        }
+      },
+      "hint": {
+        "en": "If wf_run_get returns 404, wait one second and check again. Do not repeat POST.",
+        "ru": "Если evo wf run-get вернул 404, повторите чтение через секунду. Не повторяйте POST."
+      }
+    },
+    {
+      "name": "app.deployments",
+      "request": {
+        "method": "GET",
+        "path": "/project/{project_id}/application/{app_id}/deployment/list",
+        "page": {
+          "mode": "offset",
+          "limit": "limit",
+          "offset": "offset",
+          "total": "/total"
+        }
+      },
+      "guard": "app.get",
+      "guard_arg": "app_id",
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "parent",
+          "link": "/application_id"
+        },
+        "fields": {
+          "id": "/id",
+          "run_id": "/run_id"
+        },
+        "items": "/deployments"
+      }
+    },
+    {
+      "name": "pipeline.list",
+      "request": {
+        "method": "GET",
+        "path": "/project/{project_id}/pipeline/list",
+        "query": {
+          "search": {
+            "arg": "search"
+          },
+          "type": {
+            "arg": "type"
+          }
+        },
+        "page": {
+          "mode": "offset",
+          "limit": "limit",
+          "offset": "offset",
+          "total": "/total"
+        }
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/project_id"
+        },
+        "fields": {
+          "id": "/id",
+          "name": "/name",
+          "type": "/type"
+        },
+        "items": "/pipelines"
+      }
+    },
+    {
+      "name": "pipeline.get",
+      "request": {
+        "method": "GET",
+        "path": "/project/{project_id}/pipeline/{id}"
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/project_id"
+        },
+        "fields": {
+          "id": "/id",
+          "name": "/name",
+          "type": "/type"
+        }
+      }
+    },
+    {
+      "name": "pipeline.run",
+      "request": {
+        "method": "POST",
+        "path": "/project/{project_id}/pipeline/{id}/run",
+        "query": {
+          "branch": {
+            "arg": "branch"
+          }
+        },
+        "attempt_header": "X-Request-Id",
+        "timeout_ms": 9000
+      },
+      "guard": "pipeline.get",
+      "rejected": {
+        "400": "invalid",
+        "409": "conflict",
+        "422": "invalid"
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "parent"
+        },
+        "fields": {
+          "id": "/id"
+        }
+      },
+      "hint": {
+        "en": "If wf_run_get returns 404, wait one second and check again. Do not repeat POST.",
+        "ru": "Если evo wf run-get вернул 404, повторите чтение через секунду. Не повторяйте POST."
+      }
+    },
+    {
+      "name": "run.list",
+      "request": {
+        "method": "GET",
+        "path": "/project/{project_id}/run/list",
+        "query": {
+          "pipeline_id": {
+            "arg": "pipeline_id"
+          }
+        },
+        "page": {
+          "mode": "offset",
+          "limit": "limit",
+          "offset": "offset",
+          "total": "/total"
+        }
+      },
+      "guard": "pipeline.get",
+      "guard_arg": "pipeline_id",
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "parent",
+          "link": "/pipeline/id",
+          "path": "/pipeline/project_id",
+          "embedded_id": "/pipeline_id",
+          "zero_for_guarded_parent": true
+        },
+        "fields": {
+          "id": "/id",
+          "status": "/status",
+          "pipeline_id": "/pipeline/id",
+          "branch": "/branch"
+        },
+        "items": "/runs"
+      }
+    },
+    {
+      "name": "run.get",
+      "request": {
+        "method": "GET",
+        "path": "/project/{project_id}/run/{id}"
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "parent",
+          "path": "/pipeline/project_id",
+          "link": "/pipeline_id",
+          "lookup": "pipeline.get",
+          "embedded_id": "/pipeline/id"
+        },
+        "fields": {
+          "id": "/id",
+          "status": "/status",
+          "pipeline_id": "/pipeline_id",
+          "branch": "/branch"
+        }
+      }
+    },
+    {
+      "name": "run.stop",
+      "request": {
+        "method": "POST",
+        "path": "/project/{project_id}/run/{id}/stop",
+        "attempt_header": "X-Request-Id",
+        "timeout_ms": 9000
+      },
+      "guard": "run.get",
+      "rejected": {
+        "400": "invalid",
+        "409": "conflict",
+        "422": "invalid"
+      },
+      "response": {
+        "success": [
+          204
+        ],
+        "project": {
+          "kind": "parent"
+        },
+        "empty": true
+      },
+      "state": {
+        "field": "status",
+        "message": {
+          "ru": "Проверьте состояние запуска. Остановить можно только активный запуск.",
+          "en": "Check run status. Only active runs can be stopped."
+        },
+        "allow": [
+          "pending",
+          "running"
+        ],
+        "already": {
+          "canceled": "already_stopped"
+        }
+      }
+    }
+  ]
+}

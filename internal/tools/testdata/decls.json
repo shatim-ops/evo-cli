@@ -231,6 +231,118 @@
     ],
     "untrusted": "{fields:[security_group security_group_id target message rules deleted_rules] whole:false own:[] workload:false deep:false}"
   },
+  "cnapp_exception_get": {
+    "embedded": true,
+    "external": true,
+    "group": "cnapp",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"cnapp_exception_list\""
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "id": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "cnapp_exception_list": {
+    "embedded": true,
+    "external": true,
+    "group": "cnapp",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "resource_ids why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false",
+      "rule_ids why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "limit": "external arguments must not query cloud resources",
+      "page_token": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources",
+      "resource_ids": "external arguments must not query cloud resources",
+      "rule_ids": "external arguments must not query cloud resources",
+      "statuses": "external arguments must not query cloud resources"
+    }
+  },
+  "cnapp_finding_get": {
+    "embedded": true,
+    "external": true,
+    "group": "cnapp",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"cnapp_finding_list\""
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "id": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "cnapp_finding_list": {
+    "embedded": true,
+    "external": true,
+    "group": "cnapp",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "resource_ids why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false",
+      "rule_ids why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "categories": "external arguments must not query cloud resources",
+      "limit": "external arguments must not query cloud resources",
+      "page_token": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources",
+      "resource_ids": "external arguments must not query cloud resources",
+      "rule_ids": "external arguments must not query cloud resources",
+      "services": "external arguments must not query cloud resources",
+      "severities": "external arguments must not query cloud resources",
+      "statuses": "external arguments must not query cloud resources"
+    }
+  },
+  "cnapp_resource_get": {
+    "embedded": true,
+    "external": true,
+    "group": "cnapp",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"cnapp_resource_list\""
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "id": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "cnapp_resource_list": {
+    "embedded": true,
+    "external": true,
+    "group": "cnapp",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "limit": "external arguments must not query cloud resources",
+      "page_token": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources",
+      "resource_types": "external arguments must not query cloud resources",
+      "services": "external arguments must not query cloud resources",
+      "states": "external arguments must not query cloud resources"
+    }
+  },
   "deploy": {
     "intent_list_tool": "vm_list",
     "intent_zone_from_region": true,
@@ -1192,6 +1304,82 @@
     ],
     "untrusted": "{fields:[resource_status id ip_address released target message] whole:false own:[] workload:false deep:false}"
   },
+  "repo_git_create": {
+    "embedded": true,
+    "external": true,
+    "group": "repo",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "created": "{id:id lost: arg: none: list:repo_git_list field:module_answer.items listArgs:[] requireStatus:false read:repo_git_get op: delete:repo_git_delete}",
+    "create_name": "{args:[name] rule: what:resource whRU:ресурса}",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "preview_id why=\"one-use consent token, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer preview message id next_args] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "confirmed": "external arguments must not query cloud resources",
+      "description": "external arguments must not query cloud resources",
+      "name": "external arguments must not query cloud resources",
+      "preview_id": "one-use consent token, not a cloud resource",
+      "project_id": "external arguments must not query cloud resources",
+      "visibility": "external arguments must not query cloud resources"
+    }
+  },
+  "repo_git_delete": {
+    "embedded": true,
+    "external": true,
+    "group": "repo",
+    "project": true,
+    "destructive": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "delete": "{arg:id parent: what:resource whRU:ресурс statePrefix: creatingUnseen: failedUnseen:}",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"repo_git_list\"",
+      "preview_id why=\"one-use consent token, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer preview message id next_args] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "confirmed": "external arguments must not query cloud resources",
+      "id": "external arguments must not query cloud resources",
+      "preview_id": "one-use consent token, not a cloud resource",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "repo_git_get": {
+    "embedded": true,
+    "external": true,
+    "group": "repo",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"repo_git_list\""
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "id": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "repo_git_list": {
+    "embedded": true,
+    "external": true,
+    "group": "repo",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "limit": "external arguments must not query cloud resources",
+      "page_token": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources",
+      "search": "external arguments must not query cloud resources"
+    }
+  },
   "s3_bucket_create": {
     "created": "{id: lost: arg:bucket none: list: field: listArgs:[] requireStatus:false read: op: delete:s3_bucket_delete}",
     "create_name": "{args:[bucket] rule:bucketNameRe and the S3 client's rule what: whRU:}"
@@ -1622,6 +1810,257 @@
     "id_args": [
       "vpc_id why=\"\" target=false ids=false kind={what:\"VPC\" byName:false list:\"vpc_list\" check:true project:true card:true}"
     ]
+  },
+  "wf_app_create": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "created": "{id:id lost: arg: none: list:wf_app_list field:module_answer.items listArgs:[] requireStatus:false read:wf_app_get op: delete:wf_app_delete}",
+    "create_name": "{args:[name] rule: what:resource whRU:ресурса}",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "repository_id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"repo_git_list\"",
+      "space_id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false",
+      "preview_id why=\"one-use consent token, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer preview message id next_args] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "branch": "external arguments must not query cloud resources",
+      "confirmed": "external arguments must not query cloud resources",
+      "name": "external arguments must not query cloud resources",
+      "port": "external arguments must not query cloud resources",
+      "preview_id": "one-use consent token, not a cloud resource",
+      "project_id": "external arguments must not query cloud resources",
+      "repository_id": "external arguments must not query cloud resources",
+      "space_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_app_delete": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "destructive": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "delete": "{arg:id parent: what:resource whRU:ресурс statePrefix: creatingUnseen: failedUnseen:}",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_app_list\"",
+      "preview_id why=\"one-use consent token, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer preview message id next_args] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "confirmed": "external arguments must not query cloud resources",
+      "id": "external arguments must not query cloud resources",
+      "preview_id": "one-use consent token, not a cloud resource",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_app_deploy": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_app_list\"",
+      "preview_id why=\"one-use consent token, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer preview message id next_args] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "confirmed": "external arguments must not query cloud resources",
+      "id": "external arguments must not query cloud resources",
+      "preview_id": "one-use consent token, not a cloud resource",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_app_deployments": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "app_id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_app_list\""
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "app_id": "external arguments must not query cloud resources",
+      "limit": "external arguments must not query cloud resources",
+      "page_token": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_app_get": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_app_list\""
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "id": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_app_list": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "space_id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "limit": "external arguments must not query cloud resources",
+      "page_token": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources",
+      "search": "external arguments must not query cloud resources",
+      "space_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_app_update": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_app_list\"",
+      "space_id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false",
+      "preview_id why=\"one-use consent token, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer preview message id next_args] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "branch": "external arguments must not query cloud resources",
+      "confirmed": "external arguments must not query cloud resources",
+      "id": "external arguments must not query cloud resources",
+      "name": "external arguments must not query cloud resources",
+      "port": "external arguments must not query cloud resources",
+      "preview_id": "one-use consent token, not a cloud resource",
+      "project_id": "external arguments must not query cloud resources",
+      "space_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_pipeline_get": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_pipeline_list\""
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "id": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_pipeline_list": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "limit": "external arguments must not query cloud resources",
+      "page_token": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources",
+      "search": "external arguments must not query cloud resources",
+      "type": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_pipeline_run": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_pipeline_list\"",
+      "preview_id why=\"one-use consent token, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer preview message id next_args] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "branch": "external arguments must not query cloud resources",
+      "confirmed": "external arguments must not query cloud resources",
+      "id": "external arguments must not query cloud resources",
+      "preview_id": "one-use consent token, not a cloud resource",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_run_get": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_run_list\""
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "id": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_run_list": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "pipeline_id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_pipeline_list\""
+    ],
+    "untrusted": "{fields:[module_answer] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "limit": "external arguments must not query cloud resources",
+      "page_token": "external arguments must not query cloud resources",
+      "pipeline_id": "external arguments must not query cloud resources",
+      "project_id": "external arguments must not query cloud resources"
+    }
+  },
+  "wf_run_stop": {
+    "embedded": true,
+    "external": true,
+    "group": "wf",
+    "project": true,
+    "destructive": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.externalTool.func1",
+    "id_args": [
+      "project_id why=\"the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); org_quotas and iam_service_accounts are the documented reads of other projects\" target=false ids=false",
+      "id why=\"the request carries the project (projectId in the query), and the API looks the resource up in that project\" target=false ids=false list=\"wf_run_list\"",
+      "preview_id why=\"one-use consent token, not a cloud resource\" target=false ids=false"
+    ],
+    "untrusted": "{fields:[module_answer preview message id next_args] whole:false own:[] workload:true deep:false}",
+    "no_completion": {
+      "confirmed": "external arguments must not query cloud resources",
+      "id": "external arguments must not query cloud resources",
+      "preview_id": "one-use consent token, not a cloud resource",
+      "project_id": "external arguments must not query cloud resources"
+    }
   },
   "whoami": {
     "group": "auth",

@@ -390,6 +390,22 @@
       ]
     }
   },
+  "repo_git_create": {
+    "destructive": false,
+    "taken": "checked",
+    "creates": {
+      "id": "id",
+      "list": "repo_git_list",
+      "delete": "repo_git_delete"
+    }
+  },
+  "repo_git_delete": {
+    "destructive": true,
+    "deletes": {
+      "arg": "id",
+      "no_refusal": "repository cards have no lifecycle state"
+    }
+  },
   "s3_bucket_create": {
     "destructive": false,
     "creates": {
@@ -556,5 +572,33 @@
       "parent": "vpc_id",
       "no_refusal": "a route has no state"
     }
+  },
+  "wf_app_create": {
+    "destructive": false,
+    "taken": "checked",
+    "creates": {
+      "id": "id",
+      "list": "wf_app_list",
+      "delete": "wf_app_delete"
+    }
+  },
+  "wf_app_delete": {
+    "destructive": true,
+    "deletes": {
+      "arg": "id",
+      "no_refusal": "no state-specific refusal observed; an ongoing deletion is detected by the application guard"
+    }
+  },
+  "wf_app_deploy": {
+    "destructive": false
+  },
+  "wf_app_update": {
+    "destructive": false
+  },
+  "wf_pipeline_run": {
+    "destructive": false
+  },
+  "wf_run_stop": {
+    "destructive": true
   }
 }

@@ -62,6 +62,12 @@
 | cert | `cert_renew` | да | дерево | `evo cert renew` | да/да |
 | cert | `cert_usage` | нет | дерево | `evo cert usage` | да/да |
 | cert | `cert_versions` | нет | дерево | `evo cert versions` | да/да |
+| cnapp | `cnapp_exception_get` | нет | дерево | `evo cnapp exception-get` | да/да |
+| cnapp | `cnapp_exception_list` | нет | дерево | `evo cnapp exception-list` | да/да |
+| cnapp | `cnapp_finding_get` | нет | дерево | `evo cnapp finding-get` | да/да |
+| cnapp | `cnapp_finding_list` | нет | дерево | `evo cnapp finding-list` | да/да |
+| cnapp | `cnapp_resource_get` | нет | дерево | `evo cnapp resource-get` | да/да |
+| cnapp | `cnapp_resource_list` | нет | дерево | `evo cnapp resource-list` | да/да |
 | deploy | `close_ports` | да | дерево | `evo vpc close-ports` | да/да |
 | deploy | `deploy` | да | движок | `evo deploy` | да/да |
 | deploy | `deploy_apply` | да | дерево | `evo deploy apply` | да/да |
@@ -159,6 +165,10 @@
 | redis | `redis_operation` | нет | дерево | `evo redis operation` | да/да |
 | redis | `redis_specs` | нет | дерево | `evo redis specs` | да/да |
 | redis | `redis_versions` | нет | дерево | `evo redis versions` | да/да |
+| repo | `repo_git_create` | да | дерево | `evo repo git-create` | да/да |
+| repo | `repo_git_delete` | да | дерево | `evo repo git-delete` | да/да |
+| repo | `repo_git_get` | нет | дерево | `evo repo git-get` | да/да |
+| repo | `repo_git_list` | нет | дерево | `evo repo git-list` | да/да |
 | s3 | `s3_bucket_create` | да | дерево | `evo s3 bucket-create` | да/да |
 | s3 | `s3_bucket_delete` | да | дерево | `evo s3 bucket-delete` | да/да |
 | s3 | `s3_buckets` | нет | дерево | `evo s3 buckets` | да/да |
@@ -209,6 +219,19 @@
 | vpc | `vpc_route_create` | да | дерево | `evo vpc route-create` | да/да |
 | vpc | `vpc_route_delete` | да | дерево | `evo vpc route-delete` | да/да |
 | vpc | `vpc_routes` | нет | дерево | `evo vpc routes` | да/да |
+| wf | `wf_app_create` | да | дерево | `evo wf app-create` | да/да |
+| wf | `wf_app_delete` | да | дерево | `evo wf app-delete` | да/да |
+| wf | `wf_app_deploy` | да | дерево | `evo wf app-deploy` | да/да |
+| wf | `wf_app_deployments` | нет | дерево | `evo wf app-deployments` | да/да |
+| wf | `wf_app_get` | нет | дерево | `evo wf app-get` | да/да |
+| wf | `wf_app_list` | нет | дерево | `evo wf app-list` | да/да |
+| wf | `wf_app_update` | да | дерево | `evo wf app-update` | да/да |
+| wf | `wf_pipeline_get` | нет | дерево | `evo wf pipeline-get` | да/да |
+| wf | `wf_pipeline_list` | нет | дерево | `evo wf pipeline-list` | да/да |
+| wf | `wf_pipeline_run` | да | дерево | `evo wf pipeline-run` | да/да |
+| wf | `wf_run_get` | нет | дерево | `evo wf run-get` | да/да |
+| wf | `wf_run_list` | нет | дерево | `evo wf run-list` | да/да |
+| wf | `wf_run_stop` | да | дерево | `evo wf run-stop` | да/да |
 
 ## 3. Команда CLI → инструмент
 
@@ -255,6 +278,12 @@
 | `evo cert renew` | `cert_renew` | certificate_id | — | — | confirmed | — |
 | `evo cert usage` | `cert_usage` | id | — | — | — | — |
 | `evo cert versions` | `cert_versions` | certificate_id | — | — | — | — |
+| `evo cnapp exception-get` | `cnapp_exception_get` | id | — | — | project_id | — |
+| `evo cnapp exception-list` | `cnapp_exception_list` | — | — | — | project_id | — |
+| `evo cnapp finding-get` | `cnapp_finding_get` | id | — | — | project_id | — |
+| `evo cnapp finding-list` | `cnapp_finding_list` | — | — | — | project_id | — |
+| `evo cnapp resource-get` | `cnapp_resource_get` | id | — | — | project_id | — |
+| `evo cnapp resource-list` | `cnapp_resource_list` | — | — | — | project_id | — |
 | `evo deploy apply` | `deploy_apply` | plan_id | — | preview_token | confirmed | — |
 | `evo deploy list` | `list` | — | — | — | — | — |
 | `evo deploy plan` | `deploy_plan` | — | image_metadata→--meta, ports→--port | — | — | pairs:image_metadata |
@@ -341,6 +370,10 @@
 | `evo redis operation` | `redis_operation` | operation_id | — | — | — | — |
 | `evo redis specs` | `redis_specs` | — | — | — | — | — |
 | `evo redis versions` | `redis_versions` | — | — | — | — | — |
+| `evo repo git-create` | `repo_git_create` | — | — | preview_id | confirmed, project_id | — |
+| `evo repo git-delete` | `repo_git_delete` | id | — | preview_id | confirmed, project_id | — |
+| `evo repo git-get` | `repo_git_get` | id | — | — | project_id | — |
+| `evo repo git-list` | `repo_git_list` | — | — | — | project_id | — |
 | `evo s3 bucket-create` | `s3_bucket_create` | bucket | — | — | confirmed | — |
 | `evo s3 bucket-delete` | `s3_bucket_delete` | bucket | — | — | confirmed | — |
 | `evo s3 buckets` | `s3_buckets` | — | — | — | — | — |
@@ -398,6 +431,19 @@
 | `evo vpc subnet-create` | `subnet_create` | name | — | — | confirmed | — |
 | `evo vpc subnet-delete` | `subnet_delete` | subnet_id\|name | — | — | confirmed | — |
 | `evo vpc subnets` | `list_subnets` | — | — | — | — | — |
+| `evo wf app-create` | `wf_app_create` | — | — | preview_id | confirmed, project_id | — |
+| `evo wf app-delete` | `wf_app_delete` | id | — | preview_id | confirmed, project_id | — |
+| `evo wf app-deploy` | `wf_app_deploy` | id | — | preview_id | confirmed, project_id | — |
+| `evo wf app-deployments` | `wf_app_deployments` | app_id | — | — | project_id | — |
+| `evo wf app-get` | `wf_app_get` | id | — | — | project_id | — |
+| `evo wf app-list` | `wf_app_list` | — | — | — | project_id | — |
+| `evo wf app-update` | `wf_app_update` | id | — | preview_id | confirmed, project_id | — |
+| `evo wf pipeline-get` | `wf_pipeline_get` | id | — | — | project_id | — |
+| `evo wf pipeline-list` | `wf_pipeline_list` | — | — | — | project_id | — |
+| `evo wf pipeline-run` | `wf_pipeline_run` | id | — | preview_id | confirmed, project_id | — |
+| `evo wf run-get` | `wf_run_get` | id | — | — | project_id | — |
+| `evo wf run-list` | `wf_run_list` | pipeline_id | — | — | project_id | — |
+| `evo wf run-stop` | `wf_run_stop` | id | — | preview_id | confirmed, project_id | — |
 
 Команды без своего `CLISpec`: алиасы (`engineCommands`) и команды без инструмента — закрытый список `localCommands` (internal/cli/local_commands.go; в docs/commands.md — пометка «Локальная команда»). Группы деревьев (`evo vm`, `evo dns`, …) сюда не входят.
 

@@ -129,6 +129,10 @@ func (result *Result) checkFiles(entries []entry, files []io.Reader, names Names
 			result.reject(i+1, e.Module, err)
 			continue
 		}
+		if IsEmbedded(m.Group) || IsEmbedded(m.Module) || IsEmbeddedTool(m.Module) {
+			result.reject(i+1, m.Module, errCollision)
+			continue
+		}
 		groups[m.Group]++
 		candidates = append(candidates, candidate{m, i + 1})
 	}

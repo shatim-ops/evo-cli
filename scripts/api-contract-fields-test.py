@@ -254,6 +254,36 @@ class StateRatchet(unittest.TestCase):
         self.assertIn("state-new:two", out)
         self.assertEqual(out.count("state-new:"), 2, out)
 
+    def test_guard_state_is_the_response_enum(self):
+        paths = """
+paths:
+  /resource/{id}:
+    get:
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job:
+                    $ref: "#/components/schemas/acme.v1.Thing"
+"""
+        with open(os.path.join(self.dir, "specs", "svc", "api.yaml"), "w") as f:
+            f.write(STATES_SPEC.replace("paths: {}", paths))
+        key = "svc:GET /resource/{id} job.status"
+        self.states["states"][key] = ["creating", "ready", "deleting"]
+        rc, out, _ = self.run_check()
+        self.assertEqual(rc, 0, out)
+        self.states["states"][key].remove("deleting")
+        rc, out, _ = self.run_check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("state-new:deleting", out)
+        self.states["states"] = {"svc:GET /resource/{id} job.name": ["creating"]}
+        rc, out, _ = self.run_check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("state-enum-missing", out)
+
     def test_gone_state_is_no_failure(self):
         self.states["states"]["svc:ThingState"].append("paused")
         rc, out, _ = self.run_check()
@@ -2106,6 +2136,109 @@ class SchemaBudgetExhaustion(unittest.TestCase):
         self.assertIn("состояния не обновлены", err)
         self.assertEqual(after_fields, fields_bytes)
         self.assertEqual(after_states, states_bytes)
+
+
+class AdapterCoverage(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.path = "internal/gateway/packs/demo/adapter.json"
+        self.filename = os.path.join(self.root, self.path)
+        os.makedirs(os.path.dirname(self.filename))
+        self.route = {
+            "name": "item.list",
+            "request": {"method": "GET", "path": "/items", "query": {"view": {"const": "basic"}},
+                        "page": {"limit": "size", "cursor": "cursor", "next": "/more"}},
+            "response": {"items": "/items", "project": {"path": "/parent/project"},
+                         "fields": {"id": "/id"}, "success": [200]},
+        }
+        self.req = {"code": self.path + ":item.list", "method": "GET", "path": "/items",
+                    "query": ["view=basic", "cursor", "size"], "paginates": True,
+                    "reads": ["more", "items[].parent.project", "items[].id"], "statuses": [200, 401, 403, 404, 429]}
+        self.service = {"name": "demo", "base_url": "https://demo.test", "requests": [self.req]}
+        self.adapter = {"module": "demo", "schema": "adapter/2",
+                        "upstream": {"base_url": "https://demo.test"}, "operations": [self.route]}
+
+    def findings(self):
+        with open(self.filename, "w", encoding="utf-8") as f:
+            json.dump(self.adapter, f)
+        rows, used = check.check_coverage({"services": [self.service]}, self.root)
+        return [row[4] for row in rows if row[3] == "error"]
+
+    def test_adapter_and_inventory_must_agree(self):
+        self.assertEqual(self.findings(), [])
+        for key, val in (("method", "POST"), ("path", "/other"), ("query", ["view=all", "size", "cursor"]),
+                         ("paginates", False), ("reads", ["items[].id", "more"]), ("statuses", [204])):
+            with self.subTest(key=key):
+                previous = self.req[key]
+                self.req[key] = val
+                self.assertTrue(self.findings())
+                self.req[key] = previous
+        self.route["request"]["body"] = {"/mode": {"const": "git"}}
+        self.assertTrue(self.findings())
+        self.req.update(body=["mode"], constants={"mode": "git"})
+        self.assertEqual(self.findings(), [])
+        self.req["constants"]["mode"] = "other"
+        self.assertTrue(self.findings())
+
+    def test_extra_and_missing_operation(self):
+        self.service["requests"].clear()
+        self.assertIn("adapter-uncovered", self.findings())
+        self.service["requests"].append(self.req)
+        self.adapter["operations"].clear()
+        self.assertIn("adapter-unused", self.findings())
+
+    def test_go_and_adapter_references_cannot_cover_each_other(self):
+        code = self.req["code"]
+        adapter_sites = {code: [code]}
+        go_sites = {("GET", check.path_key("/items")): ["internal/demo.go:12"]}
+        self.assertEqual(check.check_code_ref(self.req, adapter_sites, embedded=True), [])
+        self.assertEqual(check.check_code_ref(self.req, adapter_sites)[0][1], "contract-unused")
+        self.assertEqual(check.check_code_ref(self.req, go_sites, embedded=True)[0][1], "contract-unused")
+        self.assertEqual(check.check_code_ref(self.req, {**adapter_sites, **go_sites})[0][1], "code-ref")
+
+    def test_exact_origin(self):
+        self.adapter["upstream"]["base_url"] += "/extra"
+        self.assertIn("adapter-base", self.findings())
+
+    def test_duplicate_route(self):
+        self.adapter["operations"].append(self.route)
+        self.assertTrue(self.findings())
+
+    def test_state_checks_belong_to_guard_reads(self):
+        # A write can depend on a nested field of its guard, and another
+        # write may rely on a different state of the same resource.
+        self.route["name"] = "item.get"
+        self.route["request"] = {"method": "GET", "path": "/items/{id}"}
+        self.route["response"] = {"fields": {"status": "/status", "child": "/job/status"},
+                                  "project": {}, "success": [200]}
+        self.req.update(code=self.path + ":item.get", path="/items/{id}", paginates=False, query=[],
+                        reads=["status", "job.status"], enums={"status": ["done", "busy"], "job.status": ["ready"]})
+        for name, rule in (("edit", {"reject": ["busy"], "also_check": "child", "also_allow": ["ready"]}),
+                           ("stop", {"already": {"done": "already_stopped"}})):
+            self.adapter["operations"].append({
+                "name": name, "guard": "item.get", "state": dict(rule, field="status"),
+                "request": {"method": "POST", "path": "/" + name},
+                "response": {"project": {}, "success": [204]},
+            })
+            self.service["requests"].append({"code": self.path + ":" + name, "method": "POST",
+                                             "path": "/" + name, "statuses": [204, 401, 403, 404, 429]})
+        self.assertEqual(self.findings(), [])
+        self.adapter["operations"][1]["state"]["reject"] = ["pending"]
+        self.assertIn("adapter-enums", self.findings())
+        self.adapter["operations"][1]["state"].update(reject=["busy"], also_allow=["busy"])
+        self.assertIn("adapter-enums", self.findings())
+        self.adapter["operations"][1]["state"]["also_check"] = "unknown"
+        self.assertIn("adapter-state", self.findings())
+
+    def test_published_server(self):
+        self.assertTrue(check.server_matches({"servers": [{"url": "https://demo.test"}]}, self.service))
+        self.service["base_url"] += "/v1"
+        swagger = {"schemes": ["https"], "host": "demo.test", "basePath": "/v1/"}
+        self.assertTrue(check.server_matches(swagger, self.service))
+        self.assertFalse(check.server_matches(dict(swagger, schemes=["http"]), self.service))
+        self.assertFalse(check.server_matches(dict(swagger, basePath="/v2"), self.service))
 
 
 if __name__ == "__main__":

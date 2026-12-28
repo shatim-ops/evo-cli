@@ -245,7 +245,7 @@ func TestReadOnly_EveryTool(t *testing.T) {
 			continue
 		}
 		always := tools.AlwaysNeedsConsent(tl)
-		if stdioList[tl.Name] == always || httpList[tl.Name] == always {
+		if stdioList[tl.Name] == always || httpList[tl.Name] != (!always && !tl.Decl.Embedded) {
 			bad = append(bad, fmt.Sprintf("%s: listed over stdio %v, over HTTP %v; every call needs consent: %v",
 				tl.Name, stdioList[tl.Name], httpList[tl.Name], always))
 		}
@@ -397,6 +397,12 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 		for surface, do := range map[string]func(any) roAnswer{"stdio": roStdio, "http": roHTTP} {
 			a, writes := call(false, do)
 			want := plain.text
+			if surface == "http" && tl.Decl.Embedded {
+				if !a.isErr || !h18Refused(parseObject(a.text)) || len(writes) > 0 {
+					bad = append(bad, tl.Name+": expected H18 refusal without writes over HTTP: "+clipLine(a.text))
+				}
+				continue
+			}
 			if surface == "http" && tl.Name == "doctor" {
 				continue // H10: doctor is disabled over HTTP, --read-only or not
 			}
@@ -452,6 +458,9 @@ func roCase(t *testing.T, srv roServers, w parityWorld, tl tools.Tool, args map[
 		for surface, do := range map[string]func(any) roAnswer{"stdio": roStdio, "http": roHTTP} {
 			a, writes := call(confirmed, do)
 			refused := roRefused(a)
+			if surface == "http" && tl.Decl.Embedded {
+				refused = a.isErr && h18Refused(parseObject(a.text))
+			}
 			if tools.IsSensitive(tl) && !tools.AlwaysNeedsConsent(tl) {
 				refused = a.isErr && parseObject(a.text)["reason"] == "USAGE" && strings.Contains(a.text, "embedded token is disabled on this --read-only server")
 			}

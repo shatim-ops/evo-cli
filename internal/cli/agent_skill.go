@@ -82,7 +82,14 @@ func agentSkill(root *cobra.Command, readOnly bool) string {
 func agentSkillBody(root *cobra.Command, readOnly bool) string {
 	reg := registryOf(root)
 	var untrusted, raw []string
+	groups := reg.Groups()
+	visible := func(t tools.Tool) bool {
+		return !t.Decl.External || (slices.Contains(groups, t.Group) && (!readOnly || !tools.AlwaysNeedsConsent(t)))
+	}
 	for _, t := range reg.Tools() {
+		if !visible(t) {
+			continue
+		}
 		if t.UntrustedOutput {
 			untrusted = append(untrusted, "`"+t.Name+"`")
 		}
@@ -240,10 +247,10 @@ of a group before its first change.
 		clerrors.ExitAPI, clerrors.ExitInterrupted, strings.Join(defaultToolsets, ","))
 
 	commands := toolCommandsByGroup(root, reg)
-	for _, g := range reg.Groups() {
+	for _, g := range groups {
 		n, changing := 0, 0
 		for _, t := range reg.Tools() {
-			if t.Group == g {
+			if t.Group == g && visible(t) {
 				n++
 				if t.Mutating {
 					changing++

@@ -61,10 +61,12 @@ func restrictionsFor(s *Server, http, allowSecretExport, readOnly bool) []string
 			continue
 		}
 		names := r.Tools
-		if r.AllTools {
+		if r.AllTools || r.GatewayTools {
 			names = nil
 			for _, t := range s.reg.Tools() {
-				names = append(names, t.Name)
+				if r.AllTools || t.Decl.External || t.Decl.Embedded {
+					names = append(names, t.Name)
+				}
 			}
 		}
 		for _, n := range names {
@@ -253,6 +255,13 @@ func checkSinglePolicyCall(t *testing.T, s *Server, tool tools.Tool, probe polic
 			return callViaJSONRPC(s, ctx, tool.Name, args)
 		}},
 	} {
+		// HTTP rejects modules even when the client bypasses tools/list.
+		// On a nested registry call the outer read-only gate still runs first.
+		reason, details := reason, details
+		if http && (tool.Decl.External || tool.Decl.Embedded) &&
+			(route.name == "tools/call" || !readOnly || !tools.NeedsConsent(tool, probe.args)) {
+			reason, details = clierrors.CodeUsage, []string{"H18"}
+		}
 		before := reached[tool.Name]
 		text, isErr, callErr := route.call(t.Context(), probe.args)
 		if callErr != nil {
@@ -541,11 +550,11 @@ func checkPolicyCalls(t *testing.T, s *Server, http, allow, readOnly bool, reach
 // checkReadOnlyList verifies H11's tools/list filtering through the real
 // JSON-RPC dispatcher: --read-only omits every tool that always needs consent
 // and keeps every other tool.
-func checkReadOnlyList(t *testing.T, s *Server, readOnly bool) {
+func checkReadOnlyList(t *testing.T, s *Server, http, readOnly bool) {
 	t.Helper()
 	var want []string
 	for _, tool := range s.reg.Tools() {
-		if !readOnly || !tools.AlwaysNeedsConsent(tool) {
+		if (!http || !tool.Decl.External && !tool.Decl.Embedded) && (!readOnly || !tools.AlwaysNeedsConsent(tool)) {
 			want = append(want, tool.Name)
 		}
 	}
@@ -1683,6 +1692,25 @@ func checkPolicyTypeInvariants(t *testing.T) {
 							validTool = isRangeOverRegTools(stack, info.Uses[loopIdent], regField, info)
 						}
 					}
+					if r.GatewayTools && id == "H18" && enclosingFn == "DisableHTTPModules" {
+						// Require the registry iteration and a direct positive guard
+						// on precisely the iteration variable used for the name.
+						validTool = false
+						if sel, ok := toolArg.(*ast.SelectorExpr); ok && sel.Sel.Name == "Name" {
+							obj := objectOfIdent(sel.X, info)
+							for i, ancestor := range stack {
+								guard, ok := ancestor.(*ast.IfStmt)
+								if !ok || i+1 >= len(stack) || stack[i+1] != guard.Body {
+									continue
+								}
+								pred, ok := guard.Cond.(*ast.CallExpr)
+								if ok && len(pred.Args) == 1 && objectOfIdent(pred.Fun, info) == pkg.Scope().Lookup("gatewayTool") &&
+									objectOfIdent(pred.Args[0], info) == obj && isRangeOverRegTools(stack, obj, regField, info) {
+									validTool = true
+								}
+							}
+						}
+					}
 					if !validTool {
 						t.Errorf("%s: %s calls Server.restrict(%q, ...) with undeclared or dynamic tool outside closed list", fset.Position(call.Pos()), enclosingFn, id)
 					}
@@ -1756,6 +1784,9 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 		ids[r.ID] = true
 		if r.Summary == "" || r.Where == "" || r.Symbol == "" {
 			t.Errorf("%s: Summary, Where and Symbol are required", r.ID)
+		}
+		if r.GatewayTools != (r.ID == "H18") || r.GatewayTools && (r.AllTools || len(r.Tools) > 0) {
+			t.Errorf("%s: only H18 must wrap exactly the gateway tools", r.ID)
 		}
 		if r.AllTools && len(r.Tools) > 0 {
 			t.Errorf("%s: AllTools and Tools", r.ID)
@@ -1882,7 +1913,7 @@ func TestHTTPPolicy_ClosedList(t *testing.T) {
 					t.Errorf("%s handler changed: registry=%v dispatch=%v, listed=%v", name, current.registry != old.registry, current.dispatch != old.dispatch, wrapped[name])
 				}
 			}
-			checkReadOnlyList(t, s, setup.readOnly)
+			checkReadOnlyList(t, s, setup.http, setup.readOnly)
 			checkPolicyCalls(t, s, setup.http, setup.allow, setup.readOnly, reached)
 		})
 	}

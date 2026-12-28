@@ -26,6 +26,11 @@ and reports:
   contract-unused  a contract entry no code requests: `warn`
   code-ref         the entry's "code" file:line is not the call site: `info`
 
+Embedded adapter/2 operations use file:operation as their stable call site.
+Both directions are checked even with --code-only: origin, method, path,
+pagination, query, body, constants, statuses, projected response fields
+and the states relied on by guard reads.
+
 Literals that are no request, and templates whose segment is picked at run
 time, go to "code_coverage" in the contract (ignore / expand, with a
 reason). --code-only runs just this part and needs no specs.
@@ -1343,6 +1348,14 @@ def spec_enum_checked(spec, name):
             node = next((n for n in inner if isinstance(n, dict)), None)
         return None, False
 
+    # Bind the state to the exact read when several response models share
+    # an enum. The provider may change one read without renaming the model.
+    if name.startswith("GET "):
+        _, path, field = name.split(" ", 2)
+        _, _, op, hit = spec.operation_checked("GET", path)
+        if hit:
+            return None, True
+        return enum_of(walk(success_schema(op), field))
     if name in schemas:
         return enum_of(schemas[name])
     schema, _, field = name.rpartition(".")
@@ -1357,7 +1370,7 @@ def spec_enum_checked(spec, name):
 
 
 def spec_enum(spec, name):
-    """The enum of a key of the states: a schema, or a field of a schema.
+    """The enum of a schema, a schema field or a GET response field.
 
     Names of schemas have dots of their own (cloudru.dbaas.kafka.v1.Cluster),
     so the whole name is tried as a schema first, then all but the last part
@@ -1815,17 +1828,131 @@ def code_sites(root):
     return out
 
 
+def server_matches(doc, service):
+    """Compare the published server including the base path (Swagger 2 or OpenAPI 3)."""
+    expected = service.get("spec_base_url", service["base_url"])
+    urls = [s["url"] for s in doc.get("servers", [])]
+    if doc.get("host") and "https" in doc.get("schemes", []):
+        urls.append("https://" + doc["host"] + doc.get("basePath", ""))
+    return expected.startswith("https://") and expected in (url.rstrip("/") for url in urls)
+
+
+def adapter_request(op):
+    """Translate a declarative operation to the same wire fields the spec checker sees."""
+    def dotted(p):
+        return p.removeprefix("/").replace("/", ".")
+
+    request, response = op["request"], op["response"]
+    page = request.get("page", {})
+    query = [name + ("=" + v["const"] if "const" in v else "") for name, v in request.get("query", {}).items()]
+    query.extend(page[k] for k in ("limit", "cursor", "offset") if k in page)
+    body = request.get("body", {})
+    proof = response["project"]
+    pointers = set(response.get("fields", {}).values()) | set(response.get("assert_equals", {}))
+    pointers.update(proof[k] for k in ("path", "link", "embedded_id") if k in proof)
+    prefix = dotted(response["items"]) + "[]." if "items" in response else ""
+    reads = [prefix + dotted(p) for p in pointers]
+    reads.extend(dotted(page[k]) for k in ("next", "total") if k in page)
+    statuses = set(response["success"]) | {401, 403, 404, 429} | {int(s) for s in op.get("rejected", {})}
+    return {
+        "method": request["method"], "path": request["path"],
+        "query": sorted(query), "paginates": bool(page), "body": sorted(dotted(p) for p in body),
+        "constants": {dotted(p): v["const"] for p, v in body.items() if "const" in v},
+        "reads": sorted(reads), "statuses": sorted(statuses),
+    }
+
+
+def adapter_states(operations, rows, name, site):
+    """State checks on writes consume response fields of a guard GET."""
+    guards = {op["name"]: op["response"].get("fields", {}) for op in operations
+              if op["request"]["method"] == "GET" and "items" not in op["response"]}
+    states = {}
+    for op in operations:
+        rule = op.get("state")
+        if not rule:
+            continue
+        guard = op.get("guard")
+        for field in (rule["field"], rule.get("also_check")):
+            if not field:
+                continue
+            pointer = guards.get(guard, {}).get(field)
+            if not pointer:
+                rows.append((name, op["name"], site, "error", "adapter-state",
+                             f"поле состояния {field} не читается в проверочном GET {guard}"))
+                continue
+            path = pointer.removeprefix("/").replace("/", ".")
+            values = states.setdefault(guard, {}).setdefault(path, set())
+            if field == rule["field"]:
+                values.update(rule.get("allow", []), rule.get("reject", []), rule.get("already", {}))
+            else:
+                values.update(rule.get("also_allow", []))
+    return states
+
+
+def check_adapter_coverage(contract, root):
+    rows, used, services = [], {}, {}
+    for service in contract["services"]:
+        if "base_url" in service:
+            name = service["name"]
+            if name in services:
+                rows.append((name, "—", "—", "error", "adapter-duplicate", "повтор сервиса в описи"))
+            services[name] = service
+    for path in sorted(glob.glob(os.path.join(root, "internal/gateway/packs/*/adapter.json"))):
+        site = os.path.relpath(path, root).replace(os.sep, "/")
+        name = os.path.basename(os.path.dirname(path))
+        service = services.pop(name, None)
+        if not service:
+            rows.append((name, "—", site, "error", "adapter-uncovered", "нет сервиса в описи"))
+            continue
+        with open(path, encoding="utf-8") as f:
+            adapter = json.load(f)
+        if (adapter["schema"] != "adapter/2" or adapter["module"] != name
+                or adapter["upstream"]["base_url"] != service["base_url"]):
+            rows.append((name, "—", site, "error", "adapter-base", "схема, модуль или адрес отличаются от описи"))
+        pending = {}
+        for req in service["requests"]:
+            if req["code"] in pending:
+                rows.append((name, req["path"], req["code"], "error", "adapter-duplicate", "повтор запроса в описи"))
+            pending[req["code"]] = req
+        states = adapter_states(adapter["operations"], rows, name, site)
+        for op in adapter["operations"]:
+            code = site + ":" + op["name"]
+            req = pending.pop(code, None)
+            if not req:
+                rows.append((name, op["name"], code, "error", "adapter-uncovered", "нет операции в описи"))
+                continue
+            used[code] = [code]
+            wire = adapter_request(op)
+            wire["enums"] = {k: sorted(v) for k, v in states.get(op["name"], {}).items()}
+            for key, value in wire.items():
+                declared = req.get(key, type(value)())
+                if isinstance(declared, list):
+                    declared = sorted(declared)
+                elif key == "enums":
+                    declared = {k: sorted(v) for k, v in declared.items()}
+                if declared != value:
+                    rows.append((name, op["name"], code, "error", "adapter-" + key,
+                                 f"в адаптере {value!r}, в описи {declared!r}"))
+        for code in pending:
+            rows.append((name, "—", code, "error", "adapter-unused", "нет операции в адаптере"))
+    for name in services:
+        rows.append((name, "—", "—", "error", "adapter-unused", "нет адаптера сервиса"))
+    return rows, used
+
+
 def check_coverage(contract, root):
     """Rows (service, where, code, level, id, text) of the coverage check, and
-    the code sites of each contract request: {(method, path_key): [file:line]}."""
+    the code sites of each contract request, keyed by (method, path_key)
+    for Go, or file:operation for embedded adapters."""
     cov = contract.get("code_coverage") or {}
     known = {}
     for svc in contract["services"]:
+        if "base_url" in svc:
+            continue  # An embedded route cannot cover a Go call or vice versa.
         for req in svc["requests"]:
             known.setdefault((req["method"], path_key(req["path"])), []).append(svc["name"])
     known_paths = {p for _, p in known}
-    used = {}
-    rows = []
+    rows, used = check_adapter_coverage(contract, root)
 
     def rule_for(site, rules):
         for r in rules:
@@ -1859,10 +1986,11 @@ def check_coverage(contract, root):
     return rows, used
 
 
-def check_code_ref(req, used):
+def check_code_ref(req, used, *, embedded=False):
     """Findings on how the request is tied to the code: no call site found
     (a stale entry?), or a "code" reference that points elsewhere."""
-    sites = used.get((req["method"], path_key(req["path"])), [])
+    key = req.get("code") if embedded else (req["method"], path_key(req["path"]))
+    sites = used.get(key, [])
     if not sites:
         return [["warn", "contract-unused", "в коде не найден запрос с таким путём и методом — запись устарела?"]]
     ref = req.get("code", "")
@@ -1926,9 +2054,10 @@ def main():
     console_incomplete = False
     fields_incomplete = False
     for svc in contract["services"]:
+        embedded = "base_url" in svc
         if args.code_only:
             for req in svc["requests"]:
-                emit(svc, req, check_code_ref(req, used))
+                emit(svc, req, check_code_ref(req, used, embedded=embedded))
             continue
         files = sorted(glob.glob(os.path.join(args.specs, svc["spec"])))
         if not files:
@@ -1936,6 +2065,10 @@ def main():
             failed += 1
             continue
         spec = specs[svc["name"]] = Spec(files[0])
+        if embedded and not server_matches(spec.doc, svc):
+            rows.append((svc["name"], "—", svc["spec"], "error", "spec-server",
+                         "сервер или базовый путь спецификации отличается от описи"))
+            failed += 1
         for req in svc["requests"]:
             current, field_budget = request_fields_checked(spec, req)
             # No operation in the spec (path-missing): an empty baseline, so
@@ -1952,7 +2085,8 @@ def main():
             if budget_reasons:
                 fields_incomplete = True
             budget_findings = [_budget_finding(budget_reasons)] if budget_reasons else []
-            emit(svc, req, check_code_ref(req, used) + req_findings + fields + console + budget_findings)
+            refs = check_code_ref(req, used, embedded=embedded)
+            emit(svc, req, refs + req_findings + fields + console + budget_findings)
 
     if console_names is not None or console_incomplete:
         if declared is None:
@@ -2012,7 +2146,7 @@ def main():
     else:
         for r in rows:
             print(f"[{r[3]:8}] {r[0]:12} {r[1]:60} {r[4]:28} {r[5]}  ({r[2]})")
-    counts = {}
+    counts = {"error": 0}
     for r in rows:
         counts[r[3]] = counts.get(r[3], 0) + 1
     print(f"\n{len(rows)} строк: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())), file=sys.stderr)

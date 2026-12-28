@@ -133,8 +133,9 @@ func TestGate_IntentSaysLeavesOutOnlyChance(t *testing.T) {
 // call of the JSON world, on both surfaces: when the cloud gets the call's
 // first write, a file of intent is in intent.Dir, names the tool, the
 // surface and the process and holds no value of an argument but the
-// resource, the project and the zone; when the call has answered, it is gone. A call refused before
-// consent leaves none.
+// resource, the project and the zone. A terminal answer retires it.
+// A gateway delete answers deletion_requested without proof of absence:
+// its receipt stays open for review. A refusal before consent leaves none.
 func TestGate_IntentBeforeTheCloudGoneAfter(t *testing.T) {
 	w, fake := withJSONWorld(t)
 	seen := &atFirstWrite{}
@@ -179,25 +180,44 @@ func TestGate_IntentBeforeTheCloudGoneAfter(t *testing.T) {
 			fake.reset()
 			seen.reset()
 			newProcess()
+			var answer string
 			if surface == "cli" {
 				line := c.line
 				if line == nil {
 					cmd := commandsByTool()[c.tool.Name]
 					line = parityCommandOf(t, cmd.group, cmd.cmd, c.tool, args).tree
 				}
-				runCLI(t, c.stdin, append([]string{"--json", "--yes"}, line...)...)
+				_, answer, _ = runCLI(t, c.stdin, append([]string{"--json", "--yes"}, line...)...)
 			} else {
 				flagJSON, flagDryRun, flagYes = false, false, false
 				a := copyArgs(args)
 				a["confirmed"] = true
 				tl, _ := newRegistry().Lookup(c.tool.Name)
-				tl.Handler(context.Background(), a)
+				if tl.Decl.Embedded {
+					text, _ := tl.Handler(t.Context(), args)
+					id, _ := parseObject(text)["preview_id"].(string)
+					if id == "" || len(intentFiles(w.dir)) > 0 {
+						t.Fatalf("%s: expected a preview ID without an intent", key)
+					}
+					a["preview_id"] = id
+				}
+				answer, _ = tl.Handler(context.Background(), a)
 			}
 			done()
 			seen.mu.Lock()
 			wrote, files := seen.seen, seen.files
 			seen.mu.Unlock()
-			if left := intentFiles(w.dir); len(left) > 0 {
+			if c.tool.Decl.Embedded && !wrote {
+				note(key, "%s: no write after consent: %s", surface, clipLine(answer))
+			}
+			if c.tool.Decl.Embedded && c.tool.Decl.Op.MutationKind == "delete" {
+				left, err := intent.ReadRecords(intent.Dir(w.dir), nil)
+				if err != nil || len(left) != 1 || parseObject(answer)["status"] != "deletion_requested" ||
+					left[0].Tool != c.tool.Name || left[0].ProjectID != pvProject || left[0].Surface != surface ||
+					!left[0].Sent || !left[0].Ended || left[0].InFlight() || files[filepath.Join(intent.Dir(w.dir), left[0].ID+".json")] == "" {
+					note(key, "%s: expected the sent receipt to stay open for review: %d receipts, error %v", surface, len(left), err)
+				}
+			} else if left := intentFiles(w.dir); len(left) > 0 {
 				note(key, "%s: the call answered, and the intent is still there: %v", surface, left)
 				for _, p := range left {
 					_ = os.Remove(p)

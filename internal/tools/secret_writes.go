@@ -38,7 +38,7 @@ type publicObject struct {
 	keys  fieldSet
 }
 
-func (op *ExternalOp) noteSecrets(ctx context.Context) {
+func noteModuleSecrets(op *ExternalOp, ctx context.Context) {
 	if len(op.SecretArgs) > 0 || len(op.ObjectArgs) > 0 {
 		secretsent.Note(ctx)
 	}

@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 )
 
 // takenBefore is the resource of the world that was there before the call:
@@ -22,6 +24,8 @@ const takenBefore = "0f0f0000-0000-4000-8000-0000000000f0"
 // taken one ("web"), the rest as a valid call has them (parityArgs of
 // internal/cli).
 var takenArgs = map[string]map[string]any{
+	"wf_app_create":     {"name": "web", "branch": "main", "repository_id": gatewayworld.EmbeddedArgs()["wf_app_create"]["repository_id"]},
+	"repo_git_create":   {"name": "web"},
 	"ar_create":         {"name": "web"},
 	"ca_deploy":         {"name": "web", "image": "nginx:1.27"},
 	"cert_import":       {"name": "web", "server_certificate": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t", "private_key": "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t"},
@@ -105,7 +109,7 @@ func TestCreate_NeverTakesWhatWasThereBefore(t *testing.T) {
 	// same-named backup in items belongs to another disk (takenBefore).
 	// The answer to the write is cut short: the create cannot read what it
 	// made, and lostCreate looks it up by name.
-	rt := &contractRT{kind: "200",
+	rt := &contractRT{kind: "200", embeddedTaken: takenBefore,
 		body:      "{" + strings.Join(parts, ",") + `,"total":1,"id":"` + contractID + `","name":"web","status":"ACTIVE","done":true}`,
 		writeBody: `{"truncated`}
 	reg := contractReg(t, rt)

@@ -24,6 +24,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/login"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -57,7 +58,8 @@ are text or untrusted, the tool groups. The rules are built from the tool
 registry of this binary; docs/agent-skill.md is the same text. With --json:
 {"skill": "<the text>"}. --read-only gives the rules of an agent that changes
 nothing, through the CLI too: those 'evo agent setup --read-only --skill'
-writes.
+writes. With --group, --read-only limits built-in gateway cards to reads.
+Other group cards remain complete.
 
 'evo agent setup --skill' puts them where the client reads them.`,
 			`Печатает правила работы с evo для ИИ-агента в виде SKILL.md: всегда --json,
@@ -66,7 +68,9 @@ writes.
 собираются из реестра инструментов этого бинаря; docs/agent-skill.md — тот же
 текст. Текст английский: его читает агент. С --json: {"skill": "<текст>"}.
 --read-only — правила агента, который ничего не меняет, в том числе через
-CLI: их пишет 'evo agent setup --read-only --skill'.
+CLI: их пишет 'evo agent setup --read-only --skill'. Вместе с --group
+флаг --read-only оставляет в карточках встроенного шлюза только чтения.
+Остальные карточки выводятся целиком.
 
 'evo agent setup --skill' кладёт их туда, где их читает клиент.`),
 		Example: `  evo agent skill
@@ -76,10 +80,12 @@ CLI: их пишет 'evo agent setup --read-only --skill'.
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			text := agentSkill(cmd.Root(), readOnly)
 			if cmd.Flags().Changed("group") {
-				if readOnly {
-					// The card lists every tool of the group: --read-only
-					// is said not to apply, not dropped in silence (release
-					// audit rc.1, A19-25).
+				if readOnly && gateway.IsEmbedded(group) {
+					// Built-in gateway cards share the MCP read-only view.
+					restrictModuleCards(registryOf(cmd), false)
+				} else if readOnly {
+					// Older groups keep the complete terminal card and its
+					// warning for compatibility (release audit rc.1, A19-25).
 					printWarnings(cmdPrinter(cmd), []string{i18n.T(
 						"--read-only does not apply to --group: the card lists every tool of the group; a read-only agent calls only the ones that change nothing",
 						"--read-only не действует вместе с --group: в карточке все инструменты группы; агент только для чтения вызывает лишь те, что ничего не меняют")})
@@ -326,6 +332,11 @@ type agentServer struct {
 
 // server checks the server options against the client.
 func (o agentSetupOptions) server(c agentClient) (agentServer, error) {
+	if o.httpURL != "" {
+		if err := checkHTTPGroups(o.toolsets); err != nil {
+			return agentServer{}, err
+		}
+	}
 	groups, err := tools.ParseToolsets(o.toolsets)
 	if err != nil {
 		return agentServer{}, clerrors.Wrap(clerrors.CodeUsage, i18n.Tf("--toolsets: %v", "--toolsets: %v", err),
@@ -564,7 +575,7 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 		return err
 	}
 	defer root.Close()
-	targets, err := c.targets(root, scope, entry, rules, srv.readOnly, srv.toolsets)
+	targets, err := c.targets(root, scope, entry, rules, srv)
 	if err != nil {
 		return err
 	}
@@ -802,12 +813,21 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 	return true, nil
 }
 
+// restrictModuleCards applies the server's gateway policy to local cards.
+// Over HTTP no modules are served, over read-only stdio only reads are.
+func restrictModuleCards(reg *tools.Registry, http bool) {
+	reg.SetServed(func(name string) bool {
+		tool, ok := reg.Lookup(name)
+		return ok && (!tool.Decl.External || !http && !tools.AlwaysNeedsConsent(tool))
+	})
+}
+
 // targets are the files to write: the client's configuration and, given
 // the command tree to build them from, its rules — those of a read-only
 // agent for a read-only server — and, where the rules are a skill of their
 // own, the cards of the groups the agent sees (toolsets; nil: every group)
 // in cards/ next to it (#515, layer B).
-func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry, rules *cobra.Command, readOnly bool, toolsets []string) ([]agentTarget, error) {
+func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry, rules *cobra.Command, srv agentServer) ([]agentTarget, error) {
 	path, shadowed, altGuard, err := c.files()[scope].paths(root)
 	if err != nil {
 		return nil, err
@@ -844,6 +864,13 @@ func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry,
 	if path, err = sf.path(); err != nil {
 		return nil, err
 	}
+	// Match the server's module view in both the rules and the cards.
+	readOnly, toolsets := srv.readOnly, srv.toolsets
+	reg, cardFor := registryOf(rules), tools.GroupCard
+	if readOnly || srv.spec.url != "" {
+		restrictModuleCards(reg, srv.spec.url != "")
+		cardFor = reg.GroupCard
+	}
 	merge := func(old []byte) (agentconf.Result, error) {
 		return agentconf.Section(old, agentSkillBody(rules, readOnly))
 	}
@@ -856,13 +883,12 @@ func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry,
 	if !sf.whole {
 		return out, nil
 	}
-	reg := registryOf(rules)
 	if toolsets == nil {
 		toolsets = reg.Groups()
 	}
 	for _, g := range toolsets {
 		// Setup writes only built-in groups. It never persists module settings.
-		card, ok := tools.GroupCard(g)
+		card, ok := cardFor(g)
 		if !ok {
 			continue
 		}

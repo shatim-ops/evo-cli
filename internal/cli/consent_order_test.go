@@ -51,6 +51,9 @@ var alreadyAsks = map[string]string{
 // no "already" to answer (D99, П3). The value is the words of the tool's
 // description that say so: the agent learns it there, before the call.
 var repeatIsANewChange = map[string]string{
+	appDeploy:            "Each repeat starts a new deployment.",
+	appUpdate:            "Each repeat starts a new deployment.",
+	pipelineRun:          "Each repeat starts a new run.",
 	"cert_renew":         "Every call sends a renewal request: a repeat sends another.",
 	"k8s_apply":          "Every call applies the manifest again",
 	"k8s_helm":           "Every call runs helm again; repeated install/upgrade updates the same release",
@@ -245,6 +248,7 @@ type consentWorld struct {
 }
 
 var consentWorlds = map[string]consentWorld{
+	"run canceled already": {answer: canceledRun, alreadyFor: []string{runStop}},
 	// The plan of deploy_apply has been applied already: the plan file is gone
 	// and state records the VM it made (TestDeployApply_RepeatAfterAppliedSaysSo).
 	"plan applied already": {setup: func(t *testing.T, w parityWorld, args map[string]any) func() {

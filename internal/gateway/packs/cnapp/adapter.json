@@ -1,0 +1,288 @@
+{
+  "schema": "adapter/2",
+  "module": "cnapp",
+  "upstream": {
+    "base_url": "https://cnapp.api.cloud.ru",
+    "credential": "caller_bearer"
+  },
+  "operations": [
+    {
+      "name": "finding.list",
+      "request": {
+        "method": "GET",
+        "path": "/v1/findings",
+        "query": {
+          "projectId": {
+            "arg": "project_id"
+          },
+          "projectIds": {
+            "arg": "project_id"
+          },
+          "statuses": {
+            "arg": "statuses"
+          },
+          "severities": {
+            "arg": "severities"
+          },
+          "categories": {
+            "arg": "categories"
+          },
+          "services": {
+            "arg": "services"
+          },
+          "ruleIds": {
+            "arg": "rule_ids"
+          },
+          "resourceIds": {
+            "arg": "resource_ids"
+          }
+        },
+        "page": {
+          "mode": "cursor",
+          "limit": "pageSize",
+          "cursor": "pageToken",
+          "next": "/nextPageToken"
+        }
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/resource/projectId"
+        },
+        "fields": {
+          "id": "/id",
+          "rule_id": "/ruleId",
+          "status": "/status",
+          "severity": "/severity",
+          "category": "/category",
+          "name": "/name",
+          "opened_at": "/openedAt",
+          "last_seen_at": "/lastSeenAt",
+          "closed_at": "/closedAt",
+          "close_reason": "/closeReason"
+        },
+        "items": "/findings",
+        "required_if": [
+          {
+            "field": "status",
+            "equals": "FINDING_STATUS_CLOSED",
+            "required": "close_reason"
+          }
+        ]
+      }
+    },
+    {
+      "name": "finding.get",
+      "request": {
+        "method": "GET",
+        "path": "/v1/findings/{id}",
+        "query": {
+          "projectId": {
+            "arg": "project_id"
+          }
+        }
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/resource/projectId"
+        },
+        "fields": {
+          "id": "/id",
+          "rule_id": "/ruleId",
+          "status": "/status",
+          "severity": "/severity",
+          "category": "/category",
+          "name": "/name",
+          "opened_at": "/openedAt",
+          "last_seen_at": "/lastSeenAt",
+          "closed_at": "/closedAt",
+          "close_reason": "/closeReason"
+        },
+        "required_if": [
+          {
+            "field": "status",
+            "equals": "FINDING_STATUS_CLOSED",
+            "required": "close_reason"
+          }
+        ]
+      }
+    },
+    {
+      "name": "resource.list",
+      "request": {
+        "method": "GET",
+        "path": "/v1/resources",
+        "query": {
+          "projectId": {
+            "arg": "project_id"
+          },
+          "view": {
+            "const": "RESOURCE_VIEW_BASIC"
+          },
+          "projectIds": {
+            "arg": "project_id"
+          },
+          "states": {
+            "arg": "states"
+          },
+          "services": {
+            "arg": "services"
+          },
+          "resourceTypes": {
+            "arg": "resource_types"
+          }
+        },
+        "page": {
+          "mode": "cursor",
+          "limit": "pageSize",
+          "cursor": "pageToken",
+          "next": "/nextPageToken"
+        }
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/projectId"
+        },
+        "fields": {
+          "id": "/id",
+          "service": "/service",
+          "resource_type": "/resourceType",
+          "name": "/name",
+          "state": "/state",
+          "absence_reason": "/absenceReason",
+          "created_at": "/createdAt",
+          "source_created_at": "/sourceCreatedAt",
+          "last_seen_at": "/lastSeenAt",
+          "deleted_at": "/deletedAt"
+        },
+        "items": "/resources"
+      }
+    },
+    {
+      "name": "resource.get",
+      "request": {
+        "method": "GET",
+        "path": "/v1/resources/{id}",
+        "query": {
+          "projectId": {
+            "arg": "project_id"
+          },
+          "view": {
+            "const": "RESOURCE_VIEW_BASIC"
+          }
+        }
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/projectId"
+        },
+        "fields": {
+          "id": "/id",
+          "service": "/service",
+          "resource_type": "/resourceType",
+          "name": "/name",
+          "state": "/state",
+          "absence_reason": "/absenceReason",
+          "created_at": "/createdAt",
+          "source_created_at": "/sourceCreatedAt",
+          "last_seen_at": "/lastSeenAt",
+          "deleted_at": "/deletedAt"
+        }
+      }
+    },
+    {
+      "name": "exception.list",
+      "request": {
+        "method": "GET",
+        "path": "/v1/findingExceptions",
+        "query": {
+          "projectId": {
+            "arg": "project_id"
+          },
+          "projectIds": {
+            "arg": "project_id"
+          },
+          "statuses": {
+            "arg": "statuses"
+          },
+          "ruleIds": {
+            "arg": "rule_ids"
+          },
+          "resourceIds": {
+            "arg": "resource_ids"
+          }
+        },
+        "page": {
+          "mode": "cursor",
+          "limit": "pageSize",
+          "cursor": "pageToken",
+          "next": "/nextPageToken"
+        }
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/resource/projectId"
+        },
+        "fields": {
+          "id": "/id",
+          "status": "/status",
+          "rule_id": "/ruleId",
+          "rule_name": "/ruleName",
+          "expires_at": "/expiresAt",
+          "created_at": "/createdAt",
+          "updated_at": "/updatedAt"
+        },
+        "items": "/findingExceptions"
+      }
+    },
+    {
+      "name": "exception.get",
+      "request": {
+        "method": "GET",
+        "path": "/v1/findingExceptions/{id}",
+        "query": {
+          "projectId": {
+            "arg": "project_id"
+          }
+        }
+      },
+      "response": {
+        "success": [
+          200
+        ],
+        "project": {
+          "kind": "object",
+          "path": "/resource/projectId"
+        },
+        "fields": {
+          "id": "/id",
+          "status": "/status",
+          "rule_id": "/ruleId",
+          "rule_name": "/ruleName",
+          "expires_at": "/expiresAt",
+          "created_at": "/createdAt",
+          "updated_at": "/updatedAt"
+        }
+      }
+    }
+  ]
+}

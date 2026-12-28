@@ -67,11 +67,21 @@ var specStatesOf = map[string]string{
 
 	"secret_create": "secretmanager:v1State", "secret_delete": "secretmanager:v1State",
 	"secret_add_version": "secretmanager:v2VersionState",
+
+	"wf_run_stop":   "wf:GET /project/{project_id}/run/{id} status",
+	"wf_app_update": "wf:GET /project/{project_id}/application/{id} run.status",
 }
 
 // noSpecStates are the tools that change the cloud whose resource has no
 // enum of states to carry: the reason. A closed list.
 var noSpecStates = map[string]string{
+	"repo_git_create": "the repository model declares no lifecycle enum",
+	"repo_git_delete": "the repository model declares no lifecycle enum",
+	"wf_app_create":   "a new application has no run yet and its repository has no lifecycle enum",
+	"wf_app_delete":   "application.status is a string without an enum in the published specification",
+	"wf_app_deploy":   "application.status has no enum and the requested deployment has no run yet",
+	"wf_pipeline_run": "a pipeline has no lifecycle enum and the requested run is new",
+
 	"ca_delete": "Container Apps: the published specification declares no enum of the app's state (read 12.11)",
 	"ca_deploy": "Container Apps: no enum of the app's state in the specification",
 	"ca_start":  "Container Apps: no enum of the app's state in the specification",

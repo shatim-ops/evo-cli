@@ -15,7 +15,6 @@ import (
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/mcp"
 )
 
 func ledger(t *testing.T) []byte {
@@ -185,7 +184,7 @@ func TestExternalToolExactSize(t *testing.T) {
 	f := newFixture(t, b)
 	mod := f.valid(t).Modules[0]
 	x, r := newLedger(t)
-	s := mcp.NewWithRegistry(r, core)
+	s := r.Server(core)
 	if err := s.SetToolsets([]string{"ledger"}); err != nil {
 		t.Fatal(err)
 	}

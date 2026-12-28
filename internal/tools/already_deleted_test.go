@@ -172,6 +172,29 @@ func goneArgs(name string, d deleteTarget) map[string]any {
 	return args
 }
 
+// A module GET cannot distinguish a missing target from revoked access.
+// D43 forbids a success, an existence claim or a preview in this case.
+func checkHiddenDelete(t *testing.T, name string, m map[string]any, text string, failed bool) {
+	t.Helper()
+	if !failed || m["reason"] != clerrors.CodeNotFound || m["status"] != "error" ||
+		m["existed"] != nil || m["preview_id"] != nil || m["id"] != nil || strings.Contains(text, "already_deleted") ||
+		strings.Contains(text, goneID) || strings.Contains(text, liveID) || !slices.Equal(stringList(m["_untrusted"]), []string{"error"}) {
+		t.Errorf("%s: hidden target must stay NOT_FOUND without an identity or preview: %s", name, text)
+	}
+}
+
+// Exercise the one-use approval path in worlds that expect an actual send.
+func approveEmbeddedDelete(t *testing.T, reg *Registry, name string, args map[string]any) {
+	t.Helper()
+	preview := maps.Clone(args)
+	delete(preview, "confirmed")
+	m, text, failed := callNamed(t, reg, name, preview)
+	if !failed || m["status"] != "confirmation_required" || stringArg(m, "preview_id") == "" {
+		t.Fatalf("%s: expected a bound preview: %s", name, text)
+	}
+	args["preview_id"] = m["preview_id"]
+}
+
 // A delete of a resource that is not there answers already_deleted, exit 0
 // and existed false — in the preview, with no question, and after consent
 // (owner's decision 22.10, D26).
@@ -190,7 +213,9 @@ func TestAlreadyDeleted_RepeatedDeleteIsDeleted(t *testing.T) {
 				args["confirmed"] = true
 			}
 			m, text, isErr := callNamed(t, r, name, args)
-			if isErr || m["status"] != "already_deleted" || m["existed"] != false || !namesTarget(m[d.arg], args[d.arg]) {
+			if decls[name].Embedded {
+				checkHiddenDelete(t, name, m, text, isErr)
+			} else if isErr || m["status"] != "already_deleted" || m["existed"] != false || !namesTarget(m[d.arg], args[d.arg]) {
 				t.Errorf("%s confirmed=%v: want already_deleted, exit 0: %s", name, confirmed, text)
 			}
 		}
@@ -325,9 +350,26 @@ func TestAlreadyDeleted_Answer(t *testing.T) {
 	}
 }
 
+// The repository card carries counters but has no lifecycle status.
+// The application card does have a state and a required branch.
+func embeddedDeleteCard(w http.ResponseWriter, id, project, status string, repository bool) {
+	card := map[string]any{"id": id, "name": liveName, "project_id": project}
+	if repository {
+		card["type"], card["size"], card["branches_count"], card["commits_count"] = "git", 0, 0, 0
+	} else {
+		card["branch"], card["status"] = "main", status
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(card)
+}
+
 // liveWorld is goneWorld's opposite: the cloud has the resource named
 // liveID or liveName, in its lists too — the world of a delete's preview.
 func liveWorld(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet && (r.URL.Host == "repo.cloud.ru" || r.URL.Host == "pipeline.cloud.ru") {
+		embeddedDeleteCard(w, liveID, dbaasProject, "deployed", r.URL.Host == "repo.cloud.ru")
+		return true
+	}
 	if r.URL.Host == "s3.cloud.ru" || strings.HasSuffix(r.URL.Host, ".s3.cloud.ru") {
 		w.Header().Set("Content-Type", "application/xml")
 		bucket := s3RequestBucket(r)
@@ -439,6 +481,8 @@ func TestDeleteReadsAbsenceBeforeWriting(t *testing.T) {
 		projectID = "?projectId=" + dbaasProject
 	)
 	lookups := map[string][]string{
+		"wf_app_delete":       {"pipeline.cloud.ru/public-api/v1/project/" + dbaasProject + "/application/" + goneID},
+		"repo_git_delete":     {"repo.cloud.ru/api/v1/project/" + dbaasProject + "/repository/" + goneID},
 		"destroy":             {compute + "vms" + project},
 		"image_delete":        {compute + "images/" + goneID},
 		"disk_delete":         {compute + "disks/" + goneID},
@@ -498,6 +542,11 @@ func TestDeleteReadsAbsenceBeforeWriting(t *testing.T) {
 				if deny {
 					if len(seen) == 0 || !failed || result["status"] == "already_deleted" {
 						t.Fatalf("denied target lookup must fail: %s, requests %v", text, fake.calls)
+					}
+				} else if decls[name].Embedded {
+					checkHiddenDelete(t, name, result, text, failed)
+					if len(seen) != len(want) || len(fake.calls) != 1 {
+						t.Fatalf("expected only one target GET %v, saw %v", want, fake.calls)
 					}
 				} else if failed || result["status"] != "already_deleted" || len(seen) != len(want) {
 					t.Fatalf("expected absence from %v, observed %v: %s", want, seen, text)
@@ -713,6 +762,10 @@ func TestDelete_ReadsStateBeforeDeleteOnlyShrinks(t *testing.T) {
 					return liveWorld(w, r)
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if decls[name].Embedded {
+					embeddedDeleteCard(w, liveID, dbaasProject, state, name == "repo_git_delete")
+					return true
+				}
 				if name == "destroy" && r.URL.Path == "/api/v1/vms/"+liveID {
 					vmGetNotFound = true
 					w.WriteHeader(http.StatusNotFound)
@@ -763,7 +816,19 @@ func TestDelete_ReadsStateBeforeDeleteOnlyShrinks(t *testing.T) {
 				return true
 			}}
 			reg := apiFakeS3Registry(t, fake)
+			if name == "repo_git_delete" {
+				approveEmbeddedDelete(t, reg, name, args)
+				if writes != 0 {
+					t.Fatal("preview sent a write")
+				}
+			}
 			out, text, failed := callNamed(t, reg, name, args)
+			if name == "repo_git_delete" {
+				if len(fake.calls) != 4 || writes != 1 || !failed || out["reason"] != clerrors.CodeAPIError {
+					t.Fatalf("expected the preview, consent and final guard GETs then one refused DELETE: %v %s", fake.calls, text)
+				}
+				return
+			}
 			if _, stateless := statelessS3Deletes[name]; stateless {
 				if len(fake.calls) < 2 || writes != 1 {
 					t.Errorf("expected a live S3 read then one write: %v %s", fake.calls, text)

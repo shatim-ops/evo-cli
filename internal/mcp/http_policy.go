@@ -22,17 +22,18 @@ var binaryAvailable = kubetools.Available
 
 // Restriction is one entry of the closed list of ways evo mcp --http
 // behaves differently from stdio: docs/mcp.md, «Ограничения HTTP-режима»,
-// has a row per ID. The tool set and the schemas are the same on both
-// transports; only the answers of some calls differ, and only as listed.
+// has a row per ID. H18 also limits the published tool set and cards.
 // The server settings an HTTP client meets are listed too (StdioToo:
 // --allow-project, --read-only).
 type Restriction struct {
 	ID string // H1…H18, the row in docs/mcp.md
 	// Tools are the tools whose handler restrictForHTTP wraps for the
-	// entry; AllTools wraps every tool. With neither, the difference is
-	// not in a tool handler and Where says where it is.
+	// entry. AllTools wraps every tool. Without Tools, AllTools or
+	// GatewayTools the restriction is implemented outside the handlers.
 	Tools    []string
 	AllTools bool
+	// GatewayTools applies to every gateway operation in this registry.
+	GatewayTools bool
 	// UnlessSecretExport: only without --allow-secret-export.
 	UnlessSecretExport bool
 	// StdioToo: a server setting that holds over stdio as well; listed
@@ -104,8 +105,8 @@ var HTTPRestrictions = []Restriction{
 		Summary: "the project and the zone are the server's from its start (or from the first call with a key, when it started without one): a config edited later does not move the session (a call's own project_id or zone does), every answer then carries config_changed, and the key is read anew on each call; a CLI call reads the config it runs with"},
 	{ID: "H17", Where: "internal/mcp/http_policy.go", Symbol: "tools.VMAccessHTTP",
 		Summary: "VM creation requires an explicit owner SSH key or other caller-supplied login credentials when the server holds the only means of access"},
-	{ID: "H18", Where: "internal/mcp/http.go", Symbol: "t.Decl.External",
-		Summary: "external module calls over HTTP get USAGE before the provider is contacted"},
+	{ID: "H18", GatewayTools: true, Where: "internal/mcp/http.go", Symbol: "gatewayTool(t)",
+		Summary: "HTTP excludes embedded and external gateway tools from tools/list and agent_skill. Calls get USAGE before contacting the provider"},
 }
 
 // wording words the refusals (and the mask of H7) of a restriction a
@@ -166,11 +167,32 @@ func restriction(id string) Restriction {
 // would no longer be the whole list.
 func (s *Server) restrict(id, tool string, wrap func(next tools.Handler) tools.Handler) {
 	r := restriction(id)
-	if !r.AllTools && !slices.Contains(r.Tools, tool) {
+	t, _ := s.reg.Lookup(tool)
+	if !r.AllTools && !(r.GatewayTools && gatewayTool(t)) && !slices.Contains(r.Tools, tool) {
 		panic(fmt.Sprintf("mcp: HTTP restriction %s does not list %s (HTTPRestrictions)", id, tool))
 	}
 	s.httpApplied = append(s.httpApplied, id+" "+tool)
 	s.wrapHandler(tool, wrap)
+}
+
+// DisableHTTPModules applies H18 before startup diagnostics and at the HTTP
+// boundary. The registry guard also covers calls made inside the process.
+func (s *Server) DisableHTTPModules() {
+	if s.httpModulesDisabled {
+		return
+	}
+	s.httpModulesDisabled = true
+	for _, t := range s.reg.Tools() {
+		if gatewayTool(t) {
+			delete(s.enabled, t.Name)
+			s.restrict("H18", t.Name, func(tools.Handler) tools.Handler {
+				return func(context.Context, map[string]any) (string, bool) {
+					return httpModuleRefusal(), true
+				}
+			})
+		}
+	}
+	s.relist()
 }
 
 // restrictForHTTP adjusts tool handlers for the HTTP transport, as
@@ -178,12 +200,12 @@ func (s *Server) restrict(id, tool string, wrap func(next tools.Handler) tools.H
 // CLI). A --read-only server has its H3, H6 and H7 already (SetReadOnly)
 // and exports no secret, so H5 would refuse nothing H11 lets through; the
 // wraps here go under its H11 gate (wrapHandler).
-// The tool set and schemas stay the same; some calls answer with an error
-// instead, and without allowSecretExport credential fields are masked.
+// H18 hides gateway tools. Without allowSecretExport credential fields are masked.
 //
 // Wrapping the handlers (not the tools/call dispatch) also covers calls the
 // stack orchestrator makes in-process.
 func (s *Server) restrictForHTTP(allowSecretExport bool) {
+	s.DisableHTTPModules()
 	s.vmAccessMode = tools.VMAccessHTTP
 	// H1: kubectl/helm must be installed on the server.
 	needsBinary := map[string]string{

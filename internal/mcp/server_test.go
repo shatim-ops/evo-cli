@@ -223,6 +223,7 @@ func TestToolsList_Annotations(t *testing.T) {
 		"k8s_upgrade":          true,
 		"k8s_nodepool_upgrade": true,
 		// vm_reboot takes the service down for the time of the reboot (§5.2).
+		stoppedRun:  true,
 		"vm_reboot": true,
 		// vm_resize of a running VM may restart its guest OS: the probe does
 		// not see it (§6.5, В3).

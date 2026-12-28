@@ -15,13 +15,17 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -417,7 +421,19 @@ func externalIDs(records []intent.Intent) []string {
 	return ids
 }
 
-func (op *ExternalOp) preview(args, current map[string]any) map[string]any {
+// Only labels compiled into the binary can interpolate public arguments.
+// Replace placeholders once, so user text never becomes another template.
+func embeddedEffects(op *ExternalOp, shown map[string]any) string {
+	var pairs []string
+	for key, value := range shown {
+		if text, ok := value.(string); ok {
+			pairs = append(pairs, "{"+key+"}", strconv.Quote(text))
+		}
+	}
+	return strings.NewReplacer(pairs...).Replace(i18n.T(op.EffectsEN, op.EffectsRU))
+}
+
+func externalPreview(op *ExternalOp, args, current map[string]any) map[string]any {
 	shown := maps.Clone(args)
 	for _, k := range op.SecretArgs {
 		if _, ok := shown[k]; ok {
@@ -433,6 +449,14 @@ func (op *ExternalOp) preview(args, current map[string]any) map[string]any {
 	}
 	p := map[string]any{"operation": op.Name, "project_id": args["project_id"], "arguments": shown,
 		"module": map[string]any{"name": op.Module, "version": op.Version}, "cost": cost, "effects": i18n.T(op.EffectsEN, op.EffectsRU)}
+	if gateway.IsEmbedded(op.Group) {
+		p["effects"] = embeddedEffects(op, shown)
+		if op.Destructive {
+			delete(p, "cost")
+		} else {
+			p["price_classes"] = []engine.ResourcePrice{{Resource: op.ObjectKind, Class: engine.PricePaidUnpriced, Note: cost}}
+		}
+	}
 	if current != nil {
 		p["current"] = current
 	}
@@ -469,7 +493,7 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 			}
 			return nil, clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Missing module identity", "Не удалось определить учётные данные модуля"), "")
 		}
-		current, err := op.Plan(context.WithValue(preflight, externalCallerKey{}, callerFP), deepCloneSchemaMap(input))
+		current, err := op.Plan(gateway.WithCaller(preflight, callerFP), deepCloneSchemaMap(input))
 		cancel()
 		missing := (op.MutationKind == "delete" || op.MutationKind == "update") && clierrors.Reason(err) == clierrors.CodeNotFound
 		if err != nil && !missing {
@@ -491,6 +515,11 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 		if len(running) > 0 {
 			return nil, externalBusy()
 		}
+		if t.Decl.Embedded && op.Already != nil && current != nil {
+			if status := op.Already(current); status != "" {
+				return answered(toJSON(map[string]any{"status": status, "id": input[op.TargetArg]}), false), nil
+			}
+		}
 		if err := r.checkWritableForConsent(ctx, t.Name); err != nil {
 			return nil, err
 		}
@@ -500,26 +529,19 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 		if err != nil {
 			return nil, clierrors.New(clierrors.CodeUsage, i18n.T("Invalid preview data", "Некорректные данные превью"), "")
 		}
-		out := map[string]any{"preview": op.preview(input, current)}
+		preview := externalPreview(op, input, current)
+		out := map[string]any{"preview": preview}
+		if t.Decl.Embedded {
+			out["message"] = preview["effects"]
+		}
 		if len(cut) > 0 {
-			out["interrupted"] = map[string]any{"ids": ids, "tool": t.Name, "calls": len(ids), "read_tool": op.ReadAfter}
+			out["interrupted"] = map[string]any{"ids": ids, "tool": t.Name, "calls": len(ids), "read_tool": op.RecoveryRead()}
 			out["message"] = i18n.T("The earlier call may have succeeded. Check its outcome before approving another change.", "Предыдущий вызов мог пройти. Проверьте исход перед согласием на ещё одно изменение.")
 		}
 		return &Plan{Preview: out, PreviewSession: session, PreviewBinding: binding, Execute: func(ctx context.Context) (string, bool) {
-			return r.executeExternal(context.WithValue(ctx, externalCallerKey{}, callerFP), t, input, ids)
+			return r.executeExternal(gateway.WithCaller(ctx, callerFP), t, input, ids)
 		}}, nil
 	}
-}
-
-type externalCallerKey struct{}
-
-// CheckExternalCaller compares the credential selected for the exchange
-// with the one bound to consent. Standalone reads have no pin.
-func CheckExternalCaller(ctx context.Context, fingerprint string) error {
-	if expected, ok := ctx.Value(externalCallerKey{}).(string); ok && !hmac.Equal([]byte(expected), []byte(fingerprint)) {
-		return clierrors.New(clierrors.CodeConfirmationRequired, i18n.T("Module credentials changed. Request a new preview.", "Учётные данные модуля изменились. Запросите новое превью."), "")
-	}
-	return nil
 }
 
 func externalBusy() error {
@@ -583,7 +605,7 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 	// Keep the dispatch budget checked above. The gateway bounds discovery and the write to 22s.
 	send, cancel := context.WithTimeout(httpretry.Once(ctx), 30*time.Second)
 	defer cancel()
-	op.noteSecrets(send)
+	noteModuleSecrets(op, send)
 	text, failed := op.Send(send, input, begin)
 	if openErr != nil {
 		return errResult(openErr), true

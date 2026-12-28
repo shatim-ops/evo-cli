@@ -99,6 +99,16 @@ var answerBudget = map[string]listBudget{
 	"vm_list vms":                           {1, 110}, // 86
 	"vpc_list vpcs":                         {1, 120}, // 89
 	"vpc_routes routes":                     {1, 140}, // 107
+
+	// The gateway wraps the product list inside its untrusted answer.
+	"cnapp_exception_list module_answer.items": {1, 160}, // 128
+	"cnapp_finding_list module_answer.items":   {1, 280}, // 217
+	"cnapp_resource_list module_answer.items":  {1, 170}, // 132
+	"repo_git_list module_answer.items":        {1, 80},  // 62
+	"wf_app_deployments module_answer.items":   {1, 120}, // 93
+	"wf_app_list module_answer.items":          {1, 260}, // 207
+	"wf_pipeline_list module_answer.items":     {1, 110}, // 81
+	"wf_run_list module_answer.items":          {1, 170}, // 133
 }
 
 // answerUnmeasured are the lists of read answers the world answers empty:
@@ -250,6 +260,14 @@ func objectLists(tool string, answer any) map[string][]any {
 		for k, e := range x {
 			if a, ok := e.([]any); ok && isObjects(a) {
 				out[tool+" "+k] = a
+			}
+			if k == "module_answer" {
+				fields, _ := e.(map[string]any)
+				for field, value := range fields {
+					if a, ok := value.([]any); ok && isObjects(a) {
+						out[tool+" module_answer."+field] = a
+					}
+				}
 			}
 		}
 	}

@@ -451,7 +451,56 @@ const (
 	readClusterID     = "00000000-0000-4000-8000-00000000008b"
 )
 
-type readCardTransport struct{ responses io.Writer }
+type readCardTransport struct {
+	responses io.Writer
+	refreshed bool
+}
+
+// A scoped card has to prove both its project and the exact ID. Serve the
+// same body for a second selector so that swapping the identity is tested.
+func embeddedReadCard(req *http.Request) (string, int, error) {
+	p := req.URL.Path
+	base := "/project/" + readCardProjectID + "/"
+	switch req.URL.Host {
+	case "cnapp.api.cloud.ru":
+		if ids := req.URL.Query()["projectId"]; len(ids) != 1 || ids[0] != readCardProjectID {
+			return "", 0, fmt.Errorf("missing or ambiguous project on %s", p)
+		}
+	case "pipeline.cloud.ru", "repo.cloud.ru":
+		if !strings.Contains(p, base) {
+			return "", 0, fmt.Errorf("missing project on %s", p)
+		}
+	default:
+		return "", 0, fmt.Errorf("unexpected card host %s", req.URL.Host)
+	}
+	if strings.HasSuffix(p, "/"+readOtherID) {
+		return `{"name":"foreign-card-name","project_id":"` + readOtherProject + `"}`, http.StatusForbidden, nil
+	}
+	if !strings.HasSuffix(p, "/"+readCardID) && !strings.HasSuffix(p, "/"+readCloudID) {
+		return "", 0, fmt.Errorf("unexpected selector %s", p)
+	}
+	fields := map[string]any{"id": readCloudID}
+	switch p[:strings.LastIndexByte(p, '/')+1] {
+	case "/v1/findings/":
+		maps.Copy(fields, map[string]any{"resource": map[string]any{"projectId": readCardProjectID}, "name": "card-probe-name", "ruleId": "rule", "status": "FINDING_STATUS_OPEN", "severity": "SEVERITY_LOW", "category": "RULE_CATEGORY_SECURITY", "openedAt": "opened", "lastSeenAt": "seen"})
+	case "/v1/resources/":
+		maps.Copy(fields, map[string]any{"projectId": readCardProjectID, "name": "card-probe-name", "resourceType": "vm", "service": "compute", "state": "RESOURCE_STATE_PRESENT"})
+	case "/v1/findingExceptions/":
+		maps.Copy(fields, map[string]any{"resource": map[string]any{"projectId": readCardProjectID}, "ruleId": "rule", "ruleName": "card-probe-rule", "status": "FINDING_EXCEPTION_STATUS_ENABLED"})
+	case "/public-api/v1" + base + "application/":
+		maps.Copy(fields, map[string]any{"project_id": readCardProjectID, "name": "card-probe-name", "branch": "release", "status": "ready"})
+	case "/public-api/v1" + base + "pipeline/":
+		maps.Copy(fields, map[string]any{"project_id": readCardProjectID, "name": "card-probe-name", "type": "build"})
+	case "/public-api/v1" + base + "run/":
+		maps.Copy(fields, map[string]any{"pipeline": map[string]any{"project_id": readCardProjectID, "id": readClusterID}, "pipeline_id": readClusterID, "status": "running", "branch": "card-probe-branch"})
+	case "/api/v1" + base + "repository/":
+		maps.Copy(fields, map[string]any{"project_id": readCardProjectID, "name": "card-probe-name", "type": "git", "size": 259, "branches_count": 3, "commits_count": 42})
+	default:
+		return "", 0, fmt.Errorf("missing embedded card %s", p)
+	}
+	b, err := json.Marshal(fields)
+	return string(b), http.StatusOK, err
+}
 
 // The same card is served on both runs of the CLI. Distinct leaf values let
 // the test follow cloud text through nested fields and into the human view.
@@ -471,6 +520,9 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	switch {
 	case req.Method == http.MethodPost && p == "/api/v1/auth/token":
 		body = `{"access_token":"fixture","expires_in":3600}`
+		if f.refreshed {
+			body = `{"access_token":"refreshed","expires_in":3600}`
+		}
 	case p == "/card-bucket/card-key" && (req.Method == http.MethodHead || req.Method == http.MethodGet):
 		body = "card-probe-content"
 		headers.Set("Content-Length", strconv.Itoa(len(body)))
@@ -481,6 +533,27 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 	case req.Method != http.MethodGet:
 		return nil, fmt.Errorf("unexpected card request: %s %s", req.Method, p)
+	case req.URL.Host == "repo.cloud.ru" && p == "/api/v1/project/"+readCardProjectID+"/repositories":
+		headers.Set("Content-Type", "application/json")
+		q := req.URL.Query()
+		offset, bearer, id := "0", "Bearer fixture", readCloudID
+		if f.refreshed {
+			offset, bearer, id = "1", "Bearer refreshed", readClusterID
+		}
+		if q.Get("offset") != offset || q.Get("search") != "demo" || q.Get("limit") != "1" || q.Get("type") != "git" || req.Header.Get("Authorization") != bearer {
+			return nil, fmt.Errorf("unexpected page or bearer")
+		}
+		body = fmt.Sprintf(`{"total":2,"repositories":[{"name":"demo-%s","id":%q,"project_id":%q,"type":"git"}]}`, offset, id, readCardProjectID)
+	case slices.Contains([]string{"cnapp.api.cloud.ru", "pipeline.cloud.ru", "repo.cloud.ru"}, req.URL.Host):
+		data, status, err := embeddedReadCard(req)
+		if err != nil {
+			return nil, err
+		}
+		headers.Set("Content-Type", "application/json")
+		if status != http.StatusOK {
+			return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(data)), Request: req}, nil
+		}
+		body = data
 	case req.URL.Host == "ar.api.cloud.ru" && strings.HasSuffix(p, "/"+readOtherID) && req.URL.Query().Get("projectId") == readCardProjectID:
 		return &http.Response{StatusCode: http.StatusNotFound, Header: headers, Body: io.NopCloser(strings.NewReader(`{"message":"not found"}`)), Request: req}, nil
 	case strings.HasSuffix(p, "/"+readOtherID):
@@ -554,7 +627,7 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 // and replace the common transport before the CLI constructs its clients.
 func TestReadCardCLIHelper(t *testing.T) {
 	if len(os.Args) >= 4 && os.Args[2] == "--" && os.Getenv("EVO_TEST_READ_CARD") == "1" {
-		transport := readCardTransport{}
+		transport := readCardTransport{refreshed: slices.Contains(os.Args[3:], "--page-token")}
 		if slices.Contains(os.Args[3:], "--json") {
 			record, err := os.Create("card-responses.jsonl")
 			if err != nil {
@@ -569,6 +642,34 @@ func TestReadCardCLIHelper(t *testing.T) {
 	}
 }
 
+// Run both CLI commands in separate OS processes. The service account and
+// filters are stable while the IAM bearer changes between pages.
+func TestEmbeddedPagesAcrossCLIProcesses(t *testing.T) {
+	page := func(extra ...string) (string, string) {
+		t.Helper()
+		args := []string{"repo", "git-list", "--search", "demo", "--limit", "1", "--json"}
+		// Separate homes prevent reuse of the cached IAM bearer or any on-disk cursor state.
+		raw := runReadCardCLI(t, t.TempDir(), "", append(args, extra...)...)
+		var result struct {
+			Answer struct {
+				Items []struct{ Name string }
+				Next  string `json:"next_page_token"`
+			} `json:"module_answer"`
+		}
+		if err := json.Unmarshal([]byte(raw), &result); err != nil || len(result.Answer.Items) != 1 {
+			t.Fatalf("invalid page: %s", raw)
+		}
+		return result.Answer.Items[0].Name, result.Answer.Next
+	}
+	name, token := page()
+	if name != "demo-0" || token == "" || len(token) > 512 {
+		t.Fatal("first page or continuation missing")
+	}
+	if name, next := page("--page-token", token); name != "demo-1" || next != "" {
+		t.Fatal("unexpected last page")
+	}
+}
+
 func readCardArguments(tool tools.Tool) ([]string, map[string]any) {
 	line := []string{tool.CLI.Group, tool.CLI.Verb}
 	args := map[string]any{}
@@ -578,6 +679,9 @@ func readCardArguments(tool tools.Tool) ([]string, map[string]any) {
 		}
 		name, _, _ := strings.Cut(spec, "|")
 		value := readCardID
+		if tool.Decl.Embedded && name == "id" {
+			value = readCloudID
+		}
 		switch name {
 		case "disk_id", "vm_id":
 			// Both cards must confirm the requested ID. The other selector
@@ -683,6 +787,20 @@ func TestDiskCardRejectsSwappedIdentity(t *testing.T) {
 	answer, failed := callReadCardMCP(t, t.TempDir(), tool, map[string]any{"disk_id": readCardID})
 	if !failed || strings.Contains(fmt.Sprint(answer), "card-probe-") {
 		t.Fatalf("disk read returned details for another ID: %v", answer)
+	}
+}
+
+func TestEmbeddedCardsRejectSwappedIdentity(t *testing.T) {
+	for _, tool := range tools.New(nil).Tools() {
+		if !tool.Decl.Embedded || !strings.HasSuffix(tool.Name, "_get") {
+			continue
+		}
+		t.Run(tool.Name, func(t *testing.T) {
+			answer, failed := callReadCardMCP(t, t.TempDir(), tool, map[string]any{"id": readCardID})
+			if !failed || answer["reason"] != "API_ERROR" || strings.Contains(fmt.Sprint(answer), "card-probe-") {
+				t.Fatalf("read returned details for another ID: %v", answer)
+			}
+		})
 	}
 }
 

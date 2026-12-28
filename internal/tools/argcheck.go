@@ -48,6 +48,13 @@ func checkedArgs(t Tool, next Handler) Handler {
 // handler takes them in more than one form ("80,443" for ports). The error
 // is USAGE, naming the argument.
 func CheckArgs(t Tool, args map[string]any) error {
+	if c := t.Decl.CreateName; t.Decl.Embedded && c.rule == "" {
+		// Report the name defect before the stricter module decoder
+		// turns a control character into a generic JSON failure.
+		if err := c.checkPlain(args); err != nil {
+			return err
+		}
+	}
 	if t.Decl.External && args != nil && (t.Decl.Op == nil || t.Decl.Op.Kind != "") {
 		// Enforce the combined size after merging CLI inputs as well.
 		raw, err := json.Marshal(args)
@@ -398,18 +405,18 @@ func checkExternalValue(k string, p map[string]any, v any) error {
 	switch p["type"] {
 	case "string":
 		s, _ := v.(string)
-		if n, ok := asInt(p["maxLength"]); ok && utf8.RuneCountInString(s) > n {
-			return invalid()
-		}
+		allowed := true
 		switch enum := p["enum"].(type) {
 		case []any:
-			if !slices.Contains(enum, any(s)) {
-				return invalid()
-			}
+			allowed = slices.Contains(enum, any(s))
 		case []string:
-			if !slices.Contains(enum, s) {
-				return invalid()
-			}
+			allowed = slices.Contains(enum, s)
+		}
+		if !allowed {
+			return ruleErr(k, p, i18n.Tf("%s is not one of the allowed values", "%s не входит в список допустимых значений", k))
+		}
+		if n, ok := asInt(p["maxLength"]); ok && utf8.RuneCountInString(s) > n {
+			return invalid()
 		}
 	case "object":
 		if _, ok := v.(map[string]any); !ok {
@@ -580,6 +587,9 @@ func ruleArg(k string, p map[string]any, v any) error {
 		return nil
 	}
 	if min, ok := asInt(p["minLength"]); ok && len(strings.TrimSpace(s)) < min {
+		if strings.TrimSpace(s) != "" {
+			return ruleErr(k, p, i18n.Tf("%s is shorter than %d characters", "Значение %s короче %d символов", k, min))
+		}
 		return ruleErr(k, p, i18n.Tf("%s is empty", "%s пустой", k),
 			i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
 				"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))

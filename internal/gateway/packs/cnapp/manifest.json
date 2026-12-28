@@ -1,0 +1,719 @@
+{
+  "contract": "1.1",
+  "module": "cnapp",
+  "version": "1.1.0",
+  "owner": "Protection Platform",
+  "on_call": "Cloud.ru",
+  "prefix": "cnapp_",
+  "group": "cnapp",
+  "group_help": {
+    "ru": "Проблемы, ресурсы и исключения Protection Platform (CNAPP).",
+    "en": "Protection Platform (CNAPP) findings, resources and exceptions."
+  },
+  "endpoint": "https://cnapp.api.cloud.ru",
+  "auth": "profile",
+  "tools": [
+    {
+      "name": "cnapp_finding_list",
+      "profile": "object-list/1",
+      "object_kind": "finding",
+      "upstream_name": "finding.list",
+      "cli": {
+        "verb": "finding-list"
+      },
+      "description": {
+        "ru": "Проблемы.",
+        "en": "List findings."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "statuses",
+          "type": "string",
+          "ru": "Статус",
+          "en": "Status",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "severities",
+          "type": "string",
+          "ru": "Риск",
+          "en": "Severity",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "categories",
+          "type": "string",
+          "ru": "Тип",
+          "en": "Category",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "services",
+          "type": "string",
+          "ru": "Сервис",
+          "en": "Service",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "rule_ids",
+          "type": "string",
+          "ru": "Правило",
+          "en": "Rule ID",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "resource_ids",
+          "type": "string",
+          "ru": "Ресурс",
+          "en": "Resource ID",
+          "max_length": 128,
+          "min_length": 1
+        }
+      ],
+      "item": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "rule_id",
+            "type": "string",
+            "ru": "ID правила",
+            "en": "Rule id",
+            "maxLength": 512
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "ru": "Статус",
+            "en": "Status",
+            "maxLength": 128,
+            "enum": [
+              "FINDING_STATUS_UNSPECIFIED",
+              "FINDING_STATUS_OPEN",
+              "FINDING_STATUS_SUPPRESSED",
+              "FINDING_STATUS_CLOSED"
+            ]
+          },
+          {
+            "name": "severity",
+            "type": "string",
+            "ru": "Критичность",
+            "en": "Severity",
+            "maxLength": 128,
+            "enum": [
+              "SEVERITY_UNSPECIFIED",
+              "SEVERITY_LOW",
+              "SEVERITY_MEDIUM",
+              "SEVERITY_HIGH",
+              "SEVERITY_CRITICAL"
+            ]
+          },
+          {
+            "name": "category",
+            "type": "string",
+            "ru": "Категория",
+            "en": "Category",
+            "maxLength": 128,
+            "enum": [
+              "RULE_CATEGORY_UNSPECIFIED",
+              "RULE_CATEGORY_SECURITY",
+              "RULE_CATEGORY_RESILIENCE",
+              "RULE_CATEGORY_COMPLIANCE",
+              "RULE_CATEGORY_GOVERNANCE",
+              "RULE_CATEGORY_COST",
+              "RULE_CATEGORY_OPERATIONS"
+            ]
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 512
+          },
+          {
+            "name": "opened_at",
+            "type": "string",
+            "ru": "Обнаружено",
+            "en": "Opened at",
+            "maxLength": 128
+          },
+          {
+            "name": "last_seen_at",
+            "type": "string",
+            "ru": "Последняя проверка",
+            "en": "Last seen at",
+            "maxLength": 128
+          },
+          {
+            "name": "closed_at",
+            "type": "string",
+            "ru": "Закрыто",
+            "en": "Closed at",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "close_reason",
+            "type": "string",
+            "ru": "Причина закрытия",
+            "en": "Close reason",
+            "maxLength": 128,
+            "optional": true,
+            "enum": [
+              "CLOSE_REASON_UNSPECIFIED",
+              "CLOSE_REASON_NOT_REPRODUCED",
+              "CLOSE_REASON_RESOURCE_DELETED",
+              "CLOSE_REASON_ACCESS_LOST",
+              "CLOSE_REASON_RULE_DELETED"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "cnapp_finding_get",
+      "profile": "object-get/1",
+      "object_kind": "finding",
+      "upstream_name": "finding.get",
+      "cli": {
+        "verb": "finding-get"
+      },
+      "title": "Get a finding by ID",
+      "description": {
+        "ru": "Получить проблему по ID. Закрытие не доказывает исправление. Проверьте close_reason.",
+        "en": "Get a finding by ID. Closure does not prove a fix. Check close_reason."
+      },
+      "project_proof": "object",
+      "id": {
+        "ru": "ID объекта",
+        "en": "Object ID",
+        "minLength": 36,
+        "maxLength": 36,
+        "format": "uuid"
+      },
+      "fields": [
+        {
+          "name": "rule_id",
+          "type": "string",
+          "ru": "ID правила",
+          "en": "Rule id",
+          "maxLength": 512
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "ru": "Статус",
+          "en": "Status",
+          "maxLength": 128,
+          "enum": [
+            "FINDING_STATUS_UNSPECIFIED",
+            "FINDING_STATUS_OPEN",
+            "FINDING_STATUS_SUPPRESSED",
+            "FINDING_STATUS_CLOSED"
+          ]
+        },
+        {
+          "name": "severity",
+          "type": "string",
+          "ru": "Критичность",
+          "en": "Severity",
+          "maxLength": 128,
+          "enum": [
+            "SEVERITY_UNSPECIFIED",
+            "SEVERITY_LOW",
+            "SEVERITY_MEDIUM",
+            "SEVERITY_HIGH",
+            "SEVERITY_CRITICAL"
+          ]
+        },
+        {
+          "name": "category",
+          "type": "string",
+          "ru": "Категория",
+          "en": "Category",
+          "maxLength": 128,
+          "enum": [
+            "RULE_CATEGORY_UNSPECIFIED",
+            "RULE_CATEGORY_SECURITY",
+            "RULE_CATEGORY_RESILIENCE",
+            "RULE_CATEGORY_COMPLIANCE",
+            "RULE_CATEGORY_GOVERNANCE",
+            "RULE_CATEGORY_COST",
+            "RULE_CATEGORY_OPERATIONS"
+          ]
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "ru": "Имя",
+          "en": "Name",
+          "maxLength": 512
+        },
+        {
+          "name": "opened_at",
+          "type": "string",
+          "ru": "Обнаружено",
+          "en": "Opened at",
+          "maxLength": 128
+        },
+        {
+          "name": "last_seen_at",
+          "type": "string",
+          "ru": "Последняя проверка",
+          "en": "Last seen at",
+          "maxLength": 128
+        },
+        {
+          "name": "closed_at",
+          "type": "string",
+          "ru": "Закрыто",
+          "en": "Closed at",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "close_reason",
+          "type": "string",
+          "ru": "Причина закрытия",
+          "en": "Close reason",
+          "maxLength": 128,
+          "optional": true,
+          "enum": [
+            "CLOSE_REASON_UNSPECIFIED",
+            "CLOSE_REASON_NOT_REPRODUCED",
+            "CLOSE_REASON_RESOURCE_DELETED",
+            "CLOSE_REASON_ACCESS_LOST",
+            "CLOSE_REASON_RULE_DELETED"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "cnapp_resource_list",
+      "profile": "object-list/1",
+      "object_kind": "resource",
+      "upstream_name": "resource.list",
+      "cli": {
+        "verb": "resource-list"
+      },
+      "title": "List resources",
+      "description": {
+        "ru": "Ресурсы проекта.",
+        "en": "List resources."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "states",
+          "type": "string",
+          "ru": "Состояние",
+          "en": "States",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "services",
+          "type": "string",
+          "ru": "Сервис",
+          "en": "Services",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "resource_types",
+          "type": "string",
+          "ru": "Тип",
+          "en": "Resource types",
+          "max_length": 128,
+          "min_length": 1
+        }
+      ],
+      "item": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "service",
+            "type": "string",
+            "ru": "Сервис",
+            "en": "Service",
+            "maxLength": 128
+          },
+          {
+            "name": "resource_type",
+            "type": "string",
+            "ru": "Тип",
+            "en": "Resource type",
+            "maxLength": 128
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "ru": "Имя",
+            "en": "Name",
+            "maxLength": 512
+          },
+          {
+            "name": "state",
+            "type": "string",
+            "ru": "Состояние",
+            "en": "State",
+            "maxLength": 128,
+            "enum": [
+              "RESOURCE_STATE_UNSPECIFIED",
+              "RESOURCE_STATE_PRESENT",
+              "RESOURCE_STATE_ABSENT"
+            ]
+          },
+          {
+            "name": "absence_reason",
+            "type": "string",
+            "ru": "Причина отсутствия",
+            "en": "Absence reason",
+            "maxLength": 128,
+            "optional": true,
+            "enum": [
+              "ABSENCE_REASON_UNSPECIFIED",
+              "ABSENCE_REASON_NOT_FOUND",
+              "ABSENCE_REASON_ACCESS_LOST"
+            ]
+          },
+          {
+            "name": "created_at",
+            "type": "string",
+            "ru": "Создано",
+            "en": "Created at",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "source_created_at",
+            "type": "string",
+            "ru": "Создано в сервисе",
+            "en": "Source created at",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "last_seen_at",
+            "type": "string",
+            "ru": "Последняя проверка",
+            "en": "Last seen at",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "deleted_at",
+            "type": "string",
+            "ru": "Удалено",
+            "en": "Deleted at",
+            "maxLength": 128,
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "cnapp_resource_get",
+      "profile": "object-get/1",
+      "object_kind": "resource",
+      "upstream_name": "resource.get",
+      "cli": {
+        "verb": "resource-get"
+      },
+      "title": "Get a resource by ID",
+      "description": {
+        "ru": "Получить ресурс по ID.",
+        "en": "Get a resource by ID."
+      },
+      "project_proof": "object",
+      "id": {
+        "ru": "ID объекта",
+        "en": "Object ID",
+        "minLength": 36,
+        "maxLength": 36,
+        "format": "uuid"
+      },
+      "fields": [
+        {
+          "name": "service",
+          "type": "string",
+          "ru": "Сервис",
+          "en": "Service",
+          "maxLength": 128
+        },
+        {
+          "name": "resource_type",
+          "type": "string",
+          "ru": "Тип",
+          "en": "Resource type",
+          "maxLength": 128
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "ru": "Имя",
+          "en": "Name",
+          "maxLength": 512
+        },
+        {
+          "name": "state",
+          "type": "string",
+          "ru": "Состояние",
+          "en": "State",
+          "maxLength": 128,
+          "enum": [
+            "RESOURCE_STATE_UNSPECIFIED",
+            "RESOURCE_STATE_PRESENT",
+            "RESOURCE_STATE_ABSENT"
+          ]
+        },
+        {
+          "name": "absence_reason",
+          "type": "string",
+          "ru": "Причина отсутствия",
+          "en": "Absence reason",
+          "maxLength": 128,
+          "optional": true,
+          "enum": [
+            "ABSENCE_REASON_UNSPECIFIED",
+            "ABSENCE_REASON_NOT_FOUND",
+            "ABSENCE_REASON_ACCESS_LOST"
+          ]
+        },
+        {
+          "name": "created_at",
+          "type": "string",
+          "ru": "Создано",
+          "en": "Created at",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "source_created_at",
+          "type": "string",
+          "ru": "Создано в сервисе",
+          "en": "Source created at",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "last_seen_at",
+          "type": "string",
+          "ru": "Последняя проверка",
+          "en": "Last seen at",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "deleted_at",
+          "type": "string",
+          "ru": "Удалено",
+          "en": "Deleted at",
+          "maxLength": 128,
+          "optional": true
+        }
+      ]
+    },
+    {
+      "name": "cnapp_exception_list",
+      "profile": "object-list/1",
+      "object_kind": "exception",
+      "upstream_name": "exception.list",
+      "cli": {
+        "verb": "exception-list"
+      },
+      "title": "List exceptions",
+      "description": {
+        "ru": "Исключения проекта.",
+        "en": "List exceptions."
+      },
+      "project_proof": "object",
+      "args": [
+        {
+          "name": "statuses",
+          "type": "string",
+          "ru": "Статус",
+          "en": "Statuses",
+          "max_length": 128,
+          "min_length": 1,
+          "enum": [
+            "FINDING_EXCEPTION_STATUS_ENABLED",
+            "FINDING_EXCEPTION_STATUS_DISABLED",
+            "FINDING_EXCEPTION_STATUS_EXPIRED"
+          ]
+        },
+        {
+          "name": "rule_ids",
+          "type": "string",
+          "ru": "ID правила",
+          "en": "Rule ids",
+          "max_length": 128,
+          "min_length": 1
+        },
+        {
+          "name": "resource_ids",
+          "type": "string",
+          "ru": "ID ресурса",
+          "en": "Resource ids",
+          "max_length": 128,
+          "min_length": 1
+        }
+      ],
+      "item": {
+        "id": {
+          "ru": "ID объекта",
+          "en": "Object ID",
+          "minLength": 36,
+          "maxLength": 36,
+          "format": "uuid"
+        },
+        "fields": [
+          {
+            "name": "status",
+            "type": "string",
+            "ru": "Статус",
+            "en": "Status",
+            "maxLength": 128,
+            "enum": [
+              "FINDING_EXCEPTION_STATUS_UNSPECIFIED",
+              "FINDING_EXCEPTION_STATUS_ENABLED",
+              "FINDING_EXCEPTION_STATUS_DISABLED",
+              "FINDING_EXCEPTION_STATUS_EXPIRED"
+            ]
+          },
+          {
+            "name": "rule_id",
+            "type": "string",
+            "ru": "ID правила",
+            "en": "Rule id",
+            "maxLength": 512
+          },
+          {
+            "name": "rule_name",
+            "type": "string",
+            "ru": "Правило",
+            "en": "Rule name",
+            "maxLength": 512
+          },
+          {
+            "name": "expires_at",
+            "type": "string",
+            "ru": "Истекает",
+            "en": "Expires at",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "created_at",
+            "type": "string",
+            "ru": "Создано",
+            "en": "Created at",
+            "maxLength": 128,
+            "optional": true
+          },
+          {
+            "name": "updated_at",
+            "type": "string",
+            "ru": "Обновлено",
+            "en": "Updated at",
+            "maxLength": 128,
+            "optional": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "cnapp_exception_get",
+      "profile": "object-get/1",
+      "object_kind": "exception",
+      "upstream_name": "exception.get",
+      "cli": {
+        "verb": "exception-get"
+      },
+      "title": "Get an exception by ID",
+      "description": {
+        "ru": "Получить исключение по ID.",
+        "en": "Get an exception by ID."
+      },
+      "project_proof": "object",
+      "id": {
+        "ru": "ID объекта",
+        "en": "Object ID",
+        "minLength": 36,
+        "maxLength": 36,
+        "format": "uuid"
+      },
+      "fields": [
+        {
+          "name": "status",
+          "type": "string",
+          "ru": "Статус",
+          "en": "Status",
+          "maxLength": 128,
+          "enum": [
+            "FINDING_EXCEPTION_STATUS_UNSPECIFIED",
+            "FINDING_EXCEPTION_STATUS_ENABLED",
+            "FINDING_EXCEPTION_STATUS_DISABLED",
+            "FINDING_EXCEPTION_STATUS_EXPIRED"
+          ]
+        },
+        {
+          "name": "rule_id",
+          "type": "string",
+          "ru": "ID правила",
+          "en": "Rule id",
+          "maxLength": 512
+        },
+        {
+          "name": "rule_name",
+          "type": "string",
+          "ru": "Правило",
+          "en": "Rule name",
+          "maxLength": 512
+        },
+        {
+          "name": "expires_at",
+          "type": "string",
+          "ru": "Истекает",
+          "en": "Expires at",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "created_at",
+          "type": "string",
+          "ru": "Создано",
+          "en": "Created at",
+          "maxLength": 128,
+          "optional": true
+        },
+        {
+          "name": "updated_at",
+          "type": "string",
+          "ru": "Обновлено",
+          "en": "Updated at",
+          "maxLength": 128,
+          "optional": true
+        }
+      ]
+    }
+  ]
+}

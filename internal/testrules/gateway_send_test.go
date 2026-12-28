@@ -36,8 +36,17 @@ func gatewaySends(files map[string][]byte) error {
 		"mount.call exchange read":                        1,
 		"mount.plan exchange read":                        1,
 		"mount.send exchange write":                       1,
-		"mount.exchange sendMutation":                     1,
-		"mount.exchange read":                             1,
+		"mount.exchange invoke":                           1,
+		"mount.checkName exchange read":                   1,
+		"adapterHTTP DialContext":                         1,
+		"adapterDial DialContext":                         1,
+		"adapter.invoke execute":                          1,
+		"adapterCall.lookup execute":                      1,
+		"adapterCall.execute roundTrip":                   1,
+		"adapter.roundTrip Do":                            1,
+		"adapter.roundTrip NoteWriteStrict":               1,
+		"catalogTransport.invoke sendMutation":            1,
+		"catalogTransport.invoke read":                    1,
 	}
 	fs := token.NewFileSet()
 	render := func(n ast.Node) string {
@@ -73,9 +82,13 @@ func gatewaySends(files map[string][]byte) error {
 				k := owner + " " + sel.Sel.Name
 				c := calls[sel]
 				switch sel.Sel.Name {
-				case "post", "request", "Do", "RoundTrip", "sendMutation", "read", "NoteWriteStrict", "exchange", "send",
+				case "invoke", "execute", "roundTrip", "post", "request", "Do", "RoundTrip", "sendMutation", "read", "NoteWriteStrict", "exchange", "send",
 					"Post", "Head", "PostForm", "Dial", "DialTimeout", "DialTCP", "DialIP", "DialUDP", "DialWithDialer":
 				case "DialContext":
+					if owner == "adapterHTTP" && render(sel) == "tr.DialContext" && want[k] == 1 {
+						delete(want, k)
+						return true
+					}
 					if owner == "moduleHTTP" && render(sel) == "dialer.DialContext" && want[k] == 1 {
 						delete(want, k)
 						return true
@@ -165,14 +178,14 @@ func gatewaySends(files map[string][]byte) error {
 							// Forbid direct recursion on send-carrying methods.
 							if _, method, hasDot := strings.Cut(owner, "."); hasDot && method == sel.Sel.Name {
 								switch method {
-								case "sendMutation", "exchange", "send", "mutation", "post", "request":
+								case "invoke", "execute", "roundTrip", "sendMutation", "exchange", "send", "mutation", "post", "request":
 									inLoop = fmt.Errorf("recursive gateway send %s at %v", owner, fs.Position(sel.Pos()))
 									return
 								}
 							}
 							if loop {
 								switch sel.Sel.Name {
-								case "sendMutation", "exchange", "send", "mutation":
+								case "invoke", "execute", "roundTrip", "sendMutation", "exchange", "send", "mutation":
 									inLoop = fmt.Errorf("looped gateway send %s.%s at %v", owner, sel.Sel.Name, fs.Position(sel.Pos()))
 									return
 								case "post", "request", "Do", "RoundTrip":
@@ -195,6 +208,11 @@ func gatewaySends(files map[string][]byte) error {
 				checkLoops(fd.Body, false)
 				if inLoop != nil {
 					return inLoop
+				}
+			}
+			if ok && fd.Body != nil {
+				if err := checkAdapterPath(owner, fd.Body.List, render); err != nil {
+					return err
 				}
 			}
 			if owner != "session.read" && owner != "session.sendMutation" {
@@ -230,6 +248,63 @@ func gatewaySends(files map[string][]byte) error {
 	return nil
 }
 
+// The complete top-level statements are matched, so a closure, a second
+// caller, a method value or a conditional bypass cannot stand in for a send.
+func checkAdapterPath(owner string, stmts []ast.Stmt, render func(ast.Node) string) error {
+	contains := func(seq ...string) bool {
+		for i := 0; i+len(seq) <= len(stmts); i++ {
+			match := true
+			for j, want := range seq {
+				if render(stmts[i+j]) != want {
+					match = false
+					break
+				}
+			}
+			if match {
+				return true
+			}
+		}
+		return false
+	}
+	var safe bool
+	switch owner {
+	case "mount.exchange":
+		safe = contains("if (op.Profile == mutationProfile) != (begin != nil) {\n\treturn result, errOperation\n}", "result.out, result.sent, err = transport.invoke(ctx, op, args, token, pageKey, begin)")
+	case "adapter.invoke":
+		safe = contains("return call.execute(ctx, begin)")
+	case "adapterCall.lookup":
+		safe = contains("op := c.ops[name]", "if op.Profile != getProfile || !projectscope.IsNonZeroUUID(id) {\n\treturn nil, errIdentity\n}") &&
+			contains("out, _, err := child.execute(ctx, nil)")
+	case "adapterCall.execute":
+		safe = contains("resp, sent, err := c.roundTrip(ctx, req, c.op, begin)")
+	case "adapterHTTP":
+		safe = contains("tr := httpretry.NewBaseTransport()", "tr.Proxy = nil", "tr.DialContext = adapterDial")
+	case "adapterDial":
+		safe = contains(`addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)`, "if err != nil || !allPublic(addrs) {\n\treturn nil, errNetwork\n}", "dialer := net.Dialer{ControlContext: publicDestination}")
+	case "adapter.roundTrip":
+		const guard = `if write {
+	if begin == nil || req.Method == http.MethodGet {
+		return nil, false, errOperation
+	}
+	if err := begin(); err != nil {
+		return nil, false, err
+	}
+	if err := httpretry.NoteWriteStrict(ctx); err != nil {
+		return nil, false, err
+	}
+} else if begin != nil || req.Method != http.MethodGet || op.Profile != getProfile && op.Profile != listProfile {
+	return nil, false, errOperation
+}`
+		safe = contains("write := op.Profile == mutationProfile", guard, "resp, err := client.Do(req)")
+	default:
+		return nil
+	}
+	if !safe {
+		return fmt.Errorf("unsafe adapter path %s", owner)
+	}
+	return nil
+}
+
 func directExchange(body *ast.BlockStmt, call *ast.CallExpr) bool {
 	for _, stmt := range body.List {
 		if a, ok := stmt.(*ast.AssignStmt); ok && len(a.Rhs) == 1 && a.Rhs[0] == call {
@@ -257,6 +332,23 @@ func TestGatewaySend(t *testing.T) {
 	}
 	if err := gatewaySends(files); err != nil {
 		t.Fatal(err)
+	}
+	for _, m := range []struct{ file, old, replacement string }{
+		{"adapter_transport.go", "httpretry.NoteWriteStrict(ctx)", "httpretry.NoteWrite(ctx)"},
+		{"adapter_transport.go", "req.Method != http.MethodGet", "req.Method == http.MethodGet"},
+		{"adapter_transport.go", "if err := begin();", "if err := error(nil);"},
+		{"adapter_transport.go", "resp, err := client.Do(req)", "client.Do(req); resp, err := client.Do(req)"},
+		{"adapter_transport.go", "tr.DialContext = adapterDial", "tr.DialContext = nil"},
+		{"adapter_transport.go", "ControlContext: publicDestination", "ControlContext: nil"},
+		{"adapter.go", "child.execute(ctx, nil)", "child.execute(ctx, begin)"},
+		{"adapter.go", "op.Profile != getProfile || !projectscope.IsNonZeroUUID(id)", "!projectscope.IsNonZeroUUID(id)"},
+		{"adapter.go", "return call.execute(ctx, begin)", "for { return call.execute(ctx, begin) }"},
+	} {
+		mutant := maps.Clone(files)
+		mutant[m.file] = bytes.Replace(files[m.file], []byte(m.old), []byte(m.replacement), 1)
+		if bytes.Equal(files[m.file], mutant[m.file]) || gatewaySends(mutant) == nil {
+			t.Fatalf("missing or undetected adapter mutation %s %s", m.file, m.old)
+		}
 	}
 	for _, bad := range []string{"nil", "httpretry.NoteWrite(s.ctx)"} {
 		mutant := maps.Clone(files)

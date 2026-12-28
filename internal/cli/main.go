@@ -503,7 +503,7 @@ func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 			}
 			cmd.SetContext(withModuleChecks(withRegistry(ctx, reg), checks, loadErr))
 			cmd.Root().SetContext(withRegistry(ctx, reg))
-			if err := checkModuleFlags(cmd); err != nil {
+			if err := checkModuleFlags(cmd, args); err != nil {
 				return err
 			}
 			if err := emptyFlagGiven(cmd); err != nil {

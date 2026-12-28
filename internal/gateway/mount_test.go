@@ -30,8 +30,6 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/mcp"
-	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 func writeFixture(t *testing.T, dir string, f fixture) {
@@ -104,13 +102,13 @@ func newBenchForHost(t *testing.T, host string) *bench {
 	return x
 }
 
-func (x *bench) registry(t *testing.T) *tools.Registry {
+func (x *bench) registry(t *testing.T) *TestRegistry {
 	t.Helper()
 	snap, reads, err := x.register()
 	if err != nil || len(reads) != 1 {
 		t.Fatalf("admission %v %v", err, snap.Rejected)
 	}
-	r, err := tools.NewWithExternal(func(o map[string]any) (*engine.Engine, error) {
+	r, err := NewTestRegistry(func(o map[string]any) (*engine.Engine, error) {
 		e := &engine.Engine{}
 		e.Config.ProjectID = gatewayworld.A
 		if p, ok := o["ProjectID"].(string); ok {
@@ -125,7 +123,7 @@ func (x *bench) registry(t *testing.T) *tools.Registry {
 	return r
 }
 
-func (x *bench) handler(t *testing.T) tools.Handler {
+func (x *bench) handler(t *testing.T) testHandler {
 	tool, ok := x.registry(t).Lookup("widget_item_get")
 	if !ok {
 		t.Fatal("missing read")
@@ -367,7 +365,7 @@ func TestUnsafeDirectoryAndFiles(t *testing.T) {
 func TestX12CoreIndependentModule(t *testing.T) {
 	x := newBench(t)
 	r := x.registry(t)
-	srv := mcp.NewWithRegistry(r, core)
+	srv := r.Server(core)
 	srv.SetReadOnly()
 	for _, groups := range [][]string{nil, {"all"}, {"vm"}, {"all", "widget"}, {"widget", "all"}, {"widget"}} {
 		if err := srv.SetToolsets(groups); err != nil {
@@ -397,7 +395,7 @@ func TestX12CoreIndependentModule(t *testing.T) {
 func TestStdioToTLS(t *testing.T) {
 	x := newBench(t)
 	r := x.registry(t)
-	srv := mcp.NewWithRegistry(r, core)
+	srv := r.Server(core)
 	srv.SetReadOnly()
 	for _, selected := range []bool{false, true} {
 		if selected {

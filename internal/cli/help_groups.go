@@ -54,6 +54,7 @@ var commandGroups = []struct {
 		[]string{"metrics", "audit", "billing", "org", "iam"}},
 	{"scenarios", "Scenarios: a compose project, a stack:", "Сценарии: compose-проект, стек:",
 		[]string{"init", "deploy", "status", "logs", "verify", "destroy", "cleanup", "stack"}},
+	{"embedded", "Built-in gateway:", "Встроенный шлюз:", embeddedGroups()},
 	{"setup", "Setup:", "Настройка:",
 		[]string{"login", "logout", "configure", "project", "whoami", "doctor", "intent", "history", "diag", "version", "completion", "help"}},
 	{"agents", "For AI agents:", "Для ИИ-агентов:",
