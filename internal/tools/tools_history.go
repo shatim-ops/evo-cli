@@ -320,6 +320,12 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 // External object kinds and operation suffixes use the manifest's field syntax.
 var historyIdent = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*$`)
 
+func validOfflineExternalTool(group, tool string) bool {
+	op, ok := strings.CutPrefix(tool, group+"_")
+	return externalGroup.MatchString(group) && !reservedExternalGroups()[group] &&
+		ok && len(tool) <= 64 && op != "help" && historyIdent.MatchString(op)
+}
+
 // historyCheck also runs without a module catalog. Keep external lines in
 // their own namespace so they cannot settle a built-in resource.
 func (s *Registry) historyCheck(l history.Line) bool {
@@ -335,12 +341,7 @@ func (s *Registry) historyCheck(l history.Line) bool {
 	}
 
 	group, kind, hasSlash := strings.Cut(l.Kind, "/")
-	if !hasSlash || !externalGroup.MatchString(group) || reservedExternalGroups()[group] ||
-		len(kind) > 64 || !historyIdent.MatchString(kind) {
-		return false
-	}
-	op, ok := strings.CutPrefix(l.Tool, group+"_")
-	if !ok || len(l.Tool) > 64 || op == "help" || !historyIdent.MatchString(op) {
+	if !hasSlash || !validOfflineExternalTool(group, l.Tool) || len(kind) > 64 || !historyIdent.MatchString(kind) {
 		return false
 	}
 	// A mounted group must declare the operation, even when a toolset

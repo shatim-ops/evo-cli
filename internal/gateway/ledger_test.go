@@ -196,7 +196,7 @@ func TestLedgerRoundTrip(t *testing.T) {
 		{"create", "created", map[string]any{"name": "new", "tags": []any{"x,y", "z"}}},
 		{"update", "updated", map[string]any{"id": "e-1", "amount": json.Number("9007199254740991"), "active": false}},
 		{"run", "accepted", map[string]any{"id": "e-1"}},
-		{"delete", "deleted", map[string]any{"id": "e-1"}},
+		{"delete", "deletion_requested", map[string]any{"id": "e-1"}},
 	} {
 		h, args := ledgerPreview(t, r, tc.verb, tc.args)
 		text, bad := h(t.Context(), args)
@@ -377,6 +377,83 @@ func TestMutationTimeoutAfterCount(t *testing.T) {
 	}
 }
 
+func TestDeleteReadBack(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		live, hidden bool
+	}{
+		{"hidden", true, true},
+		{"absent", false, false},
+		{"visible", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, r := newLedger(t)
+			h, args := ledgerPreview(t, r, "delete", doc{"id": "X"})
+			x.Configure(variant{Ledger: true, DeferDelete: tc.live, BeforeMutation: func() {
+				x.Configure(variant{Ledger: true, HideReads: tc.hidden})
+			}})
+			text, bad := h(t.Context(), args)
+			out := parseDoc(t, text)
+			next := doc{"project_id": gatewayworld.A, "id": "X"}
+			if bad || out["status"] != "deletion_requested" || out["next_tool"] != "ledger_entry_get" || !maps.Equal(next, out["next_args"].(doc)) {
+				t.Errorf("unconfirmed deletion: %s", text)
+			}
+			if got := x.Snapshot(); got.ToolCalls != 4 || got.Writes != 1 || (x.Entry(gatewayworld.A, "X") != nil) != tc.live {
+				t.Fatalf("wrong provider state: %+v", got)
+			}
+			pending := intent.Pending(intent.Dir(r.StateDir()))
+			if len(pending) != 1 || !pending[0].Sent || !pending[0].Ended || pending[0].TargetID != "X" {
+				t.Fatal("missing open delete receipt")
+			}
+			if tc.hidden {
+				if text, bad := h(t.Context(), next); !bad || parseDoc(t, text)["reason"] != "NOT_FOUND" {
+					t.Fatal(text)
+				}
+				x.Configure(variant{Ledger: true})
+			}
+			if tc.live {
+				text, _ = h(t.Context(), next)
+				if !strings.Contains(text, pending[0].ID) || parseDoc(t, text)["interrupted"] == nil || x.Snapshot().Mutations != 1 {
+					t.Fatal("repeat did not warn about the same receipt")
+				}
+			}
+		})
+	}
+}
+
+func TestHiddenRetryKeepsEarlierReceipt(t *testing.T) {
+	for _, verb := range []string{"delete", "update"} {
+		t.Run(verb, func(t *testing.T) {
+			x, r := newLedger(t)
+			input := doc{"id": "X"}
+			if verb == "update" {
+				input["amount"] = 7
+			}
+			h, args := ledgerPreview(t, r, verb, input)
+			x.Configure(variant{Ledger: true, MutationFault: gatewayworld.Drop})
+			if text, bad := h(t.Context(), args); !bad || parseDoc(t, text)["reason"] != "API_UNREACHABLE" {
+				t.Fatal(text)
+			}
+			dir := intent.Dir(r.StateDir())
+			old := intent.Pending(dir)
+			if len(old) != 1 {
+				t.Fatal("missing interrupted call")
+			}
+			x.Configure(variant{Ledger: true, Reject: NotFoundOrHidden})
+			h, args = ledgerPreview(t, r, verb, input)
+			if text, bad := h(t.Context(), args); !bad || parseDoc(t, text)["reason"] != "NOT_FOUND" {
+				t.Fatal(text)
+			}
+			if got := x.Snapshot(); got.Mutations != 2 || got.Writes != 0 {
+				t.Fatal(got)
+			}
+			if left := intent.Pending(dir); len(left) != 1 || left[0].ID != old[0].ID {
+				t.Fatal("rejected retry lost the original receipt")
+			}
+		})
+	}
+}
+
 func TestDeleteVerification(t *testing.T) {
 	for _, interrupted := range []bool{false, true} {
 		x, r := newLedger(t)
@@ -402,7 +479,7 @@ func TestDeleteVerification(t *testing.T) {
 			t.Fatal(text)
 		}
 		text, bad = h(t.Context(), args)
-		if !bad || !strings.Contains(text, "NOT_FOUND") || x.Snapshot().Mutations != 1 || len(intent.Pending(intent.Dir(r.StateDir()))) != 0 {
+		if !bad || !strings.Contains(text, "NOT_FOUND") || x.Snapshot().Mutations != 1 || len(intent.Pending(intent.Dir(r.StateDir()))) != 1 {
 			t.Fatal(text)
 		}
 	}
@@ -472,7 +549,7 @@ func TestLedgerStdioToTLS(t *testing.T) {
 		{"create", "created", map[string]any{"name": "one", "access_code": secret}},
 		{"update", "updated", map[string]any{"id": "e-1", "active": false}},
 		{"run", "accepted", map[string]any{"id": "e-1"}},
-		{"delete", "deleted", map[string]any{"id": "e-1"}},
+		{"delete", "deletion_requested", map[string]any{"id": "e-1"}},
 	} {
 		preview := call(tc.verb, tc.args)
 		if preview["status"] != "confirmation_required" || preview["preview_id"] == nil || preview["preview"] == nil {

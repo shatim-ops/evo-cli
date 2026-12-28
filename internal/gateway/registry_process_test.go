@@ -69,8 +69,8 @@ func ledgerSteps() []step {
 		{"list", doc{"limit": float64(1), "page_token": "X"}, "", "", ""},
 		{"update", doc{"id": "e-1", "active": false, "amount": float64(47)}, "updated", "e-1", "get"},
 		{"run", doc{"id": "e-1"}, "accepted", "r-2", "list"},
-		{"delete", doc{"id": "e-1"}, "deleted", "e-1", "get"},
 		{"create", doc{"name": "two", "settings": doc{"nested": doc{"enabled": true}}}, "created", "e-3", "get"},
+		{"delete", doc{"id": "e-1"}, "deletion_requested", "e-1", "get"},
 	}
 }
 
@@ -102,8 +102,7 @@ func TestLedgerRegistryParity(t *testing.T) {
 			} else if !reflect.DeepEqual(baseline, replies) {
 				t.Fatal("projection differs from stdio")
 			}
-			// The provider fails after the effect. Verify the previous deletion stays
-			// settled and only this new call remains pending.
+			// Both the unconfirmed deletion and the lost update must survive offline inspection.
 			h.Configure(variant{Ledger: true, AfterStatus: 503, ProviderText: privateText})
 			args := doc{"project_id": gatewayworld.A, "id": "e-3", "amount": float64(31)}
 			if s != nil {
@@ -271,7 +270,7 @@ func (step step) run(h *harness, surface string, s *stdio) doc {
 		t.Fatalf("%s response %v", verb, answer)
 	}
 	if verb == "delete" {
-		if h.Entry(gatewayworld.A, step.id) != nil || answer["next_tool"] != nil || len(object) != 0 {
+		if h.Entry(gatewayworld.A, step.id) != nil || answer["next_tool"] != "ledger_entry_get" || !reflect.DeepEqual(answer["next_args"], args) || len(object) != 0 {
 			t.Fatal("unverified deletion")
 		}
 	} else if object["id"] != step.id || answer["next_tool"] != "ledger_entry_"+step.follow {
@@ -282,11 +281,19 @@ func (step step) run(h *harness, surface string, s *stdio) doc {
 	}
 	dir := intent.Dir(h.dir)
 	j, err := history.ReadAll(history.DirOf(dir), nil)
-	if err != nil || len(j.Lines) != after.Writes || len(intent.Pending(dir)) != 0 {
+	pending := intent.Pending(dir)
+	if err != nil || len(j.Lines) != after.Writes {
+		t.Fatal("wrong history count")
+	}
+	if verb == "delete" {
+		if len(pending) != 1 || pending[0].ID != receipt || !pending[0].Ended {
+			t.Fatal("missing delete receipt")
+		}
+	} else if len(pending) != 0 {
 		t.Fatal("wrong settlement count")
 	}
 	l := j.Lines[len(j.Lines)-1]
-	want := map[string]string{"create": history.Created, "update": history.Changed, "run": history.Changed, "delete": history.Deleted}
+	want := map[string]string{"create": history.Created, "update": history.Changed, "run": history.Changed, "delete": history.Unknown}
 	if l.IntentID != receipt || l.ResourceID != step.id || l.Tool != "ledger_entry_"+verb || l.Outcome != want[verb] {
 		t.Fatalf("wrong history %v", l)
 	}
@@ -299,7 +306,11 @@ func (h *harness) offline() {
 	h.mode = "offline"
 	dir := intent.Dir(h.dir)
 	pending := intent.Pending(dir)
-	if len(pending) != 1 || pending[0].TargetID != "e-3" {
+	receipts := map[string]string{}
+	for _, in := range pending {
+		receipts[in.TargetID] = in.ID
+	}
+	if len(pending) != 2 || receipts["e-1"] == "" || receipts["e-3"] == "" {
 		t.Fatal("wrong pending ID")
 	}
 	for _, pruned := range []bool{false, true} {
@@ -312,8 +323,19 @@ func (h *harness) offline() {
 			}
 		}
 		code, out, diag := h.run([]string{"history", "--json"}, "", nil)
-		if code != 0 || !strings.Contains(parseDoc(t, diag)["warning"].(string), "ledger_entry_update") {
+		warnings := strings.Split(strings.TrimSpace(diag), "\n")
+		if code != 0 || len(warnings) != 2 {
 			t.Fatalf("history exit=%d %s", code, diag)
+		}
+		// Both calls have the same timestamp on the fixture clock.
+		for i, line := range warnings {
+			warnings[i] = parseDoc(t, line)["warning"].(string)
+		}
+		slices.Sort(warnings)
+		for i, tool := range []string{"ledger_entry_delete", "ledger_entry_update"} {
+			if !strings.Contains(warnings[i], tool) {
+				t.Fatalf("missing warning for %s", tool)
+			}
 		}
 		d := parseDoc(t, out)
 		lines := d["lines"].([]any)
@@ -321,41 +343,42 @@ func (h *harness) offline() {
 			t.Fatalf("missing history: %d", len(lines))
 		}
 		live := d["live"].([]any)
-		if len(live) != 2 {
+		want := map[string]map[string]string{
+			"e-1": {history.Created: "ledger_entry_create", history.Unknown: "ledger_entry_delete"},
+			"e-3": {history.Created: "ledger_entry_create", history.Unknown: "ledger_entry_update"},
+		}
+		if len(live) != 4 {
 			t.Fatalf("wrong live rows %v", live)
 		}
-		found := false
 		for _, entry := range live {
 			row := entry.(doc)
-			if row["resource_id"] != "e-3" || row["kind"] != "ledger/entry" {
-				t.Fatal("deleted ID still live")
+			id, outcome := row["resource_id"].(string), row["outcome"].(string)
+			if row["kind"] != "ledger/entry" || row["tool"] != want[id][outcome] || outcome == history.Unknown && row["intent_id"] != receipts[id] {
+				t.Fatalf("wrong live row %v", row)
 			}
-			if row["intent_id"] == pending[0].ID && row["outcome"] == history.Unknown {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatal("lost unknown outcome")
+			delete(want[id], outcome)
 		}
 		code, out, diag = h.run([]string{"doctor", "--json"}, "", nil)
 		if code != 2 || diag == "" {
 			t.Fatalf("offline doctor exit=%d", code)
 		}
-		journal, cut := false, false
+		journal, deletion, update := false, false, false
 		for _, c := range parseDoc(t, out)["checks"].([]any) {
 			check := c.(doc)
 			if check["name"] == "journal of changes" && check["status"] == "ok" {
 				journal = true
 			}
-			if check["name"] == "pending operation" && strings.Contains(check["detail"].(string), "ledger_entry_update") {
-				cut = true
+			if check["name"] == "pending operation" {
+				detail := check["detail"].(string)
+				deletion = deletion || strings.Contains(detail, "ledger_entry_delete")
+				update = update || strings.Contains(detail, "ledger_entry_update")
 			}
 		}
-		if !journal || !cut {
-			t.Fatalf("offline doctor journal=%v pending=%v: %s", journal, cut, out)
+		if !journal || !deletion || !update {
+			t.Fatalf("missing journal or pending operations: %s", out)
 		}
 	}
-	if h.Snapshot() != before || len(intent.Pending(dir)) != 1 {
+	if h.Snapshot() != before || !reflect.DeepEqual(intent.Pending(dir), pending) {
 		t.Fatal("offline inspection changed state")
 	}
 }

@@ -97,7 +97,7 @@ func (m *mount) send(ctx context.Context, mod Module, op Operation, args map[str
 	out["next_tool"], out["next_args"] = read.Name, next
 	// The mutation has already succeeded. The follow-up gets its own
 	// session and deadline, and cannot turn success into a retry.
-	_, check := m.exchange(ctx, mod, read, next, secrets, readBudget, nil)
+	m.exchange(ctx, mod, read, next, secrets, readBudget, nil)
 	switch mu.Kind {
 	case "create":
 		out["status"] = "created"
@@ -106,12 +106,8 @@ func (m *mount) send(ctx context.Context, mod Module, op Operation, args map[str
 	case "action":
 		out["status"] = "accepted"
 	case "delete":
+		// A read cannot distinguish deletion from revoked access.
 		out["status"] = "deletion_requested"
-		if check == errAbsent && read.Profile == getProfile && read.ObjectKind == op.ObjectKind {
-			out["status"] = "deleted"
-			delete(out, "next_tool")
-			delete(out, "next_args")
-		}
 	}
 	if reflected(out, result.token, secrets) {
 		return failureReply(clerrors.CodeAPIError, mu.unknownOutcome())

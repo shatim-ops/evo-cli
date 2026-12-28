@@ -203,3 +203,56 @@ func TestPendingNotes_ManualReviewSummaryCount_StaticKey(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalManualReview(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	f := sampleFixture(t, "delete", "profile")
+	f.interrupt()
+	eng, err := f.reg.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := eng.Config
+	load := func() (*intent.ManualSnapshot, error) {
+		return intent.PreviewManual(f.root, f.record.ID, cfg.Profile)
+	}
+	snap, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	if err := CheckManualIntentScope(snap.Record, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := snap.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*intent.Intent){
+		"target":    func(in *intent.Intent) { in.TargetID = "b" },
+		"project":   func(in *intent.Intent) { in.ProjectID = "" },
+		"operation": func(in *intent.Intent) { in.Operation = "sample_update" },
+		"builtin": func(in *intent.Intent) {
+			in.Tool, in.Operation, in.Name, in.Target = "redis_create", "redis_create", "cache", ""
+		},
+		"ambiguous": func(in *intent.Intent) {
+			in.ExternalCanon = []byte(`{"id":"b","id":"a","project_id":"` + sampleProject + `"}`)
+		},
+		"keyless":   func(in *intent.Intent) { in.TokenSource = "file" },
+		"arguments": func(in *intent.Intent) { in.ExternalCanon = nil },
+	} {
+		in := snap.Record
+		change(&in)
+		if CheckManualIntentScope(in, cfg) == nil {
+			t.Errorf("accepted invalid %s", name)
+		}
+	}
+	if err := snap.Apply(t.Context(), load); err != nil {
+		t.Fatal(err)
+	}
+	if notes := f.reg.PendingNotes(f.root); len(notes) != 1 || notes[0] != manualClosedSummary(1, false) {
+		t.Fatalf("review not reflected in diagnostics: %v", notes)
+	}
+	if !strings.Contains(toJSON(f.call("")["interrupted"]), f.record.ID) || f.sent != 1 {
+		t.Fatal("local review bypassed repeat protection")
+	}
+}

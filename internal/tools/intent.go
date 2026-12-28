@@ -197,7 +197,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			switch {
 			case !rec.Sent && !callSent(ctx):
 				intent.Discard(rec)
-			case isErr && externalOutcomeUnknown(ctx, answer):
+			case isErr && externalOutcomeUnknown(ctx, answer), !isErr && out.Result == history.Unknown:
 				intent.End(rec, out)
 			default:
 				intent.Close(rec, out)
@@ -3831,7 +3831,13 @@ func answerLocalTimeout(answer string) bool {
 }
 
 func externalOutcomeUnknown(ctx context.Context, answer string) bool {
-	return callerErr(ctx) != nil || answerOutcomeUnknown(answer) || answerReason(answer) == ""
+	// An explicit rejection concerns only this attempt, even if the caller
+	// cancelled while the reply was arriving.
+	reason := answerReason(answer)
+	if reason == clierrors.CodeNotFound {
+		return false
+	}
+	return callerErr(ctx) != nil || answerOutcomeUnknown(answer) || reason == ""
 }
 
 func answerOutcomeUnknown(answer string) bool {
@@ -3993,8 +3999,9 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	var named []intent.Intent
 	engines := map[string]*engine.Engine{}
+	hasDecisions := intent.HasManualDecisions()
 	engineFor := func(in intent.Intent) *engine.Engine {
-		if in.External {
+		if in.External && (!hasDecisions || in.TokenSource != "profile") {
 			return nil
 		}
 		project := ""
@@ -4008,7 +4015,6 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 		}
 		return eng
 	}
-	hasDecisions := intent.HasManualDecisions()
 	manuallyClosed := 0
 	retained := false
 	for _, in := range records {

@@ -480,18 +480,13 @@ func (r *Registry) externalPlanner(t Tool) Planner {
 			return nil, r.intentWriteError(t.Name, scanErr)
 		}
 		if missing {
-			if len(cut) > 0 {
-				if !isDryRun(ctx) {
-					if err := r.closeExternal(ctx, cut); err != nil {
-						return nil, err
-					}
-				}
-				if op.MutationKind == "update" {
-					return nil, err
-				}
-				return nil, clierrors.New(clierrors.CodeNotFound, i18n.T("Object not found. The previous deletion may have succeeded.", "Объект не найден. Предыдущее удаление могло пройти."), "")
+			if len(cut) == 0 {
+				return nil, err
 			}
-			return nil, err
+			return nil, clierrors.New(clierrors.CodeNotFound, i18n.Tf(
+				"Object not found or hidden. Earlier receipts remain open. Check access and object state. After verification, use %q on macOS or Linux to close local review of profile receipts.",
+				"Объект не найден или скрыт. Прежние квитанции остаются открытыми. Проверьте доступ и состояние объекта. После сверки на macOS или Linux закройте локальный разбор квитанций профиля командой %q.",
+				manualReviewCommand("<id>")), "")
 		}
 		if len(running) > 0 {
 			return nil, externalBusy()
@@ -602,8 +597,7 @@ func (r *Registry) executeExternal(ctx context.Context, t Tool, input map[string
 	// A definite rejection settles only the new attempt. An unknown
 	// outcome replaces the earlier receipt while the new owner lock is held.
 	sent := callSent(ctx)
-	absent := (op.MutationKind == "delete" || op.MutationKind == "update") && answerReason(text) == clierrors.CodeNotFound
-	if sent && len(cut) != 0 && (!failed || absent || externalOutcomeUnknown(ctx, text)) {
+	if sent && len(cut) != 0 && (!failed || externalOutcomeUnknown(ctx, text)) {
 		if err := r.closeExternal(ctx, cut); err != nil {
 			config.Warn(i18n.T("Could not close a previous module call. Check the history before retrying.",
 				"Не удалось закрыть прежний вызов модуля. Проверьте историю перед повтором."))
