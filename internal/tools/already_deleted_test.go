@@ -353,10 +353,12 @@ func TestAlreadyDeleted_Answer(t *testing.T) {
 // The repository card carries counters but has no lifecycle status.
 // The application card does have a state and a required branch.
 func embeddedDeleteCard(w http.ResponseWriter, id, project, status string, repository bool) {
-	card := map[string]any{"id": id, "name": liveName, "project_id": project}
+	card := map[string]any{"id": id, "name": liveName}
 	if repository {
+		card["clone"] = map[string]string{"repo_path": project + "/" + liveName}
 		card["type"], card["size"], card["branches_count"], card["commits_count"] = "git", 0, 0, 0
 	} else {
+		card["project_id"] = project
 		card["branch"], card["status"] = "main", status
 	}
 	w.Header().Set("Content-Type", "application/json")

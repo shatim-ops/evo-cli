@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -78,6 +79,105 @@ func TestAdapterRunOwner(t *testing.T) {
 	}
 }
 
+func TestAdapterProjectPrefix(t *testing.T) {
+	const owner = "aaaaaaaa-0000-4000-8000-000000000001"
+	const path = owner + "/demo"
+	for _, tc := range []struct {
+		label string
+		value any
+		extra doc
+		want  error
+	}{
+		{"prefix only", path, nil, nil},
+		{"case folded UUID", strings.ToUpper(owner) + "/demo", nil, nil},
+		{"consistent owners", path, doc{"project_id": owner, "projectId": owner}, nil},
+		{"foreign", project + "/demo", nil, errIdentity},
+		{"foreign with matching project", project + "/demo", doc{"project_id": owner}, errIdentity},
+		{"zero UUID", projectscope.NilUUID + "/demo", nil, errIdentity},
+		{"missing separator", owner, nil, errIdentity},
+		{"empty suffix", owner + "/", nil, errIdentity},
+		{"nested", owner + "/a/b", nil, errIdentity},
+		{"dot", owner + "/.", nil, errIdentity},
+		{"parent", owner + "/..", nil, errIdentity},
+		{"blank", owner + "/ ", nil, errIdentity},
+		{"control", owner + "/a\nb", nil, errIdentity},
+		{"invisible", owner + "/a\u200bb", nil, errIdentity},
+		{"missing", nil, nil, errIdentity},
+		{"missing with matching project", nil, doc{"project_id": owner}, errIdentity},
+		{"wrong type", 1, nil, errIdentity},
+		{"conflicting project_id", path, doc{"project_id": project}, errIdentity},
+		{"conflicting projectId", path, doc{"projectId": project}, errIdentity},
+	} {
+		for _, name := range []string{"repo_git_list", "repo_git_get", "repo_git_create"} {
+			t.Run(name+"/"+tc.label, func(t *testing.T) {
+				row := doc{"id": object, "type": "git", "name": "demo"}
+				maps.Copy(row, tc.extra)
+				body := row
+				code := http.StatusOK
+				a := fixtureAdapter(t, "repo", func(*http.Request) (int, string) {
+					return code, string(encode(t, body))
+				})
+				op := a.mod.operation(name)
+				args := doc{"project_id": owner}
+				var begin func() error
+				if op.Profile == getProfile {
+					args["id"] = object
+					row["size"], row["branches_count"], row["commits_count"] = 0, 0, 0
+					if tc.value != nil {
+						row["clone"] = doc{"repo_path": tc.value}
+					}
+				} else if tc.value != nil {
+					row["uri"] = tc.value
+				}
+				switch op.Profile {
+				case listProfile:
+					// A bad second row must invalidate the entire page.
+					first := doc{"id": project, "type": "git", "name": "first", "uri": owner + "/first"}
+					body = doc{"total": 2, "repositories": []doc{first, row}}
+				case mutationProfile:
+					args["name"] = "demo"
+					code = http.StatusCreated
+					begin = func() error { return nil }
+				}
+				ctx := httpretry.CountWrites(t.Context(), nil)
+				out, sent, err := a.invoke(ctx, op, args, adapterBearer, [16]byte{1}, begin)
+				if err != tc.want || sent != (begin != nil) || (out == nil) != (tc.want != nil) {
+					t.Fatalf("sent=%v, output=%v, error=%v, want %v", sent, out, err, tc.want)
+				}
+				if err != nil {
+					return
+				}
+				item := out["module_answer"].(doc)
+				if op.Profile == listProfile {
+					item = item["items"].([]any)[1].(doc)
+				}
+				if item["id"] != object || item["name"] != "demo" || item["project_id"] != nil || item["uri"] != nil || item["clone"] != nil {
+					t.Fatalf("unexpected projection: %v", item)
+				}
+			})
+		}
+	}
+}
+
+func TestAdapterPrefixDeleteGuard(t *testing.T) {
+	// A matching ID must not permit deletion after a foreign guard read.
+	a := fixtureAdapter(t, "repo", func(req *http.Request) (int, string) {
+		if req.Method != http.MethodGet {
+			t.Fatal("sent a write after an unverified read")
+		}
+		return 200, string(encode(t, doc{
+			"id": object, "type": "git", "name": "demo", "clone": doc{"repo_path": object + "/demo"},
+			"size": 0, "branches_count": 0, "commits_count": 0,
+		}))
+	})
+	args := doc{"project_id": project, "id": object}
+	begin := func() error { t.Fatal("opened a receipt for a foreign object"); return nil }
+	ctx := httpretry.CountWrites(t.Context(), nil)
+	if out, sent, err := a.invoke(ctx, a.mod.operation("repo_git_delete"), args, adapterBearer, [16]byte{}, begin); out != nil || sent || err != errIdentity {
+		t.Fatalf("output=%v, sent=%t, error=%v", out, sent, err)
+	}
+}
+
 func TestAdapterWriteGuard(t *testing.T) {
 	n := 0
 	begin := func() error { n++; return nil }
@@ -128,7 +228,7 @@ func TestAdapterContinuation(t *testing.T) {
 				t.Fatalf("query %v", q)
 			}
 			calls++
-			return 200, fmt.Sprintf(`{"total":2,"repositories":[{"id":%q,"project_id":%q,"type":"git","name":"demo","default_branch":""}]}`, object, project)
+			return 200, fmt.Sprintf(`{"total":2,"repositories":[{"id":%q,"uri":%q,"type":"git","name":"demo","default_branch":""}]}`, object, project+"/demo")
 		})
 		out, _, err := a.invoke(t.Context(), a.mod.operation("repo_git_list"), args, adapterBearer, k, nil)
 		if err != nil {
@@ -429,6 +529,46 @@ func TestAdapterInvalidBindings(t *testing.T) {
 		}
 		if _, err := compileAdapter("wf", manifest, []byte(bad)); err == nil {
 			t.Errorf("accepted %s", change[1])
+		}
+	}
+}
+
+func TestAdapterInvalidPrefixBindings(t *testing.T) {
+	const prefix = `"prefix_path": "/uri"`
+	for _, tc := range []struct {
+		group, from string
+		bad         []string
+	}{
+		{"repo", ",\n          " + prefix, []string{""}},                             // Missing both selectors.
+		{"repo", `"kind": "object"` + "\n", []string{`"kind": "object", ` + prefix}}, // Empty response.
+		{"repo", prefix, []string{
+			`"prefix_path": "uri"`,
+			`"prefix_path": "/"`,
+			`"prefix_path": "/clone//repo_path"`,
+			`"prefix_path": "/uri/"`,
+			`"prefix_path": "", "path": "/project_id"`,
+			prefix + `, "path": "/project_id"`,
+			prefix + `, "zero_for_guarded_parent": true`,
+			prefix + `, "zero_for_guarded_parent": false`,
+			prefix + `, "lookup": "git.get"`,
+			prefix + `, "link": "/id"`,
+			prefix + `, "embedded_id": "/id"`,
+		}},
+		{"wf", `"kind": "parent"`, []string{`"kind": "parent", ` + prefix}},
+	} {
+		manifest, err := packFiles.ReadFile("packs/" + tc.group + "/manifest.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec, err := packFiles.ReadFile("packs/" + tc.group + "/adapter.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range tc.bad {
+			modified := change(t, spec, tc.from, bad)
+			if _, err := compileAdapter(tc.group, manifest, modified); !errors.Is(err, errBinding) {
+				t.Errorf("%s: %v, want invalid binding", bad, err)
+			}
 		}
 	}
 }

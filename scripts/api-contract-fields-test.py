@@ -2182,6 +2182,14 @@ class AdapterCoverage(unittest.TestCase):
         self.req["constants"]["mode"] = "other"
         self.assertTrue(self.findings())
 
+    def test_project_prefix_is_a_required_read(self):
+        self.route["response"]["project"] = {"kind": "object", "prefix_path": "/location/key"}
+        self.assertIn("adapter-reads", self.findings())
+        self.req["reads"].remove("items[].parent.project")
+        self.assertIn("adapter-reads", self.findings())
+        self.req["reads"].append("items[].location.key")
+        self.assertEqual(self.findings(), [])
+
     def test_extra_and_missing_operation(self):
         self.service["requests"].clear()
         self.assertIn("adapter-uncovered", self.findings())

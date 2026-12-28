@@ -100,14 +100,22 @@ type adapterResponse struct {
 		Equals   string `json:"equals"`
 		Required string `json:"required"`
 	} `json:"required_if"`
-	Project struct {
-		Kind                 string `json:"kind"`
-		Path                 string `json:"path"`
-		Link                 string `json:"link"`
-		Lookup               string `json:"lookup"`
-		EmbeddedID           string `json:"embedded_id"`
-		ZeroForGuardedParent bool   `json:"zero_for_guarded_parent"`
-	} `json:"project"`
+	Project adapterProject `json:"project"`
+}
+
+type adapterProject struct {
+	Kind       string `json:"kind"`
+	Path       string `json:"path"`
+	PrefixPath string `json:"prefix_path,omitempty"`
+	Link       string `json:"link"`
+	Lookup     string `json:"lookup"`
+	EmbeddedID string `json:"embedded_id"`
+	// A prefix proof must omit this parent option, even when false.
+	ZeroForGuardedParent *bool `json:"zero_for_guarded_parent,omitempty"`
+}
+
+func (p adapterProject) allowsZero() bool {
+	return p.ZeroForGuardedParent != nil && *p.ZeroForGuardedParent
 }
 
 var selector = regexp.MustCompile(`^(/[a-zA-Z][a-zA-Z0-9_]*){1,8}$`)
@@ -143,7 +151,7 @@ func (r adapterRoute) valid(ops map[string]Operation) bool {
 		}
 		return !slices.ContainsFunc(op.Args, func(a Argument) bool { return a.Ref != "" || strings.HasSuffix(a.Name, "_id") })
 	}
-	if p := r.Response.Project; p.ZeroForGuardedParent && (p.EmbeddedID != "/"+r.GuardArg || p.Link != "/"+get.ObjectKind+"/id") {
+	if p := r.Response.Project; p.allowsZero() && (p.EmbeddedID != "/"+r.GuardArg || p.Link != "/"+get.ObjectKind+"/id") {
 		return false
 	}
 	if r.NoRefs || r.Preflight != nil {
@@ -249,9 +257,50 @@ func (r adapterRequest) valid(op Operation) bool {
 	return true
 }
 
+func (p adapterProject) valid(op Operation, guarded, empty bool) bool {
+	if p.Kind != op.ProjectProof || p.Kind != "object" && p.Kind != "parent" {
+		return false
+	}
+	// With no response body the guard is the only possible proof.
+	if empty {
+		return guarded && p == (adapterProject{Kind: p.Kind})
+	}
+	if p.Kind == "object" {
+		if p.Link != "" || p.EmbeddedID != "" || p.Lookup != "" || p.ZeroForGuardedParent != nil {
+			return false
+		}
+		if p.PrefixPath != "" {
+			return p.Path == "" && selector.MatchString(p.PrefixPath)
+		}
+		return selector.MatchString(p.Path)
+	}
+	if p.PrefixPath != "" || p.Lookup == "" && !guarded {
+		return false
+	}
+	if p.Link == "" && (op.Profile == listProfile || p.EmbeddedID != "") {
+		return false
+	}
+	if p.Lookup != "" && (op.Profile != getProfile || p.Link == "" || p.Path == "") {
+		return false
+	}
+	for _, path := range []string{p.Path, p.Link, p.EmbeddedID} {
+		if path != "" && !selector.MatchString(path) {
+			return false
+		}
+	}
+	if p.allowsZero() {
+		parent, ok := strings.CutSuffix(p.Path, "/project_id")
+		return ok && op.Profile == listProfile && guarded && p.Lookup == "" &&
+			strings.Count(parent, "/") == 1 && p.Link == parent+"/id" && p.EmbeddedID == parent+"_id"
+	}
+	return true
+}
+
 func (r adapterResponse) valid(op Operation, guarded bool) bool {
-	p := r.Project
-	if p.Kind != op.ProjectProof || len(r.Success) == 0 || r.Empty != (op.Mutation != nil && op.Mutation.ResultMode == "empty") {
+	if len(r.Success) == 0 || r.Empty != (op.Mutation != nil && op.Mutation.ResultMode == "empty") {
+		return false
+	}
+	if !r.Project.valid(op, guarded, r.Empty) {
 		return false
 	}
 	for _, code := range r.Success {
@@ -262,32 +311,8 @@ func (r adapterResponse) valid(op Operation, guarded bool) bool {
 	if (op.Profile == listProfile) != (r.Items != "") || r.Items != "" && !selector.MatchString(r.Items) {
 		return false
 	}
-	for _, path := range []string{p.Path, p.Link, p.EmbeddedID} {
-		if path != "" && !selector.MatchString(path) {
-			return false
-		}
-	}
-	if p.ZeroForGuardedParent {
-		parent, ok := strings.CutSuffix(p.Path, "/project_id")
-		if !ok || p.Kind != "parent" || op.Profile != listProfile || !guarded || p.Lookup != "" ||
-			strings.Count(parent, "/") != 1 || p.Link != parent+"/id" || p.EmbeddedID != parent+"_id" {
-			return false
-		}
-	}
-	switch p.Kind {
-	case "object":
-		if p.Link != "" || p.EmbeddedID != "" || p.Lookup != "" || p.Path == "" && !r.Empty {
-			return false
-		}
-	case "parent":
-		if p.Lookup != "" && (op.Profile != getProfile || p.Link == "" || p.Path == "") || p.Lookup == "" && !guarded || op.Profile == listProfile && p.Link == "" || p.EmbeddedID != "" && p.Link == "" {
-			return false
-		}
-	default:
-		return false
-	}
 	if r.Empty {
-		return guarded && len(r.Fields)+len(r.Assert)+len(r.Require) == 0 && p.Link == "" && p.Path == ""
+		return len(r.Fields)+len(r.Assert)+len(r.Require) == 0
 	}
 	shape := op.ProviderOutputSchema()
 	if op.Profile == listProfile {

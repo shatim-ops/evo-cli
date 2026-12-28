@@ -494,7 +494,7 @@ func embeddedReadCard(req *http.Request) (string, int, error) {
 	case "/public-api/v1" + base + "run/":
 		maps.Copy(fields, map[string]any{"pipeline": map[string]any{"project_id": readCardProjectID, "id": readClusterID}, "pipeline_id": readClusterID, "status": "running", "branch": "card-probe-branch"})
 	case "/api/v1" + base + "repository/":
-		maps.Copy(fields, map[string]any{"project_id": readCardProjectID, "name": "card-probe-name", "type": "git", "size": 259, "branches_count": 3, "commits_count": 42})
+		maps.Copy(fields, map[string]any{"clone": map[string]string{"repo_path": readCardProjectID + "/card-probe-name"}, "name": "card-probe-name", "type": "git", "size": 259, "branches_count": 3, "commits_count": 42})
 	default:
 		return "", 0, fmt.Errorf("missing embedded card %s", p)
 	}
@@ -543,7 +543,8 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		if q.Get("offset") != offset || q.Get("search") != "demo" || q.Get("limit") != "1" || q.Get("type") != "git" || req.Header.Get("Authorization") != bearer {
 			return nil, fmt.Errorf("unexpected page or bearer")
 		}
-		body = fmt.Sprintf(`{"total":2,"repositories":[{"name":"demo-%s","id":%q,"project_id":%q,"type":"git"}]}`, offset, id, readCardProjectID)
+		name := "demo-" + offset
+		body = fmt.Sprintf(`{"total":2,"repositories":[{"name":%q,"id":%q,"uri":%q,"type":"git"}]}`, name, id, readCardProjectID+"/"+name)
 	case slices.Contains([]string{"cnapp.api.cloud.ru", "pipeline.cloud.ru", "repo.cloud.ru"}, req.URL.Host):
 		data, status, err := embeddedReadCard(req)
 		if err != nil {

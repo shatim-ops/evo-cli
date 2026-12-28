@@ -35,6 +35,23 @@ func matchesUUID(value any, id string) bool {
 	return ok && projectscope.IsNonZeroUUID(s) && strings.EqualFold(s, id)
 }
 
+// A qualified name proves ownership only in its original two-segment
+// form. Never normalize the path or expose its suffix as project evidence.
+func matchesPrefixUUID(value any, project string) (string, bool) {
+	s, ok := value.(string)
+	if !ok {
+		return "", false
+	}
+	prefix, rest, ok := strings.Cut(s, "/")
+	if !ok || !matchesUUID(prefix, project) {
+		return "", false
+	}
+	if rest == "." || rest == ".." || strings.Contains(rest, "/") || !safeText(rest) {
+		return "", false
+	}
+	return prefix, true
+}
+
 func consistentOwner(row map[string]any, project string) bool {
 	for _, k := range []string{"project_id", "projectId"} {
 		if value, present := row[k]; present && !matchesUUID(value, project) {
@@ -52,13 +69,21 @@ func (c *adapterCall) owner(ctx context.Context, row map[string]any) (string, er
 	if !consistentOwner(row, c.project) {
 		return "", errIdentity
 	}
+	if p.PrefixPath != "" {
+		value, exists := selectField(row, p.PrefixPath)
+		prefix, ok := matchesPrefixUUID(value, c.project)
+		if !exists || !ok {
+			return "", errIdentity
+		}
+		return prefix, nil
+	}
 	var owner string
 	if p.Path != "" {
 		value, exists := selectField(row, p.Path)
 		switch {
 		case exists && matchesUUID(value, c.project):
 			owner = value.(string)
-		case c.guard != nil && p.ZeroForGuardedParent && (!exists || value == projectscope.NilUUID):
+		case c.guard != nil && p.allowsZero() && (!exists || value == projectscope.NilUUID):
 		case !exists && p.Lookup != "":
 		default:
 			return "", errIdentity

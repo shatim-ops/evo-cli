@@ -127,18 +127,25 @@ func EmbeddedTakenResponse(r *http.Request, project, taken string) (*http.Respon
 		}
 	case "repo.cloud.ru":
 		base := "/api/v1/project/" + project
-		repository := object{"id": repoID, "project_id": project, "type": "git", "name": "project", "default_branch": "", "size": 0, "commits_count": 0, "branches_count": 0}
+		const repoName = "project"
+		repository := func(id, name string) object {
+			return object{"id": id, "type": "git", "name": name, "default_branch": "", "uri": project + "/" + name}
+		}
 		switch r.Method + " " + r.URL.Path {
 		case "GET " + base + "/repositories":
-			if taken != "" {
-				repository["id"], repository["name"] = taken, "web"
-			}
-			body = page("repositories", repository)
-			if r.URL.Query().Get("search") == "project" {
+			switch {
+			case r.URL.Query().Get("search") == repoName:
 				body = object{"repositories": []object{}, "total": 0}
+			case taken != "":
+				body = page("repositories", repository(taken, "web"))
+			default:
+				body = page("repositories", repository(repoID, repoName))
 			}
-		case "GET " + base + "/repository/" + repoID, "POST " + base + "/repository":
-			body = repository
+		case "GET " + base + "/repository/" + repoID:
+			body = object{"id": repoID, "type": "git", "name": repoName, "default_branch": "", "size": 0, "commits_count": 0, "branches_count": 0,
+				"clone": object{"repo_path": project + "/" + repoName}}
+		case "POST " + base + "/repository":
+			body = repository(repoID, repoName)
 		case "DELETE " + base + "/repository/" + repoID:
 		default:
 			return nil, false
