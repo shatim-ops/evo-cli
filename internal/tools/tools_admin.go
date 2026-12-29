@@ -344,7 +344,22 @@ func QuotaProbe(ctx context.Context, tp auth.TokenProvider, projectID string) er
 // handleOrgQuotas lists quota usages (limits vs usage) — useful for capacity
 // planning. Requires the caller to have customer/project quota permissions.
 func (s *Registry) handleOrgQuotas(ctx context.Context, args map[string]any) (string, bool) {
-	projectID := stringArg(args, "project_id")
+	rows, err := s.readOrgQuotas(ctx, stringArg(args, "project_id"))
+	if err != nil {
+		if errors.Is(err, engine.ErrQuotasForbidden) {
+			err = clierrors.Wrap(clierrors.CodeAPIError,
+				i18n.T("Access to organization quotas denied (HTTP 403).", "Доступ к квотам организации запрещён (HTTP 403)."),
+				i18n.T("This service account cannot read organization quotas. Check its roles at the organization level.",
+					"У сервисного аккаунта нет прав на чтение квот организации. Проверьте его роли на уровне организации."), err)
+		}
+		return errResult(err), true
+	}
+	return toJSON(map[string]any{"quota_usages": rows}), false
+}
+
+// readOrgQuotas returns complete, named usages for the direct read and the
+// PostgreSQL preview. Only a refusal of the first page identifies key scope.
+func (s *Registry) readOrgQuotas(ctx context.Context, projectID string) ([]map[string]any, error) {
 	url := quotaUsagesURL(projectID)
 	var raw []map[string]any
 	firstPage := true
@@ -394,24 +409,16 @@ func (s *Registry) handleOrgQuotas(ctx context.Context, args map[string]any) (st
 	})
 	if err != nil {
 		var he *adminHTTPError
-		if firstPage && errors.As(err, &he) && he.Status == http.StatusForbidden {
-			// reason is a code, as everywhere else; the phrase is the note
-			// (QA 20.10, QA-6).
-			return toJSON(map[string]any{
-				"status":       "unavailable",
-				"quota_usages": []any{},
-				"reason":       clierrors.CodeAPIError,
-				"note": i18n.T("this service account lacks customer/organization quota scope; quota usages are not readable with the current credentials",
-					"у сервисного аккаунта нет прав на квоты организации: использование квот этим ключом не прочитать"),
-				"detail": err.Error(),
-			}), false
+		if errors.As(err, &he) {
+			if !firstPage {
+				return nil, orgHTTPError(he)
+			}
+			if he.Status == http.StatusForbidden {
+				// Keep both the preview reason and the HTTP status for errResult.
+				return nil, errors.Join(engine.ErrQuotasForbidden, he)
+			}
 		}
-		// Preserve the service refusal on the first request. A missing
-		// continuation was already classified as an incomplete list.
-		if !firstPage && errors.As(err, &he) {
-			err = orgHTTPError(he)
-		}
-		return errResult(err), true
+		return nil, err
 	}
 	types := s.quotaTypes(ctx)
 	out := make([]map[string]any, 0, len(raw))
@@ -425,7 +432,7 @@ func (s *Registry) handleOrgQuotas(ctx context.Context, args map[string]any) (st
 		}
 		out = append(out, row)
 	}
-	return toJSON(map[string]any{"quota_usages": out}), false
+	return out, nil
 }
 
 // quotaTypes are the name, the unit and the product of each quota type

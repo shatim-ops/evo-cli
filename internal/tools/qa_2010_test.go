@@ -288,8 +288,7 @@ func TestQA15_GoodValuesPass(t *testing.T) {
 	}
 }
 
-// QA-6: у ответов isError=true путей refused, not_deletable_yet есть
-// reason из таблицы кодов; у org_quotas reason — код, фраза — в note.
+// Each refusal carries a machine-readable reason from the code table.
 func TestQA6_ReasonsOfRefusals(t *testing.T) {
 	// release_floating_ip: the address of a SNAT gateway, and one in use.
 	cloud := &natFIPCloud{}
@@ -317,13 +316,14 @@ func TestQA6_ReasonsOfRefusals(t *testing.T) {
 	if !clerrors.IsCode(m["reason"].(string)) {
 		t.Errorf("reason %v is not a code", m["reason"])
 	}
-	// org_quotas without the organization scope: not an error, reason a code.
+	// A quota refusal is an error even when the key works in the project.
 	rt := &contractRT{kind: "403"}
 	reg := contractReg(t, rt)
 	tl, _ := reg.Lookup("org_quotas")
 	text, isErr, _ = contractCall(tl, nil, 400*time.Millisecond)
 	m = qaDecode(t, text)
-	if isErr || m["status"] != "unavailable" || m["reason"] != clerrors.CodeAPIError || m["note"] == nil {
+	hint, _ := m["hint"].(string)
+	if !isErr || m["reason"] != clerrors.CodeAPIError || !strings.Contains(hint, "quota") || m["error"] == nil {
 		t.Errorf("org_quotas 403: %s", text)
 	}
 }

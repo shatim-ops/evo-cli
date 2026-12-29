@@ -62,11 +62,8 @@ func TestOrgQuotas_NameAndUnitOfEachQuota(t *testing.T) {
 	}
 }
 
-// A key without the organization's quota scope gets a note in the CLI's
-// language (D6; Astra's list #1835); status and reason stay machine words.
-func TestOrgQuotas_UnavailableNoteSpeaksCLILanguage(t *testing.T) {
+func TestOrgQuotas_ForbiddenHintSpeaksCLILanguage(t *testing.T) {
 	defer i18n.SetLang(i18n.Lang())
-	i18n.SetLang("ru")
 	f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Host != "organization.api.cloud.ru" {
 			return false
@@ -75,13 +72,19 @@ func TestOrgQuotas_UnavailableNoteSpeaksCLILanguage(t *testing.T) {
 		return true
 	}}
 	r := apiFakeRegistry(t, f)
-	m, text, isErr := callNamed(t, r, "org_quotas", nil)
-	if isErr || m["status"] != "unavailable" {
-		t.Fatalf("want the soft «unavailable»: %s", text)
-	}
-	note, _ := m["note"].(string)
-	if !strings.Contains(note, "квот") || strings.Contains(note, "lacks") {
-		t.Errorf("note in Russian CLI: %q", note)
+	for _, tc := range []struct{ lang, account, scope, quota string }{
+		{i18n.EN, "service account", "organization", "quota"},
+		{i18n.RU, "сервисного аккаунта", "организац", "квот"},
+	} {
+		i18n.SetLang(tc.lang)
+		m, text, isErr := callNamed(t, r, "org_quotas", nil)
+		if !isErr || m["reason"] != "API_ERROR" || m["http_status"] != float64(http.StatusForbidden) || m["access_denied"] != true {
+			t.Fatalf("%s: expected a quota access error: %s", tc.lang, text)
+		}
+		hint, _ := m["hint"].(string)
+		if !strings.Contains(hint, tc.account) || !strings.Contains(hint, tc.scope) || !strings.Contains(hint, tc.quota) {
+			t.Errorf("%s: missing localized quota permissions in hint: %q", tc.lang, hint)
+		}
 	}
 }
 
@@ -92,22 +95,21 @@ func TestOrgQuotas_CompletePagesAndFirstPageScope(t *testing.T) {
 	for _, tc := range []struct {
 		name, initial, last               string
 		firstStatus, lastStatus, wantRows int
-		unavailable                       bool
 	}{
-		{"same type distinct owners", first, second, 200, 200, 2, false},
-		{"explicit empty", `{"usages":[]}`, "", 200, 0, 0, false},
-		{"protobuf empty", "{}", "", 200, 0, 0, false},
-		{"empty intermediate", `{"usages":[],"next_page_token":"p2"}`, second, 200, 200, 1, false},
-		{"first 404", `{"message":"not found"}`, "", 404, 0, -1, false},
-		{"first actual 403", `{"message":"refused"}`, "", 403, 0, 0, true},
-		{"400 mentioning permission and 403", `{"message":"permission lookup 403"}`, "", 400, 0, -1, false},
-		{"same 403 later", first, `{"message":"no permission"}`, 200, 403, -1, false},
-		{"later 404", first, `{"message":"not found"}`, 200, 404, -1, false},
-		{"missing continuation HTTP representation", first, "", 200, 204, -1, false},
-		{"bad later token", first, `{"usages":[],"next_page_token":false}`, 200, 200, -1, false},
-		{"null later array", first, `{"usages":null}`, 200, 200, -1, false},
-		{"null mix", first, `{"usages":[{},null]}`, 200, 200, -1, false},
-		{"ignored token", first, `{"usages":[` + one + `]}`, 200, 200, -1, false},
+		{"same type distinct owners", first, second, 200, 200, 2},
+		{"explicit empty", `{"usages":[]}`, "", 200, 0, 0},
+		{"protobuf empty", "{}", "", 200, 0, 0},
+		{"empty intermediate", `{"usages":[],"next_page_token":"p2"}`, second, 200, 200, 1},
+		{"first 404", `{"message":"not found"}`, "", 404, 0, -1},
+		{"first actual 403", `{"message":"not found"}`, "", 403, 0, -1},
+		{"400 mentioning permission and 403", `{"message":"permission lookup 403"}`, "", 400, 0, -1},
+		{"same 403 later", first, `{"message":"no permission"}`, 200, 403, -1},
+		{"later 404", first, `{"message":"not found"}`, 200, 404, -1},
+		{"missing continuation HTTP representation", first, "", 200, 204, -1},
+		{"bad later token", first, `{"usages":[],"next_page_token":false}`, 200, 200, -1},
+		{"null later array", first, `{"usages":null}`, 200, 200, -1},
+		{"null mix", first, `{"usages":[{},null]}`, 200, 200, -1},
+		{"ignored token", first, `{"usages":[` + one + `]}`, 200, 200, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var pages, catalog int
@@ -153,10 +155,14 @@ func TestOrgQuotas_CompletePagesAndFirstPageScope(t *testing.T) {
 				if !bad || result["reason"] != reason || result["quota_usages"] != nil || catalog != 0 {
 					t.Fatalf("partial quotas or wrong reason: %s (catalog=%d)", text, catalog)
 				}
+				hint, _ := result["hint"].(string)
+				if strings.Contains(hint, "quota") != (tc.firstStatus == http.StatusForbidden) {
+					t.Errorf("only a refusal of the first page identifies missing quota scope: %s", text)
+				}
 				return
 			}
 			rows, ok := result["quota_usages"].([]any)
-			if bad || !ok || len(rows) != tc.wantRows || (result["status"] == "unavailable") != tc.unavailable {
+			if bad || !ok || len(rows) != tc.wantRows || result["status"] != nil {
 				t.Fatalf("wrong quota result: %s", text)
 			}
 			if len(rows) > 0 {

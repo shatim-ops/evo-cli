@@ -276,6 +276,9 @@ func TestVMCreatePreview_JSONIsAdditive(t *testing.T) {
 		t.Fatalf("existing keys changed: %s", out)
 	}
 	p := d.Preview
+	if p.Quota == nil || p.Quota.Checked || p.Quota.Reason != engine.QuotaProjectKey {
+		t.Errorf("quota read denied, want an unchecked project key: %+v", p.Quota)
+	}
 	if p.VM == nil || p.VM.Flavor.VCPUs != 2 || p.VM.Zone.Name != "ru.AZ-1" || p.Cost == nil || p.Cost.TotalMonthlyRub != 1090.65 ||
 		p.ProjectID != pvProject || p.ProjectFrom != "env" {
 		t.Fatalf("preview not completed: %s", out)
