@@ -447,8 +447,10 @@ workflow, а не «релиз». За полноту передачи роли 
 сторонних продуктов `Gemini CLI`, `GitHub Copilot CLI` и `Copilot CLI`.
 
 Правило действует для описаний репозитория и релизов, а также для
-`README.md`, `SECURITY.md`, `plugins/**`, `.cursor-plugin/**`,
-`docs/agent-plugin.md` и анонсов в `docs/release-notes/` начиная с v1.11.
+`README.md`, `SECURITY.md`, `plugins/**`, `.cursor-plugin/**` и анонсов
+в `docs/release-notes/` начиная с v1.11. Оно распространяется и на руководства
+`docs/agent-plugin.md`, `docs/agent-setup.md`, `docs/auth.md`, `docs/exit-codes.md`,
+`docs/guide.md`, `docs/install.md`, `docs/journal.md`, `docs/mcp.md` и `docs/troubleshooting.md`.
 Эти файлы проверяет `TestPublicTrace_ExternalDescriptionsNoCLITerm`
 в `internal/repolayout/public_trace_test.go`.
 
