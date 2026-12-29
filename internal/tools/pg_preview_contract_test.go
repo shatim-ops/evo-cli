@@ -82,6 +82,13 @@ func (world pgPreviewCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 			case "unreadable":
 				out.WriteHeader(http.StatusForbidden)
 				body = `{"message":"forbidden"}`
+			case "continuation-denied":
+				if r.URL.Query().Get("page_token") == "" {
+					body = `{"usages":[{"resource_type_code":"cluster-count","individual_limit":"4","individual_usage":"4"}],"next_page_token":"next"}`
+				} else {
+					out.WriteHeader(http.StatusForbidden)
+					body = `{"message":"forbidden"}`
+				}
 			case "unmapped":
 				body = `{"usages":[]}`
 			default:
@@ -215,6 +222,7 @@ func TestPGCreatePreviewSurfaces(t *testing.T) {
 		{"available", "sufficient", "хватает", false, true},
 		{"exhausted", "insufficient", "недостаточно", false, true},
 		{"unreadable", "project_key", "у ключа нет доступа", true, false},
+		{"continuation-denied", "not_read", "не удалось прочитать", true, false},
 		{"unmapped", "not_mapped", "неполные или неоднозначные данные", true, false},
 	} {
 		t.Run(tc.world, func(t *testing.T) {

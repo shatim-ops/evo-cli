@@ -6,7 +6,6 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1206,25 +1205,36 @@ func (s *Registry) pgQuota(ctx context.Context, project string, size *pricing.PG
 	}
 	ctx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
 	defer cancel()
-	text, failed := s.handleOrgQuotas(ctx, map[string]any{"project_id": project})
-	var result struct {
-		Status string
-		Rows   []pgQuotaRow `json:"quota_usages"`
-	}
-	decoder := json.NewDecoder(strings.NewReader(text))
-	decoder.UseNumber()
-	if failed || decoder.Decode(&result) != nil {
-		return &engine.QuotaCheck{Reason: engine.QuotaNotRead, Note: i18n.T("Quota not checked: could not read project quotas.", "Квота не проверена: не удалось прочитать квоты проекта.")}
-	}
-	if result.Status == "unavailable" {
+	usages, err := s.readOrgQuotas(ctx, project)
+	if errors.Is(err, engine.ErrQuotasForbidden) {
 		return &engine.QuotaCheck{Reason: engine.QuotaProjectKey, Note: i18n.T("Quota not checked: this key cannot read project quotas.", "Квота не проверена: у ключа нет доступа к квотам проекта.")}
 	}
-	return pgQuotaResult(result.Rows, size)
+	if err != nil {
+		return &engine.QuotaCheck{Reason: engine.QuotaNotRead, Note: i18n.T("Quota not checked: could not read project quotas.", "Квота не проверена: не удалось прочитать квоты проекта.")}
+	}
+	rows := make([]pgQuotaRow, 0, len(usages))
+	for _, u := range usages {
+		rows = append(rows, pgQuotaRow{
+			Product: stringArg(u, "product"), Name: stringArg(u, "name"), Unit: stringArg(u, "unit"),
+			Limit: u["limit"], Usage: u["usage"],
+		})
+	}
+	return pgQuotaResult(rows, size)
 }
 
 type pgQuotaRow struct {
 	Product, Name, Unit string
 	Limit, Usage        any
+}
+
+// Quota amounts may be decimal strings or JSON numbers. Keep large integers
+// in decimal notation and reject fractional amounts without rounding.
+func pgQuotaAmount(value any) (int64, error) {
+	text, _ := value.(string)
+	if n, ok := value.(float64); ok {
+		text = strconv.FormatFloat(n, 'f', -1, 64)
+	}
+	return strconv.ParseInt(text, 10, 64)
 }
 
 // The catalogue supplies the display names and units for the opaque resource codes.
@@ -1277,8 +1287,8 @@ func pgQuotaResult(rows []pgQuotaRow, size *pricing.PGSize) *engine.QuotaCheck {
 			continue
 		}
 		row := match[0]
-		limit, le := strconv.ParseInt(fmt.Sprint(row.Limit), 10, 64)
-		usage, ue := strconv.ParseInt(fmt.Sprint(row.Usage), 10, 64)
+		limit, le := pgQuotaAmount(row.Limit)
+		usage, ue := pgQuotaAmount(row.Usage)
 		unit := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(row.Unit)), ".")
 		if le != nil || ue != nil || limit < 0 || usage < 0 || !slices.Contains(need.units, unit) {
 			missing = append(missing, need.label)

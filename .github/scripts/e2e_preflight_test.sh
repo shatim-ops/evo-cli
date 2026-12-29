@@ -240,7 +240,7 @@ fake_evo_answer org_quotas 0 0 '{"quota_usages":[{"resource":"compute.vm.count",
 run quota 1
 has quota "квота ресурса прогона исчерпана: 10 из 10"
 fresh noquota
-fake_evo_answer org_quotas 0 0 '{"status":"unavailable","quota_usages":[]}'
+fake_evo_answer org_quotas 0 5 '{"error":{"code":5,"reason":"API_ERROR","message":"Forbidden","details":{"http_status":403,"access_denied":true}}}'
 run noquota 0
 has noquota "квоты не прочитаны"
 

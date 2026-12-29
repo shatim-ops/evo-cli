@@ -20,6 +20,8 @@ func TestPGQuotaComparesProjectLimitsToTheRequestedCluster(t *testing.T) {
 		change               func([]pgQuotaRow)
 	}{
 		{"three nodes need one cluster", "sufficient", "project", func([]pgQuotaRow) {}},
+		{"large JSON number", "sufficient", "project", func(r []pgQuotaRow) { r[3].Limit = 1e6 }},
+		{"fractional usage", engine.QuotaNotMapped, "storage", func(r []pgQuotaRow) { r[3].Usage = 0.5 }},
 		{"no cluster slots", "insufficient", "clusters", func(r []pgQuotaRow) { r[0].Usage = "10" }},
 		{"not enough vCPU for replicas", "insufficient", "vCPU", func(r []pgQuotaRow) { r[1].Limit = "7" }},
 		{"not enough RAM for replicas", "insufficient", "RAM", func(r []pgQuotaRow) { r[2].Usage = "5" }},
