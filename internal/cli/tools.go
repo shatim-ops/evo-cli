@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/gateway"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/jsoncheck"
@@ -943,6 +944,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 	}
 	ctx = tools.WithPersonalVMAccess(ctx, binding)
 	ctx = tools.WithConsentSession(ctx, tools.NewEphemeralConsentSession("cli"))
+	if t.Decl.External && flagVerbose && !flagJSON {
+		ctx = gateway.WithNetworkDiagnostic(ctx, func(class string) {
+			hints.networkCause = stderrors.New(class)
+		})
+	}
 	// The stages of a long call go to stderr as it works (evo vm create:
 	// the wait for the VM); stdout gets only the tool's answer, unchanged.
 	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON})
@@ -1598,6 +1604,8 @@ func argLines(m map[string]any) []string {
 // CLOUDRU_REGION (dogfood 1.2.0). The reason and the exit code are the
 // tool's either way: only the hint is the surface's.
 type toolHints struct {
+	// networkCause is a local diagnostic, never part of a tool answer.
+	networkCause error
 	// usage is the hint of a USAGE refusal that has none of its own.
 	usage string
 	// help is the command's help path ("evo vpc fip-release --help"); ""
@@ -1806,7 +1814,7 @@ func toolError(text string, h toolHints) error {
 	if h.prefix != "" {
 		msg = h.prefix + ": " + msg
 	}
-	ce := clerrors.New(code, msg, hint)
+	ce := clerrors.Wrap(code, msg, hint, h.networkCause)
 	ce.Details = details
 	if reason == clerrors.ReasonInterrupted {
 		// The tool was cancelled (D69): exit code 130, reason INTERRUPTED,

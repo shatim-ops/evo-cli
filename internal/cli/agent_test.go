@@ -489,23 +489,54 @@ func mustClient(t *testing.T, name string) agentClient {
 	return c
 }
 
-// Without a key there is nothing for the server to work with: exit 2 and
-// the hint to run 'evo configure'. Printing needs no key: the entry may be
-// for another machine.
+// Writing a local server entry needs a key. Printing it or previewing the
+// change does not, even when the file already matches.
 func TestAgentSetup_NeedsKey(t *testing.T) {
 	setupAgent(t)
 	t.Setenv("CLOUDRU_KEY_ID", "")
 	t.Setenv("CLOUDRU_SECRET", "")
-	code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "claude-code", "--yes")
+	c := mustClient(t, "cursor")
+	path := clientPath(t, c, scopeProject)
+	runSetup := func(flags ...string) (int, string, string) {
+		t.Helper()
+		return runCLI(t, "", append([]string{"agent", "setup", "--client", c.name}, flags...)...)
+	}
+	code, _, stderr := runSetup("--yes")
 	if code != clerrors.ExitAuth || !strings.Contains(stderr, "evo configure") {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	if code, stdout, stderr := runCLI(t, "", "agent", "setup", "--client", "claude-code", "--print", "json"); code != 0 || !strings.Contains(stdout, `"mcpServers"`) {
+	code, stdout, stderr := runSetup("--dry-run")
+	if code != 0 || !strings.Contains(stdout, "+++ "+path) || !strings.Contains(stderr, "Cloud.ru key") {
+		t.Fatalf("--dry-run: exit %d: %s%s", code, stdout, stderr)
+	}
+	code, stdout, stderr = runSetup("--dry-run", "--json")
+	var preview struct{ Status string }
+	var warning struct{ Warning string }
+	if code != 0 || json.Unmarshal([]byte(stdout), &preview) != nil || preview.Status != "dry_run" ||
+		json.Unmarshal([]byte(stderr), &warning) != nil || !strings.Contains(warning.Warning, "Cloud.ru key") {
+		t.Fatalf("--dry-run --json: exit %d: %s%s", code, stdout, stderr)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("file written without a key: %v", err)
+	}
+	code, stdout, stderr = runSetup("--print", "json")
+	if code != 0 || !strings.Contains(stdout, `"mcpServers"`) {
 		t.Fatalf("--print: exit %d: %s%s", code, stdout, stderr)
 	}
 	saveProfile(t, "default", manualProject)
-	if code, _, stderr := runCLI(t, "", "agent", "setup", "--client", "claude-code", "--yes"); code != 0 {
+	if code, _, stderr := runSetup("--yes"); code != 0 {
 		t.Fatalf("with a profile: exit %d: %s", code, stderr)
+	}
+
+	// Keep the entry but make the profile unavailable for the next preview.
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	before := fileBytes(t, path)
+	code, out, stderr := runSetup("--dry-run", "--json")
+	var result struct{ Files []struct{ Status string } }
+	if code != 0 || json.Unmarshal([]byte(out), &result) != nil || len(result.Files) != 1 ||
+		result.Files[0].Status != "unchanged" || !bytes.Equal(fileBytes(t, path), before) ||
+		!strings.Contains(stderr, "Cloud.ru key") {
+		t.Fatalf("unchanged entry: exit %d: %s%s", code, out, stderr)
 	}
 }
 
@@ -788,9 +819,14 @@ func TestAgentSetup_ReadOnlyRules(t *testing.T) {
 	setupAgent(t)
 	root := newRootCmd()
 	ro, rw := agentSkill(root, true), agentSkill(root, false)
-	for _, want := range []string{"## This agent is read-only", "CLI", "terminal", "viewer"} {
+	for _, want := range []string{"## This agent is read-only", "running `evo` in a terminal", "viewer"} {
 		if !strings.Contains(ro, want) {
 			t.Errorf("read-only rules lack %q:\n%s", want, ro)
+		}
+	}
+	for _, rules := range []string{ro, rw} {
+		if !strings.Contains(rules, "evo command-line utility") || strings.Contains(rules, "CLI") || strings.Contains(rules, "console utility") {
+			t.Error("the rules must distinguish the evo command-line utility from the web console")
 		}
 	}
 	if strings.Contains(ro, "--yes --json") {

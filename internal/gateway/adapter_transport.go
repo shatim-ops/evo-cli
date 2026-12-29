@@ -11,9 +11,7 @@ import (
 	"encoding/json"
 	"io"
 	"mime"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -24,7 +22,6 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/netguard"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
@@ -46,12 +43,9 @@ func loadAdapters() (map[string]*adapter, error) {
 }
 
 func adapterHTTP() *http.Client {
-	// Keep the platform transport and TLS floor. The adapter owns
-	// destination checks, TLS negotiation and HTTP/1.1 policy.
+	// Only embedded origins use the platform proxy and dialer. A fresh
+	// HTTP/1.1 connection keeps a write from being replayed by net/http.
 	tr := httpretry.NewBaseTransport()
-	tr.Proxy = nil
-	tr.DialContext = adapterDial
-	tr.DialTLSContext = nil
 	tr.TLSHandshakeTimeout = 5 * time.Second
 	tr.MaxResponseHeaderBytes = 32 << 10
 	tr.DisableKeepAlives = true
@@ -65,41 +59,6 @@ func adapterHTTP() *http.Client {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return client
-}
-
-func allPublic(addrs []netip.Addr) bool {
-	for _, addr := range addrs {
-		if !netguard.Public(addr) {
-			return false
-		}
-	}
-	return len(addrs) > 0
-}
-
-// Reject the entire answer if any address is non-public. Dial numeric
-// addresses only, retaining TLS verification of the original hostname.
-func adapterDial(ctx context.Context, network, address string) (net.Conn, error) {
-	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	host, port, err := net.SplitHostPort(address)
-	if err != nil || port != "443" {
-		return nil, errNetwork
-	}
-	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil || !allPublic(addrs) {
-		return nil, errNetwork
-	}
-	dialer := net.Dialer{ControlContext: publicDestination}
-	for _, addr := range addrs {
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	return nil, errNetwork
 }
 
 func (c *adapterCall) value(src adapterSource) (any, bool) {
@@ -175,7 +134,7 @@ func (a *adapter) roundTrip(ctx context.Context, req *http.Request, op Operation
 		return nil, false, errOperation
 	}
 	// The offline API worlds replace DefaultBase with an in-memory responder.
-	// The standard *http.Transport must never replace the guarded direct dialer.
+	// The standard *http.Transport must never replace the adapter's policy.
 	client := a.client
 	if base := httpretry.DefaultBase; base != nil {
 		if _, standard := base.(*http.Transport); !standard {
@@ -200,6 +159,7 @@ func (a *adapter) roundTrip(ctx context.Context, req *http.Request, op Operation
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		reportNetworkFailure(ctx, err)
 		return nil, write, errNetwork
 	}
 	return resp, write, nil

@@ -92,7 +92,8 @@ type Config struct {
 	// The caller prints them to stderr.
 	Warnings []string `yaml:"-" json:"-"`
 
-	personalLogin string
+	personalLogin  string
+	composeFileSet bool // an explicit path, even if it equals the default
 }
 
 // PersonalLoginBinding identifies the profile and credential pair of a personal
@@ -149,13 +150,42 @@ type Options struct {
 // long one does not look like a hang.
 const DefaultTimeout = 25 * 60
 
+const defaultComposeFile = "docker-compose.yml"
+
 // Defaults returns a Config with sensible default values.
 func Defaults() Config {
 	return Config{
 		Flavor:      "auto",
 		DiskSize:    10,
 		Timeout:     DefaultTimeout,
-		ComposeFile: "docker-compose.yml",
+		ComposeFile: defaultComposeFile,
+	}
+}
+
+// ResolveComposeFile is called only by deploy and init. Other commands can
+// load the same settings even in a directory with several Compose projects.
+func (c Config) ResolveComposeFile() (string, error) {
+	if c.composeFileSet || (c.ComposeFile != "" && c.ComposeFile != defaultComposeFile) {
+		return c.ComposeFile, nil
+	}
+	var found []string
+	for _, path := range []string{defaultComposeFile, "docker-compose.yaml", "compose.yml", "compose.yaml"} {
+		// Only absence rules out a candidate. Never silently deploy another
+		// file in place of a dangling link or an inaccessible path.
+		if _, err := os.Lstat(path); !stderrors.Is(err, os.ErrNotExist) {
+			found = append(found, path)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return defaultComposeFile, nil
+	case 1:
+		return found[0], nil
+	default:
+		return "", clerrors.New(clerrors.CodeUsage,
+			i18n.Tf("multiple Compose files found: %s", "найдено несколько Compose-файлов: %s", strings.Join(found, ", ")),
+			i18n.T("Choose one with 'evo deploy -f', compose_file or CLOUDRU_COMPOSE_FILE.",
+				"Укажите файл явно через 'evo deploy -f', compose_file или CLOUDRU_COMPOSE_FILE."))
 	}
 }
 
@@ -293,6 +323,7 @@ func resolve(opts Options) (Config, map[string]string, error) {
 		origins[key] = OriginFlag
 	}
 	cfg.ProjectOrigin = origins["ProjectID"]
+	cfg.composeFileSet = origins["ComposeFile"] != ""
 	cfg.KeyOrigin = keyOrigin(origins["KeyID"], cfg.KeyEnv)
 	warnAgentProject(&cfg, origins)
 	if err := pickImage(&cfg, origins); err != nil {

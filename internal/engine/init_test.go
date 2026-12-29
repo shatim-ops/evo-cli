@@ -213,6 +213,25 @@ func TestInit_InvalidChoice(t *testing.T) {
 	}
 }
 
+func TestInit_PreservesExplicitComposePath(t *testing.T) {
+	eng, path, _ := initEngine(t)
+	eng.Config.ComposeFile = "a\tb: sample\nflavor: injected.yml"
+	if err := eng.Init(t.Context(), InitOptions{Path: path, NonInteractive: true}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg["compose_file"] != eng.Config.ComposeFile || cfg["flavor"] != "auto" {
+		t.Fatalf("init changed the path or introduced a setting: %q", data)
+	}
+}
+
 // init warns, but does not fail, when the compose file deploy reads is
 // missing: otherwise one learns about it only at 'evo deploy'.
 func TestInit_WarnsWithoutComposeFile(t *testing.T) {

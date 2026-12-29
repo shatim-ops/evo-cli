@@ -7,7 +7,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/gateway"
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 )
 
 func h18Refused(answer map[string]any) bool {
@@ -169,4 +172,57 @@ func TestEmbeddedReadOnlyTerminalCards(t *testing.T) {
 	if cloud.iamCalls.Load() != 0 {
 		t.Fatal("rendering embedded cards contacted IAM")
 	}
+}
+
+func TestEmbeddedNetworkDiagnostic(t *testing.T) {
+	setupCLI(t)
+	saveProfile(t, "default", gatewayworld.A)
+	t.Setenv("HTTPS_PROXY", "http://user:secret@127.0.0.1:9")
+	base := httpretry.DefaultBase
+	t.Cleanup(func() { httpretry.DefaultBase = base })
+	httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/iam/token" {
+			return base.RoundTrip(r)
+		}
+		return nil, &net.OpError{Op: "proxyconnect", Err: fmt.Errorf("%s %s %s",
+			os.Getenv("HTTPS_PROXY"), r.URL, r.Header.Get("Authorization"))}
+	})
+	const class = "proxy connection failed"
+	check := func(out, stderr string, verbose bool) {
+		t.Helper()
+		if strings.Contains(out, class) || strings.Contains(stderr, class) != verbose {
+			t.Errorf("unexpected network diagnostic: stdout %.180s, stderr %.180s", out, stderr)
+		}
+		for _, raw := range []string{"user:", "secret", "127.0.0.1", "Bearer", "fixture-iam-token", "https://pipeline.cloud.ru"} {
+			if strings.Contains(out+stderr, raw) {
+				t.Error("transport details escaped the gateway")
+			}
+		}
+	}
+	for _, command := range [][]string{{"wf", "app-list"}, {"tools", "call", "wf_app_list"}} {
+		var plainJSON string
+		for _, flags := range [][]string{nil, {"--verbose"}, {"--json"}, {"--json", "--verbose"}} {
+			code, out, stderr := runCLI(t, "", append(command, flags...)...)
+			if code != 1 {
+				t.Fatalf("%v %v: exit %d, want API_UNREACHABLE", command, flags, code)
+			}
+			check(out, stderr, len(flags) == 1 && flags[0] == "--verbose")
+			if len(flags) > 0 && flags[0] == "--json" {
+				env, ok := errorEnvelope(stderr)
+				if out != "" || !json.Valid([]byte(stderr)) || !ok || env.Reason != "API_UNREACHABLE" {
+					t.Errorf("want one JSON error on stderr, got %q %q", out, stderr)
+				}
+				if plainJSON != "" && plainJSON != stderr {
+					t.Error("--verbose changed the JSON error")
+				}
+				plainJSON = stderr
+			}
+		}
+	}
+	input := roRequest("tools/call", map[string]any{"name": "wf_app_list", "arguments": map[string]any{}})
+	code, out, stderr := runCLI(t, stdioInit+string(input)+"\n", "mcp", "--verbose", "--toolsets", "wf")
+	if code != 0 || !strings.Contains(out, "API_UNREACHABLE") {
+		t.Fatalf("stdio: exit %d, stdout %.180s, stderr %.180s", code, out, stderr)
+	}
+	check(out, stderr, false)
 }

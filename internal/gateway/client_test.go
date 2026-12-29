@@ -28,6 +28,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -542,6 +543,32 @@ func TestProviderBusyDoesNotQueue(t *testing.T) {
 	}
 }
 
+func TestModuleNetworkDiagnostic(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	i18n.SetLang(i18n.EN)
+	x := newBench(t)
+	read := x.handler(t)
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&net.OpError{Op: "dial", Err: publicDestination(t.Context(), "tcp", "198.18.0.1:443", nil)}, "destination address blocked by outbound network policy"},
+		{&net.DNSError{Name: "widget.invalid", Server: "127.0.0.1"}, "the host does not resolve"},
+	} {
+		x.client.Transport = transportFunc(func(*http.Request) (*http.Response, error) { return nil, tc.err })
+		args := map[string]any{"id": "X"}
+		plain, failed := read(t.Context(), args)
+		if !failed || !strings.Contains(plain, "API_UNREACHABLE") || strings.Contains(plain, tc.want) {
+			t.Fatalf("unexpected module answer: %q", plain)
+		}
+		var got string
+		ctx := WithNetworkDiagnostic(t.Context(), func(class string) { got += class })
+		if text, failed := read(ctx, args); !failed || text != plain || got != tc.want {
+			t.Errorf("module answer %q, diagnostic %q, want %q", text, got, tc.want)
+		}
+	}
+}
+
 func TestModuleHTTPPolicy(t *testing.T) {
 	c := moduleHTTP()
 	tr := c.Transport.(*http.Transport)
@@ -551,7 +578,7 @@ func TestModuleHTTPPolicy(t *testing.T) {
 	if !tr.DisableKeepAlives || tr.ForceAttemptHTTP2 || tr.HTTP2 != nil {
 		t.Fatal("module requests must not inherit connection pooling or cloud HTTP/2 settings")
 	}
-	for _, ip := range []string{"8.8.8.8", "2606:4700:4700::1111", "127.0.0.1", "::1", "10.0.0.1", "169.254.169.254", "::ffff:127.0.0.1", "100.64.0.1"} {
+	for _, ip := range []string{"8.8.8.8", "2606:4700:4700::1111", "127.0.0.1", "::1", "10.0.0.1", "169.254.169.254", "::ffff:127.0.0.1", "100.64.0.1", "198.18.0.1"} {
 		want := errNetwork
 		if ip == "8.8.8.8" || ip == "2606:4700:4700::1111" {
 			want = nil

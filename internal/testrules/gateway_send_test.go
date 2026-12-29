@@ -23,6 +23,7 @@ import (
 func gatewaySends(files map[string][]byte) error {
 	want := map[string]int{
 		"moduleHTTP DialContext":                          1,
+		"moduleDiagnostics.RoundTrip RoundTrip":           1,
 		"session.request Do":                              1,
 		"session.close request http.MethodDelete":         1,
 		"session.post request http.MethodPost":            1,
@@ -38,8 +39,7 @@ func gatewaySends(files map[string][]byte) error {
 		"mount.send exchange write":                       1,
 		"mount.exchange invoke":                           1,
 		"mount.checkName exchange read":                   1,
-		"adapterHTTP DialContext":                         1,
-		"adapterDial DialContext":                         1,
+		"adapterHTTP NewBaseTransport":                    1,
 		"adapter.invoke execute":                          1,
 		"adapterCall.lookup execute":                      1,
 		"adapterCall.execute roundTrip":                   1,
@@ -70,6 +70,18 @@ func gatewaySends(files map[string][]byte) error {
 			}
 			calls := map[*ast.SelectorExpr]*ast.CallExpr{}
 			ast.Inspect(decl, func(node ast.Node) bool {
+				if assignment, ok := node.(*ast.AssignStmt); ok {
+					for _, lhs := range assignment.Lhs {
+						if field, ok := lhs.(*ast.SelectorExpr); ok && field.Sel.Name == "Endpoint" {
+							err = fmt.Errorf("gateway endpoint override at %v", fs.Position(lhs.Pos()))
+							return false
+						}
+					}
+				}
+				if id, ok := node.(*ast.Ident); ok && id.Name == "adapterHTTP" && owner != "loadAdapters" && owner != "adapterHTTP" {
+					err = fmt.Errorf("adapter transport outside embedded packs at %v", fs.Position(id.Pos()))
+					return false
+				}
 				if c, ok := node.(*ast.CallExpr); ok {
 					if sel, ok := c.Fun.(*ast.SelectorExpr); ok {
 						calls[sel] = c
@@ -84,11 +96,7 @@ func gatewaySends(files map[string][]byte) error {
 				switch sel.Sel.Name {
 				case "invoke", "execute", "roundTrip", "post", "request", "Do", "RoundTrip", "sendMutation", "read", "NoteWriteStrict", "exchange", "send",
 					"Post", "Head", "PostForm", "Dial", "DialTimeout", "DialTCP", "DialIP", "DialUDP", "DialWithDialer":
-				case "DialContext":
-					if owner == "adapterHTTP" && render(sel) == "tr.DialContext" && want[k] == 1 {
-						delete(want, k)
-						return true
-					}
+				case "NewBaseTransport", "Proxy", "DialTLS", "DialTLSContext", "ControlContext", "DialContext":
 					if owner == "moduleHTTP" && render(sel) == "dialer.DialContext" && want[k] == 1 {
 						delete(want, k)
 						return true
@@ -136,9 +144,9 @@ func gatewaySends(files map[string][]byte) error {
 						arg = 1
 					}
 					k += " " + render(c.Args[arg])
-				case "NoteWriteStrict":
+				case "NoteWriteStrict", "NewBaseTransport":
 					if imports[render(sel.X)] != "github.com/shatim-ops/evo-cli/internal/httpretry" {
-						err = fmt.Errorf("wrong counter at %v", fs.Position(c.Pos()))
+						err = fmt.Errorf("wrong transport package at %v", fs.Position(c.Pos()))
 					}
 				}
 				if want[k] != 1 {
@@ -277,11 +285,40 @@ func checkAdapterPath(owner string, stmts []ast.Stmt, render func(ast.Node) stri
 			contains("out, _, err := child.execute(ctx, nil)")
 	case "adapterCall.execute":
 		safe = contains("resp, sent, err := c.roundTrip(ctx, req, c.op, begin)")
+	case "publicDestination":
+		safe = contains("addr, err := netip.ParseAddrPort(address)", "if err != nil || !netguard.Public(addr.Addr()) {\n\treturn errNetwork\n}")
+	case "moduleHTTP":
+		safe = contains("dialer := &net.Dialer{ControlContext: publicDestination, Timeout: 5 * time.Second}",
+			"tr := &http.Transport{Proxy: nil, DialContext: dialer.DialContext}")
+	case "moduleDiagnostics.RoundTrip":
+		safe = contains("resp, err := d.base.RoundTrip(req)")
+	case "compileAdapters":
+		// The platform transport is reserved for the fixed, embedded routes.
+		for _, stmt := range stmts {
+			loop, ok := stmt.(*ast.RangeStmt)
+			if !ok || render(loop.X) != "embeddedGroups()" || len(loop.Body.List) < 6 {
+				continue
+			}
+			body := loop.Body.List
+			safe = render(body[0]) == `dir := "packs/" + group + "/"` &&
+				render(body[1]) == `manifest, err := packFiles.ReadFile(dir + "manifest.json")` &&
+				render(body[3]) == `routes, err := packFiles.ReadFile(dir + "adapter.json")` &&
+				render(body[5]) == "a, err := compileAdapter(group, manifest, routes)"
+		}
+	case "loadAdapters":
+		safe = contains("plans, err := adapterPlans()") && contains(`for group, plan := range plans {
+	out[group] = &adapter{adapterPlan: plan, client: adapterHTTP()}
+}`)
 	case "adapterHTTP":
-		safe = contains("tr := httpretry.NewBaseTransport()", "tr.Proxy = nil", "tr.DialContext = adapterDial")
-	case "adapterDial":
-		safe = contains(`addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)`, "if err != nil || !allPublic(addrs) {\n\treturn nil, errNetwork\n}", "dialer := net.Dialer{ControlContext: publicDestination}")
+		safe = contains("tr := httpretry.NewBaseTransport()", "tr.TLSHandshakeTimeout = 5 * time.Second",
+			"tr.MaxResponseHeaderBytes = 32 << 10", "tr.DisableKeepAlives = true", "tr.DisableCompression = true",
+			"tr.ForceAttemptHTTP2 = false", "tr.Protocols = new(http.Protocols)", "tr.Protocols.SetHTTP1(true)",
+			`tr.TLSClientConfig = &tls.Config{MinVersion: tr.TLSClientConfig.MinVersion, NextProtos: []string{"http/1.1"}}`)
 	case "adapter.roundTrip":
+		const destination = `if !known || actual.Name != op.Name || actual.Profile != op.Profile || req.Method != route.Request.Method ||
+	req.URL == nil || req.Host != req.URL.Host || !strings.HasPrefix(req.URL.String(), a.mod.Endpoint+"/") {
+	return nil, false, errOperation
+}`
 		const guard = `if write {
 	if begin == nil || req.Method == http.MethodGet {
 		return nil, false, errOperation
@@ -295,7 +332,7 @@ func checkAdapterPath(owner string, stmts []ast.Stmt, render func(ast.Node) stri
 } else if begin != nil || req.Method != http.MethodGet || op.Profile != getProfile && op.Profile != listProfile {
 	return nil, false, errOperation
 }`
-		safe = contains("write := op.Profile == mutationProfile", guard, "resp, err := client.Do(req)")
+		safe = contains(destination) && contains("write := op.Profile == mutationProfile", guard, "resp, err := client.Do(req)")
 	default:
 		return nil
 	}
@@ -338,8 +375,17 @@ func TestGatewaySend(t *testing.T) {
 		{"adapter_transport.go", "req.Method != http.MethodGet", "req.Method == http.MethodGet"},
 		{"adapter_transport.go", "if err := begin();", "if err := error(nil);"},
 		{"adapter_transport.go", "resp, err := client.Do(req)", "client.Do(req); resp, err := client.Do(req)"},
-		{"adapter_transport.go", "tr.DialContext = adapterDial", "tr.DialContext = nil"},
-		{"adapter_transport.go", "ControlContext: publicDestination", "ControlContext: nil"},
+		{"adapter_transport.go", "tr := httpretry.NewBaseTransport()", "tr := httpretry.NewBaseTransport(); tr.Proxy = nil"},
+		{"adapter_transport.go", "tr.DisableCompression = true", "tr.DisableCompression = false"},
+		{"adapter_transport.go", "req.Host != req.URL.Host", "false"},
+		{"adapter_transport.go", "a.mod.Endpoint+", "req.URL.Host+"},
+		{"adapter.go", "manifest, err := packFiles.ReadFile", "manifest, err := os.ReadFile"},
+		{"adapter.go", "routes, err := packFiles.ReadFile", "routes, err := os.ReadFile"},
+		{"adapter.go", "plans[group] = a", `a.mod.Endpoint = os.Getenv("URL"); plans[group] = a`},
+		{"client.go", "!netguard.Public(addr.Addr())", "false"},
+		{"client.go", "ControlContext: publicDestination", "ControlContext: nil"},
+		{"client.go", "Proxy: nil", "Proxy: http.ProxyFromEnvironment"},
+		{"client.go", "Transport:     tr,", "Transport:     adapterHTTP().Transport,"},
 		{"adapter.go", "child.execute(ctx, nil)", "child.execute(ctx, begin)"},
 		{"adapter.go", "op.Profile != getProfile || !projectscope.IsNonZeroUUID(id)", "!projectscope.IsNonZeroUUID(id)"},
 		{"adapter.go", "return call.execute(ctx, begin)", "for { return call.execute(ctx, begin) }"},
@@ -386,8 +432,8 @@ func TestGatewaySend(t *testing.T) {
 	}
 	dialMutant := maps.Clone(files)
 	dialMutant["client.go"] = bytes.Replace(files["client.go"], []byte("dialer.DialContext"), []byte("(&net.Dialer{Timeout: dialer.Timeout}).DialContext"), 1)
-	if gatewaySends(dialMutant) == nil {
-		t.Fatal("dialer without destination guard passed")
+	if err := gatewaySends(dialMutant); err == nil || !strings.Contains(err.Error(), "indirect send at client.go") {
+		t.Fatalf("dialer without destination guard: %v", err)
 	}
 	doubleSendMutant := maps.Clone(files)
 	doubleSendMutant["mount.go"] = bytes.Replace(files["mount.go"], []byte("result.out, err = s.sendMutation(op, args)"), []byte("result.out, err = s.sendMutation(op, args); result.out, err = s.sendMutation(op, args)"), 1)

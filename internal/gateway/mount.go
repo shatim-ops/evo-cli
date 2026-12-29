@@ -410,6 +410,39 @@ type catalogTransport struct {
 	secrets   []string
 }
 
+type networkDiagnosticKey struct{}
+
+// WithNetworkDiagnostic lets a local caller see a closed failure class.
+// Neither the original error nor the class enters the tool's answer.
+func WithNetworkDiagnostic(ctx context.Context, report func(string)) context.Context {
+	return context.WithValue(ctx, networkDiagnosticKey{}, report)
+}
+
+func reportNetworkFailure(ctx context.Context, err error) {
+	report, _ := ctx.Value(networkDiagnosticKey{}).(func(string))
+	if report == nil {
+		return
+	}
+	if errors.Is(err, errNetwork) {
+		// publicDestination denied the address before a socket was opened.
+		report(i18n.T("destination address blocked by outbound network policy", "адрес назначения заблокирован политикой исходящих подключений"))
+		return
+	}
+	report(clerrors.NetworkFailureClass(err))
+}
+
+// Observe the guarded transport before session.request discards the cause.
+// A best-effort session close cannot explain a failed operation.
+type moduleDiagnostics struct{ base http.RoundTripper }
+
+func (d moduleDiagnostics) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := d.base.RoundTrip(req)
+	if err != nil && req.Method != http.MethodDelete {
+		reportNetworkFailure(req.Context(), err)
+	}
+	return resp, err
+}
+
 func (m catalogTransport) invoke(ctx context.Context, op Operation, args map[string]any, token string, _ [16]byte, begin func() error) (map[string]any, bool, error) {
 	admission, current, secrets := m.admission, m.current, m.secrets
 	var result exchangeResult
@@ -429,7 +462,13 @@ func (m catalogTransport) invoke(ctx context.Context, op Operation, args map[str
 	budget := min(sessionLifetime, admission.ExpiresAt.Sub(started))
 	sessionCtx, stop := context.WithTimeout(ctx, budget)
 	defer stop()
-	s := session{ctx: sessionCtx, client: m.client, endpoint: current.Endpoint, version: m.catalog.core, token: token, end: started.Add(budget)}
+	client := m.client
+	if ctx.Value(networkDiagnosticKey{}) != nil {
+		copy := *client
+		copy.Transport = moduleDiagnostics{client.Transport}
+		client = &copy
+	}
+	s := session{ctx: sessionCtx, client: client, endpoint: current.Endpoint, version: m.catalog.core, token: token, end: started.Add(budget)}
 	defer s.close()
 	if err := s.open(current, op); err != nil {
 		return nil, false, err

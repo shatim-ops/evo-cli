@@ -46,7 +46,7 @@ func matchesPrefixUUID(value any, project string) (string, bool) {
 	if !ok || !matchesUUID(prefix, project) {
 		return "", false
 	}
-	if rest == "." || rest == ".." || strings.Contains(rest, "/") || !safeText(rest) {
+	if rest == "." || rest == ".." || strings.ContainsAny(rest, `/\`) || strings.TrimSpace(rest) != rest || !safeText(rest) {
 		return "", false
 	}
 	return prefix, true

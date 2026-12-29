@@ -34,6 +34,7 @@ func TestRussian_RootHelp(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 	for _, want := range []string{
+		"консольная утилита и MCP-сервер для Cloud.ru Evolution",
 		"Коды выхода:\n  0    успех",
 		"Использование:\n  evo [флаги]\n  evo [команда]",
 		"Evolution Compute, Evolution Disk:",
@@ -51,10 +52,18 @@ func TestRussian_RootHelp(t *testing.T) {
 			t.Errorf("root help lacks %q:\n%s", want, stdout)
 		}
 	}
-	for _, en := range []string{"Usage:", "Available Commands:", "Flags:", "CLI and MCP server", "help for"} {
+	for _, en := range []string{"Usage:", "Available Commands:", "Flags:", "command-line utility and MCP server", "CLI", "help for"} {
 		if strings.Contains(stdout, en) {
 			t.Errorf("root help still has %q:\n%s", en, stdout)
 		}
+	}
+}
+
+func TestEnglish_RootHelp(t *testing.T) {
+	setupCLI(t)
+	code, stdout, _ := runCLI(t, "", "--help")
+	if code != 0 || !strings.Contains(stdout, "command-line utility and MCP server for Cloud.ru Evolution") || strings.Contains(stdout, "CLI") {
+		t.Errorf("unexpected product description in root help, exit %d:\n%s", code, stdout)
 	}
 }
 

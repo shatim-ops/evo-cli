@@ -238,6 +238,17 @@ func (s *Server) restrictForHTTP(allowSecretExport bool) {
 					}
 					return refused(fmt.Errorf(i18n.T("compose_file over HTTP: %w", "compose_file по HTTP: %w"), err)), true
 				}
+			} else {
+				// The server may select a configured path or discover a symlink.
+				// Check the actual choice without disclosing a host path.
+				ctx = tools.WithComposeFileCheck(ctx, func(path string) error {
+					if err := insideWorkDir(path); err != nil {
+						return clierrors.New(clierrors.CodeUsage, i18n.T(
+							"compose_file must resolve inside the server's working directory",
+							"compose_file должен указывать на файл в рабочем каталоге сервера"), "")
+					}
+					return nil
+				})
 			}
 			return next(ctx, args)
 		}

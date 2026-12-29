@@ -111,6 +111,7 @@ type stateWorld struct {
 func deploymentWorld(t *testing.T, bound bool) *stateWorld {
 	t.Helper()
 	root := t.TempDir()
+	t.Chdir(root) // The HTTP server serves this project directory.
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
 	t.Setenv(config.EnvConfigDir, filepath.Join(root, "config-canary"))
@@ -350,7 +351,7 @@ func TestProjectComposeDiagnostics(t *testing.T) {
 					}
 				}
 				if transport == "SSE" {
-					text, failed, _ := w.call(transport, "deploy", map[string]any{"compose_file": filepath.Join(w.dir, "outside-canary.yml")})
+					text, failed, _ := w.call(transport, "deploy", map[string]any{"compose_file": filepath.Join(t.TempDir(), "outside-canary.yml")})
 					if !failed || !strings.Contains(text, "working directory") || strings.Contains(text, "outside-canary") == bound {
 						t.Fatalf("HTTP path restriction: %s", text)
 					}

@@ -286,12 +286,12 @@
 
 ## evo
 
-evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ### Synopsis
 
 ```text
-evo CMCP — CLI и MCP-сервер для Cloud.ru Evolution
+evo CMCP — консольная утилита и MCP-сервер для Cloud.ru Evolution
 
 Управление ресурсами Cloud.ru Evolution: ВМ, сети, диски, Kubernetes, базы данных,
 Object Storage, секреты; развёртывание compose-проектов.
@@ -314,7 +314,7 @@ evo [flags]
   -h, --help                         Справка по evo
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -396,7 +396,7 @@ evo agent [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -407,7 +407,7 @@ evo agent [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo agent setup](#evo-agent-setup)	 - Добавить MCP-сервер evo в настройки MCP-клиента
 * [evo agent skill](#evo-agent-skill)	 - Правила работы с evo для ИИ-агента (SKILL.md)
 
@@ -428,7 +428,8 @@ evo agent [flags]
 которая отличается от этой, заменяется только с --force (иначе код 1); битый
 файл не трогается (код 2, с номером строки). Запись атомарная и сохраняет права
 файла; новый файл — с правами 0600. Ключ Cloud.ru в файл не пишется: сервер
-берёт его из профиля 'evo configure' (код 2, если ключа нет совсем).
+берёт его из профиля 'evo configure'. Без ключа --dry-run выводит предупреждение,
+а запись настроек локального сервера завершается с кодом 2.
 
 Клиенты и их файлы (--scope project — по умолчанию; --scope user — по
 умолчанию у codex):
@@ -460,8 +461,8 @@ mcpServers.<имя> ({"command": "evo", "args": [...]}), а --print toml —
 Агент видит группы deploy,vm,vpc,disk,image,auth,
 если --toolsets не задаёт другие (all — все группы).
 --read-only (у gigaagent — по умолчанию): сервер отклоняет любые изменения и
-секреты, а правила --skill запрещают изменения и через CLI; ограничивает он
-только сервер: агенту без присмотра нужен ещё ключ только с ролью
+секреты, а правила --skill запрещают изменения и через консольную утилиту.
+Флаг ограничивает только сервер. Агенту без присмотра нужен ключ только с ролью
 наблюдателя. --http URL подключает клиент к запущенному
 серверу 'evo mcp --http'; в файле — ссылка на $MCP_BEARER_TOKEN, а не сам токен.
 
@@ -510,7 +511,7 @@ evo agent setup --client <client> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -535,8 +536,8 @@ evo agent setup --client <client> [flags]
 ответы — текст или недоверенные данные, группы инструментов. Правила
 собираются из реестра инструментов этого бинаря; docs/agent-skill.md — тот же
 текст. Текст английский: его читает агент. С --json: {"skill": "<текст>"}.
---read-only — правила агента, который ничего не меняет, в том числе через
-CLI: их пишет 'evo agent setup --read-only --skill'. Вместе с --group
+--read-only даёт те же правила, что и 'evo agent setup --read-only --skill'.
+Они запрещают изменения и через консольную утилиту. Вместе с --group
 флаг --read-only оставляет в карточках встроенного шлюза только чтения.
 Остальные карточки выводятся целиком.
 
@@ -560,7 +561,7 @@ evo agent skill [flags]
 ```
       --group string   Напечатать карточку группы инструментов: инструменты, команды, откуда id, чем удаляется созданное
   -h, --help           Справка по skill
-      --read-only      Правила агента, который ничего не меняет в облаке, в том числе через CLI
+      --read-only      Правила агента, который ничего не меняет в облаке, в том числе через консольную утилиту
 ```
 
 ### Options inherited from parent commands
@@ -569,7 +570,7 @@ evo agent skill [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -602,7 +603,7 @@ evo ar [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -613,7 +614,7 @@ evo ar [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo ar create](#evo-ar-create)	 - Создать реестр Artifact Registry (платно, асинхронно)
 * [evo ar delete](#evo-ar-delete)	 - Удалить реестр вместе с артефактами (асинхронно)
 * [evo ar get](#evo-ar-get)	 - Реестр Artifact Registry по ID: все сведения
@@ -662,7 +663,7 @@ evo ar create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -715,7 +716,7 @@ evo ar delete <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -764,7 +765,7 @@ evo ar get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -822,7 +823,7 @@ evo ar list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -873,7 +874,7 @@ evo ar operation <operation-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -906,7 +907,7 @@ evo audit [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -917,7 +918,7 @@ evo audit [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo audit events](#evo-audit-events)	 - Журнал аудита проекта: кто, что и когда сделал
 
 ## evo audit events
@@ -961,7 +962,7 @@ evo audit events [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -994,7 +995,7 @@ evo backup [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1005,7 +1006,7 @@ evo backup [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo backup create](#evo-backup-create)	 - Резервная копия ВМ или диска (платно)
 * [evo backup delete](#evo-backup-delete)	 - Удалить резервную копию
 * [evo backup get](#evo-backup-get)	 - Резервная копия по id: исходный ресурс, существует ли он, план копирования
@@ -1048,7 +1049,7 @@ evo backup create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1094,7 +1095,7 @@ evo backup delete <backup-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1137,7 +1138,7 @@ evo backup get <backup-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1194,7 +1195,7 @@ evo backup list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1243,7 +1244,7 @@ evo backup restore <backup-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1276,7 +1277,7 @@ evo billing [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1287,7 +1288,7 @@ evo billing [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo billing balance](#evo-billing-balance)	 - Баланс по договору: сумма в рублях, признак активности
 * [evo billing consumption](#evo-billing-consumption)	 - Стоимость потребления за период по сервисам: по договору или по проекту
 * [evo billing finops](#evo-billing-finops)	 - Отчёт FinOps: распределение затрат, аномалии, темп расходов, запас баланса
@@ -1329,7 +1330,7 @@ evo billing balance [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1382,7 +1383,7 @@ evo billing consumption [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
@@ -1437,7 +1438,7 @@ evo billing finops [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
@@ -1469,7 +1470,7 @@ evo ca [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1480,7 +1481,7 @@ evo ca [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo ca delete](#evo-ca-delete)	 - Удалить приложение Container Apps (асинхронно)
 * [evo ca deploy](#evo-ca-deploy)	 - Развернуть приложение Container Apps из образа контейнера (асинхронно)
 * [evo ca get](#evo-ca-get)	 - Приложение Container Apps по имени: состояние, публичный URL
@@ -1529,7 +1530,7 @@ evo ca delete <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1592,7 +1593,7 @@ evo ca deploy <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1642,7 +1643,7 @@ evo ca get <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1697,7 +1698,7 @@ evo ca list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1749,7 +1750,7 @@ evo ca logs <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1800,7 +1801,7 @@ evo ca start <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1851,7 +1852,7 @@ evo ca stop <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1884,7 +1885,7 @@ evo cert [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1895,7 +1896,7 @@ evo cert [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo cert delete](#evo-cert-delete)	 - Удалить сертификат (безвозвратно)
 * [evo cert get](#evo-cert-get)	 - Сертификат по ID: метаданные, основная версия, срок действия, состояние
 * [evo cert import](#evo-cert-import)	 - Загрузить в Certificate Manager свой сертификат и закрытый ключ
@@ -1947,7 +1948,7 @@ evo cert delete <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -1997,7 +1998,7 @@ evo cert get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2053,7 +2054,7 @@ evo cert import <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2107,7 +2108,7 @@ evo cert issue-le <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2165,7 +2166,7 @@ evo cert list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2216,7 +2217,7 @@ evo cert operation <operation-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2269,7 +2270,7 @@ evo cert private-key <certificate-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2321,7 +2322,7 @@ evo cert renew <certificate-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2370,7 +2371,7 @@ evo cert usage <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2420,7 +2421,7 @@ evo cert versions <certificate-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2455,7 +2456,7 @@ evo cleanup [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2466,7 +2467,7 @@ evo cleanup [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo cleanup receipts](#evo-cleanup-receipts)	 - Показать точные квитанции плавающих IP, исход которых нужно проверить
 * [evo cleanup resolve](#evo-cleanup-resolve)	 - Записать независимо проверенный исход одной квитанции плавающего IP
 
@@ -2499,7 +2500,7 @@ evo cleanup receipts [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2547,7 +2548,7 @@ evo cleanup resolve <receipt-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2580,7 +2581,7 @@ evo cnapp [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2591,7 +2592,7 @@ evo cnapp [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo cnapp exception-get](#evo-cnapp-exception-get)	 - Получить исключение по ID
 * [evo cnapp exception-list](#evo-cnapp-exception-list)	 - Исключения проекта. Страницы не образуют снимок
 * [evo cnapp finding-get](#evo-cnapp-finding-get)	 - Получить проблему по ID. Закрытие не доказывает исправление. Проверьте close_reason
@@ -2629,7 +2630,7 @@ evo cnapp exception-get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2679,7 +2680,7 @@ evo cnapp exception-list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2722,7 +2723,7 @@ evo cnapp finding-get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2775,7 +2776,7 @@ evo cnapp finding-list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2818,7 +2819,7 @@ evo cnapp resource-get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2868,7 +2869,7 @@ evo cnapp resource-list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2910,7 +2911,7 @@ evo completion [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -2921,7 +2922,7 @@ evo completion [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo completion bash](#evo-completion-bash)	 - Скрипт автодополнения для bash
 * [evo completion fish](#evo-completion-fish)	 - Скрипт автодополнения для fish
 * [evo completion powershell](#evo-completion-powershell)	 - Скрипт автодополнения для powershell
@@ -2973,7 +2974,7 @@ evo completion bash
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3025,7 +3026,7 @@ evo completion fish [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3073,7 +3074,7 @@ evo completion powershell [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3134,7 +3135,7 @@ evo completion zsh [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3209,7 +3210,7 @@ evo configure [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --verbose                      Подробный журнал
@@ -3218,7 +3219,7 @@ evo configure [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo configure delete](#evo-configure-delete)	 - Удалить сохранённый профиль и его токен из кэша
 * [evo configure list](#evo-configure-list)	 - Сохранённые профили
 * [evo configure s3](#evo-configure-s3)	 - Ключи S3 профиля из его ключа доступа и tenant ID
@@ -3245,7 +3246,7 @@ evo configure delete <profile> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3280,7 +3281,7 @@ evo configure list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3326,7 +3327,7 @@ evo configure s3 [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3379,7 +3380,7 @@ evo deploy [flags]
 
 ```
       --cidr string           CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно)
-  -f, --compose-file string   Путь к compose-файлу (по умолчанию docker-compose.yml)
+  -f, --compose-file string   Путь к Compose-файлу. Если путь не задан, evo ищет в текущем каталоге один из файлов compose.yml, compose.yaml, docker-compose.yml или docker-compose.yaml
       --compose-hash string   Хеш compose-файла, для которого дано --yes (next_args незаконченного deploy); другой файл — не развёртывать, спросить снова
       --disk-size int         Размер загрузочного диска, ГБ (по умолчанию 10)
       --flavor string         Flavor ВМ (по умолчанию auto — подбор по сервисам)
@@ -3398,7 +3399,7 @@ evo deploy [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --verbose                      Подробный журнал
@@ -3407,7 +3408,7 @@ evo deploy [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo deploy apply](#evo-deploy-apply)	 - Создать только ВМ по плану, без приложения (шаг 2 мастера; compose запускает evo deploy)
 * [evo deploy list](#evo-deploy-list)	 - Локальные записи развёртываний этого проекта
 * [evo deploy plan](#evo-deploy-plan)	 - Шаг 1 мастера развёртывания: рассчитать ВМ и её цену, ничего не создавая
@@ -3453,7 +3454,7 @@ evo deploy apply <plan-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3503,7 +3504,7 @@ evo deploy list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3572,7 +3573,7 @@ evo deploy plan [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3624,7 +3625,7 @@ evo destroy [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3635,7 +3636,7 @@ evo destroy [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo diag
 
@@ -3670,7 +3671,7 @@ evo diag [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3681,7 +3682,7 @@ evo diag [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo diag export](#evo-diag-export)	 - Скопировать журнал сессии в файл для передачи
 * [evo diag off](#evo-diag-off)	 - Выключить журнал сессии (файл остаётся)
 * [evo diag on](#evo-diag-on)	 - Включить журнал сессии
@@ -3719,7 +3720,7 @@ evo diag export [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3754,7 +3755,7 @@ evo diag off [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3789,7 +3790,7 @@ evo diag on [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3824,7 +3825,7 @@ evo diag status [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3857,7 +3858,7 @@ evo disk [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3868,7 +3869,7 @@ evo disk [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo disk attach](#evo-disk-attach)	 - Подключить диск к ВМ (диск и ВМ должны быть в одной зоне)
 * [evo disk create](#evo-disk-create)	 - Создать диск (с --attach-to — в зоне ВМ и сразу подключить)
 * [evo disk delete](#evo-disk-delete)	 - Удалить диск и все данные на нём (безвозвратно)
@@ -3911,7 +3912,7 @@ evo disk attach <disk-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -3960,7 +3961,7 @@ evo disk create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4005,7 +4006,7 @@ evo disk delete <disk-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4051,7 +4052,7 @@ evo disk detach <disk-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4094,7 +4095,7 @@ evo disk get <disk-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4155,7 +4156,7 @@ evo disk list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4201,7 +4202,7 @@ evo disk resize <disk-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4244,7 +4245,7 @@ evo disk types [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4277,7 +4278,7 @@ evo dns [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4288,7 +4289,7 @@ evo dns [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo dns operation](#evo-dns-operation)	 - Состояние асинхронной операции DNS
 * [evo dns record-create](#evo-dns-record-create)	 - Добавить запись DNS в зону (асинхронно)
 * [evo dns record-delete](#evo-dns-record-delete)	 - Удалить запись DNS (асинхронно)
@@ -4338,7 +4339,7 @@ evo dns operation <operation-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4397,7 +4398,7 @@ evo dns record-create <zone-id> <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4451,7 +4452,7 @@ evo dns record-delete <record-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4502,7 +4503,7 @@ evo dns record-get <record-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4558,7 +4559,7 @@ evo dns records <zone-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4615,7 +4616,7 @@ evo dns zone-create <domain> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4669,7 +4670,7 @@ evo dns zone-delete <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4720,7 +4721,7 @@ evo dns zone-get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4773,7 +4774,7 @@ evo dns zone-unlink <zone-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4829,7 +4830,7 @@ evo dns zones [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4888,7 +4889,7 @@ evo doctor [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4899,7 +4900,7 @@ evo doctor [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo history
 
@@ -4940,7 +4941,7 @@ evo history [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
@@ -4950,7 +4951,7 @@ evo history [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo iam
 
@@ -4972,7 +4973,7 @@ evo iam [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -4983,7 +4984,7 @@ evo iam [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo iam service-accounts](#evo-iam-service-accounts)	 - Сервисные аккаунты IAM проекта
 
 ## evo iam service-accounts
@@ -5029,7 +5030,7 @@ evo iam service-accounts [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
@@ -5061,7 +5062,7 @@ evo image [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5072,7 +5073,7 @@ evo image [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo image create](#evo-image-create)	 - Создать образ ВМ из загрузочного диска (платно, асинхронно)
 * [evo image delete](#evo-image-delete)	 - Удалить образ ВМ
 * [evo image get](#evo-image-get)	 - Образ по имени или UUID: минимум ресурсов, зоны, поля и кто их заполнит, команда создания ВМ
@@ -5126,7 +5127,7 @@ evo image create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5178,7 +5179,7 @@ evo image delete <image-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5229,7 +5230,7 @@ evo image get <image-id|image> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5285,7 +5286,7 @@ evo image list [query] [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5347,7 +5348,7 @@ evo init [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5358,7 +5359,7 @@ evo init [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo intent
 
@@ -5382,7 +5383,7 @@ evo intent [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5393,7 +5394,7 @@ evo intent [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo intent close](#evo-intent-close)	 - Закрыть разбор одной локальной квитанции в терминале
 
 ## evo intent close
@@ -5425,7 +5426,7 @@ evo intent close <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5458,7 +5459,7 @@ evo k8s [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5469,7 +5470,7 @@ evo k8s [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo k8s add-addon](#evo-k8s-add-addon)	 - Установить плагин в кластер (асинхронно; версия по умолчанию — последняя активная)
 * [evo k8s add-nodepool](#evo-k8s-add-nodepool)	 - Добавить группу рабочих узлов (платно, асинхронно)
 * [evo k8s addon-versions](#evo-k8s-addon-versions)	 - Версии плагина: режим поддержки, требования к кластеру, схема настроек
@@ -5536,7 +5537,7 @@ evo k8s add-addon <cluster-id> <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5590,7 +5591,7 @@ evo k8s add-nodepool <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5641,7 +5642,7 @@ evo k8s addon-versions <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5696,7 +5697,7 @@ evo k8s addons [query] [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5743,7 +5744,7 @@ evo k8s apply <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5799,7 +5800,7 @@ evo k8s create [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5845,7 +5846,7 @@ evo k8s delete <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5888,7 +5889,7 @@ evo k8s get <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5940,7 +5941,7 @@ evo k8s helm <cluster-id> <action> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -5994,7 +5995,7 @@ evo k8s kubeconfig <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6040,7 +6041,7 @@ evo k8s kubectl <cluster-id> <args>... [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6096,7 +6097,7 @@ evo k8s list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6142,7 +6143,7 @@ evo k8s nodepool-delete <nodepool-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6185,7 +6186,7 @@ evo k8s nodepool-get <nodepool-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6231,7 +6232,7 @@ evo k8s nodepool-scale <nodepool-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6277,7 +6278,7 @@ evo k8s nodepool-upgrade <nodepool-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6332,7 +6333,7 @@ evo k8s nodepools <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6376,7 +6377,7 @@ evo k8s operation <operation-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6419,7 +6420,7 @@ evo k8s options [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6473,7 +6474,7 @@ evo k8s plan [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6519,7 +6520,7 @@ evo k8s upgrade <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6552,7 +6553,7 @@ evo kafka [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6563,7 +6564,7 @@ evo kafka [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo kafka create](#evo-kafka-create)	 - Создать кластер Managed Kafka (платно, асинхронно)
 * [evo kafka delete](#evo-kafka-delete)	 - Удалить кластер Kafka вместе с данными (асинхронно)
 * [evo kafka get](#evo-kafka-get)	 - Кластер Kafka по ID: состояние, адреса, брокеры, версия
@@ -6620,7 +6621,7 @@ evo kafka create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6673,7 +6674,7 @@ evo kafka delete <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6723,7 +6724,7 @@ evo kafka get <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6780,7 +6781,7 @@ evo kafka list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6831,7 +6832,7 @@ evo kafka operation <operation-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6885,7 +6886,7 @@ evo kafka specs [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6934,7 +6935,7 @@ evo kafka versions [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6967,7 +6968,7 @@ evo lb [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -6978,7 +6979,7 @@ evo lb [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo lb create](#evo-lb-create)	 - Создать балансировщик L4 перед группой целей (платно, асинхронно)
 * [evo lb delete](#evo-lb-delete)	 - Удалить балансировщик (асинхронно)
 * [evo lb get](#evo-lb-get)	 - Балансировщик по ID: правила, обработчики, адреса, зоны
@@ -7033,7 +7034,7 @@ evo lb create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7086,7 +7087,7 @@ evo lb delete <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7136,7 +7137,7 @@ evo lb get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7194,7 +7195,7 @@ evo lb list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7245,7 +7246,7 @@ evo lb operation <operation-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7305,7 +7306,7 @@ evo login [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7315,7 +7316,7 @@ evo login [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo logout
 
@@ -7348,7 +7349,7 @@ evo logout [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7359,7 +7360,7 @@ evo logout [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo logs
 
@@ -7392,7 +7393,7 @@ evo logs [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7403,7 +7404,7 @@ evo logs [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo marketplace
 
@@ -7425,7 +7426,7 @@ evo marketplace [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7436,7 +7437,7 @@ evo marketplace [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo marketplace list](#evo-marketplace-list)	 - Витрина: ОС, продукты маркетплейса и плагины Kubernetes одним списком, с командой развёртывания
 
 ## evo marketplace list
@@ -7473,7 +7474,7 @@ evo marketplace list [query] [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7562,6 +7563,10 @@ cert_private_key), и не отдаёт секреты (ни токена кла
 и k8s_helm остаются чтения. Это режим для агента без присмотра: такой агент
 сам ставит confirmed=true, и гейт инструмента его не остановит, а --toolsets
 ограничивает только то, что ему показано.
+
+--read-only ограничивает только MCP-сервер. Агент может изменить ресурсы
+через консольную утилиту evo с тем же ключом. Для агента без присмотра
+используйте ключ сервисного аккаунта только с ролью наблюдателя.
 ```
 
 ```
@@ -7594,7 +7599,7 @@ evo mcp [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7605,7 +7610,7 @@ evo mcp [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo metrics
 
@@ -7627,7 +7632,7 @@ evo metrics [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7638,7 +7643,7 @@ evo metrics [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo metrics history](#evo-metrics-history)	 - История метрики за недавний период (Service Monitoring)
 * [evo metrics scrape](#evo-metrics-scrape)	 - Текущие значения метрик в текстовом формате Prometheus
 
@@ -7680,7 +7685,7 @@ evo metrics history <match> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7730,7 +7735,7 @@ evo metrics scrape [match] [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7763,7 +7768,7 @@ evo org [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7774,7 +7779,7 @@ evo org [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo org projects](#evo-org-projects)	 - Проекты Cloud.ru, которые видит ключ доступа
 * [evo org quotas](#evo-org-quotas)	 - Квоты: ресурс, лимит, текущее использование
 
@@ -7820,7 +7825,7 @@ evo org projects [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7871,7 +7876,7 @@ evo org quotas [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
@@ -7903,7 +7908,7 @@ evo pg [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -7914,7 +7919,7 @@ evo pg [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo pg backup-create](#evo-pg-backup-create)	 - Создать резервную копию вручную (асинхронно)
 * [evo pg backups](#evo-pg-backups)	 - Резервные копии кластера
 * [evo pg create](#evo-pg-create)	 - Создать кластер PostgreSQL (платно, асинхронно)
@@ -7963,7 +7968,7 @@ evo pg backup-create <cluster-id> <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8018,7 +8023,7 @@ evo pg backups <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8082,7 +8087,7 @@ evo pg create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8134,7 +8139,7 @@ evo pg databases <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8182,7 +8187,7 @@ evo pg db-create <cluster-id> <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8227,7 +8232,7 @@ evo pg db-delete <cluster-id> <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8273,7 +8278,7 @@ evo pg delete <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8316,7 +8321,7 @@ evo pg get <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8372,7 +8377,7 @@ evo pg list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8416,7 +8421,7 @@ evo pg operation <operation-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8462,7 +8467,7 @@ evo pg specs [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8515,7 +8520,7 @@ evo pg user-create <cluster-id> <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8560,7 +8565,7 @@ evo pg user-delete <cluster-id> <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8612,7 +8617,7 @@ evo pg users <cluster-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8655,7 +8660,7 @@ evo pg versions [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8690,7 +8695,7 @@ evo project [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8701,7 +8706,7 @@ evo project [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo project list](#evo-project-list)	 - Проекты, которые видит ключ (* — активный)
 * [evo project use](#evo-project-use)	 - Сделать проект проектом профиля по умолчанию
 
@@ -8740,7 +8745,7 @@ evo project list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8794,7 +8799,7 @@ evo project use <UUID|name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8827,7 +8832,7 @@ evo redis [flags]
 ```
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8838,7 +8843,7 @@ evo redis [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo redis create](#evo-redis-create)	 - Создать кластер Managed Redis (платно, асинхронно)
 * [evo redis delete](#evo-redis-delete)	 - Удалить кластер Redis вместе с данными (асинхронно)
 * [evo redis get](#evo-redis-get)	 - Кластер Redis по ID: состояние, адреса, тип, шарды, реплики
@@ -8896,7 +8901,7 @@ evo redis create <name> [flags]
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8949,7 +8954,7 @@ evo redis delete <cluster-id> [flags]
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -8999,7 +9004,7 @@ evo redis get <cluster-id> [flags]
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9056,7 +9061,7 @@ evo redis list [flags]
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9107,7 +9112,7 @@ evo redis operation <operation-id> [flags]
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9161,7 +9166,7 @@ evo redis specs [flags]
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9210,7 +9215,7 @@ evo redis versions [flags]
       --dry-run                      Показать план изменения Redis и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9243,7 +9248,7 @@ evo repo [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9254,7 +9259,7 @@ evo repo [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo repo git-create](#evo-repo-git-create)	 - Создать Git-репозиторий. Возможна плата
 * [evo repo git-delete](#evo-repo-git-delete)	 - Удалить Git-репозиторий навсегда
 * [evo repo git-get](#evo-repo-git-get)	 - Получить репозиторий и счётчики по ID
@@ -9295,7 +9300,7 @@ evo repo git-create [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9340,7 +9345,7 @@ evo repo git-delete <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9383,7 +9388,7 @@ evo repo git-get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9431,7 +9436,7 @@ evo repo git-list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9464,7 +9469,7 @@ evo s3 [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9475,7 +9480,7 @@ evo s3 [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo s3 bucket-create](#evo-s3-bucket-create)	 - Создать бакет
 * [evo s3 bucket-delete](#evo-s3-bucket-delete)	 - Удалить пустой бакет
 * [evo s3 buckets](#evo-s3-buckets)	 - Бакеты Object Storage
@@ -9517,7 +9522,7 @@ evo s3 bucket-create <bucket> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9562,7 +9567,7 @@ evo s3 bucket-delete <bucket> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9615,7 +9620,7 @@ evo s3 buckets [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9658,7 +9663,7 @@ evo s3 get <bucket> <key> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9712,7 +9717,7 @@ evo s3 ls <bucket> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9760,7 +9765,7 @@ evo s3 put <bucket> <key> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9805,7 +9810,7 @@ evo s3 rm <bucket> <key> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9838,7 +9843,7 @@ evo secret [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9849,7 +9854,7 @@ evo secret [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo secret add-version](#evo-secret-add-version)	 - Добавить новую версию значения секрета (ротация)
 * [evo secret create](#evo-secret-create)	 - Создать секрет
 * [evo secret delete](#evo-secret-delete)	 - Удалить секрет со всеми версиями
@@ -9891,7 +9896,7 @@ evo secret add-version <path> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9947,7 +9952,7 @@ evo secret create <path> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -9993,7 +9998,7 @@ evo secret delete <path> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10036,7 +10041,7 @@ evo secret get <path> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10089,7 +10094,7 @@ evo secret list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10135,7 +10140,7 @@ evo secret value <path> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10168,7 +10173,7 @@ evo snat [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10179,7 +10184,7 @@ evo snat [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo snat create](#evo-snat-create)	 - Создать публичный SNAT-шлюз: исходящий интернет для подсетей зоны (платно)
 * [evo snat delete](#evo-snat-delete)	 - Удалить SNAT-шлюз (узлы зоны теряют исходящий интернет)
 * [evo snat list](#evo-snat-list)	 - SNAT-шлюзы проекта
@@ -10229,7 +10234,7 @@ evo snat create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10281,7 +10286,7 @@ evo snat delete <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10339,7 +10344,7 @@ evo snat list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10372,7 +10377,7 @@ evo stack [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10383,7 +10388,7 @@ evo stack [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo stack apply](#evo-stack-apply)	 - Создать ресурсы спланированного стека (платно)
 * [evo stack destroy](#evo-stack-destroy)	 - Удалить все ресурсы стека (безвозвратно)
 * [evo stack plan](#evo-stack-plan)	 - Спланировать стек ресурсов по одному манифесту (ничего не создаёт)
@@ -10428,7 +10433,7 @@ evo stack apply <job-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10480,7 +10485,7 @@ evo stack destroy <job-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10535,7 +10540,7 @@ evo stack plan [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10586,7 +10591,7 @@ evo stack status <job-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10643,7 +10648,7 @@ evo status [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10654,7 +10659,7 @@ evo status [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo tg
 
@@ -10676,7 +10681,7 @@ evo tg [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10687,7 +10692,7 @@ evo tg [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo tg create](#evo-tg-create)	 - Создать группу целей балансировщика (асинхронно)
 * [evo tg delete](#evo-tg-delete)	 - Удалить группу целей (асинхронно)
 * [evo tg get](#evo-tg-get)	 - Группа целей по ID: ВМ, VPC, состояние
@@ -10735,7 +10740,7 @@ evo tg create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10788,7 +10793,7 @@ evo tg delete <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10837,7 +10842,7 @@ evo tg get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10895,7 +10900,7 @@ evo tg list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10948,7 +10953,7 @@ evo tools [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -10959,7 +10964,7 @@ evo tools [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo tools call](#evo-tools-call)	 - Вызвать инструмент и напечатать его ответ (JSON)
 * [evo tools describe](#evo-tools-describe)	 - Описание и аргументы инструмента
 * [evo tools list](#evo-tools-list)	 - Список инструментов: имя, группа, меняет ли что-то, описание
@@ -11026,7 +11031,7 @@ evo tools call <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11068,7 +11073,7 @@ evo tools describe <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11111,7 +11116,7 @@ evo tools list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11167,7 +11172,7 @@ evo verify [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11178,7 +11183,7 @@ evo verify [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo version
 
@@ -11202,7 +11207,7 @@ evo version [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11213,7 +11218,7 @@ evo version [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 
 ## evo vm
 
@@ -11235,7 +11240,7 @@ evo vm [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11246,7 +11251,7 @@ evo vm [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo vm console](#evo-vm-console)	 - Где человек открывает консоль ВМ и доступна ли она сейчас
 * [evo vm create](#evo-vm-create)	 - Создать ВМ (по умолчанию с floating IP; без внешнего адреса — --no-public-ip)
 * [evo vm delete](#evo-vm-delete)	 - Удалить ВМ и все данные на ней (безвозвратно)
@@ -11290,7 +11295,7 @@ evo vm console <vm-id|name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11365,7 +11370,7 @@ evo vm create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11418,7 +11423,7 @@ evo vm delete <vm-id|name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11476,7 +11481,7 @@ evo vm flavors [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11528,7 +11533,7 @@ evo vm get <vm-id|name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11571,7 +11576,7 @@ evo vm history <vm-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11633,7 +11638,7 @@ evo vm list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11678,7 +11683,7 @@ evo vm reboot <vm-id|name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11724,7 +11729,7 @@ evo vm resize <vm-id|name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11769,7 +11774,7 @@ evo vm start <vm-id|name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11814,7 +11819,7 @@ evo vm stop <vm-id|name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11857,7 +11862,7 @@ evo vm zones [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11890,7 +11895,7 @@ evo vpc [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -11901,7 +11906,7 @@ evo vpc [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo vpc close-ports](#evo-vpc-close-ports)	 - Закрыть входящие порты в группе безопасности
 * [evo vpc create](#evo-vpc-create)	 - Создать VPC (асинхронно)
 * [evo vpc delete](#evo-vpc-delete)	 - Удалить VPC (асинхронно; сначала удалите его подсети и ресурсы)
@@ -11960,7 +11965,7 @@ evo vpc close-ports <security-group> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12006,7 +12011,7 @@ evo vpc create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12052,7 +12057,7 @@ evo vpc delete <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12098,7 +12103,7 @@ evo vpc fip-attach <fip> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12144,7 +12149,7 @@ evo vpc fip-release [id] [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12201,7 +12206,7 @@ evo vpc fips [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12244,7 +12249,7 @@ evo vpc get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12287,7 +12292,7 @@ evo vpc interface-get <interface-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12346,7 +12351,7 @@ evo vpc interfaces [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12399,7 +12404,7 @@ evo vpc list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12456,7 +12461,7 @@ evo vpc open-ports <security-group> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12500,7 +12505,7 @@ evo vpc operation <operation-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12554,7 +12559,7 @@ evo vpc route-create <vpc-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12599,7 +12604,7 @@ evo vpc route-delete <vpc-id> <route-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12647,7 +12652,7 @@ evo vpc routes <vpc-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12702,7 +12707,7 @@ evo vpc security-groups [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12754,7 +12759,7 @@ evo vpc sg-rule-create <security-group> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12801,7 +12806,7 @@ evo vpc sg-rule-delete <security-group> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12853,7 +12858,7 @@ evo vpc subnet-create <name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12898,7 +12903,7 @@ evo vpc subnet-delete <subnet-id|name> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12955,7 +12960,7 @@ evo vpc subnets [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12988,7 +12993,7 @@ evo wf [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -12999,7 +13004,7 @@ evo wf [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
 * [evo wf app-create](#evo-wf-app-create)	 - Создать приложение с автодеплоем. Возможна плата
 * [evo wf app-delete](#evo-wf-app-delete)	 - Удалить приложение
 * [evo wf app-deploy](#evo-wf-app-deploy)	 - Запустить деплой. При первом 404 повторите evo wf run-get через секунду. Не повторяйте POST. Повторный запрос запускает ещё один деплой. Возможна плата
@@ -13051,7 +13056,7 @@ evo wf app-create [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13096,7 +13101,7 @@ evo wf app-delete <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13141,7 +13146,7 @@ evo wf app-deploy <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13186,7 +13191,7 @@ evo wf app-deployments <app-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13229,7 +13234,7 @@ evo wf app-get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13278,7 +13283,7 @@ evo wf app-list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13327,7 +13332,7 @@ evo wf app-update <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13370,7 +13375,7 @@ evo wf pipeline-get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13419,7 +13424,7 @@ evo wf pipeline-list [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13465,7 +13470,7 @@ evo wf pipeline-run <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13508,7 +13513,7 @@ evo wf run-get <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13553,7 +13558,7 @@ evo wf run-list <pipeline-id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13598,7 +13603,7 @@ evo wf run-stop <id> [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13651,7 +13656,7 @@ evo whoami [flags]
       --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
       --json                         Вывод в формате JSON
       --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
-      --modules string               Экспериментальный каталог подписанных модулей (CLI и MCP stdio)
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
       --no-color                     Без цвета
       --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
       --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
@@ -13662,4 +13667,4 @@ evo whoami [flags]
 
 ### SEE ALSO
 
-* [evo](#evo)	 - evo CMCP: CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
