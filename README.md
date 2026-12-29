@@ -1,6 +1,6 @@
-# evo CMCP — CLI и MCP-сервер для Cloud.ru Evolution
+# evo CMCP — Консольная утилита и MCP-сервер для Cloud.ru Evolution
 
-**evo CMCP** — командная строка и MCP-сервер для [Cloud.ru Evolution](https://cloud.ru).
+**evo CMCP** объединяет консольную утилиту и MCP-сервер для [Cloud.ru Evolution](https://cloud.ru).
 Один инструмент управляет облаком и для человека, и для AI-агента:
 виртуальные машины, диски, сети и балансировщики, DNS, Managed Kubernetes,
 PostgreSQL, Kafka, Redis, Object Storage, секреты и сертификаты, Artifact
@@ -8,12 +8,13 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
 командой. Команда — `evo`. Страницы входа `evo login` в браузере называются
 **Evolution CMCP** — это тот же evo.
 
-- **CLI для человека и скриптов**: `evo vm list`, `evo deploy`,
-  `evo k8s kubeconfig …`; у каждой команды есть `--json` и
+- **Консольная утилита для человека и скриптов** — `evo vm list`, `evo deploy`,
+  `evo k8s kubeconfig …`. У каждой команды есть `--json` и
   [стабильные коды выхода](docs/exit-codes.md).
 - **MCP-сервер для AI-агентов** (Claude Code, Cursor и др.): `evo mcp` по stdio
   или Streamable HTTP, в том числе в Docker. У каждого инструмента MCP есть
-  команда CLI. Обычно её `--json` совпадает с ответом инструмента. Исключений семь —
+  команда в консольной утилите. Обычно её вывод с `--json` совпадает с ответом
+  инструмента. Исключений семь —
   `evo deploy`, `evo destroy`, `evo doctor`, `evo agent skill` и три совместимых
   со старыми скриптами алиаса. [Форматы ответов всех семи команд](docs/mcp.md#ответ-инструмента-и---json-команды).
 - **Ничего платного без согласия**: создание ресурсов и удаление данных
@@ -54,8 +55,8 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
 - При [создании с вычисляемыми параметрами](docs/mcp.md#подтверждения) в MCP
   после одобрения передайте `confirmed=true` и одноразовый `preview_id` в той же
   сессии. Если цена или параметры изменились, проверьте новое превью.
-  Для `provision` по HTTP без сессии используйте `preview_token`. В CLI evo
-  передаёт идентификатор сам.
+  Для `provision` по HTTP без сессии используйте `preview_token`.
+  Консольная утилита evo передаёт идентификатор автоматически.
 - `evo k8s kubeconfig` запрашивает согласие на выдачу токена. Для конфигурации
   без токена укажите `--embed-token=false`. Вызовы kubectl с `--raw`,
   `--flatten` или изменением конфигурации требуют согласия. В выводе
@@ -167,8 +168,8 @@ Artifact Registry и Container Apps. Только чтение — биллин�
 - Замените SSH-ключи DSA (`ssh-dss`) на Ed25519, RSA или ECDSA и пересоздайте
   планы со старым ключом. В защищённом режиме для [доступа к ВМ](docs/guide.md#6-вм-с-ос-или-продуктом-из-маркетплейса)
   используйте SSH или передайте владельцу путь из `access_file` (`access_files` в стеке).
-  В личном CLI на Windows создание публичной ВМ с генерируемым паролем без публичного SSH-ключа завершается с `CONFIG_INVALID` (код 2) до создания ресурсов.
-  Для приватной ВМ в личном CLI сохраняется разовая выдача пароля.
+  При прямом вызове консольной утилиты после `evo login --for me` на Windows создание публичной ВМ с генерируемым паролем без публичного SSH-ключа завершается с `CONFIG_INVALID` (код 2) до создания ресурсов.
+  Для приватной ВМ в этом режиме консольная утилита по-прежнему показывает пароль один раз.
 - Проверьте идентификаторы и параметры выбора. Некорректный UUID в поле ID,
   пустой `flavor` или конфликт аргументов дают `USAGE` (код 1) до обращения к API.
   В `evo ca deploy` неподдерживаемая пара CPU и памяти теперь даёт `USAGE`,
@@ -240,9 +241,9 @@ Windows: скачайте `evo_<версия>_windows_amd64.zip` (или `arm64`
 
 ## Обновление
 
-**CLI.** Linux и macOS — тот же запуск `install.sh`: он заменит бинарь на
-последний стабильный релиз. Windows — замените `evo.exe` новым из
-[Releases](https://github.com/shatim-ops/evo-cli/releases). Проверка:
+**Консольная утилита.** В Linux и macOS снова запустите `install.sh`, чтобы
+установить последнюю стабильную версию. В Windows замените `evo.exe` новым из
+[Releases](https://github.com/shatim-ops/evo-cli/releases). После обновления проверьте версию.
 
 ```sh
 evo version
@@ -353,7 +354,7 @@ HTTP-режим, Docker-образ, отбор групп инструменто
 пропустите этот раздел, чтобы не создать второе подключение. К готовому
 подключению можно [добавить навык `evo-guide`](docs/agent-plugin.md).
 
-1. [Установите CLI](#установка). Убедитесь, что команда
+1. [Установите консольную утилиту](#установка). Убедитесь, что команда
    `evo --version` работает в терминале Cursor.
 2. Если профиля `agent` ещё нет, [настройте доступ](docs/auth.md)
    командой `evo login --for agent`. В браузере проверьте проект и права
@@ -405,8 +406,8 @@ HTTP-режим, Docker-образ, отбор групп инструменто
 
 ## Язык
 
-CLI говорит по-русски: справка, ход выполнения, превью, ошибки и подсказки.
-По-английски — с переменной `EVO_LANG=en`:
+По умолчанию консольная утилита показывает справку, ход выполнения, превью,
+ошибки и подсказки на русском языке. Для английского задайте `EVO_LANG=en`.
 
 ```sh
 EVO_LANG=en evo deploy --help
@@ -431,7 +432,7 @@ MCP-сервер (`evo mcp`) всегда отвечает по-английск
 | [docs/agent-setup.md](docs/agent-setup.md) | подключить evo к агенту одной вставкой: промпт для агента |
 | [docs/agent-plugin.md](docs/agent-plugin.md) | плагин Cloud.ru Evolution CMCP с навыком `evo-guide` |
 | [docs/commands.md](docs/commands.md) | справка по всем командам; у команд без инструмента MCP — пометка «Локальная команда» с причиной |
-| [docs/tools.md](docs/tools.md) | каталог всех инструментов MCP и `evo tools`: группа, команда CLI, меняет ли, обязательные аргументы, описание по-английски и по-русски |
+| [docs/tools.md](docs/tools.md) | каталог всех инструментов MCP и `evo tools`: группа, команда консольной утилиты, признак изменения ресурсов, обязательные аргументы, описание по-английски и по-русски |
 | [docs/exit-codes.md](docs/exit-codes.md) | коды выхода и формат ошибок `--json` |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | типовые ошибки и что приложить к обращению |
 | [docs/journal.md](docs/journal.md) | журнал сессии: `evo diag on/status/export`, что записывается и чего нет |
@@ -456,9 +457,10 @@ gofmt -l . && go vet ./... && go test -race ./... && govulncheck ./...
 в несколько раз: без неё race-рантайм ждёт секунду на выходе каждого пакета.
 CI гоняет то же на Linux, macOS и Windows
 (`.github/workflows/ci.yml`). После изменения команд, флагов или инструментов
-обновите справку: `go test ./internal/cli -run 'TestCommandsDoc|TestToolsDoc|TestAgentSkillDoc|TestParityInventory' -update-docs`
-(`docs/commands.md`, `docs/tools.md`, правила для агента `docs/agent-skill.md` и инвентаризация паритета CLI ↔ MCP
-генерируются, CI проверяет, что они актуальны).
+выполните `go test ./internal/cli -run 'TestCommandsDoc|TestToolsDoc|TestAgentSkillDoc|TestParityInventory' -update-docs`.
+Команда обновляет справку в `docs/commands.md` и `docs/tools.md`, правила для агента
+`docs/agent-skill.md` и таблицу соответствий между командами консольной утилиты
+и инструментами MCP. CI проверяет актуальность этих файлов.
 
 ## Лицензия
 
