@@ -15,12 +15,12 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"golang.org/x/mod/semver"
 )
 
-// The public trace (owner's decision 14.11, release plan 1.9, «Сторож
-// публичного следа в CI»; audit of evo-internal #299): the repository is
-// public, and what it holds about the platform is what the published
-// documentation holds. Every file git would commit is read for four kinds
+// This repository may describe only what the platform documents publicly.
+// Every file git would commit is read for four kinds
 // of trace, by general rules — no internal name is written here:
 //
 //   - host: a name under the brand's domains (cloud.ru, the legacy
@@ -334,6 +334,44 @@ func TestPublicTrace_HEAD(t *testing.T) {
 	if len(bad) > 0 {
 		sort.Strings(bad)
 		t.Fatal(strings.Join(bad, "\n"))
+	}
+}
+
+// Match the release line even when a note has a suffix such as -rc.1.
+var releaseNoteVersion = regexp.MustCompile(`^docs/release-notes/(v[0-9]+\.[0-9]+)[^/]*\.md$`)
+
+func externalDescription(path string) bool {
+	switch path {
+	case "README.md", "SECURITY.md", "docs/agent-plugin.md":
+		return true
+	}
+	if strings.HasPrefix(path, "plugins/") || strings.HasPrefix(path, ".cursor-plugin/") {
+		return true
+	}
+	version := releaseNoteVersion.FindStringSubmatch(path)
+	return version != nil && semver.Compare(version[1], "v1.11") >= 0
+}
+
+func TestPublicTrace_ExternalDescriptionsNoCLITerm(t *testing.T) {
+	term := regexp.MustCompile(`\bCLI\b`)
+	// Exempt only the name or URL, never the rest of the line.
+	exempt := regexp.MustCompile(`\b(?:Gemini CLI|GitHub Copilot CLI|Copilot CLI)\b|\bhttps?://[^\s<>"'«»\x60)\]]+`)
+	for _, path := range files(t) {
+		if !externalDescription(path) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(path)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !utf8.Valid(b) {
+			continue // binary assets
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			if term.MatchString(exempt.ReplaceAllString(line, " ")) {
+				t.Errorf("%s:%d: во внешнем описании evo замените CLI на «консольная утилита» в нужном падеже", path, i+1)
+			}
+		}
 	}
 }
 
