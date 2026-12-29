@@ -342,7 +342,9 @@ var releaseNoteVersion = regexp.MustCompile(`^docs/release-notes/(v[0-9]+\.[0-9]
 
 func externalDescription(path string) bool {
 	switch path {
-	case "README.md", "SECURITY.md", "docs/agent-plugin.md":
+	case "README.md", "SECURITY.md", "docs/agent-plugin.md", "docs/agent-setup.md",
+		"docs/auth.md", "docs/exit-codes.md", "docs/guide.md", "docs/install.md",
+		"docs/journal.md", "docs/mcp.md", "docs/troubleshooting.md":
 		return true
 	}
 	if strings.HasPrefix(path, "plugins/") || strings.HasPrefix(path, ".cursor-plugin/") {
