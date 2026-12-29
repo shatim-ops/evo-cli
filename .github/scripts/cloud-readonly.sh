@@ -101,7 +101,7 @@ else
 	warn "doctor --json" "код $rc, причина $reason"
 fi
 
-# Ключ уровня проекта Organization API не отдаёт — это не ошибка (QA r3 C3).
+# Ключ уровня проекта Organization API не отдаёт — это не ошибка.
 run project evo project list --json
 if [ "$rc" = 0 ] && j -e 'has("projects")' "$tmp/out" >/dev/null; then
 	ok "project list --json" "$(j -r 'if .projects then "проектов: \(.projects|length)" else "список недоступен (note), активный проект задан: \(.active != "")" end' "$tmp/out")"
@@ -129,13 +129,13 @@ for c in "vm list" "vm flavors" "vm zones"; do
 	if [ "$rc" = 0 ]; then ok "$c --json" ""; else bad "$c --json" "код $rc, reason $reason"; fi
 done
 
-# Несуществующая ВМ: ожидается «не найдено» (код 4, D11).
+# Для несуществующей ВМ ожидается «не найдено» (код 4).
 run vmget evo vm get 00000000-0000-4000-8000-000000000000 --json
 if [ "$rc" = 4 ] && [[ $reason == VM_NOT_FOUND* || $reason == NOT_FOUND* ]]; then ok "vm get <нет такой> → 4" "reason $reason"; else warn "vm get <нет такой> → 4" "код $rc, reason $reason"; fi
 
-# Плагины mk8s: каталог общий (api-probe #5: 42 плагина), печатаются только
-# счётчики. Версии cert-manager и «не найдено» — необязательные: состав
-# каталога меняет Cloud.ru.
+# Для общего каталога плагинов mk8s печатаются только счётчики.
+# Проверки версий cert-manager и ответа «не найдено» необязательны,
+# поскольку Cloud.ru меняет состав каталога.
 run addons evo k8s addons --json
 if [ "$rc" = 0 ] && j -e '(.total | numbers > 0) and (.addons | type == "array") and (.addons | length) == .total' "$tmp/out" >/dev/null; then
 	ok "k8s addons --json" "плагинов: $(j -r '.total' "$tmp/out"), категорий: $(j -r '.categories | length' "$tmp/out")"
@@ -211,13 +211,11 @@ echo "== Превью удаления несуществующего ресур
 # Удаляющие инструменты без --yes (и никогда с ним: confirmed=true здесь не
 # передаётся) по случайному UUID: превью сначала ищет ресурс (GET, у SNAT —
 # список) и отвечает, что удалять нечего, до вопроса о подтверждении: код 0,
-# status already_deleted, existed false (D26: повторное удаление — тот же
-# итог, что первое; раньше — NOT_FOUND, release audit R-04). Код 3
+# status already_deleted, existed false. Повторное удаление даёт тот же итог. Код 3
 # (confirmation_required) — гейт спросил бы согласие на удаление того, чего
 # нет. NLB, VPC и compute на отсутствующий id отвечают 404; 403 вместо 404
-# известен только у Artifact Registry и Certificate Manager (реестр AR-2,
-# CRT-2) — здесь он лишь предупреждение (сервис может быть недоступен
-# проекту).
+# известен только у Artifact Registry и Certificate Manager. Здесь он лишь
+# предупреждение, так как сервис может быть недоступен проекту.
 h=$(openssl rand -hex 16)
 nf="${h:0:8}-${h:8:4}-4${h:13:3}-8${h:17:3}-${h:20:12}"
 for t in lb_delete tg_delete vpc_delete snat_delete; do
@@ -271,9 +269,9 @@ else
 fi
 
 echo "== MCP по HTTP"
-# D45 (1.3.1): токен короче 32 символов на адресе, который видит сеть, —
-# сервер не стартует (CONFIG_INVALID, код 2) и порт не слушается; на
-# loopback — старт с предупреждением. short — не секрет: тестовая строка.
+# С токеном короче 32 символов сервер не стартует на сетевом адресе
+# (CONFIG_INVALID, код 2), а на loopback стартует с предупреждением.
+# short — тестовая строка.
 short='short-ci-token'
 set +e
 MCP_BEARER_TOKEN=$short timeout 10 evo mcp --http 0.0.0.0:18082 --allow-project "$PROJECT" >/dev/null 2>"$tmp/http-short.log"
@@ -328,6 +326,14 @@ call() {
 		j -c '.body' "$tmp/call" >"$tmp/tool-body"
 }
 
+# Встроенные группы шлюза недоступны по HTTP, в том числе с --read-only.
+http_list() {
+	http "$1" "$token" "$list_req" "$2" >"$tmp/r" &&
+		[ "$(cat "$tmp/code")" = 200 ] &&
+		mcp_result 2 <"$tmp/r" | j -ce '.tools | arrays |
+			select(all(.[].name; test("^(cnapp|wf|repo)_") | not))' >"$tmp/http-tools"
+}
+
 http 18080 "" "$init" >/dev/null
 if [ "$(cat "$tmp/code")" = 401 ]; then ok "http: без токена → 401" ""; else bad "http: без токена → 401" "код $(cat "$tmp/code")"; fi
 http 18080 "wrong-$token" "$init" >/dev/null
@@ -337,8 +343,15 @@ http 18080 "$token" "$init" >"$tmp/r"
 sa=$(cat "$tmp/session")
 if [ "$(cat "$tmp/code")" = 200 ] && initialize_ok <"$tmp/r" && [ -n "$sa" ]; then ok "http: initialize" "сессия выдана"; else bad "http: initialize" "код $(cat "$tmp/code")"; fi
 http 18080 "$token" "$notify_init" "$sa" >/dev/null
-http 18080 "$token" "$list_req" "$sa" >"$tmp/r"
-if [ "$(cat "$tmp/code")" = 200 ] && same_tools "$tmp" <"$tmp/r"; then ok "http: tools/list"; else bad "http: tools/list"; fi
+# Сверяем и число, и полный набор имён с доступной по HTTP частью реестра CLI.
+if http_list 18080 "$sa" && tool_names <"$tmp/http-tools" |
+	jq -e --slurpfile cli "$tmp/cli" '
+		($cli[0] | map(select(.group | IN("cnapp", "wf", "repo") | not) | .name) | sort) as $expected |
+		length == ($expected | length) and . == $expected' >/dev/null 2>&1; then
+	ok "http: tools/list"
+else
+	bad "http: tools/list"
+fi
 
 if call 18080 "$sa" vm_list '{}' && j -e '.isError == false' "$tmp/call" >/dev/null &&
 	answer_valid vm_list <"$tmp/tool-body"; then
@@ -348,7 +361,7 @@ else
 	bad "http: vm_list в разрешённом проекте"
 fi
 
-# Свой ресурс по id на сервере с --allow-project (REL12-3): перед вызовом
+# Свой ресурс по id на сервере с --allow-project. Перед вызовом
 # сервер читает ресурс и сравнивает его проект (поле project_id или
 # projectId ответа API) со списком флага. Имена полей взяты из
 # спецификаций; если живой ответ их не содержит, *_get своего ресурса
@@ -432,8 +445,7 @@ http 18081 "$token" "$init" >"$tmp/r"
 sb=$(cat "$tmp/session")
 if ! initialize_ok <"$tmp/r" || [ -z "$sb" ]; then bad "http: initialize --read-only"; fi
 http 18081 "$token" "$notify_init" "$sb" >/dev/null
-http 18081 "$token" "$list_req" "$sb" >"$tmp/r"
-if [ "$(cat "$tmp/code")" = 200 ] && readonly_list_ok "$tmp" <"$tmp/r"; then ok "http: tools/list --read-only"; else bad "http: tools/list --read-only"; fi
+if http_list 18081 "$sb" && readonly_list_ok "$tmp" <"$tmp/r"; then ok "http: tools/list --read-only"; else bad "http: tools/list --read-only"; fi
 if call 18081 "$sb" vm_list '{}' && j -e '.isError and .body.reason == "CONFIG_INVALID"' "$tmp/call" >/dev/null; then
 	ok "http: --allow-project чужого проекта" "vm_list отклонён"
 else
@@ -443,7 +455,7 @@ fi
 # Журнал сервера: одна строка на вызов, аргументы — никогда.
 if grep -q 'cluster_id\|{{.data}}' "$tmp/http-a.log"; then bad "http: журнал без аргументов" "аргументы в stderr сервера"; else ok "http: журнал без аргументов" "строк: $(wc -l <"$tmp/http-a.log" | tr -d ' ')"; fi
 
-# E5 (1.4.0): форма ответа monitoring и audit (response_shape.sh). Не FAIL:
+# Форма ответа monitoring и audit (response_shape.sh). Не FAIL:
 # сменившаяся форма — поведение платформы, строка реестра расхождений, а
 # не дефект evo. Нужны KEY_ID и SECRET шага.
 # shellcheck source-path=SCRIPTDIR source=response_shape.sh
