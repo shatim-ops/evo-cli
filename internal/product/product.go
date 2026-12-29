@@ -24,8 +24,8 @@ const PageName = "Evolution CMCP"
 // --help, in the CLI's language (i18n.T(TitleEN, TitleRU)). MCP sends
 // English only (D6), so it gets Name.
 const (
-	TitleEN = Name + " — CLI and MCP server for Cloud.ru Evolution"
-	TitleRU = Name + " — CLI и MCP-сервер для Cloud.ru Evolution"
+	TitleEN = Name + " — command-line utility and MCP server for Cloud.ru Evolution"
+	TitleRU = Name + " — консольная утилита и MCP-сервер для Cloud.ru Evolution"
 )
 
 // FeedbackContact is the author in Telegram: the feedback field of the

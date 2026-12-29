@@ -313,7 +313,7 @@ func mcpCommand(root *cobra.Command, args []string) bool {
 		if a == "--" {
 			break
 		}
-		if a == "-h" || a == "--help" || strings.HasPrefix(a, "--help=") {
+		if isHelpValue(a) {
 			return false
 		}
 	}
@@ -479,8 +479,8 @@ func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 	var loadErr error
 	cmd := &cobra.Command{
 		Use: "evo",
-		Short: product.Name + i18n.T(": CLI and MCP server for VMs, networks, k8s, PostgreSQL and deploy of compose projects",
-			": CLI и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов"),
+		Short: product.Name + i18n.T(": command-line utility and MCP server for VMs, networks, k8s, PostgreSQL and deploy of compose projects",
+			": консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов"),
 		Long: i18n.T(product.TitleEN, product.TitleRU) + "\n\n" + i18n.T("Management of Cloud.ru Evolution resources: VMs, networks, disks, Kubernetes,\n"+
 			"databases, Object Storage, secrets; deploy of compose projects.",
 			"Управление ресурсами Cloud.ru Evolution: ВМ, сети, диски, Kubernetes, базы данных,\n"+

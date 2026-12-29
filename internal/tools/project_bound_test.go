@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -458,6 +459,12 @@ func TestProjectBound_ForeignResourceRefused(t *testing.T) {
 // tools that run kubectl or helm are left out.
 func TestProjectBound_AllowedResourceAsBefore(t *testing.T) {
 	stackHome(t)
+	// Exercise deploy with a real project. A missing file intentionally
+	// gets a different diagnostic on a server that hides its host paths.
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("compose.yml", []byte("services:\n  web:\n    image: nginx\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	execTools := map[string]bool{"k8s_kubectl": true, "k8s_apply": true, "k8s_helm": true}
 	for _, c := range ownerCases(t) {
 		if execTools[c.tool] {
@@ -474,10 +481,20 @@ func TestProjectBound_AllowedResourceAsBefore(t *testing.T) {
 		for _, id := range ids {
 			plain, bound := &ownerFake{}, &ownerFake{}
 			rp := ownerRegistry(t, plain, false, ownProject, ownOther)
-			_, want, _ := callOwned(t, rp, c.tool, c.args(id), false)
+			plainAnswer, want, _ := callOwned(t, rp, c.tool, c.args(id), false)
 			rb := ownerRegistry(t, bound, true, ownProject, ownOther)
 			rb.ops.remember(groupOf(c.tool), opMine)
-			_, got, _ := callOwned(t, rb, c.tool, c.args(id), false)
+			boundAnswer, got, _ := callOwned(t, rb, c.tool, c.args(id), false)
+			if c.tool == "deploy" && plainAnswer["status"] == "confirmation_required" {
+				// Each successful preview must mint its own one-use token.
+				// Compare every other byte of the two answers as before.
+				a, _ := plainAnswer["preview_token"].(string)
+				b, _ := boundAnswer["preview_token"].(string)
+				if !isHexDeployToken(a) || !isHexDeployToken(b) || a == b {
+					t.Fatal("expected distinct deploy preview tokens")
+				}
+				got = strings.Replace(got, b, a, 1)
+			}
 			if got != want {
 				t.Errorf("%s %s=%s bound answers\n%s\nwant (not bound)\n%s", c.tool, c.arg.name, id, got, want)
 			}

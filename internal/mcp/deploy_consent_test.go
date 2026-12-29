@@ -472,6 +472,7 @@ func TestMCPDeploy_NetworkChangesRequireFreshConsent(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				dir := t.TempDir()
+				t.Chdir(dir)
 				t.Setenv("HOME", dir)
 				t.Setenv(config.EnvConfigDir, filepath.Join(dir, "cfg"))
 				composePath := filepath.Join(dir, "docker-compose.yml")
@@ -603,6 +604,7 @@ func TestMCPDeploy_InitialApprovalHintMentionsPreviewTokenAndConfirmsOnFirstTry(
 		}
 		t.Run(mode+"/create", func(t *testing.T) {
 			dir := t.TempDir()
+			t.Chdir(dir)
 			t.Setenv("HOME", dir)
 			t.Setenv(config.EnvConfigDir, filepath.Join(dir, "cfg"))
 			composePath := filepath.Join(dir, "docker-compose.yml")

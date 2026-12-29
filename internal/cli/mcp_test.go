@@ -82,6 +82,52 @@ func TestRun_MCPHTTPRefusesToStart(t *testing.T) {
 	}
 }
 
+func TestMCPHTTPHelp(t *testing.T) {
+	setupCLI(t)
+	russianCLI(t)
+	cases := [][]string{
+		{"mcp", "--http", "--help"},
+		{"mcp", "--http", "-h"},
+		{"mcp", "--http", "--help=true"},
+		{"mcp", "--modules", "dir", "--http", "--help"},
+		{"mcp", "--dry-run", "--allow-project", "bad", "--http", "--help"},
+	}
+	for _, group := range embeddedGroups() {
+		cases = append(cases, []string{"mcp", "--toolsets", group, "--http", "--help"})
+	}
+	for _, args := range cases {
+		code, out, diag := runCLI(t, "", args...)
+		if code != 0 || !strings.HasPrefix(out, mcpHelpRU) || diag != "" {
+			t.Errorf("%v: expected localized help only, exit %d, stderr %q", args, code, diag)
+		}
+	}
+}
+
+func TestMCPHTTPRequiresAddress(t *testing.T) {
+	setupCLI(t)
+	for _, flag := range []string{"--http", "--http="} {
+		code, out, diag := runCLI(t, "", "mcp", "--json", flag)
+		if code != clerrors.ExitGeneral || out != "" || !strings.Contains(diag, clerrors.CodeUsage) {
+			t.Errorf("%s: expected USAGE, exit %d, stdout %q, stderr %q", flag, code, out, diag)
+		}
+	}
+}
+
+func TestMCPHelp_ReadOnlySaysTheCLIKeyStillWrites(t *testing.T) {
+	for _, tc := range []struct {
+		help, key, change, role string
+	}{
+		{mcpHelpEN, "same key", "can still make changes", "viewer role"},
+		{mcpHelpRU, "тем же ключом", "может изменить ресурсы", "ролью наблюдателя"},
+	} {
+		for _, want := range []string{tc.key, tc.change, tc.role} {
+			if !strings.Contains(tc.help, want) {
+				t.Errorf("--read-only warning lacks %q", want)
+			}
+		}
+	}
+}
+
 // --allow-project refuses every other project, the unset one included
 // (QA P4); without the flag nothing is refused (D12: compatible default).
 func TestCheckAllowedProject(t *testing.T) {

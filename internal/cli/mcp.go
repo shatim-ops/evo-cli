@@ -65,6 +65,9 @@ func newMCPCmd() *cobra.Command {
 		Long: i18n.T(mcpHelpEN, mcpHelpRU),
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if isHelpValue(httpAddr) {
+				return cmd.Help()
+			}
 			if flagDryRun {
 				return clerrors.New(clerrors.CodeUsage,
 					i18n.T("evo mcp does not support --dry-run.", "Команда evo mcp не поддерживает --dry-run."),
@@ -89,7 +92,7 @@ func newMCPCmd() *cobra.Command {
 		"Не выполнять вызовы, которым нужно согласие человека (изменения в облаке, секреты), и не отдавать секреты — в любом транспорте: граница прав для агента без присмотра"))
 	cmd.Flags().StringSliceVar(&toolsets, "toolsets", nil, i18n.T("Advertise only these tool groups (comma-separated, e.g. deploy,vm,vpc; see 'evo tools list'). Default: all. Saves the agent's context; not a permission boundary",
 		"Показывать агенту только эти группы инструментов (через запятую, например deploy,vm,vpc; группы — в 'evo tools list'). По умолчанию все. Экономит контекст агента; это не ограничение прав"))
-	noEmptyValue(cmd.Flags(), "allow-project", "toolsets")
+	noEmptyValue(cmd.Flags(), "http", "allow-project", "toolsets")
 	cmd.AddCommand(newMCPHealthcheckCmd())
 	return cmd
 }
@@ -110,6 +113,15 @@ func parseAllowedProjects(values []string) ([]string, error) {
 	}
 	return ids, nil
 }
+
+// The same boundary applies when starting the server and setting up a client.
+const readOnlyWarningEN = `--read-only limits only the MCP server. An agent running evo in a terminal
+with the same key can still make changes. For an unattended agent, use a key
+whose service account has only a viewer role.`
+
+const readOnlyWarningRU = `--read-only ограничивает только MCP-сервер. Агент может изменить ресурсы
+через консольную утилиту evo с тем же ключом. Для агента без присмотра
+используйте ключ сервисного аккаунта только с ролью наблюдателя.`
 
 const mcpHelpEN = `Run evo as a Model Context Protocol server.
 
@@ -155,7 +167,7 @@ notifications/cancelled, and when the server stops; there is no timeout. One log
 status, duration; never the arguments) goes to stderr.
 
 Cloud.ru credentials and project parameters are the server's own, resolved
-exactly as for the regular CLI commands (environment, profile from
+exactly as for other evo commands (environment, profile from
 'evo configure', .evo.yaml); clients never send them.
 
 Projects: deploy and provision accept a project_id argument, so with a key
@@ -175,7 +187,9 @@ credential fields masked), over stdio and HTTP alike. Tools every call of
 which needs consent are left out of tools/list; k8s_kubectl and k8s_helm
 keep their reads. Use it for an agent nobody watches: such an agent sets
 confirmed=true itself, so the gate of a tool does not stop it, and
---toolsets limits only what it is shown.`
+--toolsets limits only what it is shown.
+
+` + readOnlyWarningEN
 
 const mcpHelpRU = `Запустить evo как сервер Model Context Protocol.
 
@@ -243,13 +257,20 @@ cert_private_key), и не отдаёт секреты (ни токена кла
 Инструментов, которым согласие нужно всегда, нет в tools/list; у k8s_kubectl
 и k8s_helm остаются чтения. Это режим для агента без присмотра: такой агент
 сам ставит confirmed=true, и гейт инструмента его не остановит, а --toolsets
-ограничивает только то, что ему показано.`
+ограничивает только то, что ему показано.
+
+` + readOnlyWarningRU
+
+// A string flag consumes the next argument even when it is a help flag.
+func isHelpValue(v string) bool {
+	return v == "--help" || v == "-h" || strings.HasPrefix(v, "--help=")
+}
 
 // Reject module flags before any HTTP authentication, listener or catalog I/O.
 func checkHTTPModules(cmd *cobra.Command) error {
 	flags := cmd.Flags()
 	httpAddr, _ := flags.GetString("http")
-	if httpAddr == "" {
+	if httpAddr == "" || isHelpValue(httpAddr) {
 		return nil
 	}
 	if flags.Changed("modules") || flags.Changed("module-token-source") {

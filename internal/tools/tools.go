@@ -1780,18 +1780,48 @@ func (s *Registry) registerHandlers() {
 // --- handlers ---
 
 type deployViewKey struct{}
+type composeFileCheckKey struct{}
 
+// WithComposeFileCheck lets a transport confine a file selected by the
+// server when the caller supplied no compose_file argument.
+func WithComposeFileCheck(ctx context.Context, check func(string) error) context.Context {
+	return context.WithValue(ctx, composeFileCheckKey{}, check)
+}
+
+// Resolve the file once per call, before the preview, pin lookup or upload.
+// Keep it on a per-call engine so a later call can discover a different file.
 func (s *Registry) deployEngine(ctx context.Context, overrides map[string]any) (*engine.Engine, error) {
-	eng, err := s.engineFor(ctx, overrides)
-	if err != nil || !s.projectBound {
-		return eng, err
+	var eng *engine.Engine
+	var err error
+	if liveCaller(ctx) != nil {
+		// The interactive command can preview locally without a project.
+		eng, err = s.newEngine(overrides)
+	} else {
+		eng, err = s.engineFor(ctx, overrides)
 	}
-	view, ok := ctx.Value(deployViewKey{}).(*state.File)
-	if !ok || eng == nil || !sameCallProject(ctx, eng.Config.ProjectID, callProject(ctx)) {
+	if err != nil {
+		return nil, err
+	}
+	if eng == nil {
 		return nil, clierrors.ProjectRequired()
 	}
 	scoped := *eng
-	scoped.DeploymentView = view
+	if s.projectBound {
+		view, ok := ctx.Value(deployViewKey{}).(*state.File)
+		if !ok || !sameCallProject(ctx, eng.Config.ProjectID, callProject(ctx)) {
+			return nil, clierrors.ProjectRequired()
+		}
+		scoped.DeploymentView = view
+	}
+	scoped.Config.ComposeFile, err = eng.Config.ResolveComposeFile()
+	if err != nil {
+		return nil, err
+	}
+	if check, ok := ctx.Value(composeFileCheckKey{}).(func(string) error); ok {
+		if err := check(scoped.Config.ComposeFile); err != nil {
+			return nil, err
+		}
+	}
 	return &scoped, nil
 }
 
@@ -1815,15 +1845,13 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			overrides[field] = v
 		}
 	}
+	eng, err := s.deployEngine(ctx, overrides)
+	if err != nil {
+		return failed(ctx, err, nil), true
+	}
 	return s.engineGated(ctx, "deploy", args,
-		func(ctx context.Context, c *Caller) (string, bool) { return s.deployLive(ctx, args, overrides, c) },
+		func(ctx context.Context, c *Caller) (string, bool) { return s.deployLive(ctx, args, eng, c) },
 		func() (string, bool) {
-			// An engine that cannot be built fails the confirmed call too:
-			// refused here, not answered with a preview (D48).
-			eng, err := s.deployEngine(ctx, overrides)
-			if err != nil {
-				return errResult(err), true
-			}
 			answer, err := s.deployAnswer(ctx, args, eng)
 			if err != nil {
 				return s.deployRefusal(eng, err, nil), true
@@ -1831,11 +1859,6 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			return answer, true
 		},
 		func() (string, bool) {
-
-			eng, err := s.deployEngine(ctx, overrides)
-			if err != nil {
-				return errResult(err), true
-			}
 			// The consent of the step that goes on with a deploy (D82) was
 			// for the compose file of its hash: another file — a port
 			// added since — is asked again, not deployed («Риск», R-38).
@@ -2800,11 +2823,7 @@ func (e *deployPreviewMismatchError) Error() string {
 // deployLive is 'evo deploy': the engine shows its steps, its prompts and
 // its result, and asks at its gate — after the checks it makes before
 // asking — with deployAnswer as the preview (Caller).
-func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]any, c *Caller) (string, bool) {
-	eng, err := s.newEngine(overrides)
-	if err != nil {
-		return failed(ctx, err, nil), true
-	}
+func (s *Registry) deployLive(ctx context.Context, args map[string]any, eng *engine.Engine, c *Caller) (string, bool) {
 	eng.Printer = c.Printer
 	// --yes was given for the file of compose_hash (R-38): pass it directly
 	// to eng.Deploy so it is checked against the exact single Compose snapshot
@@ -2817,7 +2836,7 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 	var deployment engine.DeployResult
 	var shownFIP engine.FIPChoice
 	var shownTarget engine.DeployTarget
-	err = eng.Deploy(ctx, engine.DeployOptions{Result: &deployment,
+	err := eng.Deploy(ctx, engine.DeployOptions{Result: &deployment,
 		ExpectedComposeHash: expectedComposeHash,
 		ComposeFile:         eng.Config.ComposeFile,
 		Flavor:              eng.Config.Flavor,

@@ -56,11 +56,13 @@ func (e *Engine) Init(ctx context.Context, opts InitOptions) error {
 	// deploy reads this compose file; without it the first deploy fails
 	// after the setup is done, so say it now. A warning: the file may come
 	// later.
-	if f := e.Config.ComposeFile; f != "" {
-		if _, err := os.Stat(f); os.IsNotExist(err) {
-			e.Printer.Warning(i18n.Tf("%s not found: 'evo deploy' needs it (another file: compose_file in %s or 'evo deploy -f')",
-				"%s не найден: он нужен 'evo deploy' (другой файл — compose_file в %s или 'evo deploy -f')", f, opts.Path))
-		}
+	composeFile, err := e.Config.ResolveComposeFile()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(composeFile); os.IsNotExist(err) {
+		e.Printer.Warning(i18n.Tf("%s not found: 'evo deploy' needs it (another file: compose_file in %s or 'evo deploy -f')",
+			"%s не найден: он нужен 'evo deploy' (другой файл — compose_file в %s или 'evo deploy -f')", PreviewText(composeFile), opts.Path))
 	}
 
 	tok, err := e.Auth.Token(ctx)
@@ -137,7 +139,7 @@ func (e *Engine) Init(ctx context.Context, opts InitOptions) error {
 	// the VM is the same with the line as without it; written, it is in
 	// sight (agent run C2, Ц-6).
 	content := fmt.Sprintf(i18n.T(initTemplateEN, initTemplateRU), yamlScalar(initProjectName(opts.Path)),
-		yamlComment(zone.ID), yamlComment(zone.Name), imageLine, projectLine)
+		yamlComment(zone.ID), yamlComment(zone.Name), imageLine, yamlPath(composeFile), projectLine)
 
 	if opts.DryRun {
 		project := i18n.T("not set", "не задан")
@@ -314,9 +316,7 @@ func (e *Engine) initZones(ctx context.Context, zones []*provision.AvailabilityZ
 	return zones
 }
 
-// initTemplateEN and initTemplateRU are the generated project file; the
-// arguments are the zone ID and name, the image line and the project_id
-// line.
+// initTemplateEN and initTemplateRU are the generated project file.
 const initTemplateRU = `# Настройки evo
 # Подробнее: https://github.com/shatim-ops/evo-cli
 
@@ -337,7 +337,7 @@ flavor: auto
 disk_size: 10
 
 # Compose-файл для развёртывания
-compose_file: docker-compose.yml
+compose_file: %s
 
 # Сколько секунд deploy ждёт, пока новая ВМ станет активной
 timeout: 600
@@ -370,7 +370,7 @@ flavor: auto
 disk_size: 10
 
 # Docker Compose file to deploy
-compose_file: docker-compose.yml
+compose_file: %s
 
 # Seconds deploy waits for a new VM to become active
 timeout: 600
@@ -455,9 +455,6 @@ func deployableImages(images []*provision.Image) []*provision.Image {
 	return res
 }
 
-// yamlComment keeps a value from the cloud on its own line of the generated
-// config: a zone or image name with a newline would otherwise add keys
-// (compose_file, flavor, ...) to the user's project file.
 // initProjectName is the project_name init writes: the name of the
 // directory the configuration is in, as deploy takes it without one.
 func initProjectName(path string) string {
@@ -479,6 +476,20 @@ func yamlScalar(s string) string {
 	return strings.TrimSuffix(string(b), "\n")
 }
 
+// A file path must round-trip exactly. Escape control characters instead
+// of replacing them with spaces as we do for display names.
+func yamlPath(path string) string {
+	for _, r := range path {
+		if !strconv.IsPrint(r) {
+			return strconv.Quote(path)
+		}
+	}
+	return yamlScalar(path)
+}
+
+// yamlComment keeps a value from the cloud on its own line of the generated
+// config: a zone or image name with a newline would otherwise add keys
+// (compose_file, flavor, ...) to the user's project file.
 func yamlComment(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {

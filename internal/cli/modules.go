@@ -31,7 +31,7 @@ type moduleErrorKey struct{}
 
 func moduleFlags(root *cobra.Command) {
 	fs := root.PersistentFlags()
-	fs.String("modules", "", i18n.T("Experimental signed module directory (CLI and MCP stdio)", "Экспериментальный каталог подписанных модулей (CLI и MCP stdio)"))
+	fs.String("modules", "", i18n.T("Experimental signed module directory (command-line utility and MCP stdio)", "Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)"))
 	fs.String("module-token-source", "profile", i18n.T("Module token source: profile (evo login), file or env (CI)", "Источник токена модуля: profile (evo login), file или env (CI)"))
 	noEmptyValue(fs, "modules", "module-token-source")
 }

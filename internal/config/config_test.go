@@ -58,6 +58,88 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
+func TestResolveComposeFile(t *testing.T) {
+	for _, name := range []string{"", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			want := "docker-compose.yml"
+			if name != "" {
+				writeFile(t, name, "")
+				want = name
+			}
+			cfg := Defaults()
+			got, err := cfg.ResolveComposeFile()
+			if err != nil || got != want || cfg.ComposeFile != "docker-compose.yml" {
+				t.Fatalf("got %q, %v, want %q without changing the default", got, err, want)
+			}
+		})
+	}
+}
+
+func TestResolveComposeFile_Ambiguous(t *testing.T) {
+	for _, kind := range []string{"regular", "unreadable", "dangling"} {
+		t.Run(kind, func(t *testing.T) {
+			isolate(t)
+			t.Chdir(t.TempDir())
+			writeFile(t, "compose.yml", "")
+			switch kind {
+			case "regular":
+				writeFile(t, "docker-compose.yml", "")
+			case "unreadable":
+				if err := os.WriteFile("docker-compose.yml", nil, 0); err != nil {
+					t.Fatal(err)
+				}
+			case "dangling":
+				if err := os.Symlink("missing", "docker-compose.yml"); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+
+			// Loading settings for unrelated commands must always succeed.
+			cfg, err := resolveConfig(Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = cfg.ResolveComposeFile()
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeUsage || exitCode(err) != 1 ||
+				!strings.Contains(ce.Message, "docker-compose.yml, compose.yml") ||
+				!strings.Contains(ce.Hint, "-f") || !strings.Contains(ce.Hint, "compose_file") {
+				t.Fatalf("expected both candidates and an explicit choice, got %+v", ce)
+			}
+		})
+	}
+}
+
+func TestResolveComposeFile_Explicit(t *testing.T) {
+	for _, source := range []string{"project", "env", "flag"} {
+		t.Run(source, func(t *testing.T) {
+			isolate(t)
+			t.Chdir(t.TempDir())
+			writeFile(t, "compose.yml", "")
+			writeFile(t, "compose.yaml", "")
+			// An explicit path matching the default wins even if missing.
+			const path = "docker-compose.yml"
+			opts := Options{ProjectFile: ".evo.yaml"}
+			switch source {
+			case "project":
+				writeFile(t, opts.ProjectFile, "compose_file: "+path+"\n")
+			case "env":
+				t.Setenv("CLOUDRU_COMPOSE_FILE", path)
+			case "flag":
+				opts.Flags = map[string]any{"ComposeFile": path}
+			}
+			cfg, err := resolveConfig(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := cfg.ResolveComposeFile(); err != nil || got != path {
+				t.Fatalf("explicit path lost: got %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestResolve_NothingConfigured(t *testing.T) {
 	isolate(t)
 	cfg, err := resolveConfig(Options{})

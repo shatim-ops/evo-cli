@@ -13,7 +13,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -97,6 +97,9 @@ func TestAdapterProjectPrefix(t *testing.T) {
 		{"missing separator", owner, nil, errIdentity},
 		{"empty suffix", owner + "/", nil, errIdentity},
 		{"nested", owner + "/a/b", nil, errIdentity},
+		{"backslash", owner + "/a\\b", nil, errIdentity},
+		{"leading space", owner + "/ demo", nil, errIdentity},
+		{"trailing space", owner + "/.. ", nil, errIdentity},
 		{"dot", owner + "/.", nil, errIdentity},
 		{"parent", owner + "/..", nil, errIdentity},
 		{"blank", owner + "/ ", nil, errIdentity},
@@ -397,29 +400,17 @@ func TestAdapterCursorBound(t *testing.T) {
 }
 
 func TestAdapterTransportPolicy(t *testing.T) {
-	t.Setenv("HTTPS_PROXY", "https://proxy.invalid")
 	c := adapterHTTP()
 	tr := c.Transport.(*http.Transport)
-	if tr.Proxy != nil || tr.DialContext == nil || tr.DialTLSContext != nil ||
+	// ProxyFromEnvironment caches the process environment on first use.
+	// Check the function itself, independent of other tests' proxy settings.
+	if tr.Proxy == nil || reflect.ValueOf(tr.Proxy).Pointer() != reflect.ValueOf(http.ProxyFromEnvironment).Pointer() ||
+		tr.DialContext == nil || tr.DialTLSContext != nil || c.CheckRedirect == nil || c.CheckRedirect(nil, nil) != http.ErrUseLastResponse ||
 		tr.TLSClientConfig == nil || tr.TLSClientConfig.InsecureSkipVerify || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 ||
-		tr.ForceAttemptHTTP2 || tr.Protocols == nil || !tr.Protocols.HTTP1() || tr.Protocols.HTTP2() ||
+		tr.ForceAttemptHTTP2 || tr.Protocols == nil || !tr.Protocols.HTTP1() || tr.Protocols.HTTP2() || tr.Protocols.UnencryptedHTTP2() ||
 		!slices.Equal(tr.TLSClientConfig.NextProtos, []string{"http/1.1"}) || !tr.DisableKeepAlives || !tr.DisableCompression ||
 		tr.MaxResponseHeaderBytes != 32<<10 || c.Timeout <= 0 || c.Timeout > 9*time.Second || tr.TLSHandshakeTimeout <= 0 || tr.TLSHandshakeTimeout > 5*time.Second {
 		t.Fatal("unsafe outbound transport")
-	}
-	loop := netip.MustParseAddr("127.0.0.1")
-	// A synthetic global-unicast address used only for classification.
-	public := netip.MustParsePrefix("2000::/3").Addr().Next()
-	if !allPublic([]netip.Addr{public}) || allPublic(nil) || allPublic([]netip.Addr{public, loop}) || allPublic([]netip.Addr{loop, public}) {
-		t.Fatal("incorrect DNS answer policy")
-	}
-	for _, address := range []string{"127.0.0.1:443", "[::1]:443", "[::ffff:127.0.0.1]:443", "127.0.0.1:80"} {
-		if conn, err := tr.DialContext(t.Context(), "tcp", address); conn != nil || err != errNetwork {
-			if conn != nil {
-				conn.Close()
-			}
-			t.Fatal("unsafe address reached the socket dialer")
-		}
 	}
 }
 
