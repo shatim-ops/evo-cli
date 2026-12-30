@@ -343,6 +343,7 @@ var releaseNoteVersion = regexp.MustCompile(`^docs/release-notes/(v[0-9]+\.[0-9]
 func externalDescription(path string) bool {
 	switch path {
 	case "README.md", "SECURITY.md", "docs/agent-plugin.md", "docs/agent-setup.md",
+		"docs/agent-skill.md", "docs/release-notes/v1.11.0.md",
 		"docs/auth.md", "docs/exit-codes.md", "docs/guide.md", "docs/install.md",
 		"docs/journal.md", "docs/mcp.md", "docs/troubleshooting.md":
 		return true
