@@ -4,7 +4,7 @@
 По stdio MCP-клиент получает более 200 инструментов Cloud.ru для работы
 с ВМ, дисками, сетями, DNS, балансировщиками, Kubernetes,
 PostgreSQL, Kafka, Redis, S3, секретами, сертификатами, Artifact Registry,
-CNAPP, Workflow Studio, Evolution Repo, мониторингом и биллингом.
+Evolution Protection Platform, Workflow Studio, Evolution Repo, мониторингом и биллингом.
 Команда `deploy` разворачивает docker-compose на ВМ. Каталог всех
 инструментов по группам с соответствующими командами консольной утилиты — [tools.md](tools.md);
 описания и схемы аргументов — `evo tools list` и `evo tools describe <имя>`;
@@ -677,7 +677,7 @@ disk, image, vpc, k8s, pg, s3, secret, stack и другие. `--toolsets all` �
 `--read-only`, `--allow-project`, ограничения HTTP-режима и роли сервисного
 аккаунта.
 
-### CNAPP, Workflow Studio и Evolution Repo
+### Evolution Protection Platform, Workflow Studio и Evolution Repo
 
 Для работы достаточно установить `evo` и войти через `evo login`.
 Встроенный шлюз обращается прямо к API Cloud.ru с токеном активного профиля.
@@ -694,7 +694,7 @@ evo agent skill --group wf
 `agent_skill` с аргументом `group`. У `evo agent setup`
 по умолчанию по-прежнему выбраны `deploy,vm,vpc,disk,image,auth`.
 
-- [CNAPP](agent-cards/cnapp.md) — шесть инструментов чтения находок,
+- [Evolution Protection Platform](agent-cards/cnapp.md) — шесть инструментов чтения находок,
   ресурсов и исключений в одном проекте. Недоступный объект и отсутствие
   объекта дают одинаковый ответ `NOT_FOUND`.
 - [Workflow Studio](agent-cards/wf.md) — 13 операций для приложений,

@@ -334,7 +334,7 @@ evo [flags]
 * [evo ca](#evo-ca)	 - Container Apps: бессерверные контейнеры
 * [evo cert](#evo-cert)	 - Certificate Manager: TLS-сертификаты
 * [evo cleanup](#evo-cleanup)	 - Просмотр и сверка незакрытых квитанций плавающих IP в этом каталоге
-* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Protection Platform (CNAPP).
+* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Evolution Protection Platform.
 * [evo completion](#evo-completion)	 - Скрипт автодополнения для оболочки
 * [evo configure](#evo-configure)	 - Ключ доступа, проект и зона по умолчанию для профиля
 * [evo deploy](#evo-deploy)	 - Развернуть docker-compose проект на ВМ Cloud.ru
@@ -2563,7 +2563,7 @@ evo cleanup resolve <receipt-id> [flags]
 
 ## evo cnapp
 
-Проблемы, ресурсы и исключения Protection Platform (CNAPP).
+Проблемы, ресурсы и исключения Evolution Protection Platform.
 
 ```
 evo cnapp [flags]
@@ -2641,7 +2641,7 @@ evo cnapp exception-get <id> [flags]
 
 ### SEE ALSO
 
-* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Protection Platform (CNAPP).
+* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Evolution Protection Platform.
 
 ## evo cnapp exception-list
 
@@ -2691,7 +2691,7 @@ evo cnapp exception-list [flags]
 
 ### SEE ALSO
 
-* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Protection Platform (CNAPP).
+* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Evolution Protection Platform.
 
 ## evo cnapp finding-get
 
@@ -2734,7 +2734,7 @@ evo cnapp finding-get <id> [flags]
 
 ### SEE ALSO
 
-* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Protection Platform (CNAPP).
+* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Evolution Protection Platform.
 
 ## evo cnapp finding-list
 
@@ -2787,7 +2787,7 @@ evo cnapp finding-list [flags]
 
 ### SEE ALSO
 
-* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Protection Platform (CNAPP).
+* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Evolution Protection Platform.
 
 ## evo cnapp resource-get
 
@@ -2830,7 +2830,7 @@ evo cnapp resource-get <id> [flags]
 
 ### SEE ALSO
 
-* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Protection Platform (CNAPP).
+* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Evolution Protection Platform.
 
 ## evo cnapp resource-list
 
@@ -2880,7 +2880,7 @@ evo cnapp resource-list [flags]
 
 ### SEE ALSO
 
-* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Protection Platform (CNAPP).
+* [evo cnapp](#evo-cnapp)	 - Проблемы, ресурсы и исключения Evolution Protection Platform.
 
 ## evo completion
 
