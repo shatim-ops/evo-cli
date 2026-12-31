@@ -1,6 +1,6 @@
 # evo: the `cnapp` group
 
-Protection Platform (CNAPP) findings, resources and exceptions.
+Evolution Protection Platform findings, resources and exceptions.
 
 <!-- Generated from the tool registry of evo: 'evo agent skill --group cnapp' prints it. -->
 

@@ -49,12 +49,12 @@ Registry и Container Apps — и развёртывает `docker-compose`-пр
 **Три новых сервиса в одном бинаре.** В версии 1.11.0 число встроенных
 инструментов выросло со 182 до 205. Теперь они объединены в 28 групп.
 После `evo login` можно сразу работать с тремя сервисами через
-[встроенный шлюз](docs/mcp.md#cnapp-workflow-studio-и-evolution-repo).
+[встроенный шлюз](docs/mcp.md#evolution-protection-platform-workflow-studio-и-evolution-repo).
 Отдельный каталог модулей не нужен.
 
 | Сервис | Что можно сделать | С чего начать |
 |---|---|---|
-| Cloud.ru Evolution CNAPP | Посмотреть находки, ресурсы и исключения проекта | `evo cnapp finding-list` |
+| Cloud.ru Evolution Protection Platform | Посмотреть находки, ресурсы и исключения проекта | `evo cnapp finding-list` |
 | Workflow Studio | Управлять приложениями, запускать пайплайны и следить за их выполнением | `evo wf pipeline-list` |
 | Evolution Repo | Просматривать, создавать и удалять Git-репозитории | `evo repo git-list` |
 
@@ -396,7 +396,7 @@ HTTP-режим, Docker-образ, отбор групп инструменто
 | `secret`, `cert` | Secret Manager; TLS-сертификаты Certificate Manager, в том числе Let's Encrypt |
 | `dns`, `lb`, `tg`, `snat` | зоны и записи DNS, балансировщики нагрузки и их группы целей, SNAT-шлюзы |
 | `ar`, `ca` | реестры Artifact Registry; приложения Container Apps |
-| `cnapp` | находки, ресурсы и исключения CNAPP (только чтение) |
+| `cnapp` | находки, ресурсы и исключения Evolution Protection Platform (только чтение) |
 | `wf` | приложения, пайплайны и запуски Workflow Studio |
 | `repo` | Git-репозитории Evolution Repo |
 | `stack` | стек ресурсов по одному манифесту: план с ценой, применение, ход, удаление |

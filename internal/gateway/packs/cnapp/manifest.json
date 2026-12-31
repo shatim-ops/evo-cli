@@ -2,13 +2,13 @@
   "contract": "1.1",
   "module": "cnapp",
   "version": "1.1.0",
-  "owner": "Protection Platform",
+  "owner": "Evolution Protection Platform",
   "on_call": "Cloud.ru",
   "prefix": "cnapp_",
   "group": "cnapp",
   "group_help": {
-    "ru": "Проблемы, ресурсы и исключения Protection Platform (CNAPP).",
-    "en": "Protection Platform (CNAPP) findings, resources and exceptions."
+    "ru": "Проблемы, ресурсы и исключения Evolution Protection Platform.",
+    "en": "Evolution Protection Platform findings, resources and exceptions."
   },
   "endpoint": "https://cnapp.api.cloud.ru",
   "auth": "profile",
