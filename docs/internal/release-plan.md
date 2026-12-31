@@ -665,6 +665,10 @@
 | Постоянный unit-тест `mcp_logs_result` (`.github/scripts/mcp_stdio_test.sh`), мелкие L-замечания аудитов `#2981`/`#2996`/`#2997` и `sweep` `route` в `cloud-live.sh` | 1.11 | Закрыть технические хвосты интеграции `1.10` ([handoff/1.10.md](handoff/1.10.md)) и Dependabot Alert `#1` (`klauspost/compress v1.19.2`, тестовая зависимость). Хозяин — Процесс / Разработка. |
 | ~~Пост-теговая поставка `1.10` в корпоративную базу и возвратный PR общих правок (`D116`, `EXPORT-01`, `TestLayout_RootListed`)~~ **Выполнено 22.12.2026** | 1.11 | Поставка `v1.10.0` в `cloud-ru/evo-cmcp` выполнена (PR #10 → `be8eb8e0`, дерево `8b035b74`, PR #11 → `b1e81006`, тег `v1.10.0` `1a230279`, GitHub Release `latest` с 20 проверенными ассетами по исключению П-27 Вариант 2, публикация в MCP Registry `io.github.cloud-ru/evo-cmcp 1.10.0` run `51100833459`). Общие интеграции (`plugins/`, `.cursor-plugin/`, `assets/`, `mcp.json`, `docs/agent-plugin.md`, `README.md`, `docs/agent-setup.md`), экспорт скрытых файлов в `release_export.sh` и `TestLayout_RootListed` возвращены в `main` этим PR. В `1.11` остаются П-27 / `.goreleaser.yaml` (включение `docs/release-notes/`) и перенос правки процедуры очистки в `evo-internal`. |
 
+## 1.11.1 — патч безопасности
+
+> **Выпущено 31.12.2026.** Стабильный тег [v1.11.1](https://github.com/shatim-ops/evo-cli/releases/tag/v1.11.1) на `main` (`f2005bb6`, [#3082](https://github.com/shatim-ops/evo-cli/pull/3082)). Обновление `klauspost/compress` до `v1.20.2` закрыло предупреждение Dependabot №1. В справке сервис называется Evolution Protection Platform. Результаты проверок, исключения и задачи 1.12 собраны в [передаче дел](handoff/1.11.1.md).
+
 ## 2.0 — ломающие
 
 - `vm_resize` с flavor, который уже стоит на ВМ, — `already_resized` без чтения каталога; меняет код выхода в двух случаях (решение владельца 18.11 по #2291; перенос #2285 в 2.0 ведёт Разработка по П-63).
