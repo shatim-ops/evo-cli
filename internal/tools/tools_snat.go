@@ -109,7 +109,7 @@ func (s *Registry) planSnatCreate(ctx context.Context, args map[string]any) (*Pl
 	// the consent, as every other create (fault matrix, process audit
 	// 1.2.1: a repeated snat_create made one more each time).
 	list := func(ctx context.Context) ([]map[string]any, error) {
-		return eng.Cloud.ListNATGateways(ctx, eng.Config.ProjectID)
+		return eng.Cloud.ListNATGateways(pager.InventoryRead(ctx), eng.Config.ProjectID)
 	}
 	existing, err := list(ctx)
 	if err != nil {
@@ -193,7 +193,9 @@ func snatMadeNotes() made {
 }
 
 func gatewaysForDelete(ctx context.Context, eng *engine.Engine) ([]map[string]any, error) {
-	return onceACall(ctx, "snat-delete\x00"+eng.Config.ProjectID, func() ([]map[string]any, error) { return eng.Cloud.ListNATGateways(ctx, eng.Config.ProjectID) })
+	return onceACall(ctx, "snat-delete\x00"+eng.Config.ProjectID, func() ([]map[string]any, error) {
+		return eng.Cloud.ListNATGateways(pager.InventoryRead(ctx), eng.Config.ProjectID)
+	})
 }
 
 // planSnatDelete plans the delete of a SNAT gateway by id (gate.go).

@@ -802,7 +802,7 @@ func (r *Registry) dnsRecordZone(ctx context.Context, zoneID, visibility string)
 			visibilities = []string{visibility}
 		}
 		for _, vis := range visibilities {
-			zones, err := onceACall(ctx, "dns-zone-catalogue\x00"+cli.ProjectID()+"\x00"+vis, func() ([]map[string]any, error) { return cli.ListZones(ctx, vis) })
+			zones, err := onceACall(ctx, "dns-zone-catalogue\x00"+cli.ProjectID()+"\x00"+vis, func() ([]map[string]any, error) { return cli.ListZones(pager.InventoryRead(ctx), vis) })
 			if err != nil {
 				return recordZone{}, err
 			}
@@ -937,7 +937,7 @@ func (r *Registry) legacyDNSNameMatches(ctx context.Context, args map[string]any
 }
 
 func (z recordZone) records(ctx context.Context) ([]map[string]any, error) {
-	rows, err := z.client.ListRecords(ctx, z.visibility, z.id)
+	rows, err := z.client.ListRecords(pager.InventoryRead(ctx), z.visibility, z.id)
 	if err != nil {
 		return nil, err
 	}

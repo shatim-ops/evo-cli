@@ -61,8 +61,10 @@ func listProjectPages[T any](a *CloudRuAdapter, ctx context.Context, path, proje
 		return nil, clierrors.ProjectRequired()
 	}
 	q := url.Values{"project_id": {projectID}}
-	for k, v := range NarrowOf(ctx, path) {
-		q.Set(k, v)
+	if !pager.IsInventoryRead(ctx) {
+		for k, v := range NarrowOf(ctx, path) {
+			q.Set(k, v)
+		}
 	}
 	items, err := listPages[T](a, ctx, path, q, true, shape)
 	if errors.Is(err, errMissingListPage) {
@@ -415,19 +417,13 @@ const (
 	listEnvelopeInvalid
 )
 
-type completeListKey struct{}
-
-// WithCompleteList marks ctx so compute list reads (VMs, images, disks,
-// backups, floating IPs) require explicit total pagination metadata on every
-// page, failing closed with API_ERROR when a strict inventory response omits
-// total or uses an incomplete page shape.
+// WithCompleteList is the compatibility spelling of pager.InventoryRead.
 func WithCompleteList(ctx context.Context) context.Context {
-	return context.WithValue(ctx, completeListKey{}, true)
+	return pager.InventoryRead(ctx)
 }
 
 func completeListRequested(ctx context.Context) bool {
-	strict, _ := ctx.Value(completeListKey{}).(bool)
-	return strict
+	return pager.IsInventoryRead(ctx)
 }
 
 // decodeListEnvelope parses a top-level JSON list envelope object and rejects

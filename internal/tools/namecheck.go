@@ -202,7 +202,7 @@ func statusGone(status string) bool {
 // that cannot be read refuses the call too: the create could not tell a
 // resource it made from one that was there before (lostCreate, D28, D49).
 func nameFree(ctx context.Context, list func(context.Context) ([]map[string]any, error), kind, name, getHint string) (string, bool) {
-	items, err := list(ctx)
+	items, err := list(pager.InventoryRead(ctx))
 	if err != nil {
 		return errResult(fmt.Errorf(i18n.T("check the name is free: %w", "проверка, что имя свободно: %w"), err)), true
 	}
@@ -300,7 +300,7 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	if declined || c.requireStatus && ctx.Value(stepExecKey{}) != nil {
 		return errResult(createErr), true
 	}
-	items, err := list(ctx)
+	items, err := list(pager.InventoryRead(ctx))
 	var id, status string
 	var ok bool
 	if err == nil {

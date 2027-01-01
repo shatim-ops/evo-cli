@@ -31,6 +31,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
@@ -1330,7 +1331,7 @@ func (e *Engine) resolvePendingDeployAttempt(ctx context.Context, sf *state.File
 	if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
 		ts.SetToken(tok.Value)
 	}
-	vms, err := e.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
+	vms, err := e.Cloud.ListVMsInProject(pager.InventoryRead(ctx), projectID)
 	if err != nil {
 		if ctx.Err() != nil {
 			if stderrors.Is(err, ctx.Err()) {
@@ -6468,7 +6469,7 @@ func (e *Engine) listedVMInProject(ctx context.Context, projectID, vmID string) 
 	if targetID == "" {
 		return nil, false, nil
 	}
-	vms, err := e.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
+	vms, err := e.Cloud.ListVMsInProject(pager.InventoryRead(ctx), projectID)
 	if err != nil {
 		return nil, false, err
 	}

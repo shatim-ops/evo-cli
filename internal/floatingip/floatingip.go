@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -301,7 +302,7 @@ func Find(ctx context.Context, cloud provision.CloudAPI, projectID, name string,
 }
 
 func listCompleteFloatingIPs(ctx context.Context, cloud provision.CloudAPI, projectID string) ([]*provision.FloatingIP, error) {
-	fips, err := cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+	fips, err := cloud.ListFloatingIPs(pager.InventoryRead(ctx), projectID)
 	if err != nil {
 		return nil, err
 	}

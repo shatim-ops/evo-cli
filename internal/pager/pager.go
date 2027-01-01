@@ -347,7 +347,14 @@ func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFie
 // omits the items array ({}) while rejecting HTTP 200 error payloads. Under
 // WithStrictEmpty(ctx), any unrelated key when items is omitted is rejected.
 func ObjectPageCtx[T any](ctx context.Context, data []byte, field, tokenField string, aliases ...PageFields) ([]T, string, error) {
-	return objectPage[T](data, field, tokenField, true, isStrictEmpty(ctx), aliases...)
+	strict := isStrictEmpty(ctx)
+	items, next, err := objectPage[T](data, field, tokenField, true, strict, aliases...)
+	// The standalone decoder accepts a cursor-only protobuf object. An
+	// inventory also rejects that gap before legacy walkers follow it.
+	if strict && next != "" && len(items) == 0 && (items != nil || IsInventoryRead(ctx)) {
+		return nil, "", emptyContinuation()
+	}
+	return items, next, err
 }
 
 func objectPage[T any](data []byte, field, tokenField string, rejectErrorKeys, strictEmpty bool, aliases ...PageFields) ([]T, string, error) {
