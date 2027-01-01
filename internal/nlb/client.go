@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -64,6 +65,11 @@ type OperationError struct {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any) ([]byte, int, error) {
+	data, status, _, err := c.doWithRequestID(ctx, method, path, query, body)
+	return data, status, err
+}
+
+func (c *Client) doWithRequestID(ctx context.Context, method, path string, query url.Values, body any) ([]byte, int, string, error) {
 	u := c.base + path
 	if enc := query.Encode(); enc != "" {
 		u += "?" + enc
@@ -72,13 +78,13 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, "", err
 		}
 		rdr = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, rdr)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if body != nil {
@@ -86,10 +92,15 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	resp, err := httpretry.Do(c.http, req)
 	if err != nil {
-		return nil, 0, fmt.Errorf(i18n.T("nlb request failed: %w", "запрос к nlb не удался: %w"), err)
+		return nil, 0, "", fmt.Errorf(i18n.T("nlb request failed: %w", "запрос к nlb не удался: %w"), err)
 	}
 	defer resp.Body.Close()
-	return httpretry.ReadAPIResponse(req, resp, 0)
+	data, status, err := httpretry.ReadAPIResponse(req, resp, 0)
+	var requestID string
+	if resp.Request != nil {
+		requestID = resp.Request.Header.Get(httpretry.RequestIDHeader)
+	}
+	return data, status, requestID, err
 }
 
 func (c *Client) apiError(status int, body []byte) error {
@@ -158,7 +169,7 @@ func (c *Client) getObject(ctx context.Context, path string) (map[string]any, er
 }
 
 func (c *Client) doOperation(ctx context.Context, method, path string, body any) (*Operation, error) {
-	data, status, err := c.do(ctx, method, path, url.Values{}, body)
+	data, status, requestID, err := c.doWithRequestID(ctx, method, path, url.Values{}, body)
 	if err != nil {
 		return nil, err
 	}
@@ -166,8 +177,8 @@ func (c *Client) doOperation(ctx context.Context, method, path string, body any)
 		return nil, c.apiError(status, data)
 	}
 	var op Operation
-	if (status != http.StatusOK && status != http.StatusAccepted) || json.Unmarshal(data, &op) != nil || op.ID == "" {
-		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), clierrors.UnknownResponse(status))
+	if (status != http.StatusOK && status != http.StatusAccepted) || json.Unmarshal(data, &op) != nil || strings.TrimSpace(op.ID) == "" {
+		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), clierrors.UnknownResponseWithID(status, requestID))
 	}
 	return &op, nil
 }

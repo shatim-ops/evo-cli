@@ -800,7 +800,7 @@ func (a *CloudRuAdapter) computeRequestWithPolicy(ctx context.Context, method, p
 	if err != nil {
 		var unknown *clierrors.UnknownResponseError
 		if errors.As(err, &unknown) {
-			return nil, clierrors.UnknownResponse(unknown.Status)
+			return nil, err
 		}
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
 			cause := err

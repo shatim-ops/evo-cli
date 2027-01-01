@@ -359,13 +359,16 @@ var tokenRejected atomic.Pointer[func(token string)]
 // Cloud.ru API answers 401 to, whichever client sent it: the token
 // provider drops that token, so the next call exchanges the key again
 // instead of sending a token the services reject until its deadline
-// (G140-3). nil stops it.
-func OnTokenRejected(f func(token string)) {
-	if f == nil {
-		tokenRejected.Store(nil)
-		return
+// (G140-3). nil stops it. The previous hook is returned for restoration.
+func OnTokenRejected(f func(token string)) func(string) {
+	var next *func(string)
+	if f != nil {
+		next = &f
 	}
-	tokenRejected.Store(&f)
+	if prev := tokenRejected.Swap(next); prev != nil {
+		return *prev
+	}
+	return nil
 }
 
 // tokenRenewed is asked for the token that replaces a refused one
@@ -413,6 +416,15 @@ func renewedToken(req *http.Request) *http.Request {
 // (HTMLAsBadGateway), and a 401 to a bearer token reported to
 // OnTokenRejected.
 func answer(req *http.Request, resp *http.Response) *http.Response {
+	// SingleSend reports a 401 at the innermost transport, before it
+	// can discard a proxy response. Compute stacks both transports.
+	if !IsSingleSend(req) {
+		reportRejectedToken(req, resp)
+	}
+	return HTMLAsBadGateway(resp)
+}
+
+func reportRejectedToken(req *http.Request, resp *http.Response) {
 	if resp.StatusCode == http.StatusUnauthorized {
 		if tok, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer "); ok {
 			if f := tokenRejected.Load(); f != nil {
@@ -420,7 +432,6 @@ func answer(req *http.Request, resp *http.Response) *http.Response {
 			}
 		}
 	}
-	return HTMLAsBadGateway(resp)
 }
 
 // HTMLAsBadGateway turns a 2xx answer with an HTML page into a 502: the

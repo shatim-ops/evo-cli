@@ -14,7 +14,10 @@ import (
 
 // UnknownResponseError distinguishes an unexpected reply from a refusal
 // and from a network failure. Keep neither the body nor the redirect URL.
-type UnknownResponseError struct{ Status int }
+type UnknownResponseError struct {
+	Status    int
+	RequestID string // X-Request-Id sent by the client, never copied from the response
+}
 
 func (e *UnknownResponseError) Error() string {
 	// A non-service page carrying a 4xx is not evidence that the API
@@ -27,7 +30,12 @@ func (e *UnknownResponseError) Error() string {
 
 // UnknownResponse keeps the public API_ERROR reason for an uncertain result.
 func UnknownResponse(status int) *CLIError {
-	cause := &UnknownResponseError{Status: status}
+	return UnknownResponseWithID(status, "")
+}
+
+// UnknownResponseWithID retains the sent ID for diagnostics outside the message.
+func UnknownResponseWithID(status int, requestID string) *CLIError {
+	cause := &UnknownResponseError{Status: status, RequestID: requestID}
 	return Wrap(CodeAPIError, cause.Error(),
 		i18n.T("Check the resource in Cloud.ru before retrying.", "Перед повтором проверьте состояние ресурса в Cloud.ru."), cause)
 }

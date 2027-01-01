@@ -9,8 +9,11 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"mime"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -34,15 +37,23 @@ func IsSingleSend(req *http.Request) bool {
 // Do also disables redirects at the client boundary, without changing a
 // shared client. Transport itself must stop redirects even for client.Do.
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {
-	if !IsSingleSend(req) {
-		return client.Do(req)
+	if IsSingleSend(req) {
+		c := *client
+		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		if _, ok := c.Transport.(*Transport); !ok {
+			c.Transport = &Transport{Base: c.Transport}
+		}
+		client = &c
 	}
-	c := *client
-	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	if _, ok := c.Transport.(*Transport); !ok {
-		c.Transport = &Transport{Base: c.Transport}
+	resp, err := client.Do(req)
+	// Client.Do adds the full URL to transport errors. Keep the original
+	// typed error and its request ID without exposing the URL to callers.
+	var u *url.Error
+	var unknown *clierrors.UnknownResponseError
+	if errors.As(err, &u) && errors.As(u.Err, &unknown) {
+		return nil, u.Err
 	}
-	return c.Do(req)
+	return resp, err
 }
 
 func singleRequest(req *http.Request) *http.Request {
@@ -84,41 +95,60 @@ func send(base http.RoundTripper, req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	reportRejectedToken(req, resp)
 	// Never give Client.do a Location it could follow using the original
 	// request's GetBody. Leave endpoint-specific JSON checks to the caller.
 	if !jsonReply(resp) {
 		if resp.Body != nil {
 			resp.Body.Close()
 		}
-		return nil, clierrors.UnknownResponse(resp.StatusCode)
+		return nil, clierrors.UnknownResponseWithID(resp.StatusCode, req.Header.Get(RequestIDHeader))
+	}
+	if resp.Request == nil {
+		resp.Request = req
 	}
 	return resp, nil
 }
+
+// An inequality in plain text (for example, "retry in < 1 second") is
+// not an HTML tag, comment, doctype, or XML declaration.
+var markupStart = regexp.MustCompile(`<[!?/a-zA-Z]`)
 
 func jsonReply(resp *http.Response) bool {
 	failure := resp.StatusCode >= 400
 	if !failure && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 		return false
 	}
-	// A refusal may have no body. A proxy page cannot establish one.
-	if failure && (resp.Body == nil || resp.Body == http.NoBody) {
-		return true
-	}
 	contentType := resp.Header.Get("Content-Type")
 	mt, _, err := mime.ParseMediaType(contentType)
 	if err == nil && (mt == "application/json" || strings.HasPrefix(mt, "application/") && strings.HasSuffix(mt, "+json")) {
 		return true
 	}
-	if failure && (contentType == "" || mt == "text/plain") {
-		// A service refusal (including a Compute quota error) can arrive
-		// as plain text. Only trust a complete JSON error or an empty body.
+	// Check the type even for Content-Length: 0. An empty HTML page
+	// cannot prove that the service refused the request.
+	if failure {
+		if contentType != "" && (err != nil || mt != "text/plain") {
+			return false
+		}
+		if resp.Body == nil || resp.Body == http.NoBody {
+			return true
+		}
 		head, body, readErr := peek(resp.Body, maxServiceBody+1)
 		resp.Body = body
 		if readErr != nil || len(head) > maxServiceBody {
 			return false
 		}
 		head = bytes.TrimSpace(head)
-		return len(head) == 0 || (head[0] == '{' || head[0] == '[') && json.Valid(head)
+		if len(head) == 0 {
+			return true
+		}
+		// Authentication and rate limits may be plain text. Reject markup
+		// anywhere in the bounded body, including pages with a text prefix.
+		if mt == "text/plain" && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests) {
+			return !markupStart.Match(head)
+		}
+		// Compute quota refusals can carry a JSON array under text/plain.
+		return (head[0] == '{' || head[0] == '[') && json.Valid(head)
 	}
 	if contentType != "" || resp.Body == nil {
 		return false

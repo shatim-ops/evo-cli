@@ -13,6 +13,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -68,6 +70,12 @@ func (p *resetPeer) serve(_ *http.Server, c *tls.Conn, _ http.Handler) {
 	}
 }
 
+func TestDefaultBaseIsHTTPTransport(t *testing.T) {
+	if _, ok := httpretry.DefaultBase.(*http.Transport); !ok {
+		t.Fatalf("SingleSend needs a concrete transport, got %T", httpretry.DefaultBase)
+	}
+}
+
 func dualServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *resetPeer, *atomic.Int32) {
 	t.Helper()
 	var h1 atomic.Int32
@@ -86,6 +94,7 @@ func dualServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *rese
 	s.StartTLS()
 	t.Cleanup(s.Close)
 	s.Client().Timeout = 10 * time.Second
+	s.Client().Transport.(*http.Transport).HTTP2 = httpretry.NewBaseTransport().HTTP2
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = s.Client().Transport
 	t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -161,6 +170,14 @@ func TestSingleSendAnswers(t *testing.T) {
 	var renewals atomic.Int32
 	prev := httpretry.OnTokenRenewed(func(context.Context, string) (string, bool) { renewals.Add(1); return "replacement", true })
 	t.Cleanup(func() { httpretry.OnTokenRenewed(prev) })
+	var rejected atomic.Int32
+	oldReject := httpretry.OnTokenRejected(func(token string) {
+		if token != "fixture-single-send" {
+			t.Error("wrong token rejected")
+		}
+		rejected.Add(1)
+	})
+	t.Cleanup(func() { httpretry.OnTokenRejected(oldReject) })
 	const api = clierrors.CodeAPIError
 	const jsonType = "application/json"
 	const disk = `{"size":30}`
@@ -173,6 +190,13 @@ func TestSingleSendAnswers(t *testing.T) {
 		{"redirect308", 308, jsonType, "", api},
 		{"unauthorized", 401, jsonType, "{}", clierrors.CodeAuthExpired},
 		{"limited", 429, jsonType, "{}", clierrors.CodeAPIRateLimited},
+		{"empty-proxy", 403, "text/html", "", api},
+		{"empty-xhtml", 403, "application/xhtml+xml", "", api},
+		{"empty-401", 401, "text/html", "", api},
+		{"plain-401", 401, "text/plain; charset=utf-8", "Unauthorized", clierrors.CodeAuthExpired},
+		{"plain-429", 429, "text/plain", "Too Many Requests, retry in < 1 second", clierrors.CodeAPIRateLimited},
+		{"plain-page-401", 401, "text/plain", "proxy: <html>denied</html>", api},
+		{"plain-page-429", 429, "text/plain", "<!DOCTYPE html>", api},
 		{"unavailable", 503, jsonType, "{}", api},
 		{"short", 200, jsonType, disk, api},
 		{"html", 200, "text/html", "<html>", api},
@@ -190,9 +214,22 @@ func TestSingleSendAnswers(t *testing.T) {
 		{"vpc-ok", 200, jsonType, `{"id":"op-1"}`, ""},
 		{"nlb-no-id", 200, jsonType, "{}", api},
 		{"vpc-no-id", 202, jsonType, "{}", api},
+		{"vpc-blank-id", 200, jsonType, `{"id":"   ","done":false}`, api},
+		{"nlb-blank-id", 202, jsonType, `{"id":"   ","done":false}`, api},
+		{"vpc-redirect", 307, jsonType, "", api},
+		{"nlb-redirect", 308, jsonType, "", api},
+		{"disk-mismatch", 200, jsonType, `{"id":"other","size":30}`, api},
+		{"disk-by-id", 200, jsonType, `{"id":"disk","error":null}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			rejected.Store(0)
+			var sent atomic.Value
 			s, peer, h1 := dualServer(t, func(w http.ResponseWriter, r *http.Request) {
+				sent.Store(r.Header.Get(httpretry.RequestIDHeader))
+				w.Header().Set(httpretry.RequestIDHeader, "untrusted-response-id")
+				if tc.body == "" {
+					w.Header().Set("Content-Length", "0")
+				}
 				if r.URL.Path == "/moved" {
 					t.Error("redirect followed")
 					return
@@ -210,10 +247,10 @@ func TestSingleSendAnswers(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			var err error
-			switch tc.name {
-			case "nlb-no-id", "nlb-ok":
+			switch {
+			case strings.HasPrefix(tc.name, "nlb-"):
 				_, err = nlb.New("", "", s.URL).CreateNLB(httpretry.SingleSend(ctx), map[string]any{})
-			case "vpc-no-id", "vpc-ok":
+			case strings.HasPrefix(tc.name, "vpc-"):
 				_, err = vpc.New("", "", s.URL).DeleteVPC(httpretry.SingleSend(ctx), "vpc")
 			default:
 				a := provision.NewCloudRuAdapter(nil, s.URL)
@@ -224,13 +261,32 @@ func TestSingleSendAnswers(t *testing.T) {
 			if reason != tc.reason || h1.Load() != 1 || peer.requests.Load() != 0 || renewals.Load() != 0 {
 				t.Fatalf("err=%v reason=%q HTTP/1.1=%d h2=%d renewals=%d", err, reason, h1.Load(), peer.requests.Load(), renewals.Load())
 			}
-			if reason == api && !intent.OutcomeUnknown(reason, tc.status) {
+			var wantRejected int32
+			if tc.status == 401 {
+				wantRejected = 1
+			}
+			if rejected.Load() != wantRejected {
+				t.Fatalf("token rejected %d times, want %d", rejected.Load(), wantRejected)
+			}
+			status := tc.status
+			var unknown *clierrors.UnknownResponseError
+			if errors.As(err, &unknown) {
+				var urlErr *url.Error
+				if errors.As(err, &urlErr) || strings.Contains(err.Error(), s.URL) || unknown.Status != tc.status || unknown.RequestID == "" || unknown.RequestID != sent.Load() {
+					t.Fatalf("lost request identity or exposed URL for %s", tc.name)
+				}
+				// A proxy's status is not a service refusal.
+				status = 0
+			} else if reason == api && tc.name != "short" && tc.status < 500 {
+				t.Fatalf("want typed unknown response: %v", err)
+			}
+			if reason == api && !intent.OutcomeUnknown(reason, status) {
 				t.Fatalf("lost unknown outcome: %v", err)
 			}
 			if tc.name == "short" && !errors.Is(err, io.ErrUnexpectedEOF) {
 				t.Fatalf("want short read: %v", err)
 			}
-			t.Logf("HTTP/1.1 requests=%d status=%d reason=%q unknown=%t", h1.Load(), tc.status, reason, intent.OutcomeUnknown(reason, tc.status))
+			t.Logf("HTTP/1.1 requests=%d status=%d reason=%q unknown=%t", h1.Load(), tc.status, reason, intent.OutcomeUnknown(reason, status))
 		})
 	}
 }

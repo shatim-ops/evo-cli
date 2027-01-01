@@ -2048,7 +2048,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						if rooted && updateLockErr == nil {
 							r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot)
 						}
-					} else if rooted && updateLockErr == nil {
+					} else if rooted && updateLockErr != nil {
+						receiptErr = updateLockErr
+					} else if rooted {
 						// Unknown outcome after a sent (or uncounted) DELETE without a
 						// durable made/ update: sign the pending marker so
 						// absence reconciles cleanly with 0 DELETEs, unconfirmed repeats
@@ -2057,7 +2059,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						unknownMC := pendingMC
 						unknownMC.DeleteSender = unknownSender
 						unknownMC.DeleteMAC = unknownMC.deleteMAC(standaloneEng)
-						_, _ = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, unknownMC)
+						_, receiptErr = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, unknownMC)
 					}
 				default:
 					if rooted && updateLockErr == nil {
@@ -2087,6 +2089,15 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					r.ops.rememberOwner(groupOf(tool), savedOp, ownerMC.operationOwner())
 				}
 				if receiptErr != nil {
+					if failed && !hasOpAccepted {
+						// Preserve the unknown outcome and its read-only next step.
+						var out map[string]any
+						if json.Unmarshal([]byte(answer), &out) == nil && out != nil {
+							out["warning"] = i18n.T("Could not update the local deletion receipt. Check vpc_routes before retrying.", "Не удалось обновить локальную квитанцию удаления. Перед повтором проверьте маршруты через vpc_routes.")
+							answer = toJSON(out)
+						}
+						return answer, true
+					}
 					vpcID := strings.TrimPrefix(standaloneTarget, "vpc_id=")
 					if opID, ok := validCloudUUID(savedOp); ok {
 						extra := map[string]any{
