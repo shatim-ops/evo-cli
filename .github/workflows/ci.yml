@@ -556,6 +556,13 @@ jobs:
         if: runner.os == 'Linux'
         run: .github/scripts/classify_test.sh
 
+      - name: Статусы уборки, облачные проверки и допуск к слиянию
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/cloud_live_cleanup_statuses_test.py
+          .github/scripts/cloud_evidence_test.sh
+          .github/scripts/preflight_merge_test.sh
+
       # Шаг 6 RELEASING: передача до следующего слияния — скрипт на
       # временном репозитории.
       - name: handoff_check.sh на временном репозитории

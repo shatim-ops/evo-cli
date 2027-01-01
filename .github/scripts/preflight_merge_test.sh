@@ -8,6 +8,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -47,22 +48,32 @@ bot = "github-actions[bot]"
 def snapshot():
     head = git("rev-parse", "HEAD")
     approval = dict(actor="checker", sha=head, verdict="PASS")
-    report = dict(sha=head, check="s3", verdict="PASS",
+    report = dict(sha=head, check="s3", verdict="PASS", conclusion="success",
                   cleanup=[dict(kind="s3", status="clean", count=0, filtered_live=0)])
     return dict(head=head, base=git("rev-parse", "main"), title="Изменение", body="",
-                author="writer", auto_merge=None, audit=approval.copy(), gate=approval.copy(),
-                review=approval.copy(), ci=dict(approval, actor=bot),
+                author="writer", auto_merge=None, audit=approval.copy(), gate=dict(approval, actor="second"),
+                review=dict(approval, actor="third"), ci=dict(approval, actor=bot),
                 evidence=[dict(actor=bot, report=report)], waivers=[])
 
 
-def run(data, error="", *extra):
+def run(data, error="", *extra, required="s3", base_ref="main", risk=True):
     cmd = [sys.executable, "-I", "-B", str(scripts / "preflight_merge.py"),
-           "--reviewer", "checker", "--require", "s3", "--deny-file", "private", *extra]
-    p = subprocess.run(cmd, input=json.dumps(data), text=True, capture_output=True)
+           "--auditor", "checker", "--gate", "second", "--deny-file", "private", *extra]
+    if risk:
+        cmd += ["--risk", "third"]
+    if required:
+        cmd += ["--require", required]
+    if base_ref != "main":
+        cmd += ["--base-ref", base_ref]
+    env = dict(os.environ, GIT_DIR="unrelated", GIT_CONFIG_COUNT="1",
+               GIT_CONFIG_KEY_0="diff.external", GIT_CONFIG_VALUE_0="false")
+    p = subprocess.run(cmd, input=json.dumps(data), text=True, capture_output=True, env=env)
     assert p.returncode == int(bool(error)), (error, p.returncode, p.stdout, p.stderr)
     assert error in p.stderr and "Traceback" not in p.stderr, (error, p.stderr)
     if not error:
-        assert json.loads(p.stdout)["tree"] == git("merge-tree", "--write-tree", "main", "HEAD")
+        result = json.loads(p.stdout)
+        assert result["tree"] == git("merge-tree", "--write-tree", base_ref, "HEAD")
+        return result
     else:
         assert not p.stdout
 
@@ -78,6 +89,69 @@ commit("readme.md", "doc")
 doc = snapshot()
 del doc["review"]
 run(doc)
+plain = dict(doc, review=None, evidence=[])
+run(plain, required=None, risk=False)
+run(dict(plain, extra=True), "snapshot", required=None)
+run(dict(plain, waivers=[{}]), "waiver", required=None)
+run(plain, "base", base_ref="candidate")
+git("checkout", "-qb", "release/1.12", "main")
+release = commit("stable.md", "stable")
+git("checkout", "-q", "candidate")
+run(dict(plain, base=release), required=None, base_ref="release/1.12")
+run(plain, "base SHA", base_ref="release/1.12")
+image = dict(sha=doc["head"], check="os-smoke-ubuntu", conclusion="success", verdict="PASS", cleanup=[])
+isolated = dict(plain, evidence=[dict(actor=bot, report=image)])
+run(isolated, required=image["check"])
+image["conclusion"] = "failure"
+run(isolated, "conclusion", required=None)
+run(dict(plain, body="ru.AZ-2 GO-2026-7052 GH-1234 rc-1 vm-1 sg-1 docs/internal/standalone/DECISIONS.md "
+                     "handoff/ release-plan ABC-internal\nCo-authored-by: Alice Smith <a@example.org>"),
+    required=None)
+run(dict(plain, title="evo" + "-internal/path"), "public")
+# Reuse the repository's positive and negative trailer examples.
+source = (scripts.parents[1] / "internal/repolayout/public_trace_test.go").read_text(encoding="utf-8")
+trailers = re.findall(r'(?im)^\s*"(co-authored-by:[^"]+)":\s*(true|false),', source)
+assert {want for _, want in trailers} == {"true", "false"}
+for trailer, want in trailers:
+    run(dict(plain, body=trailer), "public" if want == "true" else "", required=None)
+for prefix in ("R", "ОР"):
+    run(dict(plain, body=prefix + "-" + str(123)), "public")
+
+git("checkout", "-qb", "migration")
+Path("changelog.d").mkdir()
+commit("changelog.d/x.md", "### Миграция\n")
+run(dict(snapshot(), review=None), "review")
+assert run(snapshot())["sensitive"]
+git("checkout", "-qb", "notes", "candidate")
+commit("CHANGELOG.md", "### Миграция\n")
+run(dict(snapshot(), review=None), "review")
+git("checkout", "-qb", "tools", "candidate")
+Path("internal/tools").mkdir(parents=True)
+commit("internal/tools/tools_dns.go", "package tools")
+tools = snapshot()
+tools["review"] = None
+run(tools, "registry_classes")
+run(tools, "review", "--registry-class", "policy")
+for classes in (["policy"], ["secrets"], ["breaking"]):
+    run(dict(tools, ci=dict(tools["ci"], registry_classes=classes)), "review")
+    run(dict(tools, ci=dict(tools["ci"], registry_classes=classes)), "review",
+        "--registry-class", "tool-change")
+for invalid in (None, "policy", ["unlisted"], [False]):
+    run(dict(tools, ci=dict(tools["ci"], registry_classes=invalid)), "registry_classes")
+tools["ci"]["registry_classes"] = []
+run(tools, "missing evidence for dns", required=None)
+run(tools, "review", "--registry-class", "secrets")
+dns = tools["evidence"][0]["report"]
+dns.update(check="dns", cleanup=[dict(dns["cleanup"][0], kind=k) for k in ("dns", "vpc")])
+assert not run(tools, "", "--registry-class", "new-tool", "--registry-class", "tool-change",
+               required=None)["sensitive"]
+git("checkout", "-qb", "command", "candidate")
+Path("cmd").mkdir()
+commit("cmd/x_test.go", "package main")
+run(dict(snapshot(), review=None))
+commit("cmd/x.go", "package main")
+run(snapshot(), "registry_classes")
+git("checkout", "-q", "candidate")
 old = commit(target, "first\n")
 good = snapshot()
 run(good)
@@ -89,7 +163,12 @@ canonical["evidence"][0]["report"]["remaining"] = 1
 run(canonical, "totals")
 run(good, "missing", "--require", "dns")
 run(dict(good, auto_merge=False), "auto_merge")
-run(dict(good, title="ABC-internal/path"), "public")
+run(good, "review", risk=False)
+run(dict(good, gate=good["audit"]), "independent", "--gate", "checker")
+run(dict(good, review=good["gate"]), "independent", "--risk", "second")
+run(dict(good, review=good["audit"]), "source")
+run(dict(good, audit=dict(good["audit"], actor="shatim-ops")), "source", "--auditor", "shatim-ops")
+run(dict(good, review=None), "review", "--registry-class", "new-tool")
 run(dict(good, body="PRIVATE-term"), "public")
 run(dict(good, title="W" + "7-2b"), "public")
 run(dict(good, body="#" + str(360 + 1)), "public")
@@ -108,6 +187,8 @@ data = copy.deepcopy(good)
 entry = data["evidence"][0]
 entry["actor"] = "stranger"
 run(data, "source")
+entry["actor"] = "shatim-ops"
+run(data, "source", required=None)
 entry["actor"] = bot
 report = entry["report"]
 report["sha"] = initial
@@ -117,7 +198,7 @@ row = report["cleanup"][0]
 row.update(status="unknown")
 run(data, "UNKNOWN")
 row.update(status="clean", filtered_live=1)
-run(data, "UNKNOWN")
+run(data, "cleanup")
 row.update(filtered_live=0)
 report["verdict"] = "SKIP"
 run(data, "SKIP")
@@ -137,6 +218,12 @@ row.update(status="remaining", count=1)
 run(data, "remaining")
 row.update(status="unknown", count=0)
 run(data, "UNKNOWN")
+waiver.update(scope="both")
+run(data)
+report.update(verdict="PASS")
+waiver.update(scope="cleanup")
+run(data)
+run(dict(good, ci=dict(good["ci"], verdict="FAIL"), waivers=[dict(waiver, check="ci")]), "waiver")
 
 commit(classifier, "echo sensitive=no\n")
 run(good, "HEAD SHA")
