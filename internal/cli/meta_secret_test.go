@@ -6,11 +6,12 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
@@ -52,11 +53,11 @@ func TestVMCreate_MetaFromStdinAndFileRefusals(t *testing.T) {
 		"stdin дважды": {[]string{"--meta", "opensearch_host=-", "--meta", "opensearch_password=-"},
 			[]string{"оба читают stdin", "stdin читает только одно поле", "=@<файл>"}},
 		"нет файла": {[]string{"--meta", "opensearch_host=h", "--meta", "opensearch_password=@./nosuch.pass"},
-			[]string{"opensearch_password=@./nosuch.pass: файл не прочитан", "начинается с @, — имя файла"}},
+			[]string{"opensearch_password: файл не найден", "начинается с @, — имя файла"}},
 		// No value in the file (Fable audit, REL12-9); a literal empty
 		// one is "opensearch_password=".
 		"пустой файл": {[]string{"--meta", "opensearch_host=h", "--meta", "opensearch_password=@" + empty},
-			[]string{"opensearch_password=@" + empty + ": файл пуст"}},
+			[]string{"opensearch_password: файл пуст"}},
 		"нет «=»": {[]string{"--meta", "opensearch_host"},
 			[]string{"admin_password=@./admin.pass", "admin_password=-"}},
 	} {
@@ -115,7 +116,10 @@ func TestPairsArg_StdinTerminalReadsWithoutEcho(t *testing.T) {
 	readPassword = func() ([]byte, error) { reads++; return []byte("s3cret-from-tty"), nil }
 
 	var prompt bytes.Buffer
-	m, err := pairsArg(context.Background(), os.Stdin, &prompt, "meta", []string{"admin_password=-", "hostname=web-1"})
+	cmd := &cobra.Command{}
+	cmd.SetErr(&prompt)
+	cmd.SetIn(os.Stdin)
+	m, err := pairsArg(cmd, "meta", []string{"admin_password=-", "hostname=web-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +132,8 @@ func TestPairsArg_StdinTerminalReadsWithoutEcho(t *testing.T) {
 
 	// Не терминал (pipe) — как раньше, весь stdin.
 	stdinIsTerminal = func() bool { return false }
-	m, err = pairsArg(context.Background(), strings.NewReader("piped\n"), &prompt, "meta", []string{"admin_password=-"})
+	cmd.SetIn(strings.NewReader("piped\n"))
+	m, err = pairsArg(cmd, "meta", []string{"admin_password=-"})
 	if err != nil || m["admin_password"] != "piped" {
 		t.Errorf("pipe: %v %v", m, err)
 	}

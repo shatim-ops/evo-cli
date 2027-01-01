@@ -403,7 +403,7 @@ func newToolsCallCmd(reg *tools.Registry) *cobra.Command {
 	cmd.Flags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Use the preview_token from a previous preview", "Использовать preview_token из предыдущего превью"))
 	cmd.Flags().StringArrayVar(&argPairs, "arg", nil, i18n.T("Tool argument as name=value (repeatable)", "Аргумент инструмента: имя=значение (флаг повторяется)"))
 	cmd.Flags().StringVar(&argsJSON, "args-json", "", i18n.T("Tool arguments as a JSON object", "Аргументы инструмента объектом JSON"))
-	cmd.Flags().StringVar(&argsFile, "args-file", "", i18n.T("Read tool arguments from a JSON file", "Прочитать аргументы инструмента из файла JSON"))
+	cmd.Flags().StringVar(&argsFile, "args-file", "", i18n.T("Read tool arguments from a JSON file or stdin (-)", "Прочитать аргументы инструмента из файла JSON или stdin (-)"))
 	cmd.Flags().BoolVar(&wait, "wait", false, i18n.T("For tools that take wait (provision, deploy_apply, the deletes): their wait argument, --wait=false answers at once. For tools that take wait_seconds (*_operation, stack_status): wait for the final state, polling with backoff up to the tool's limit",
 		"Для инструментов с wait (provision, deploy_apply, удаления) — их аргумент wait, --wait=false отвечает сразу. Для инструментов с wait_seconds (*_operation, stack_status) — ждать конечного состояния, опрашивая с нарастающей паузой до предела инструмента"))
 	// Only named file flags can supply an external secret, including
@@ -475,13 +475,17 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 	if err != nil {
 		return err
 	}
+	if cmd.Flags().Changed("args-file") && argsFile == "" {
+		return externalArgError("--args-file")
+	}
 	// File flags are registered across operations. Count all of them
 	// before an unsupported flag can compete for the selected tool's input.
 	if err := checkExternalStdin(cmd, argsFile, slices.Collect(maps.Values(files))); err != nil {
 		return err
 	}
 	input := toolFileInput{stdin: cmd.InOrStdin(), values: map[string]any{}}
-	for flag, arg := range files {
+	for _, flag := range slices.Sorted(maps.Keys(files)) {
+		arg := files[flag]
 		if !cmd.Flags().Changed(flag) {
 			continue
 		}
@@ -549,19 +553,16 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, files ...
 	if file != "" {
 		var data []byte
 		var err error
-		if op := t.Decl.Op; op != nil && op.Kind != "" {
-			if file == "-" && input.stdin == nil {
-				return nil, externalArgError("--args-file")
-			}
+		if t.Decl.External {
 			data, err = externalFile(file, input.stdin)
 			if err != nil {
-				return nil, externalArgError("--args-file")
+				return nil, err
 			}
 		} else {
-			data, err = os.ReadFile(file)
-		}
-		if err != nil {
-			return nil, clerrors.Wrap(clerrors.CodeUsage, i18n.T("read --args-file: ", "чтение --args-file: ")+err.Error(), "", err)
+			data, _, err = localSource(file, input.stdin, true).Read(manifestLimit)
+			if err != nil {
+				return nil, inputError("--args-file", "", err)
+			}
 		}
 		if err := mergeJSONArgs(t, args, data, "--args-file"); err != nil {
 			return nil, err
@@ -813,6 +814,9 @@ func coerceArg(p param, value string) (any, error) {
 		return b, nil
 	case "array":
 		if strings.HasPrefix(strings.TrimSpace(value), "[") {
+			if !jsoncheck.ValidUnicode([]byte(value)) {
+				return nil, tools.JSONEncodingError()
+			}
 			var a []any
 			if err := json.Unmarshal([]byte(value), &a); err != nil {
 				return nil, stderrors.New(i18n.T("the value is not a JSON array", "значение — не массив JSON"))
@@ -844,6 +848,9 @@ func coerceArg(p param, value string) (any, error) {
 		}
 		return out, nil
 	case "object":
+		if !jsoncheck.ValidUnicode([]byte(value)) {
+			return nil, tools.JSONEncodingError()
+		}
 		var m map[string]any
 		if err := json.Unmarshal([]byte(value), &m); err != nil {
 			// The kind and place of the error, not the decoder's text: it

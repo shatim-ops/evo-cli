@@ -831,6 +831,8 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		if err := checkExternalStdin(cmd, "", slices.Concat(op.SecretArgs, op.ObjectArgs)); err != nil {
 			return nil, err
 		}
+	} else if err := checkTreeStdin(cmd, c, flagArgs); err != nil {
+		return nil, err
 	}
 	out := map[string]any{}
 	i := 0
@@ -876,7 +878,7 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			continue
 		}
 		if c.SecretFiles[p.Name] && cmd.Flags().Changed(secretFileFlag(name)) {
-			v, err := secretFileArg(cmd, name)
+			v, err := secretFileArg(cmd, name, false)
 			if err != nil {
 				return nil, err
 			}
@@ -888,7 +890,7 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		}
 		if c.Pairs[p.Name] {
 			vals, _ := cmd.Flags().GetStringArray(name)
-			m, err := pairsArg(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr(), name, vals)
+			m, err := pairsArg(cmd, name, vals)
 			if err != nil {
 				return nil, err
 			}
@@ -900,11 +902,11 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			path := cmd.Flags().Lookup(name).Value.String()
 			data, err := readArgFile(cmd, path)
 			if err != nil {
-				return nil, clerrors.Wrap(clerrors.CodeUsage, fmt.Sprintf("--%s %s: %v", name, path, err), "", err)
+				return nil, inputError("--"+name, "", err)
 			}
 			v, err := coerceArg(p, string(data))
 			if err != nil {
-				return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--%s %s: %v", name, path, err), "")
+				return nil, clerrors.New(clerrors.CodeUsage, "--"+name+": "+err.Error(), "")
 			}
 			out[p.Name] = v
 			continue
@@ -967,6 +969,93 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 	return out, nil
 }
 
+const (
+	secretLimit   = 64 << 10
+	manifestLimit = 4 << 20
+)
+
+// A literal @- never calls this helper with allowStdin set.
+func localSource(path string, stdin io.Reader, allowStdin bool) config.LocalInput {
+	if allowStdin && path == "-" {
+		return config.LocalInput{Stream: stdin}
+	}
+	return config.LocalInput{Path: path}
+}
+
+// The cause may carry a file name or input bytes, even on an interrupted
+// read. Do not retain it in CLIError.Err (printed by --verbose).
+func inputError(label, hint string, err error) error {
+	var replaced *config.FileReplacedError
+	var reason string
+	switch {
+	case stderrors.Is(err, config.ErrFileTooLarge):
+		reason = i18n.T("file too large", "файл слишком большой")
+	case stderrors.Is(err, config.ErrUnsafeWrite):
+		reason = i18n.T("unsafe write permissions (o+w or broad write ACL)", "небезопасные права записи (o+w или запись для широкой группы)")
+	case stderrors.Is(err, config.ErrNotRegular):
+		reason = i18n.T("not a regular file", "не обычный файл")
+	case stderrors.As(err, &replaced):
+		reason = i18n.T("file replaced while opening", "файл заменён при открытии")
+	case stderrors.Is(err, os.ErrNotExist):
+		reason = i18n.T("file not found", "файл не найден")
+	case stderrors.Is(err, os.ErrPermission):
+		reason = i18n.T("permission denied", "нет прав на чтение")
+	default:
+		reason = i18n.T("cannot read input", "не удалось прочитать данные")
+	}
+	return clerrors.New(clerrors.CodeUsage, label+": "+reason, hint)
+}
+
+func warnSecretAccess(cmd *cobra.Command, label string) {
+	cmdPrinter(cmd).Warning(label + ": " + i18n.T("Others can read this secret file. Restrict access to the owner.", "Файл с секретом доступен для чтения другим пользователям. Оставьте доступ только владельцу."))
+}
+
+// Count sources across all flags before any read or terminal prompt.
+// Include every occurrence of a repeated flag, even before other files.
+func checkTreeStdin(cmd *cobra.Command, c treeCmd, params []param) error {
+	readers := 0
+	for _, p := range params {
+		name := c.flagName(p.Name)
+		switch {
+		case c.Pairs[p.Name]:
+			vals, _ := cmd.Flags().GetStringArray(name)
+			first := ""
+			for _, v := range vals {
+				if key, val, ok := strings.Cut(v, "="); ok && val == "-" {
+					readers++
+					if first != "" {
+						return pairStdinConflict(name, first, strings.TrimSpace(key))
+					}
+					first = strings.TrimSpace(key)
+				}
+			}
+			continue
+		case c.SecretFiles[p.Name]:
+			name = secretFileFlag(name)
+		case !c.Files[p.Name]:
+			continue
+		}
+		if f := cmd.Flags().Lookup(name); f != nil && f.Changed && f.Value.String() == "-" {
+			readers++
+		}
+	}
+	if readers > 1 {
+		return stdinConflict()
+	}
+	return nil
+}
+
+func stdinConflict() error {
+	return clerrors.New(clerrors.CodeUsage, i18n.T("Only one file flag can read from stdin", "Только один файловый флаг может читать из stdin"), "")
+}
+
+func pairStdinConflict(flag, fromStdin, k string) error {
+	return clerrors.New(clerrors.CodeUsage,
+		i18n.Tf("--%s: %s and %s both read stdin", "--%s: %s и %s оба читают stdin", flag, fromStdin, k),
+		i18n.Tf("Only one field may read stdin; give the others from files: --%s %s=@<file>.",
+			"stdin читает только одно поле; остальные — из файлов: --%s %s=@<файл>.", flag, k))
+}
+
 // Check all external file sources before reading any of them. A second
 // consumer would see EOF and the first could receive the wrong secret.
 func checkExternalStdin(cmd *cobra.Command, argsFile string, fileArgs []string) error {
@@ -977,7 +1066,7 @@ func checkExternalStdin(cmd *cobra.Command, argsFile string, fileArgs []string) 
 			continue
 		}
 		if used {
-			return clerrors.New(clerrors.CodeUsage, i18n.T("Only one file flag can read from stdin", "Только один файловый флаг может читать из stdin"), "")
+			return stdinConflict()
 		}
 		used = true
 	}
@@ -985,12 +1074,11 @@ func checkExternalStdin(cmd *cobra.Command, argsFile string, fileArgs []string) 
 }
 
 func externalFile(path string, stdin io.Reader) ([]byte, error) {
-	if path != "-" {
-		return config.ReadFileNoFollowLimit(path, 64<<10)
-	}
-	data, err := io.ReadAll(io.LimitReader(stdin, (64<<10)+1))
-	if err != nil || len(data) > 64<<10 {
-		return nil, externalArgError("file")
+	src := localSource(path, stdin, true)
+	src.NoFollow = true
+	data, _, err := src.Read(secretLimit)
+	if err != nil {
+		return nil, inputError("--args-file", "", err)
 	}
 	return data, nil
 }
@@ -1003,23 +1091,16 @@ func externalFlag(cmd *cobra.Command, p param, name string, secret bool) (any, b
 			return nil, false, externalArgError(p.Name)
 		}
 		path, _ := flags.GetString(file)
-		if secret && path == "-" && cmd.InOrStdin() == os.Stdin && stdinIsTerminal() {
-			s, err := secretFileArg(cmd, name)
+		if secret {
+			s, err := secretFileArg(cmd, name, true)
 			if err != nil {
-				return nil, false, externalArgError(p.Name)
+				return nil, false, err
 			}
 			return s, true, nil
 		}
 		data, err := externalFile(path, cmd.InOrStdin())
 		if err != nil {
 			return nil, false, externalArgError(p.Name)
-		}
-		if secret {
-			s := secretText(string(data))
-			if s == "" {
-				return nil, false, externalArgError(p.Name)
-			}
-			return s, true, nil
 		}
 		v, err := externalArg(p, string(data))
 		return v, true, err
@@ -1052,8 +1133,13 @@ func hasPreviewToken(t tools.Tool) bool {
 // that is "-" is read from stdin (one key at most), "@path" from a file
 // (secretRef). A secret given so stays out of argv and the shell history;
 // a literal value that starts with "@" (or is "-") goes through a file.
-func pairsArg(ctx context.Context, stdin io.Reader, prompt io.Writer, flag string, vals []string) (map[string]any, error) {
+func pairsArg(cmd *cobra.Command, flag string, vals []string) (map[string]any, error) {
 	out := make(map[string]any, len(vals))
+	type pair struct {
+		key string
+		ref secretRef
+	}
+	var refs []pair
 	fromStdin := ""
 	for i, v := range vals {
 		k, val, ok := strings.Cut(v, "=")
@@ -1074,27 +1160,28 @@ func pairsArg(ctx context.Context, stdin io.Reader, prompt io.Writer, flag strin
 		switch {
 		case val == "-":
 			if fromStdin != "" {
-				return nil, clerrors.New(clerrors.CodeUsage,
-					i18n.Tf("--%s: %s and %s both read stdin", "--%s: %s и %s оба читают stdin", flag, fromStdin, k),
-					i18n.Tf("Only one field may read stdin; give the others from files: --%s %s=@<file>.",
-						"stdin читает только одно поле; остальные — из файлов: --%s %s=@<файл>.", flag, k))
+				return nil, pairStdinConflict(flag, fromStdin, k)
 			}
 			fromStdin = k
-			ref = secretRef{stdin: true, given: fmt.Sprintf("--%s %s=-", flag, k),
+			ref = secretRef{stdin: true, path: "-", given: fmt.Sprintf("--%s %s", flag, k),
 				prompt: i18n.Tf("Value of %s (not echoed): ", "Значение поля %s (не отображается): ", k)}
 		case strings.HasPrefix(val, "@"):
-			ref = secretRef{path: val[1:], given: fmt.Sprintf("--%s %s=%s", flag, k, val),
+			ref = secretRef{path: val[1:], given: fmt.Sprintf("--%s %s", flag, k),
 				hint: i18n.T("A value that starts with @ is a file name; a literal one goes through a file too.",
 					"Значение, которое начинается с @, — имя файла; такое значение буквально тоже передаётся через файл.")}
 		default:
 			out[k] = val
 			continue
 		}
-		val, err := ref.read(ctx, stdin, prompt)
+		out[k] = nil
+		refs = append(refs, pair{k, ref})
+	}
+	for _, p := range refs {
+		val, err := p.ref.read(cmd)
 		if err != nil {
 			return nil, err
 		}
-		out[k] = val
+		out[p.key] = val
 	}
 	return out, nil
 }
@@ -1106,7 +1193,7 @@ func secretFileFlag(flag string) string { return flag + "-file" }
 // secretFileArg is the value of a SecretFiles argument given by
 // --<flag>-file: the file it names, or stdin for "-". The value flag
 // beside it is refused: one value, from one place.
-func secretFileArg(cmd *cobra.Command, flag string) (string, error) {
+func secretFileArg(cmd *cobra.Command, flag string, noFollow bool) (string, error) {
 	file := secretFileFlag(flag)
 	if cmd.Flags().Changed(flag) {
 		return "", clerrors.New(clerrors.CodeUsage,
@@ -1115,19 +1202,20 @@ func secretFileArg(cmd *cobra.Command, flag string) (string, error) {
 				"Значение задаётся один раз: --%s читает его из файла или stdin ('-'), вне командной строки.", file))
 	}
 	path := cmd.Flags().Lookup(file).Value.String()
-	ref := secretRef{stdin: path == "-", path: path, given: "--" + file + " " + path,
+	ref := secretRef{noFollow: noFollow, stdin: path == "-", path: path, given: "--" + file,
 		prompt: i18n.Tf("Value of --%s (not echoed): ", "Значение --%s (не отображается): ", flag)}
-	return ref.read(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())
+	return ref.read(cmd)
 }
 
 // secretRef is a value given out of the command line, so that a secret
 // stays out of argv and the shell history: stdin, or a file.
 type secretRef struct {
-	stdin  bool   // read stdin; the file path otherwise
-	path   string // the file
-	prompt string // asked when stdin is a terminal
-	given  string // how the command line named the value, for the errors
-	hint   string // the hint when the file was not read
+	noFollow bool
+	stdin    bool   // read stdin; the file path otherwise
+	path     string // the file
+	prompt   string // asked when stdin is a terminal
+	given    string // how the command line named the value, for the errors
+	hint     string // the hint when the file was not read
 }
 
 // read reads the value: the text, through secretText. On a terminal, stdin
@@ -1137,8 +1225,8 @@ type secretRef struct {
 // mistake (a file not yet written, a pipe that failed), not a secret, and
 // would otherwise reach the handler as no value at all (Fable audit,
 // REL12-9); an empty value on purpose is given literally (--meta k=).
-func (r secretRef) read(ctx context.Context, stdin io.Reader, prompt io.Writer) (string, error) {
-	text, err := r.readRaw(ctx, stdin, prompt)
+func (r secretRef) read(cmd *cobra.Command) (string, error) {
+	text, err := r.readRaw(cmd)
 	if err != nil {
 		return "", err
 	}
@@ -1153,25 +1241,27 @@ func (r secretRef) read(ctx context.Context, stdin io.Reader, prompt io.Writer) 
 
 // readRaw is the text as the file, the pipe or the terminal gave it, not
 // yet normalised: the one normalisation of all three is secretText, in read.
-func (r secretRef) readRaw(ctx context.Context, stdin io.Reader, prompt io.Writer) (string, error) {
-	if !r.stdin {
-		b, err := os.ReadFile(r.path)
-		if err != nil {
-			return "", clerrors.New(clerrors.CodeUsage,
-				i18n.Tf("%s: the file was not read: %v", "%s: файл не прочитан: %v", r.given, err), r.hint)
-		}
-		return string(b), nil
-	}
-	if f, ok := stdin.(*os.File); ok && f == os.Stdin && stdinIsTerminal() {
+func (r secretRef) readRaw(cmd *cobra.Command) (string, error) {
+	stdin := cmd.InOrStdin()
+	if r.stdin && stdin == os.Stdin && stdinIsTerminal() {
+		ctx := cmd.Context()
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		return newConsole(os.Stdin, prompt, true).askSecret(ctx, r.prompt)
+		text, err := newConsole(os.Stdin, cmd.ErrOrStderr(), true).askSecret(ctx, r.prompt)
+		if err != nil && ctx.Err() == nil {
+			return "", inputError(r.given, "", err)
+		}
+		return text, err
 	}
-	b, err := io.ReadAll(stdin)
+	src := localSource(r.path, stdin, r.stdin)
+	src.NoFollow = r.noFollow
+	b, warn, err := src.Read(secretLimit)
 	if err != nil {
-		return "", clerrors.New(clerrors.CodeUsage,
-			i18n.Tf("%s: stdin was not read: %v", "%s: stdin не прочитан: %v", r.given, err), "")
+		return "", inputError(r.given, r.hint, err)
+	}
+	if warn {
+		warnSecretAccess(cmd, r.given)
 	}
 	return string(b), nil
 }
@@ -1201,10 +1291,8 @@ func trimNewline(s string) string {
 
 // readArgFile reads the file of a Files flag; "-" is stdin.
 func readArgFile(cmd *cobra.Command, path string) ([]byte, error) {
-	if path == "-" {
-		return io.ReadAll(cmd.InOrStdin())
-	}
-	return os.ReadFile(path)
+	data, _, err := localSource(path, cmd.InOrStdin(), true).Read(manifestLimit)
+	return data, err
 }
 
 // extraArgs lists the arguments a command does not take, quoted, a long
