@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,34 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/pager"
 )
+
+func TestDNSRecordZoneInventoryCacheIsolation(t *testing.T) {
+	reads := 0
+	r := waitingRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method != "GET" || req.URL.Path != "/v1/privateZones" {
+			t.Fatalf("unexpected request %s %s", req.Method, req.URL)
+		}
+		reads++
+		if pager.IsInventoryRead(req.Context()) {
+			io.WriteString(w, `{"zones":[],"nextPageToken":"p2"}`)
+		} else {
+			fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example."}]}`, receiptZone)
+		}
+		return true
+	}})
+	ctx := context.WithValue(t.Context(), callRecordsKey{}, &callRecords{})
+	for range 2 {
+		if z, err := r.dnsRecordZone(ctx, receiptZone, "private"); err != nil || z.domain != "east.example" {
+			t.Fatalf("preview: domain=%q err=%v", z.domain, err)
+		}
+		if _, err := r.dnsRecordZone(pager.InventoryRead(ctx), receiptZone, ""); !pager.IsIncomplete(err) {
+			t.Fatalf("inventory reused a preview result: %v", err)
+		}
+	}
+	if reads != 2 {
+		t.Fatalf("zone requests=%d, want one per mode", reads)
+	}
+}
 
 // A matching first row alone can neither settle the intent nor authorize
 // a retry. The route list must reach a proven end first.

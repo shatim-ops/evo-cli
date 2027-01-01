@@ -20,6 +20,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -491,7 +492,7 @@ func (e *Engine) checkIPProof(ctx context.Context, d *state.DeploymentRecord, m 
 	// access to the project cannot distinguish a hidden object from a deletion.
 	retryHint := i18n.T("The receipt is still pending. Check access and the address ID, then retry 'evo cleanup resolve' with the same receipt.",
 		"Квитанция остаётся открытой. Сверьте доступ и ID адреса, затем повторите 'evo cleanup resolve' с той же квитанцией.")
-	ips, err := e.Cloud.ListFloatingIPs(ctx, e.projectOf(d))
+	ips, err := e.Cloud.ListFloatingIPs(pager.InventoryRead(ctx), e.projectOf(d))
 	if err != nil {
 		return clerrors.Suffix(err, " "+retryHint)
 	}
@@ -594,7 +595,7 @@ func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDepl
 	e.Cloud.SetToken(tok.Value)
 	retryHint := i18n.T("The receipt is still pending. Check access, the VM list and address binding, then retry 'evo cleanup resolve' with the same receipt.",
 		"Квитанция остаётся открытой. Сверьте доступ, список ВМ и привязку адреса, затем повторите 'evo cleanup resolve' с той же квитанцией.")
-	vms, err := e.Cloud.ListVMsInProject(ctx, a.ProjectID)
+	vms, err := e.Cloud.ListVMsInProject(pager.InventoryRead(ctx), a.ProjectID)
 	if err != nil {
 		return clerrors.Suffix(err, " "+retryHint)
 	}
@@ -608,7 +609,7 @@ func (e *Engine) checkDeployAttemptProof(ctx context.Context, a state.EngineDepl
 		}
 	}
 	if a.FloatingIPID != "" {
-		ips, err := e.Cloud.ListFloatingIPs(ctx, a.ProjectID)
+		ips, err := e.Cloud.ListFloatingIPs(pager.InventoryRead(ctx), a.ProjectID)
 		if err != nil {
 			return clerrors.Suffix(err, " "+retryHint)
 		}

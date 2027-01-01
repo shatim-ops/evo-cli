@@ -700,7 +700,7 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	fipsLoaded := false
 	loadFIPs := func() ([]*provision.FloatingIP, error) {
 		if !fipsLoaded {
-			fips, listErr = eng.Cloud.ListFloatingIPs(lctx, plan.ProjectID)
+			fips, listErr = eng.Cloud.ListFloatingIPs(pager.InventoryRead(lctx), plan.ProjectID)
 			fipsLoaded = true
 		}
 		if listErr != nil {
