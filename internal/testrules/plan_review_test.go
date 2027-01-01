@@ -5,6 +5,7 @@
 package testrules
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,7 +21,7 @@ import (
 // by its own heading, not paired with a retro. These checks hold what the
 // template asks: a version with a retro of «релиз» from planReviewSince on
 // has a review, and no two reviews share a heading (S1); the counts of the version and of
-// the next one, what the session added and the owner's issue (S2); a row
+// the next one, what the session added and, in journals, the issue (S2); a row
 // that names its plan line and ends in a default from the closed list
 // (S3); at most planReviewMaxRows rows, so that the owner reads it (S4).
 
@@ -41,23 +42,36 @@ var (
 )
 
 type planReview struct {
-	key   string // version and the parentheses of the heading
-	lines []string
-	twice bool // another review has the same heading
+	key     string // version and the parentheses of the heading
+	lines   []string
+	unified bool
+	twice   bool // another review has the same heading
 }
 
-// planReviews reads the reviews and the retros of «релиз» of each journal.
+// A unified handoff has one summary for the whole version.
+func unifiedReview(f handoffFile) (planReview, error) {
+	body, err := f.section("Сводка плана")
+	if err != nil {
+		return planReview{}, err
+	}
+	return planReview{key: f.version, unified: true, lines: strings.Split(body, "\n")}, nil
+}
+
 func planReviews(t *testing.T, dir string) (reviews map[string]planReview, retros []string) {
 	t.Helper()
-	files, _ := filepath.Glob(filepath.Join(dir, "*-journal.md"))
 	reviews = map[string]planReview{}
-	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatal(err)
+	for _, f := range handoffFiles(t, dir) {
+		if f.unified {
+			r, err := unifiedReview(f)
+			if err != nil {
+				t.Error(err)
+				continue
+			}
+			reviews[r.key] = r
+			continue
 		}
 		var cur string
-		for _, l := range strings.Split(string(b), "\n") {
+		for _, l := range strings.Split(f.text, "\n") {
 			if m := releaseRetro.FindStringSubmatch(l); m != nil {
 				retros = append(retros, m[1]+" "+m[2])
 			}
@@ -95,42 +109,60 @@ func TestPlanReview_Rules(t *testing.T) {
 		}
 	}
 
-	for key, r := range reviews {
-		if r.twice {
-			t.Errorf("S1 %s: two reviews share the heading — name the session in the parentheses", key)
-		}
-		need := map[string]*regexp.Regexp{
-			"the counts of the version": planReviewCount,
-			"the counts of the next":    planReviewNext,
-			"what the session added":    planReviewNew,
-			"the owner's issue":         planReviewIssue,
-		}
-		rows := 0
-		for _, l := range r.lines {
-			for what, re := range need {
-				if re.MatchString(l) {
-					delete(need, what)
-				}
-			}
-			cells, ok := planReviewRow(l)
-			if !ok {
-				continue
-			}
-			rows++
-			if !planReviewRef.MatchString(cells[0]) {
-				t.Errorf("S3 %s: a row names no plan line (`release-plan.md:N` or #N): %s", key, l)
-			}
-			if !planReviewDefault.MatchString(cells[len(cells)-1]) {
-				t.Errorf("S3 %s: a row ends in no default (держим, в <версия>, снять): %s", key, l)
-			}
-		}
-		for what := range need {
-			t.Errorf("S2 %s: no line with %s (handoff/README.md, «Сводка плана»)", key, what)
-		}
-		if rows > planReviewMaxRows {
-			t.Errorf("S4 %s: %d lagging rows, at most %d — group them", key, rows, planReviewMaxRows)
+	for _, r := range reviews {
+		for _, p := range reviewProblems(r) {
+			t.Error(p)
 		}
 	}
+}
+
+func reviewProblems(r planReview) []string {
+	var problems []string
+	report := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	key := r.key
+	if r.twice {
+		report("S1 %s: two reviews share the heading — name the session in the parentheses", key)
+	}
+	need := map[string]*regexp.Regexp{
+		"the counts of the version": planReviewCount,
+		"the counts of the next":    planReviewNext,
+		"what the session added":    planReviewNew,
+	}
+	if !r.unified {
+		need["the owner's issue"] = planReviewIssue
+	}
+	for what, re := range need {
+		count := 0
+		for _, line := range r.lines {
+			if re.MatchString(line) {
+				count++
+			}
+		}
+		if count == 0 {
+			report("S2 %s: no line with %s (handoff/README.md, «Сводка плана»)", key, what)
+		} else if r.unified && count > 1 {
+			report("S2 %s: duplicate line with %s", key, what)
+		}
+	}
+	rows := 0
+	for _, l := range r.lines {
+		cells, ok := planReviewRow(l)
+		if !ok {
+			continue
+		}
+		rows++
+		if !planReviewRef.MatchString(cells[0]) {
+			report("S3 %s: a row names no plan line (`release-plan.md:N` or #N): %s", key, l)
+		}
+		if !planReviewDefault.MatchString(cells[len(cells)-1]) {
+			report("S3 %s: a row ends in no default (держим, в <версия>, снять): %s", key, l)
+		}
+	}
+	if rows > planReviewMaxRows {
+		report("S4 %s: %d lagging rows, at most %d — group them", key, rows, planReviewMaxRows)
+	}
+
+	return problems
 }
 
 // planReviewRow are the cells of a body row of the table, false for the
@@ -165,27 +197,42 @@ func TestPlanReview_TemplateFollowsTheRules(t *testing.T) {
 		"<K>", "4", "<откуда>", "аудит", "<блок>", "слепые зоны", "<строка>", "12", "<суть>", "что",
 		"<роль>", "разработка", "<почему стоит>", "ждёт пробы", "<умолчание>", "в 1.6", "#<issue>", "#1",
 	).Replace(body)
-	for what, re := range map[string]*regexp.Regexp{
-		"the counts of the version": planReviewCount, "the counts of the next": planReviewNext,
-		"what the session added": planReviewNew, "the owner's issue": planReviewIssue,
-	} {
-		if !anyLine(filled, re) {
-			t.Errorf("the template has no line with %s:\n%s", what, filled)
-		}
-	}
-	for _, l := range strings.Split(filled, "\n") {
-		if cells, ok := planReviewRow(l); ok && (!planReviewRef.MatchString(cells[0]) || !planReviewDefault.MatchString(cells[len(cells)-1])) {
-			t.Errorf("the row of the template breaks S3: %s", l)
-		}
+	for _, p := range reviewProblems(planReview{key: "template", lines: strings.Split(filled, "\n")}) {
+		t.Error(p)
 	}
 }
 
-// anyLine: a line of the text matches.
-func anyLine(text string, re *regexp.Regexp) bool {
-	for _, l := range strings.Split(text, "\n") {
-		if re.MatchString(l) {
-			return true
+func TestPlanReview_UnifiedHandoff(t *testing.T) {
+	const body = `## Сводка плана
+- 1.12.0: строк 3 — сделано 3, в PR 0, не начато 0.
+- 1.13, следующая: строк 1 — в PR 0, не начато 1; первым блоком — справка.
+- Новое за сессию: строк 1.
+`
+	f := syntheticHandoff(t, body)
+	r, err := unifiedReview(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reviewProblems(r); len(got) != 0 {
+		t.Fatal(got)
+	}
+	r.unified = false
+	if got := reviewProblems(r); len(got) != 1 || !strings.Contains(got[0], "issue") {
+		t.Errorf("journal without issue: %v", got)
+	}
+	r.unified = true
+	r.lines = append(r.lines, "- Новое за сессию: строк 2.")
+	if got := reviewProblems(r); len(got) != 1 || !strings.Contains(got[0], "duplicate") {
+		t.Errorf("duplicate additions: %v", got)
+	}
+	r.lines = r.lines[:3]
+	if got := reviewProblems(r); len(got) != 1 || !strings.Contains(got[0], "session added") {
+		t.Errorf("missing additions: %v", got)
+	}
+	for _, text := range []string{"# Передача", body + body} {
+		f.text = text
+		if _, err := unifiedReview(f); err == nil {
+			t.Errorf("accepted missing or duplicate review in %q", text)
 		}
 	}
-	return false
 }

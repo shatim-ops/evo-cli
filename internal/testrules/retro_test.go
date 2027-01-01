@@ -19,17 +19,18 @@ import (
 	"testing"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/mod/semver"
 )
 
 // The retro of the roles (owner's decision 27.10, docs/internal/handoff/
-// README.md, «Ретро ролей»): each role writes it in handoff/<version>-
-// journal.md before the handoff, and each item of it ends in a result the
+// README.md, «Ретро ролей»): each entry ends in a result the
 // next version can see. These checks hold what the template asks (R1–R6,
 // release plan 1.4.0): a retro of at most retroMaxWords words a role (R1);
 // an outcome from the closed list and a reference a reader can follow (R2);
 // a stumble that comes back in the next retro without the owner's decision
 // (R3); an example kept past its version (R4); the count in handoff/N.md
-// as the journal gives it (R5); one template in the two files that show it
+// as the entries give it (R5); one template in the two files that show it
 // (R6).
 
 const (
@@ -75,7 +76,9 @@ var (
 	retroTest       = regexp.MustCompile(`\bTest[A-Z]\w*`)
 	retroOutcome    = regexp.MustCompile(`(?:Закрепить|Результат):\s*` + "`?" + `([\p{L}]+)`)
 	retroExample    = regexp.MustCompile(`пример, до (\d+\.\d+(?:\.\d+)?)`)
-	retroCount      = regexp.MustCompile("Ретро \\(`handoff/[^`]+-journal\\.md`\\): пунктов (\\d+) — правил (\\d+)[^,]*, проверок (\\d+), бэклог (\\d+), примеров (\\d+), повторов (\\d+), текстом (\\d+)")
+	tallyPattern    = `: пунктов (\d+) — правил (\d+)[^,\n]*, проверок (\d+), бэклог (\d+), примеров (\d+), повторов (\d+), текстом (\d+)`
+	retroCount      = regexp.MustCompile("Ретро \\(`handoff/[^`]+-journal\\.md`\\)" + tallyPattern)
+	unifiedCount    = regexp.MustCompile(`(?m)^(?:- )?Ретро` + tallyPattern)
 	retroNumber     = regexp.MustCompile(`\d`)
 	retroVersionPRs = regexp.MustCompile(`объём версии:\s*(\d+)\s*PR\b`)
 	retroNonCostRef = regexp.MustCompile(`(?i)#\d+|\brun\s+\d+|\bv?\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.]+)?`)
@@ -115,38 +118,144 @@ type retro struct {
 	items         []retroItem
 }
 
-// retros reads the section «Ретро» of each journal, in the order of its
-// versions.
-func retros(t *testing.T, dir string) map[string][]retro {
+const unifiedSince = "v1.12.0"
+
+// The handoff check accepts both X.Y and X.Y.0. They identify one release.
+var handoffName = regexp.MustCompile(`^(\d+\.\d+(?:\.\d+)?)(-journal|-relay)?\.md$`)
+
+type handoffFile struct {
+	version, name, text string
+	unified             bool
+}
+
+func handoffFiles(t *testing.T, dir string) []handoffFile {
 	t.Helper()
-	files, _ := filepath.Glob(filepath.Join(dir, "*-journal.md"))
-	out := map[string][]retro{}
-	for _, f := range files {
-		version := strings.TrimSuffix(filepath.Base(f), "-journal.md")
-		b, err := os.ReadFile(f)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []handoffFile
+	seen := map[string]string{}
+	for _, entry := range entries {
+		name := entry.Name()
+		m := handoffName.FindStringSubmatch(name)
+		if m == nil {
+			continue
+		}
+		canonical := semver.Canonical("v" + m[1])
+		unified := semver.Compare(canonical, unifiedSince) >= 0
+		if unified {
+			if m[2] != "" {
+				t.Errorf("%s: use handoff/%s.md only", name, m[1])
+				continue
+			}
+			if prev := seen[canonical]; prev != "" {
+				t.Errorf("%s and %s describe the same release", prev, name)
+			}
+			seen[canonical] = name
+		} else if m[2] != "-journal" {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, sec, ok := strings.Cut(string(b), "\n## Ретро\n")
-		if !ok {
+		files = append(files, handoffFile{version: m[1], name: name, text: string(b), unified: unified})
+	}
+	return files
+}
+
+// A missing or repeated section must not silently remove entries from a check.
+func (f handoffFile) section(title string) (string, error) {
+	heading := "\n## " + title + "\n"
+	text := "\n" + f.text + "\n"
+	_, body, ok := strings.Cut(text, heading)
+	if !ok && f.unified {
+		return "", fmt.Errorf("%s: missing ## %s", f.name, title)
+	}
+	if f.unified && strings.Contains("\n"+body, heading) {
+		return "", fmt.Errorf("%s: duplicate ## %s", f.name, title)
+	}
+	body, _, _ = strings.Cut("\n"+body, "\n## ")
+	return body, nil
+}
+
+func readRetros(f handoffFile) ([]retro, error) {
+	sec, err := f.section("Ретро")
+	if err != nil {
+		return nil, err
+	}
+	var out []retro
+	var cur *retro
+	for l := range strings.SplitSeq(sec, "\n") {
+		if m := retroHeading.FindStringSubmatch(l); m != nil {
+			if f.unified && semver.Compare("v"+m[2], "v"+f.version) != 0 {
+				return nil, fmt.Errorf("%s: wrong retro version in %s", f.name, l)
+			}
+			out = append(out, retro{version: f.version, role: strings.TrimSpace(m[1])})
+			cur = &out[len(out)-1]
 			continue
 		}
-		sec, _, _ = strings.Cut(sec, "\n## ")
-		var cur *retro
-		for _, l := range strings.Split(sec, "\n") {
-			if m := retroHeading.FindStringSubmatch(l); m != nil {
-				out[version] = append(out[version], retro{version: version, role: strings.TrimSpace(m[1])})
-				cur = &out[version][len(out[version])-1]
-				continue
+		if cur == nil {
+			continue
+		}
+		cur.words += len(strings.Fields(l))
+		if item, ok := strings.CutPrefix(l, "- "); ok {
+			kind, _, _ := strings.Cut(item, ":")
+			cur.items = append(cur.items, retroItem{kind: kind, text: item})
+		}
+	}
+	if f.unified {
+		if len(out) == 0 {
+			return nil, fmt.Errorf("%s: no retro entries", f.name)
+		}
+		seen := map[string]bool{}
+		for _, r := range out {
+			if seen[r.role] {
+				return nil, fmt.Errorf("%s: duplicate retro for %s", f.name, r.role)
 			}
-			if cur == nil {
-				continue
+			seen[r.role] = true
+			if len(r.items) == 0 {
+				return nil, fmt.Errorf("%s: empty retro for %s", f.name, r.role)
 			}
-			cur.words += len(strings.Fields(l))
-			if item, ok := strings.CutPrefix(l, "- "); ok {
-				kind, _, _ := strings.Cut(item, ":")
-				cur.items = append(cur.items, retroItem{kind: kind, text: item})
-			}
+		}
+	}
+	return out, nil
+}
+
+func checkRetroCount(text string, rs []retro) error {
+	if len(rs) == 0 {
+		return fmt.Errorf("R5: no retro entries to count")
+	}
+	pattern := retroCount
+	if semver.Compare("v"+rs[0].version, unifiedSince) >= 0 {
+		pattern = unifiedCount
+	}
+	matches := pattern.FindAllStringSubmatch(text, -1)
+	if len(matches) != 1 {
+		return fmt.Errorf("R5: found %d retro counts, want one", len(matches))
+	}
+	var got [7]int
+	for k := range got {
+		got[k], _ = strconv.Atoi(matches[0][k+1])
+	}
+	if want := retroTally(rs); got != want {
+		return fmt.Errorf("R5: retro count %v, entries give %v", got, want)
+	}
+	return nil
+}
+
+func retros(t *testing.T, dir string) map[string][]retro {
+	t.Helper()
+	out := map[string][]retro{}
+	for _, f := range handoffFiles(t, dir) {
+		rs, err := readRetros(f)
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		if len(rs) > 0 {
+			out[f.version] = rs
 		}
 	}
 	return out
@@ -254,7 +363,7 @@ func TestRetro_Rules(t *testing.T) {
 		// R5: the count of handoff/<version>.md.
 		b, err := os.ReadFile(filepath.Join(dir, v+".md"))
 		if err != nil {
-			continue
+			t.Fatal(err)
 		}
 		// R2 version PR volume: when a cost item cites the release volume
 		// («объём версии: N PR»), it must match the exact PR count recorded in
@@ -282,19 +391,8 @@ func TestRetro_Rules(t *testing.T) {
 				}
 			}
 		}
-		m := retroCount.FindStringSubmatch(string(b))
-		if m == nil {
-			flag(v+": R5 no count in handoff/"+v+".md", "the line «Ретро (`handoff/"+v+"-journal.md`): пунктов N — …»")
-			continue
-		}
-		want := retroTally(all[v])
-		var got [7]int
-		for k := range got {
-			got[k], _ = strconv.Atoi(m[k+1])
-		}
-		if got != want {
-			flag(v+": R5 the count in handoff/"+v+".md is not the journal's",
-				fmt.Sprintf("пунктов, правил, проверок, бэклог, примеров, повторов, текстом: %v, the journal gives %v", got, want))
+		if err := checkRetroCount(string(b), all[v]); err != nil {
+			flag(v+": R5", err.Error())
 		}
 	}
 	for k := range retroKnown {
@@ -861,6 +959,37 @@ func TestRetro_OneTemplate(t *testing.T) {
 	}
 }
 
+// Exercise all three checks on the same document, including the example tally.
+func TestRetro_UnifiedTemplate(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "docs", "internal", "handoff", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, ok := strings.Cut(string(b), "```markdown\n")
+	if !ok {
+		t.Fatal("missing handoff template")
+	}
+	body, _, _ := strings.Cut(rest, "```")
+	f := syntheticHandoff(t, body)
+	rs, err := readRetros(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRetroCount(body, rs); err != nil {
+		t.Error(err)
+	}
+	review, err := unifiedReview(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := reviewProblems(review); len(p) != 0 {
+		t.Error(p)
+	}
+	if n, p := escapedTableProblems(f, map[string]bool{"TestRetro_Rules": true}); n != 1 || len(p) != 0 {
+		t.Errorf("template: %d rows: %v", n, p)
+	}
+}
+
 // roleName is the role of a heading: «Процесс · 1.3.1 и 1.4» is Процесс.
 func roleName(r string) string {
 	r, _, _ = strings.Cut(r, " ")
@@ -937,4 +1066,48 @@ func indexOf(list []string, s string) int {
 		}
 	}
 	return -1
+}
+
+func syntheticHandoff(t *testing.T, body string) handoffFile {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "1.12.0.md"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	files := handoffFiles(t, dir)
+	if len(files) != 1 || !files[0].unified {
+		t.Fatalf("expected one unified handoff, got %v", files)
+	}
+	return files[0]
+}
+
+func TestRetro_UnifiedHandoff(t *testing.T) {
+	const body = `# Передача
+- Ретро: пунктов 1 — правил 0, проверок 1, бэклог 0, примеров 0, повторов 0, текстом 0
+## Ретро
+### Ретро «Документы · 1.12.0» (01.01)
+- Сработало: TestRetro_Rules. Закрепить: проверка.
+`
+	f := syntheticHandoff(t, body)
+	got, err := readRetros(f)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("read %d retros: %v", len(got), err)
+	}
+	if err := checkRetroCount(body, got); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRetroCount(strings.Replace(body, "проверок 1", "проверок 2", 1), got); err == nil {
+		t.Error("accepted a count that differs from the retro")
+	}
+	for want, text := range map[string]string{
+		"missing":          strings.Replace(body, "## Ретро\n", "", 1),
+		"duplicate":        body + "## Ретро\n",
+		"no retro entries": strings.Replace(body, "### Ретро", "### Запись", 1),
+		"duplicate retro":  body + "### Ретро «Документы · 1.12.0» (02.01)\n",
+	} {
+		f.text = text
+		if _, err := readRetros(f); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("want %q, got %v", want, err)
+		}
+	}
 }

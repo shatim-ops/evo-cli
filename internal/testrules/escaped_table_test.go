@@ -6,7 +6,6 @@ package testrules
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,8 +13,8 @@ import (
 )
 
 // The table of escaped defects (owner's decision 12.11; release plan 1.9,
-// «Сторож таблицы ускользнувших дефектов»): handoff/<version>-journal.md,
-// «Ускользнувшие дефекты», is the account of a debt — a defect the tests
+// «Сторож таблицы ускользнувших дефектов»): the handoff section
+// «Ускользнувшие дефекты» is the account of a debt — a defect the tests
 // did not find, the measure that would have, and who owes it. An account
 // nobody checks drifts from the work, as the retro did before R1–R6. The
 // check is narrow, by the form of a row: six cells; the measure names an
@@ -38,9 +37,8 @@ var (
 
 // escapedRows are the rows of the table of a journal: the number of the
 // row and its cells.
-func escapedRows(text string) (rows map[string][]string, order []string) {
+func escapedRows(text string, in bool) (rows map[string][]string, order []string) {
 	rows = map[string][]string{}
-	in := false
 	for _, l := range strings.Split(text, "\n") {
 		switch {
 		case escapedHeading.MatchString(l):
@@ -109,29 +107,71 @@ func escapedProblems(cells []string, tests map[string]bool) []string {
 func TestEscaped_TableRowsHaveAMeasureAnOwnerAndAStatus(t *testing.T) {
 	root := filepath.Join("..", "..")
 	tests := testNames(t, root)
-	files, _ := filepath.Glob(filepath.Join(root, "docs", "internal", "handoff", "*-journal.md"))
 	checked := 0
-	for _, f := range files {
-		version := strings.TrimSuffix(filepath.Base(f), "-journal.md")
-		if versionLess(version, escapedSince) {
+	for _, f := range handoffFiles(t, filepath.Join(root, "docs", "internal", "handoff")) {
+		if versionLess(f.version, escapedSince) {
 			continue
 		}
-		b, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rows, order := escapedRows(string(b))
-		if version == escapedSince && len(order) == 0 {
-			t.Errorf("%s: no rows under «Ускользнувшие дефекты»: the heading or the form of the table was changed, and the check reads nothing", filepath.Base(f))
-		}
-		for _, n := range order {
-			checked++
-			for _, p := range escapedProblems(rows[n], tests) {
-				t.Errorf("%s, «Ускользнувшие дефекты», row %s: %s", filepath.Base(f), n, p)
-			}
+		count, problems := escapedTableProblems(f, tests)
+		checked += count
+		for _, p := range problems {
+			t.Errorf("%s: %s", f.name, p)
 		}
 	}
 	t.Logf("rows checked: %d", checked)
+}
+
+func escapedTableProblems(f handoffFile, tests map[string]bool) (int, []string) {
+	text := f.text
+	if f.unified {
+		body, err := f.section("Ускользнувшие дефекты")
+		if err != nil {
+			return 0, []string{err.Error()}
+		}
+		if strings.TrimSpace(body) == "Дефектов нет." {
+			return 0, nil
+		}
+		text = body
+	}
+	rows, order := escapedRows(text, f.unified)
+	if (f.unified || f.version == escapedSince) && len(order) == 0 {
+		return 0, []string{"no rows under «Ускользнувшие дефекты»"}
+	}
+	var problems []string
+	if len(rows) != len(order) {
+		problems = append(problems, "duplicate defect number")
+	}
+	for _, n := range order {
+		for _, p := range escapedProblems(rows[n], tests) {
+			problems = append(problems, fmt.Sprintf("«Ускользнувшие дефекты», row %s: %s", n, p))
+		}
+	}
+	return len(order), problems
+}
+
+func TestEscaped_UnifiedHandoff(t *testing.T) {
+	const heading = "## Ускользнувшие дефекты\n"
+	const row = "| 1 | Сбой | Прогон | Нет теста | Проверка — «Документы» | открыта |\n"
+	f := syntheticHandoff(t, heading+row)
+	if n, p := escapedTableProblems(f, nil); n != 1 || len(p) != 0 {
+		t.Fatalf("checked %d rows: %v", n, p)
+	}
+	f.text = heading + "Дефектов нет."
+	if n, p := escapedTableProblems(f, nil); n != 0 || len(p) != 0 {
+		t.Errorf("explicit zero: %d rows: %v", n, p)
+	}
+	for want, text := range map[string]string{
+		"missing":          row,
+		"no rows":          heading,
+		"duplicate ##":     heading + row + heading,
+		"duplicate defect": heading + row + row,
+		"closed row":       heading + strings.Replace(row, "открыта", "закрыта", 1),
+	} {
+		f.text = text
+		if _, p := escapedTableProblems(f, nil); len(p) != 1 || !strings.Contains(p[0], want) {
+			t.Errorf("want %q, got %v", want, p)
+		}
+	}
 }
 
 // The check reads what it is meant to refuse: a row of each wrong form.

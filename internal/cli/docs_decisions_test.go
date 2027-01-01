@@ -10,8 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/mod/semver"
 )
 
 var (
@@ -156,7 +159,7 @@ var (
 	migrationItem    = regexp.MustCompile(`(?m)^- `)
 	itemTitle        = regexp.MustCompile(`\*\*([^*]+)\*\*`)
 	decisionRowAny   = regexp.MustCompile(`(?m)^\| D(\d{1,3})\b[^|]*\|.*$`)
-	stableHeading    = regexp.MustCompile(`(?m)^## \[\d+\.\d+\.\d+\]`)
+	stableHeading    = regexp.MustCompile(`(?m)^## \[(\d+)\.(\d+)\.\d+\]`)
 	breakingWord     = regexp.MustCompile(`(?i)ломающ`)
 )
 
@@ -195,17 +198,21 @@ func migrationItems(text string) map[string]string {
 // internal number. Bind the bold heading to exactly one breaking row, also
 // after the release folds the fragment into CHANGELOG.md.
 func migrationByTitle(table, item string) bool {
+	return migrationDecision(table, item) != ""
+}
+
+func migrationDecision(table, item string) string {
 	m := itemTitle.FindStringSubmatch(item)
 	if m == nil || !strings.HasPrefix(item, m[0]) || decisionRef.MatchString(item) {
-		return false
+		return ""
 	}
-	found := false
+	found := ""
 	for _, row := range decisionRowAny.FindAllStringSubmatch(table, -1) {
 		if strings.Contains(row[0], "Миграция «"+m[1]+"»") {
-			if found || !breakingDecisions(row[0])[row[1]] {
-				return false
+			if found != "" || !breakingDecisions(row[0])[row[1]] {
+				return ""
 			}
-			found = true
+			found = row[1]
 		}
 	}
 	return found
@@ -460,35 +467,109 @@ func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
 	}
 }
 
-func TestDocs_BreakingDecisions111ExplainAllConditions(t *testing.T) {
-	data, err := os.ReadFile("../../docs/internal/standalone/DECISIONS.md")
-	if err != nil {
-		t.Fatal(err)
-	}
+var breakingVersion = regexp.MustCompile(`(?i)ломающее изменение в (\d+\.\d+(?:\.\d+)?)\b`)
+
+func breakingDecisionProblems(table string) (map[string]bool, []string) {
 	seen := map[string]bool{}
-	for row := range strings.SplitSeq(string(data), "\n") {
-		cells := strings.SplitN(row, " | ", 4)
-		if len(cells) != 4 || !decisionRow.MatchString(row) || !strings.Contains(cells[1], "ломающее изменение в 1.11") {
+	var problems []string
+	for _, row := range decisionRowAny.FindAllStringSubmatch(table, -1) {
+		cells := strings.SplitN(row[0], " | ", 4)
+		if len(cells) < 2 {
 			continue
 		}
-		id := strings.TrimPrefix(cells[0], "| ")
-		seen[id] = true
+		m := breakingVersion.FindStringSubmatch(cells[1])
+		if m == nil || !breakingDecisions(row[0])[row[1]] {
+			continue
+		}
+		cmp := semver.Compare("v"+m[1], "v1.11")
+		if cmp < 0 {
+			continue
+		}
+		if cmp == 0 && decisionRow.MatchString(row[0]) {
+			seen[row[1]] = true
+		}
+		if len(cells) != 4 {
+			problems = append(problems, fmt.Sprintf("D%s: missing rationale", row[1]))
+			continue
+		}
 		why := cells[3]
 		for n := 1; n <= 5; n++ {
 			marker := fmt.Sprintf("**%d.**", n)
 			_, rest, ok := strings.Cut(why, marker)
 			if !ok {
-				t.Errorf("%s: missing or out of order %s in rationale", id, marker)
+				problems = append(problems, fmt.Sprintf("D%s: missing or out of order %s in rationale", row[1], marker))
 				break
 			}
 			why = rest
 		}
 	}
+	return seen, problems
+}
+
+func TestDocs_BreakingDecisionsExplainAllConditions(t *testing.T) {
+	data, err := os.ReadFile("../../docs/internal/standalone/DECISIONS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen, problems := breakingDecisionProblems(string(data))
+	for _, p := range problems {
+		t.Error(p)
+	}
 	for n := 139; n <= 145; n++ {
-		if !seen[fmt.Sprintf("D%d", n)] {
+		if !seen[strconv.Itoa(n)] {
 			t.Errorf("missing breaking decision D%d for 1.11", n)
 		}
 	}
+}
+
+// CHANGELOG lists releases newest first. Skip Unreleased and release candidates.
+func nextMinorRelease(t *testing.T, changelog string) string {
+	t.Helper()
+	m := stableHeading.FindStringSubmatch(changelog)
+	if m == nil {
+		t.Fatal("CHANGELOG.md: no stable release")
+	}
+	minor, err := strconv.Atoi(m[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%s.%d.0", m[1], minor+1)
+}
+
+func releasingRows(releasing, version string) string {
+	var rows []string
+	for row := range strings.SplitSeq(releasing, "\n") {
+		if strings.HasPrefix(row, "| "+version+" |") {
+			rows = append(rows, row)
+		}
+	}
+	return strings.Join(rows, "\n")
+}
+
+func missingMigrations(rows, table, fragment string) []string {
+	listed := map[string]bool{}
+	for _, m := range decisionRef.FindAllStringSubmatch(rows, -1) {
+		listed[m[1]] = true
+	}
+	var missing []string
+	for _, section := range migrationSection.FindAllStringSubmatch(fragment, -1) {
+		for _, m := range decisionRef.FindAllStringSubmatch(section[1], -1) {
+			if !listed[m[1]] {
+				missing = append(missing, m[0])
+			}
+		}
+	}
+	// A public migration may use the exact title instead of the number.
+	for title, item := range migrationItems(fragment) {
+		if decisionRef.MatchString(item) {
+			continue
+		}
+		id := migrationDecision(table, item)
+		if id == "" || (!listed[id] && !strings.Contains(rows, "["+title+"](internal/standalone/DECISIONS.md")) {
+			missing = append(missing, title)
+		}
+	}
+	return missing
 }
 
 // A row must describe one change in full. An unrelated occurrence of the
@@ -502,14 +583,16 @@ func TestBreakingChangesAreInReleasing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := map[string]bool{}
-	for row := range strings.SplitSeq(string(b), "\n") {
-		if strings.HasPrefix(row, "| 1.11.0 |") {
-			for _, m := range decisionRef.FindAllStringSubmatch(row, -1) {
-				rows[m[1]] = true
-			}
-		}
+	changelog, err := os.ReadFile("../../CHANGELOG.md")
+	if err != nil {
+		t.Fatal(err)
 	}
+	table, err := os.ReadFile("../../docs/internal/standalone/DECISIONS.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := nextMinorRelease(t, string(changelog))
+	rows := releasingRows(string(b), version)
 	for _, path := range paths {
 		if filepath.Base(path) == "README.md" {
 			continue
@@ -518,12 +601,8 @@ func TestBreakingChangesAreInReleasing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, section := range migrationSection.FindAllSubmatch(data, -1) {
-			for _, m := range decisionRef.FindAllSubmatch(section[1], -1) {
-				if !rows[string(m[1])] {
-					t.Errorf("%s: %s missing from 1.11.0 in RELEASING.md", path, m[0])
-				}
-			}
+		for _, missing := range missingMigrations(rows, string(table), string(data)) {
+			t.Errorf("%s: %s missing from %s in RELEASING.md", path, missing, version)
 		}
 	}
 	for _, want := range [][]string{
@@ -613,7 +692,7 @@ func TestDocs_DecisionNumbersAreContiguous(t *testing.T) {
 	}
 }
 
-func TestDocs_DecisionReservesAfter111Fold(t *testing.T) {
+func TestDocs_DecisionReservesAfterNextMinorFold(t *testing.T) {
 	table, err := os.ReadFile("../../docs/internal/standalone/DECISIONS.md")
 	if err != nil {
 		t.Fatal(err)
@@ -622,11 +701,60 @@ func TestDocs_DecisionReservesAfter111Fold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	folded := strings.Replace(string(changelog), "## [Не выпущено]", "## [Не выпущено]\n\n## [1.11.0] — 2026-12-27", 1)
-	if !releasedRow("1.11").MatchString(folded) {
-		t.Fatal("missing simulated release")
-	}
+	folded := foldNextMinor(t, string(changelog))
 	if problems := reserveProblems(string(table), folded); len(problems) != 0 {
 		t.Fatal(problems)
+	}
+}
+
+func foldNextMinor(t *testing.T, changelog string) string {
+	t.Helper()
+	version := nextMinorRelease(t, changelog)
+	const heading = "## [Не выпущено]"
+	folded := strings.Replace(changelog, heading, heading+"\n\n## ["+version+"]", 1)
+	if folded == changelog || !releasedRow(version).MatchString(folded) {
+		t.Fatalf("missing simulated release %s", version)
+	}
+	return folded
+}
+
+func TestDocs_NextMinorChecks(t *testing.T) {
+	const changelog = "## [Не выпущено]\n## [1.12.0-rc.1]\n## [1.11.1]\n## [1.11.0]\n"
+	version := nextMinorRelease(t, changelog)
+	if version != "1.12.0" {
+		t.Fatal(version)
+	}
+	folded := foldNextMinor(t, changelog)
+	if got := nextMinorRelease(t, folded); got != "1.13.0" {
+		t.Fatal(got)
+	}
+	const reserve = "| D90 | x (1.12) | **Зарезервирован** | x |"
+	if len(reserveProblems(reserve, changelog)) != 0 || len(reserveProblems(reserve, folded)) != 1 {
+		t.Fatal("the fold must close the next minor's reserves")
+	}
+
+	const decision = "| D90 | x, ломающее изменение в 1.12 | Миграция «Смена формата» | **1.** **2.** **3.** **4.** **5.** |"
+	if seen, p := breakingDecisionProblems(decision); len(p) != 0 || len(seen) != 0 {
+		t.Fatalf("valid upcoming decision: %v, %v", seen, p)
+	}
+	for _, v := range []string{"1.12", "1.13.1", "2.0"} {
+		bad := strings.Replace(strings.Replace(decision, "1.12", v, 1), "**3.**", "", 1)
+		if _, p := breakingDecisionProblems(bad); len(p) != 1 || !strings.Contains(p[0], "**3.**") {
+			t.Errorf("%s: %v", v, p)
+		}
+	}
+	const public = "### Миграция\n- **Смена формата**\n"
+	const linked = "| 1.12.0 | x | [Смена формата](internal/standalone/DECISIONS.md) |"
+	if missing := missingMigrations(linked, decision, public); len(missing) != 0 {
+		t.Fatal(missing)
+	}
+	for _, item := range []string{"x (D90)", "**Смена формата**"} {
+		fragment := "### Миграция\n- " + item + "\n"
+		for _, v := range []string{"1.11.0", "1.12.0", "1.12.1"} {
+			rows := releasingRows("| "+v+" | x | D90 |", version)
+			if missing := missingMigrations(rows, decision, fragment); (len(missing) == 0) != (v == version) {
+				t.Errorf("%s, %s: missing %v", item, v, missing)
+			}
+		}
 	}
 }
