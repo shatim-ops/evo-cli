@@ -298,3 +298,18 @@ func TestCloud_HTTP408ReturnsUnknownOutcomeHint(t *testing.T) {
 		})
 	}
 }
+
+func TestCloudRedirectDoesNotClaimRefusal(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.RU)
+	err := Cloud("vpc", 307, "proxy page")
+	var refusal *CloudError
+	var unknown *UnknownResponseError
+	if stderrors.As(err, &refusal) || !stderrors.As(err, &unknown) || unknown.Status != 307 || Reason(err) != CodeAPIError {
+		t.Fatalf("redirect: %v", err)
+	}
+	if strings.Contains(err.Error(), "proxy page") || !strings.Contains(err.Error(), "Исход операции неизвестен") {
+		t.Fatalf("redirect message: %v", err)
+	}
+}

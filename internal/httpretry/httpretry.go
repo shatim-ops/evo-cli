@@ -337,11 +337,11 @@ func (t uaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if base == nil {
 		base = DefaultBase
 	}
-	req, err := noteWrite(withHeaders(req))
+	req, err := noteWrite(singleRequest(withHeaders(req)))
 	if err != nil {
 		return nil, err
 	}
-	resp, err := base.RoundTrip(req)
+	resp, err := send(base, req)
 	if err != nil {
 		traced(req, nil, err)
 		return nil, err
@@ -639,7 +639,7 @@ func withHeaders(req *http.Request) *http.Request {
 // RoundTrip implements http.RoundTripper.
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// One id for every attempt of the request: support sees them as one.
-	req = withHeaders(req)
+	req = singleRequest(withHeaders(req))
 	var reads *readAttempts
 	if readMethod(req.Method) {
 		reads, _ = req.Context().Value(readAttemptsKey{}).(*readAttempts)
@@ -712,7 +712,7 @@ func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatu
 			}
 			return nil, errors.New(i18n.T("read attempt limit reached", "достигнут предел попыток чтения"))
 		}
-		resp, err := t.base().RoundTrip(r)
+		resp, err := send(t.base(), r)
 		if err == nil && !*below {
 			// The API's answer, before the transport reads it: each
 			// attempt is one (EnvRecordAnswers).

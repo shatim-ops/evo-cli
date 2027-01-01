@@ -91,7 +91,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.http.Do(req)
+	resp, err := httpretry.Do(c.http, req)
 	if err != nil {
 		return nil, 0, fmt.Errorf(i18n.T("vpc request failed: %w", "запрос к vpc не удался: %w"), err)
 	}
@@ -148,8 +148,8 @@ func (c *Client) doOperation(ctx context.Context, method, path string, body any)
 		return nil, c.apiError(status, data)
 	}
 	var op Operation
-	if err := json.Unmarshal(data, &op); err != nil {
-		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
+	if (status != http.StatusOK && status != http.StatusAccepted) || json.Unmarshal(data, &op) != nil || op.ID == "" {
+		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), clierrors.UnknownResponse(status))
 	}
 	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil

@@ -796,8 +796,12 @@ func (a *CloudRuAdapter) computeRequestWithPolicy(ctx context.Context, method, p
 
 	client := *a.client
 	client.Transport = &httpretry.Transport{Base: a.client.Transport, Backoff: a.firstBackoff(), Policy: policy}
-	resp, err := client.Do(req)
+	resp, err := httpretry.Do(&client, req)
 	if err != nil {
+		var unknown *clierrors.UnknownResponseError
+		if errors.As(err, &unknown) {
+			return nil, clierrors.UnknownResponse(unknown.Status)
+		}
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
 			cause := err
 			if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) && !errors.Is(err, context.Canceled) {
@@ -847,9 +851,12 @@ func (a *CloudRuAdapter) computeRequestWithPolicy(ctx context.Context, method, p
 		}
 		return resp, nil
 
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		resp.Body.Close()
+		return nil, clierrors.UnknownResponse(resp.StatusCode)
 	case resp.StatusCode == http.StatusTooManyRequests:
 		resp.Body.Close()
-		if httpretry.IsOnce(ctx) {
+		if httpretry.IsOnce(ctx) || httpretry.IsSingleSend(req) {
 			return nil, clierrors.Wrap(clierrors.CodeAPIRateLimited, i18n.T("API rate limit exceeded", "превышен лимит запросов к API"), hintRateLimited(), &StatusError{Status: resp.StatusCode})
 		}
 		return nil, clierrors.Wrap(clierrors.CodeAPIRateLimited, msgRateLimited(), hintRateLimited(), &StatusError{Status: resp.StatusCode})
@@ -920,7 +927,7 @@ func (a *CloudRuAdapter) computeRequestWithPolicy(ctx context.Context, method, p
 				msg = i18n.Tf("API request timed out (HTTP %d): %s", "Истёк таймаут запроса к API (HTTP %d): %s", resp.StatusCode, respBody)
 			}
 			hint = clierrors.RequestTimeoutHint()
-		case resp.StatusCode < 500:
+		case resp.StatusCode >= 400 && resp.StatusCode < 500:
 			// 400/409/422: this request is refused; waiting will not help.
 			if strings.TrimSpace(respBody) == "" {
 				msg = i18n.Tf("API returned status %d with no details", "API вернул статус %d без деталей", resp.StatusCode)

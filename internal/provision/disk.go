@@ -215,14 +215,18 @@ func (a *CloudRuAdapter) ResizeDisk(ctx context.Context, diskID string, sizeGB i
 	if projectID != "" {
 		path += "?project_id=" + url.QueryEscape(projectID)
 	}
-	resp, err := a.doWithRetry(ctx, http.MethodPut, path, body)
+	resp, err := a.computeRequest(httpretry.SingleSend(ctx), http.MethodPut, path, body, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	data, status, err := httpretry.ReadAPIResponse(resp.Request, resp, maxListBody)
+	if err != nil {
 		return nil, err
+	}
+	var m map[string]any
+	if status != http.StatusOK || json.Unmarshal(data, &m) != nil || len(m) == 0 {
+		return nil, clierrors.UnknownResponse(status)
 	}
 	return m, nil
 }

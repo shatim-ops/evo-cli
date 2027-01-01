@@ -1956,6 +1956,13 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				var savedOp string
 				var ownerMC madeCall
 				hasOpAccepted := op != "" && (failed || st == "deleting" && !p.deleteDone)
+				// A 2xx without an operation ID still needs the existing wait
+				// window against a second DELETE. The call itself failed and its
+				// sent intent stays open until the route can be checked.
+				unknownSender := deleteReturnedUnknown
+				if status := answerHTTPStatus(answer); failed && (status == 200 || status == 202) {
+					unknownSender = deleteAcceptedNoOp
+				}
 
 				// Write new state into made/ BEFORE retiring the temporary standalone
 				// reservation so a failure writing made/ keeps standalone protection.
@@ -1967,7 +1974,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						madeBoundOp = d.bindDelete(updateCtx, id, op)
 					case failed && !definitelyUnsent && answerOutcomeUnknown(answer):
 						next := d.made
-						next.DeleteSender = deleteReturnedUnknown
+						next.DeleteSender = unknownSender
 						next.DeleteMAC = next.deleteMAC(d.eng)
 						madeUpdatedUnknown = d.replace(updateCtx, &next)
 					case !failed && st == "deleting" && op == "":
@@ -2036,19 +2043,19 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				case failed:
 					if definitelyUnsent || !answerOutcomeUnknown(answer) || (d != nil && madeUpdatedUnknown) {
 						// Proven unsent, definite 4xx refusal, or a made/ receipt that
-						// durably recorded its own deleteReturnedUnknown state: remove
+						// durably recorded its own pending state: remove
 						// only our own standalone reservation under lock.
 						if rooted && updateLockErr == nil {
 							r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot)
 						}
 					} else if rooted && updateLockErr == nil {
 						// Unknown outcome after a sent (or uncounted) DELETE without a
-						// durable made/ update: record signed deleteReturnedUnknown so
+						// durable made/ update: sign the pending marker so
 						// absence reconciles cleanly with 0 DELETEs, unconfirmed repeats
-						// only preview, and confirmed repeats while still live follow the
+						// only preview, and confirmed repeats follow the
 						// same contract as made/ (network_delete_unknown_test.go).
 						unknownMC := pendingMC
-						unknownMC.DeleteSender = deleteReturnedUnknown
+						unknownMC.DeleteSender = unknownSender
 						unknownMC.DeleteMAC = unknownMC.deleteMAC(standaloneEng)
 						_, _ = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, unknownMC)
 					}

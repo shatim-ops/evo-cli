@@ -138,7 +138,7 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
 	})
 
-	t.Run("vpc_route_delete_no_operation_id_fallback", func(t *testing.T) {
+	t.Run("vpc_route_delete_no_operation_id_unknown", func(t *testing.T) {
 		faultToolsIsolate(t)
 		routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
 		r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
@@ -157,10 +157,10 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		m, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
 			"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
 		})
-		if isErr {
-			t.Fatalf("vpc_route_delete returned error: %s", text)
+		if !isErr || m["reason"] != "API_ERROR" || !answerOutcomeUnknown(text) || m["operation_id"] != nil {
+			t.Fatalf("unconfirmed deletion reported as accepted: %s", text)
 		}
-		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "error", "vpc_routes", "vpc_id", faultVPC, true)
 	})
 }
 
@@ -3151,7 +3151,7 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 						}
 					})
 
-					t.Run("vpc_route_delete_op_123_and_empty_fall_back_to_vpc_routes_across_restart", func(t *testing.T) {
+					t.Run("vpc_route_delete_checks_operation_id_across_restart", func(t *testing.T) {
 						for _, rawOp := range []string{nonUUIDOp, "", "null"} {
 							t.Run(fmt.Sprintf("%q", rawOp), func(t *testing.T) {
 								var mu sync.Mutex
@@ -3187,13 +3187,20 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 								delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
 								r1 := newReg(t, stateDir, bound, api)
 								m1, text1, err1 := callNamed(t, r1, "vpc_route_delete", delArgs)
-								if err1 {
+								wantStatus := "deleting"
+								if rawOp == "" {
+									wantStatus = "error"
+									pending := intent.Pending(intent.Dir(stateDir))
+									if !err1 || m1["reason"] != "API_ERROR" || !answerOutcomeUnknown(text1) || len(pending) != 1 || !pending[0].Sent {
+										t.Fatalf("expected unknown outcome with a sent receipt: %s", text1)
+									}
+								} else if err1 {
 									t.Fatalf("vpc_route_delete(%q) failed: %s", rawOp, text1)
 								}
 								if opID, _ := m1["operation_id"].(string); opID != "" {
 									t.Fatalf("vpc_route_delete(%q) leaked operation_id=%q: %s", rawOp, opID, text1)
 								}
-								assertNextStepAnswer(t, r1, "vpc_route_delete", m1, text1, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+								assertNextStepAnswer(t, r1, "vpc_route_delete", m1, text1, wantStatus, "vpc_routes", "vpc_id", faultVPC, true)
 								invokeNextStep(t, r1, "vpc_route_delete", m1)
 								if deletes != 1 || opGets != 0 {
 									t.Fatalf("after first call + next_step: deletes=%d opGets=%d, want 1 and 0", deletes, opGets)

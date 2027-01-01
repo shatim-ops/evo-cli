@@ -814,7 +814,7 @@ var parityAnswers = map[string]string{
 	"DELETE certificatemanager.api.cloud.ru/v1/certificate/{id}":     jsonOp,
 	"POST certificatemanager.api.cloud.ru/v1/certificate/{id}:renew": jsonOp,
 	"DELETE compute.api.cloud.ru/api/v1/disks/{id}":                  `{}`,
-	"PUT compute.api.cloud.ru/api/v1/disks/{id}":                     `{}`,
+	"PUT compute.api.cloud.ru/api/v1/disks/{id}":                     `{"id":"` + parityVM + `","size":50,"state":"available"}`,
 	"POST compute.api.cloud.ru/api/v1/disks/{id}/attach":             `{}`,
 	// backup_create: the backup the platform took, already made.
 	"POST compute.api.cloud.ru/api/v1/backups":             `{"id":"` + parityVM + `","name":"web-backup","state":"created","type":"full","size":20480}`,
