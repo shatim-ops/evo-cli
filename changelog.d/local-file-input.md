@@ -14,8 +14,9 @@
   `--value-file /dev/stdin`. Используйте `--value-file -`. Для встроенных команд можно
   использовать ссылку на обычный файл.
 - **Права доступа** (D148). Раньше evo принимала файлы с записью для всех.
-  Теперь `o+w` или запись для Everyone, Authenticated Users либо Users в Windows
-  приводят к отказу. На Unix задайте `chmod 600` для секрета. В Windows проверьте
+  Теперь evo отклоняет файл с `o+w` на Unix или с правом записи для Everyone,
+  Authenticated Users, Users, ANONYMOUS LOGON, INTERACTIVE, NETWORK либо
+  `BUILTIN\Guests` в Windows. На Unix задайте `chmod 600` для секрета. В Windows проверьте
   унаследованные права, например `Authenticated Users: Modify` в `C:\work\`,
   и перенесите файл в закрытую папку профиля. При `0644`, `0664` или доступе
   других пользователей на чтение секрет принимается с предупреждением.

@@ -21,13 +21,17 @@ type LocalInput struct {
 	NoFollow bool
 }
 
-var ErrUnsafeWrite = i18n.Err("unsafe file write permissions", "небезопасные права записи на файл")
+var (
+	ErrUnsafeWrite   = i18n.Err("unsafe file write permissions", "небезопасные права записи на файл")
+	errReadLimit     = i18n.Err("read limit out of range", "недопустимый предел чтения")
+	errMissingStream = i18n.Err("input stream is missing", "не задан входной поток")
+)
 
 // Read limits the actual stream, even for growing files or a misleading
 // stat size. The second result means a secret needs a read-access warning.
 func (src LocalInput) Read(maxBytes int64) ([]byte, bool, error) {
 	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
-		return nil, false, os.ErrInvalid
+		return nil, false, errReadLimit
 	}
 	r := src.Stream
 	var readable bool
@@ -60,7 +64,7 @@ func (src LocalInput) Read(maxBytes int64) ([]byte, bool, error) {
 		r = f
 	}
 	if r == nil {
-		return nil, false, os.ErrInvalid
+		return nil, false, errMissingStream
 	}
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {

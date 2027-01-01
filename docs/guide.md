@@ -610,7 +610,8 @@ image_metadata:
 
 На Unix уберите `o+w`. Для секрета используйте `chmod 600`. При `0644` и
 `0664` evo предупреждает, что другие пользователи могут прочитать секрет.
-В Windows проверьте разрешения Everyone, Authenticated Users и Users.
+В Windows проверьте разрешения Everyone, Authenticated Users, Users,
+ANONYMOUS LOGON, INTERACTIVE, NETWORK и `BUILTIN\Guests`.
 Право записи, включая унаследованное Modify, приводит к отказу. Храните
 файлы в закрытой папке профиля. При доступе посторонних на чтение секрета
 evo выдаёт предупреждение. В режиме `--json` каждое предупреждение занимает

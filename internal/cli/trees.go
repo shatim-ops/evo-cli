@@ -906,7 +906,7 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			}
 			v, err := coerceArg(p, string(data))
 			if err != nil {
-				return nil, clerrors.New(clerrors.CodeUsage, "--"+name+": "+i18n.T("invalid UTF-8 or JSON object", "неверная кодировка UTF-8 или объект JSON"), "")
+				return nil, clerrors.New(clerrors.CodeUsage, "--"+name+": "+err.Error(), "")
 			}
 			out[p.Name] = v
 			continue
