@@ -15,7 +15,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,6 +94,11 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 		body = "<html><body>gateway</body></html>"
 	case "empty":
 		body = ""
+		// A zero-byte S3 object still has metadata on HEAD and GET.
+		if s3Host != "" && r.Host == s3Host {
+			hdr.Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+			hdr.Set("Content-Length", "0")
+		}
 	case "404":
 		code = http.StatusNotFound
 		host := r.URL.Host
@@ -592,56 +599,207 @@ func TestContract_Schema(t *testing.T) {
 // Shell tools are not this surface.
 var contractHTTPSkip = map[string]bool{"k8s_kubectl": true, "k8s_apply": true, "k8s_helm": true}
 
+// contractAPIArgs starts from the type sweep. Other tests need all the
+// alternatives in contractArgs to build their own calls and conflicts.
+func contractAPIArgs(tl Tool) map[string]any {
+	args := contractArgs(tl)
+	for _, group := range slices.Concat(tl.Decl.RequiredOneOf, tl.Decl.ExclusiveArgs) {
+		for _, k := range group[1:] {
+			delete(args, k)
+		}
+	}
+	switch tl.Name {
+	case "k8s_plan", "k8s_create":
+		args["master_count"] = float64(1)
+		fallthrough
+	case "k8s_upgrade", "k8s_nodepool_upgrade":
+		args["version"] = "v1.32.1"
+	case "provision":
+		delete(args, continuedVMArg)
+		args["ports"] = []any{"80"}
+	case "deploy_plan":
+		// Start a fresh plan without a saved plan, key or compose file.
+		args = map[string]any{"name": "web", "mode": "auto"}
+	case "image_create":
+		delete(args, "image_metadata")
+	case "sg_rule_create":
+		args["ports"] = "443"
+		delete(args, "remote_group")
+	case "vpc_route_create":
+		// The VIP next hop takes neither a VM interface nor a router zone.
+		delete(args, "next_hop_interface_id")
+		delete(args, "next_hop_az")
+	case "dns_zone_create":
+		args["domain"] = "example.invalid."
+		delete(args, "vpc_id")
+	case "dns_record_create":
+		args["record_type"], args["value"] = "a", "192.0.2.1"
+	case "billing_consumption", "billing_finops":
+		args["start"], args["end"] = "2026-07-01", "2026-07-02"
+	case "stack_plan":
+		args["manifest"] = map[string]any{"name": "web", "vm": map[string]any{"name": "web"}}
+	case "metrics_history":
+		args["match"], args["since"] = "cpu_usage", "30m"
+	case "audit_events":
+		args["since"] = "30m"
+		delete(args, "page_token") // The first page has no continuation token.
+	case "cert_issue_le":
+		args["dns_names"] = []any{"web.example.invalid"}
+	}
+	if takesConsent(tl) {
+		args["confirmed"] = true
+	}
+	return args
+}
+
+// contractMinReached counts checked tool/status pairs, including the DNS
+// absence checks. Ratchet only upwards as more calls reach the transport.
+const contractMinReached = 2274
+
+type contractPair struct{ tool, kind string }
+
+type contractException struct {
+	tool, kinds   string
+	decision, why string
+	// A reason or status replaces the usual error check and still counts
+	// towards reached. Other successes lie outside the error contract.
+	reason, status string
+	success        func(map[string]any) bool
+}
+
+const contractNonJSON = "non-JSON"
+
+// Expand each row into individual pairs. The sweep consumes a pair only
+// when the transport was used and the reply matches its declared meaning.
+func contractExceptions(t *testing.T, reg *Registry) map[contractPair]contractException {
+	t.Helper()
+	const probes = "400 403 404 409 422 429 500 502 html empty"
+	waiting := func(m map[string]any) bool { return m["status"] == "waiting" }
+	rows := []contractException{
+		{tool: "org_projects", kinds: "400 403 404", decision: "D14",
+			why: "A project key can work in the active project without permission to list projects.",
+			success: func(m map[string]any) bool {
+				projects, ok := m["projects"]
+				return ok && projects == nil && m["active"] == contractID
+			}},
+		{tool: "whoami", kinds: probes + " conn", decision: "D88",
+			why: "Unavailable inventory leaves the project count unknown. A rejected key still fails.",
+			success: func(m map[string]any) bool {
+				_, visible := m["visible_projects"]
+				return !visible && m["project_id"] == contractID
+			}},
+		{tool: "doctor", kinds: probes, decision: "D94",
+			why:     "An HTTP response proves reachability. Rejected credentials and connection failures still fail.",
+			success: func(m map[string]any) bool { return m["ok"] == true }},
+		{tool: "dns_record_get", kinds: "400", decision: "D40",
+			why: "DNS reports an absent record ID as a bad request.", reason: clerrors.CodeNotFound},
+		{tool: "dns_record_delete", kinds: "400", decision: "D40",
+			why: "A missing DNS record is already deleted.", status: "already_deleted"},
+		{tool: "ca_start", kinds: "empty", decision: "D111",
+			why: "Without an operation receipt the start is still pending.", success: waiting},
+		{tool: "ca_stop", kinds: "empty", decision: "D111",
+			why: "Without an operation receipt the stop is still pending.", success: waiting},
+		{tool: "metrics_history", kinds: "empty", decision: "D122",
+			why: "A complete export with no matching series has zero lines.",
+			success: func(m map[string]any) bool {
+				series, ok := m["series"].([]any)
+				return ok && len(series) == 0 && m["count"] == float64(0)
+			}},
+		{tool: "metrics_scrape", kinds: "empty", decision: contractNonJSON,
+			why:     "Prometheus text exposition can be empty.",
+			success: func(m map[string]any) bool { return m["format"] == "prometheus-text" && m["exposition"] == "" }},
+		{tool: "s3_get", kinds: "empty", decision: contractNonJSON,
+			why:     "An S3 object can contain zero bytes.",
+			success: func(m map[string]any) bool { return m["size"] == float64(0) && m["content"] == "" }},
+		{tool: "s3_put", kinds: "empty", decision: contractNonJSON,
+			why:     "S3 acknowledges a successful PUT without a response body.",
+			success: func(m map[string]any) bool { return m["status"] == "ok" }},
+	}
+
+	decision := regexp.MustCompile(`^D[0-9]+$`)
+	pending := make(map[contractPair]contractException)
+	for _, e := range rows {
+		if _, ok := reg.Lookup(e.tool); !ok {
+			t.Errorf("unknown tool in contract exceptions: %q", e.tool)
+		}
+		if strings.TrimSpace(e.why) == "" {
+			t.Errorf("%s %s: missing why for contract exception", e.tool, e.kinds)
+		}
+		nonJSON := e.decision == contractNonJSON && e.kinds == "empty" && e.success != nil
+		if !nonJSON && !decision.MatchString(e.decision) {
+			t.Errorf("%s %s: invalid decision %q", e.tool, e.kinds, e.decision)
+		}
+		kinds := strings.Fields(e.kinds)
+		if len(kinds) == 0 {
+			t.Errorf("%s: contract exception has no kinds", e.tool)
+		}
+		for _, kind := range kinds {
+			pair := contractPair{e.tool, kind}
+			if _, ok := pending[pair]; ok {
+				t.Errorf("%s %s: duplicate contract exception", e.tool, kind)
+			}
+			pending[pair] = e
+		}
+	}
+	return pending
+}
+
+func (e contractException) matches(text string, isErr bool, req, s3Host string) bool {
+	var m map[string]any
+	if json.Unmarshal([]byte(text), &m) != nil {
+		return false
+	}
+	// Only object storage and Prometheus text replies may omit a decision.
+	if e.decision == contractNonJSON && !strings.Contains(req, " "+s3Host+"/") && m["format"] != "prometheus-text" {
+		return false
+	}
+	switch {
+	case e.reason != "":
+		return isErr && m["reason"] == e.reason
+	case e.status != "":
+		return !isErr && m["status"] == e.status
+	default:
+		return !isErr && e.success != nil && e.success(m)
+	}
+}
+
 func TestContract_APIStatusReason(t *testing.T) {
+	t.Setenv("CLOUDRU_AGREEMENT_ID", contractID)
 	kinds := []string{"400", "401", "403", "404", "409", "422", "429", "500", "502", "html", "empty", "conn"}
 	rt := &contractRT{}
 	reg := contractReg(t, rt)
+	pending := contractExceptions(t, reg)
 	var reached, skipped int
 	for _, tl := range reg.Tools() {
 		if contractHTTPSkip[tl.Name] {
 			skipped++
 			continue
 		}
-		args := contractArgs(tl)
-		if takesConsent(tl) {
-			args["confirmed"] = true
-		}
+		args := contractAPIArgs(tl)
 		var hidden string
+		var missing []string
 		for _, kind := range kinds {
 			rt.kind = kind
 			rt.take()
-			limit := contractCallLimit
-			if kind == "conn" {
-				limit = 40 * time.Millisecond
-			}
-			text, isErr, pan := contractCall(tl, args, limit)
+			// TestMain shortens retry backoff. Give connection failures the
+			// same time to reach the transport as every other case.
+			text, isErr, pan := contractCall(tl, args, contractCallLimit)
 			reqs := rt.take()
 			if pan != "" {
 				t.Errorf("%s %s panicked", tl.Name, kind)
 				continue
 			}
 			if len(reqs) == 0 {
+				missing = append(missing, kind)
 				if tl.Decl.Embedded && (kind == "403" || kind == "404") {
 					t.Errorf("%s %s: missing denied-request check: %.200s", tl.Name, kind, text)
 				}
 				continue
 			}
-			if tl.Name == "org_projects" && strings.Contains(text, "Not an error") {
-				continue // BACKLOG [02]: 400 списка проектов у сервисного аккаунта — не ошибка вызова.
-			}
-			if (tl.Name == "whoami" || tl.Name == "doctor") && !isErr {
-				continue // whoami: без списка проектов число неизвестно, поля visible_projects нет; doctor: любой ответ API — проверка (хост доступен, key scope — skip), а не ошибка вызова.
-			}
-			if tl.Name == "metrics_scrape" && (kind == "html" || kind == "empty") {
-				continue // тело scrape — текст Prometheus, не JSON API.
-			}
-			if contractAPIBreak[tl.Name+" "+kind] {
-				continue // пустой 2xx — успех по построению, см. contractAPIBreak.
-			}
-			reached++
 			// A module must not disclose whether an object in another
 			// project exists. A hidden target does not prove deletion.
 			if tl.Decl.Embedded && (kind == "403" || kind == "404") {
+				reached++
 				reason, _ := contractReason(text)
 				if !isErr || reason != clerrors.CodeNotFound || strings.Contains(text, "access_denied") ||
 					strings.Contains(text, "http_status") || strings.Contains(text, "refused") {
@@ -654,14 +812,20 @@ func TestContract_APIStatusReason(t *testing.T) {
 				}
 				continue
 			}
-			if contractRecordGone400[tl.Name] && kind == "400" {
-				// The DNS API answers a record id it has no record for with
-				// 400 (NET-15): no such record, as its 404 (D40).
-				if !strings.Contains(text, `"status": "already_deleted"`) && !strings.Contains(text, clerrors.CodeNotFound) {
-					t.Errorf("%s 400 (NET-15) neither NOT_FOUND nor already_deleted: %.200s", tl.Name, text)
+			pair := contractPair{tl.Name, kind}
+			if e, ok := pending[pair]; ok {
+				if !e.matches(text, isErr, reqs[0], rt.s3Host) {
+					reason, status := contractReason(text)
+					t.Errorf("%s %s: err=%v reason=%q status=%q, want %s", tl.Name, kind, isErr, reason, status, e.why)
+					continue
+				}
+				delete(pending, pair)
+				if e.success == nil {
+					reached++
 				}
 				continue
 			}
+			reached++
 			if _, del := deleteOf(tl.Name); del && kind == "404" && !isErr {
 				// A 404 on the delete target is a done delete (D26); a 404 on
 				// the parent stays NOT_FOUND and takes the check below.
@@ -688,34 +852,16 @@ func TestContract_APIStatusReason(t *testing.T) {
 				}
 			}
 		}
+		if len(missing) > 0 && len(missing) < len(kinds) {
+			t.Logf("%s: no transport request for %v", tl.Name, missing)
+		}
 	}
 	t.Logf("reached=%d shell_skipped=%d", reached, skipped)
-	if reached < 50 {
-		t.Fatalf("only %d tool/status pairs reached the transport (skipped shell %d)", reached, skipped)
+	for pair := range pending {
+		t.Errorf("%s %s: unused contract exception, remove it", pair.tool, pair.kind)
 	}
-}
-
-// contractRecordGone400 are the tools whose 400 on the record id is the
-// DNS API's «no such record» (register NET-15, dnsRecordGone, D40).
-var contractRecordGone400 = map[string]bool{"dns_record_get": true, "dns_record_delete": true}
-
-// contractAPIBreak are tool/status pairs left out of
-// TestContract_APIStatusReason by design (break r3b, R3B-1/R3B-2 fixed: an
-// HTML 2xx is a 502 in httpretry and the compute adapter, a cut answer is
-// API_ERROR). An empty 2xx stays a success: for a delete, start or stop it
-// is a valid HTTP answer, and S3 answers PUT, CreateBucket, DELETE and an
-// empty object without a body. These calls work live (run 18.10); reading
-// an empty answer as a failure would break them on a body nobody uses.
-var contractAPIBreak = map[string]bool{}
-
-func init() {
-	for _, name := range []string{
-		"image_delete", "disk_delete", "k8s_delete", "ca_delete", "ca_start", "ca_stop",
-		"snat_delete", "pg_db_create", "pg_db_delete", "pg_user_create", "pg_user_delete",
-		"secret_create", "secret_add_version", "secret_delete", "cert_delete",
-		"s3_put", "s3_bucket_create", "s3_rm", "s3_bucket_delete", "s3_get",
-	} {
-		contractAPIBreak[name+" empty"] = true
+	if reached < contractMinReached {
+		t.Fatalf("only %d tool/status pairs reached the transport (minimum %d, skipped shell %d)", reached, contractMinReached, skipped)
 	}
 }
 
