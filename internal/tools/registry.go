@@ -2165,14 +2165,61 @@ func (t *Tool) deriveText() {
 	t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
 }
 
+// BuiltinCommands returns just the matching CLI descriptions for early
+// flag parsing. It neither creates handlers nor exposes the shared schemas.
+func BuiltinCommands(match func(group, verb string) bool) []Tool {
+	templates, _ := staticToolTemplates()
+	var out []Tool
+	for i := range templates {
+		spec := templates[i].CLI
+		if spec.Verb != "" && match(spec.Group, spec.Verb) {
+			t := templates[i]
+			t.bindTemplate()
+			t.Handler = nil
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (t *Tool) bindTemplate() {
+	t.bindDecl()
+	// Deep-clone every tool's mutable schema tree and arg descriptions so
+	// independent Registry instances share no maps or slices, while
+	// callers that already copied Tool from this Registry still see
+	// in-place SetProjectBound updates.
+	t.InputSchema = deepCloneSchemaMap(t.InputSchema)
+	t.ArgDescriptionsRU = maps.Clone(t.ArgDescriptionsRU)
+	if t.Decl.Embedded {
+		op := *t.Decl.Op
+		op.InputSchema = t.InputSchema
+		op.IDLists = maps.Clone(op.IDLists)
+		op.ArgDescriptionsRU = maps.Clone(op.ArgDescriptionsRU)
+		op.FieldNotesEN = slices.Clone(op.FieldNotesEN)
+		op.FieldNotesRU = slices.Clone(op.FieldNotesRU)
+		t.Decl.Op = &op
+		t.Decl.IDArgs = slices.Clone(t.Decl.IDArgs)
+		t.Decl.NoCompletion = maps.Clone(t.Decl.NoCompletion)
+		t.Decl.CLI.Omit = maps.Clone(t.Decl.CLI.Omit)
+		t.Decl.CLI.Args = slices.Clone(t.Decl.CLI.Args)
+		t.CLI = t.Decl.CLI
+	}
+}
+
+// NewCalls counts entries to New. RegistryBuilds also includes registries
+// built directly by NewWithExternal, e.g. for signed modules.
+var NewCalls, RegistryBuilds atomic.Uint64
+
 // New builds the registry. factory is called by handlers that need an
 // engine (credentials, project, region).
 func New(factory EngineFactory) *Registry {
+	NewCalls.Add(1)
 	r, _ := NewWithExternal(factory, nil) // No external declarations can fail.
 	return r
 }
 
 func newRegistry(factory EngineFactory, templates []Tool, idx map[string]int) *Registry {
+	RegistryBuilds.Add(1)
 	r := &Registry{
 		newEngine: factory,
 		tools:     slices.Clone(templates),
@@ -2182,27 +2229,7 @@ func newRegistry(factory EngineFactory, templates []Tool, idx map[string]int) *R
 	r.registerHandlers()
 	for i := range r.tools {
 		t := &r.tools[i]
-		t.bindDecl()
-		// Deep-clone every tool's mutable schema tree and arg descriptions so
-		// independent Registry instances share no maps or slices, while
-		// callers that already copied Tool from this Registry still see
-		// in-place SetProjectBound updates.
-		t.InputSchema = deepCloneSchemaMap(t.InputSchema)
-		t.ArgDescriptionsRU = maps.Clone(t.ArgDescriptionsRU)
-		if t.Decl.Embedded {
-			op := *t.Decl.Op
-			op.InputSchema = t.InputSchema
-			op.IDLists = maps.Clone(op.IDLists)
-			op.ArgDescriptionsRU = maps.Clone(op.ArgDescriptionsRU)
-			op.FieldNotesEN = slices.Clone(op.FieldNotesEN)
-			op.FieldNotesRU = slices.Clone(op.FieldNotesRU)
-			t.Decl.Op = &op
-			t.Decl.IDArgs = slices.Clone(t.Decl.IDArgs)
-			t.Decl.NoCompletion = maps.Clone(t.Decl.NoCompletion)
-			t.Decl.CLI.Omit = maps.Clone(t.Decl.CLI.Omit)
-			t.Decl.CLI.Args = slices.Clone(t.Decl.CLI.Args)
-			t.CLI = t.Decl.CLI
-		}
+		t.bindTemplate()
 		if t.Decl.External && takesConsent(*t) {
 			r.handlers[t.Name] = r.gated(t.Name, r.externalPlanner(*t))
 		} else if t.Handler != nil {

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -179,28 +180,15 @@ func run(args []string) int {
 
 func runContext(ctx context.Context, args []string) int {
 	commandStarted = false
-	// --json is the machine's answer, as the JSON of a tool over MCP, and
-	// evo mcp answers in English (docs/auth.md): English whatever the
-	// language of the person (D6). One point for the whole run, chosen
-	// before anything is printed: the rename notice of the legacy alias and
-	// the warning of the migration of the settings (Астра, #2440, #2443),
-	// cobra's refusal of the flags of evo mcp before runMCP (release audit,
-	// REL-12), the answer and its error. The tree speaks the language it is
-	// built in (help, usage), so it is built after the choice; --json is
-	// known from the arguments, evo mcp only from the tree, which is then
-	// built again. The server keeps English for as long as it serves; a
-	// --json run gives the language back.
-	if jsonRequested(args) {
+	// Select the language before help, alias notices, migration warnings
+	// and even Cobra's parse errors. The server keeps English for its lifetime.
+	lang, server := startupLanguage(args)
+	if !server {
 		defer i18n.SetLang(i18n.Lang())
-		i18n.SetLang(i18n.EN)
 	}
+	i18n.SetLang(lang)
 	rootCmd := newRootCmd(args...)
 	rootCmd.SetArgs(args)
-	if i18n.Lang() != i18n.EN && mcpCommand(rootCmd, args) {
-		i18n.SetLang(i18n.EN)
-		rootCmd = newRootCmd(args...)
-		rootCmd.SetArgs(args)
-	}
 	if legacyAliasRun {
 		printAliasNotice(os.Stderr, args)
 	}
@@ -463,18 +451,99 @@ func noArgs(cmd *cobra.Command, args []string) error {
 // a deployment and the records of the calls are of the same directory.
 var stateDir = os.Getwd
 
-func newRootCmd(argv ...string) *cobra.Command {
-	var opts moduleOptions
-	if hasModuleFlag(argv) {
-		// The offline tree gives early parsing the same command-specific
-		// flags as Cobra. Never execute it or attach an engine to it.
-		opts = earlyModules(buildRootCmd(tools.New(nil), moduleOptions{}), argv)
+// Find needs the same flag arity as the executable root, without
+// binding or resetting any of the run's global flag variables.
+func probeRootFlags(cmd *cobra.Command) {
+	cmd.Flags().Bool("version", false, "")
+	fs := cmd.PersistentFlags()
+	for _, name := range []string{"json", "verbose", "no-color", "dry-run"} {
+		fs.Bool(name, false, "")
 	}
-	return buildRootCmd(nil, opts)
+	fs.BoolP("yes", "y", false, "")
+	for _, name := range []string{"profile", "project-id", "region", "modules"} {
+		fs.String(name, "", "")
+	}
+	fs.String("module-token-source", "profile", "")
+	cmd.InitDefaultHelpFlag()
+}
+
+// Only flag definitions are needed to distinguish options from values.
+// Let Cobra choose among candidate paths, including engine subcommands,
+// without building an offline registry or registering any completions.
+func addStartupFlags(root *cobra.Command, args []string) func() {
+	var temporary []*cobra.Command
+	add := func(parent, child *cobra.Command) {
+		parent.AddCommand(child)
+		temporary = append(temporary, child)
+	}
+	if slices.Contains(args, "tools") {
+		add(root, newToolsCmd(&tools.Registry{}))
+	}
+	groups := map[string]*cobra.Command{}
+	for _, c := range root.Commands() {
+		groups[c.Name()] = c
+	}
+	words := map[string]bool{}
+	for _, a := range args {
+		words[a] = true
+	}
+	for _, t := range tools.BuiltinCommands(func(group, verb string) bool {
+		return (group == "" || words[group]) && words[verb]
+	}) {
+		if _, ok := engineCommandOf(t.Name); ok {
+			continue
+		}
+		parent := root
+		if g := t.CLI.Group; g != "" {
+			if groups[g] == nil {
+				groups[g] = asGroup(&cobra.Command{Use: g})
+				add(root, groups[g])
+			}
+			parent = groups[g]
+		}
+		leaf := &cobra.Command{Use: t.CLI.Verb, Args: noArgs, Annotations: map[string]string{toolAnnotation: t.Name}}
+		meta := getTreeLeafStatic(treeCmd{CLISpec: t.CLI, Tool: t.Name}, t)
+		for _, f := range meta.flags {
+			f.register(leaf.Flags())
+		}
+		leaf.Flags().SetInterspersed(meta.maxArgs >= 0)
+		add(parent, leaf)
+	}
+	return func() {
+		for _, c := range temporary {
+			c.Parent().RemoveCommand(c)
+		}
+	}
+}
+
+// Only the server switches to English for its lifetime. Help and
+// healthcheck keep the CLI language, and JSON restores it on return.
+func startupLanguage(args []string) (lang string, server bool) {
+	if jsonRequested(args) {
+		return i18n.EN, false
+	}
+	if slices.Contains(args, "mcp") {
+		probe := asGroup(&cobra.Command{Use: "evo"})
+		probeRootFlags(probe)
+		probe.AddCommand(newMCPCmd())
+		if mcpCommand(probe, args) {
+			return i18n.EN, true
+		}
+	}
+	return i18n.Lang(), false
+}
+
+func newRootCmd(argv ...string) *cobra.Command {
+	return buildRootCmd(argv, func() *tools.Registry {
+		reg := tools.New(cliEngineFactory)
+		declareStateDir(reg)
+		return reg
+	})
 }
 
 // The executable tree, completions and handlers share one registry.
-func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
+func buildRootCmd(argv []string, builtin func() *tools.Registry) *cobra.Command {
+	var reg *tools.Registry
 	var checks []tools.DoctorCheck
 	var loadErr error
 	cmd := &cobra.Command{
@@ -501,8 +570,10 @@ func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 			if ctx == nil {
 				ctx = context.Background()
 			}
-			cmd.SetContext(withModuleChecks(withRegistry(ctx, reg), checks, loadErr))
-			cmd.Root().SetContext(withRegistry(ctx, reg))
+			if reg != nil {
+				cmd.SetContext(withModuleChecks(withRegistry(ctx, reg), checks, loadErr))
+				cmd.Root().SetContext(withRegistry(ctx, reg))
+			}
 			if err := checkModuleFlags(cmd, args); err != nil {
 				return err
 			}
@@ -590,6 +661,7 @@ func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 		newListZonesCmd(),
 		newListImagesCmd(),
 		newMCPCmd(),
+		newAgentCmd(),
 		newConfigureCmd(),
 		newLoginCmd(),
 		newLogoutCmd(),
@@ -600,12 +672,24 @@ func buildRootCmd(reg *tools.Registry, opts moduleOptions) *cobra.Command {
 		newHistoryCmd(),
 		newDiagCmd(),
 	)
-	if reg == nil {
-		reg, checks, loadErr = mountCLI(cmd, opts)
+	// The MCP server creates its own registry after transport and project
+	// validation. No CLI command or completion runs on that path.
+	if !slices.Contains(argv, "mcp") || !mcpCommand(cmd, argv) {
+		var opts moduleOptions
+		if hasModuleFlag(argv) {
+			remove := addStartupFlags(cmd, argv)
+			opts = earlyModules(cmd, argv)
+			remove()
+		}
+		if opts.dir == "" {
+			reg = builtin()
+		} else {
+			reg, checks, loadErr = mountCLI(cmd, opts)
+		}
+		cmd.AddCommand(newToolsCmd(reg))
+		cmd.AddCommand(newTreeCmds(cmd, reg)...)
+		registerEngineCompletions(cmd, reg)
 	}
-	cmd.AddCommand(newToolsCmd(reg), newAgentCmd())
-	cmd.AddCommand(newTreeCmds(cmd, reg)...)
-	registerEngineCompletions(cmd, reg)
 	applyExamples(cmd)
 	groupCommands(cmd)
 	localizeHelp(cmd)
