@@ -418,9 +418,7 @@ const (
 )
 
 // WithCompleteList is the compatibility spelling of pager.InventoryRead.
-func WithCompleteList(ctx context.Context) context.Context {
-	return pager.InventoryRead(ctx)
-}
+var WithCompleteList = pager.InventoryRead
 
 func completeListRequested(ctx context.Context) bool {
 	return pager.IsInventoryRead(ctx)
