@@ -5,7 +5,7 @@
 package config
 
 import (
-	"fmt"
+	"errors"
 	"io"
 	"os"
 
@@ -19,6 +19,9 @@ type FileTooLargeError struct {
 }
 
 func (e *FileTooLargeError) Error() string {
+	if e.Path == "" {
+		return i18n.Tf("Input exceeds the limit of %d bytes", "Размер ввода превышает %d байт", e.MaxBytes)
+	}
 	return i18n.Tf("%s exceeds maximum allowed size (%d bytes)", "Файл %s превышает допустимый размер (%d байт)", e.Path, e.MaxBytes)
 }
 
@@ -52,7 +55,8 @@ func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
 	if lerr == nil && !before.Mode().IsRegular() {
 		return nil, notRegular(path)
 	}
-	f, err := os.OpenFile(path, flag|oNoFollow, perm)
+	// Delay truncation until the type and identity of the opened file are verified.
+	f, err := os.OpenFile(path, flag&^os.O_TRUNC|oNoFollow|inputOpenFlags, perm)
 	if err != nil {
 		if after, aerr := os.Lstat(path); aerr == nil && !after.Mode().IsRegular() {
 			return nil, notRegular(path)
@@ -73,6 +77,14 @@ func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
 	if !os.SameFile(before, got) {
 		f.Close()
 		return nil, &FileReplacedError{path}
+	}
+	err = checkDiskFile(f)
+	if err == nil && flag&os.O_TRUNC != 0 {
+		err = f.Truncate(0)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
 	}
 	return f, nil
 }
@@ -110,19 +122,24 @@ func ReadFileNoFollowLimitChecked(path string, maxBytes int64, check func(*os.Fi
 		if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
 			return nil, &FileTooLargeError{Path: path, MaxBytes: maxBytes}
 		}
-		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(data)) > maxBytes {
+		// The caller's check above governs this internal file. Share the
+		// byte limit with argument readers without reopening the path.
+		data, _, err := (LocalInput{Stream: f}).Read(maxBytes)
+		if errors.Is(err, ErrFileTooLarge) {
 			return nil, &FileTooLargeError{Path: path, MaxBytes: maxBytes}
 		}
-		return data, nil
+		return data, err
 	}
 	return io.ReadAll(f)
 }
 
-func notRegular(path string) error {
-	return fmt.Errorf(i18n.T("%s is not a regular file (a symlink?): evo does not write or read through it; delete it",
-		"%s — не обычный файл (символьная ссылка?): evo не пишет и не читает через него; удалите его"), path)
+var ErrNotRegular = i18n.Err("not a regular file", "не обычный файл")
+
+type notRegular string
+
+func (e notRegular) Unwrap() error { return ErrNotRegular }
+
+func (e notRegular) Error() string {
+	return i18n.Tf("%s is not a regular file (a symlink?): evo does not write or read through it; delete it",
+		"%s — не обычный файл (символьная ссылка?): evo не пишет и не читает через него; удалите его", string(e))
 }

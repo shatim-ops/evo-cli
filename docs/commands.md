@@ -11018,7 +11018,7 @@ evo tools call <name> [flags]
 
 ```
       --arg stringArray          Аргумент инструмента: имя=значение (флаг повторяется)
-      --args-file string         Прочитать аргументы инструмента из файла JSON
+      --args-file string         Прочитать аргументы инструмента из файла JSON или stdin (-)
       --args-json string         Аргументы инструмента объектом JSON
       --confirm-preview string   Использовать preview_token из предыдущего превью
   -h, --help                     Справка по call
