@@ -624,27 +624,34 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, files ...
 			// (Астра, #2316).
 			return nil, unknownArgError(t, i18n.Tf("%s has no argument named by --arg number %d", "у %s нет аргумента, названного в --arg номер %d", t.Name, i+1))
 		}
-		if t.Name == "k8s_helm" && name == "set" && !strings.HasPrefix(strings.TrimSpace(value), "[") {
+		if !t.Decl.StrictPatchArgs && t.Name == "k8s_helm" && name == "set" && !strings.HasPrefix(strings.TrimSpace(value), "[") {
 			if value != "" {
 				prev, _ := args[name].([]any)
 				args[name] = append(prev, value)
 			}
 			continue
 		}
+		var v any
+		var err error
 		if t.Decl.External {
 			if t.CLI.SecretFiles[name] {
 				return nil, externalArgError(name)
 			}
-			v, err := externalArg(p, value)
+			v, err = externalArg(p, value)
 			if err != nil {
 				return nil, err
 			}
-			args[name] = v
-			continue
+		} else {
+			v, err = coerceArg(p, value)
+			if err != nil {
+				return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--arg %s: %v", name, err), "")
+			}
 		}
-		v, err := coerceArg(p, value)
-		if err != nil {
-			return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--arg %s: %v", name, err), "")
+		// Validate each occurrence before the next --arg can replace it.
+		if t.Decl.StrictPatchArgs {
+			if err := patch.CheckArgs(map[string]any{name: v}); err != nil {
+				return nil, err
+			}
 		}
 		args[name] = v
 	}

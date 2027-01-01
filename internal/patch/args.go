@@ -5,6 +5,8 @@
 package patch
 
 import (
+	"encoding/json"
+	"math"
 	"slices"
 	"strings"
 
@@ -112,11 +114,76 @@ func ParseField[T any](args map[string]any, name string, clear ClearList) (Field
 	if err := checkValue(v); err != nil {
 		return Field[T]{}, err
 	}
-	value, ok := v.(T)
+	value, ok := fieldValue[T](v)
 	if !ok || clear.Has(name) {
 		return Field[T]{}, usage(i18n.Tf("Invalid update for field %s.", "Некорректное обновление поля %s.", name))
 	}
 	return Set(value), nil
+}
+
+// JSON and CLI arguments usually arrive as float64, while a decoder using
+// UseNumber preserves the token and stack calls can pass Go integers.
+func fieldValue[T any](v any) (T, bool) {
+	var value T
+	switch dst := any(&value).(type) {
+	case *int:
+		n, ok := integerValue(v)
+		if !ok || n < math.MinInt || n > math.MaxInt {
+			return value, false
+		}
+		*dst = int(n)
+	case *int64:
+		n, ok := integerValue(v)
+		if !ok {
+			return value, false
+		}
+		*dst = n
+	case *float64:
+		f, ok := floatValue(v)
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+			return value, false
+		}
+		*dst = f
+	default:
+		typed, ok := v.(T)
+		return typed, ok
+	}
+	return value, true
+}
+
+func integerValue(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case json.Number:
+		// Avoid rounding an overflowing or fractional token through float64.
+		i, err := n.Int64()
+		return i, err == nil
+	case float64:
+		const maxSafe = 1<<53 - 1
+		if !math.IsNaN(n) && !math.IsInf(n, 0) && math.Trunc(n) == n && math.Abs(n) <= maxSafe {
+			return int64(n), true
+		}
+	}
+	return 0, false
+}
+
+func floatValue(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case json.Number:
+		if strings.ContainsAny(string(n), ".eE") {
+			f, err := n.Float64()
+			return f, err == nil
+		}
+	}
+	i, ok := integerValue(v)
+	f := float64(i)
+	// MaxInt64 rounds up to 2^63. Check the bound before converting back.
+	return f, ok && f < 1<<63 && int64(f) == i
 }
 
 // RequireChanges checks for an empty request before reading the resource.

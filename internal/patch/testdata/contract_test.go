@@ -29,6 +29,7 @@ func patchRegistry(t *testing.T) *tools.Registry {
 	r.SetStateDir(t.TempDir())
 	list := map[string]any{"type": "array", "minItems": 1, "items": map[string]any{"type": "string"}}
 	props := map[string]any{
+		"count": map[string]any{"type": "integer"},
 		"label": map[string]any{"type": "string"}, "options": map[string]any{"type": "object"},
 		"clear": list, "tags": list, "add": list, "remove": list,
 	}
@@ -66,12 +67,16 @@ func validateEdit(args map[string]any) error {
 	if err != nil {
 		return err
 	}
+	count, err := patch.ParseField[int](args, "count", c)
+	if err != nil {
+		return err
+	}
 	list := func(name string) []any { v, _ := args[name].([]any); return v }
 	tags := patch.SetPatch[any]{Set: list("tags"), Add: list("add"), Remove: list("remove"), Clear: c.Has("tags")}
 	if err := tags.Validate(); err != nil {
 		return err
 	}
-	return patch.RequireChanges(label, tags)
+	return patch.RequireChanges(label, count, tags)
 }
 
 func TestPatchContract(t *testing.T) {
@@ -84,6 +89,8 @@ func TestPatchContract(t *testing.T) {
 		ok, hint  bool
 	}{
 		{"empty", `{}`, []string{}, false, false},
+		{"zero", `{"count":0}`, []string{"--count=0"}, true, false},
+		{"unsafe integer", `{"count":9007199254740992}`, []string{"--count=9007199254740992"}, false, false},
 		{"null", `{"label":null,"add":["a"]}`, nil, false, true},
 		{"object null", `{"options":null,"add":["a"]}`, []string{"--options=null", "--add=a"}, false, true},
 		{"nested null", `{"options":{"key":null},"add":["a"]}`, []string{`--options={"key":null}`, "--add=a"}, false, true},
@@ -143,6 +150,9 @@ func TestPatchContract(t *testing.T) {
 			if tc.name == "null" {
 				run(newToolsCallCmd(r), tool.Name, "--args-json", tc.raw, "--arg", "label=x")
 			}
+			if tc.name == "blank" {
+				run(newToolsCallCmd(r), tool.Name, "--arg", "label=", "--arg", "label=x")
+			}
 			const init = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`
 			req := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"status","arguments":` + tc.raw + `}}`
 			var out bytes.Buffer
@@ -169,6 +179,10 @@ func TestPatchContract(t *testing.T) {
 		})
 	}
 	legacy := lookup(t, "backup_create")
+	repeated, err := buildToolArgs(legacy, "", "", []string{"name=b", "disk_id=00000000-0000-4000-8000-000000000001", "description=", "description=x"})
+	if err != nil || repeated["description"] != "x" {
+		t.Errorf("legacy repeated --arg: %v %v", repeated, err)
+	}
 	args, err := buildToolArgs(legacy, "", `{"name":"b","disk_id":"00000000-0000-4000-8000-000000000001","description":null}`, nil)
 	if _, present := args["description"]; err != nil || present {
 		t.Errorf("legacy CLI: %v %v", args, err)
