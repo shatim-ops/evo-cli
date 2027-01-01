@@ -28,7 +28,7 @@ area() {
 	esac
 }
 
-while IFS= read -r -d "$delimiter" p; do
+while IFS= read -r -d "$delimiter" p || [ -n "$p" ]; do
 	[ -n "$p" ] || continue
 	# macOS is off only if every path is internal docs: the first such path
 	# sets no, any other path sets yes for good (no never replaces yes).
@@ -38,6 +38,11 @@ while IFS= read -r -d "$delimiter" p; do
 	esac
 	case $p in
 	.github/* | internal/workflows/*) sensitive=yes; add ci; continue ;;
+	CLAUDE.md | docs/RELEASING.md | docs/internal/standalone/DECISIONS.md | \
+		internal/testrules/* | scripts/check-gateway.py | internal/log/* | \
+		internal/projectscope/* | internal/netguard/* | internal/cli/modules.go) sensitive=yes ;;
+	esac
+	case $p in
 	*_test.go) add tests; continue ;;
 	# В case звёздочка пересекает /, включая gateway/packs/*/adapter.json.
 	internal/patch/* | internal/pager/* | internal/httpretry/* | \
@@ -57,14 +62,14 @@ while IFS= read -r -d "$delimiter" p; do
 	esac
 	case $p in
 	*.md) add docs; continue ;;
-	go.mod | go.sum | Dockerfile) add deps; continue ;;
-	.goreleaser.yaml | install.sh) add ci; continue ;;
+	go.mod | go.sum | Dockerfile) sensitive=yes; add deps; continue ;;
+	.goreleaser.yaml | install.sh) sensitive=yes; add ci; continue ;;
 	esac
 	case $p in
 	internal/mcp/http_policy.go | internal/mcp/readonly.go | internal/mcp/http.go | \
 		internal/tools/registry.go | internal/tools/project_bound.go | internal/tools/argcheck.go | \
-		internal/tools/argrules.go | internal/confirm/* | internal/cli/mcp.go) add policy ;;
-	internal/mcp/http_redact.go | internal/tools/creds.go | internal/config/* | internal/auth/* | internal/cli/credentials.go | internal/log/*) add secrets ;;
+		internal/tools/argrules.go | internal/confirm/* | internal/cli/mcp.go) sensitive=yes; add policy ;;
+	internal/mcp/http_redact.go | internal/tools/creds.go | internal/config/* | internal/auth/* | internal/cli/credentials.go | internal/log/*) sensitive=yes; add secrets ;;
 	internal/httpretry/* | internal/provision/adapter.go | internal/tools/opwait.go) add transport ;;
 	internal/output/* | internal/cli/text_views.go | internal/cli/billing_views.go | internal/cli/cards.go) add output ;;
 	esac
@@ -92,19 +97,25 @@ done
 
 [ "${MIGRATION:-}" != 1 ] || add breaking
 # Классы по diff реестра (classify_registry.sh), если CI их посчитал.
-for c in ${REGISTRY:-}; do add "$c"; done
+for c in ${REGISTRY:-}; do
+	case $c in
+	policy | secrets | breaking) sensitive=yes ;;
+	esac
+	add "$c"
+done
 
 keys() {
-	local words=$1
+	local words=$2
+	printf '%s=' "$1"
 	words=${words% }
 	case $words in
 	*" "*) tr ' ' '\n' <<<"$words" | sort -u | paste -sd ' ' - ;;
-	*) printf '%s' "$words" ;;
+	*) printf '%s\n' "$words" ;;
 	esac
 }
-echo "classes=$(keys "$cls")"
-echo "before=$(keys "$before")"
-echo "after=$(keys "$after")"
+keys classes "$cls"
+keys before "$before"
+keys after "$after"
 echo "sensitive=$sensitive"
 # No paths at all: nothing shows the PR is only internal docs.
 echo "macos=${macos:-yes}"

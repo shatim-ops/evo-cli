@@ -328,9 +328,15 @@ call() {
 
 # Встроенные группы шлюза недоступны по HTTP, в том числе с --read-only.
 # Оба признака берём из тех же манифестов, что и при сборке CLI.
-if ! j -ces 'map({group, prefix}) | select(length > 0 and
+# Перечисляем каталоги: шаблон */manifest.json скрыл бы пропажу одного файла.
+manifests=()
+for pack in "$here"/../../internal/gateway/packs/*/; do
+	manifests+=("${pack}manifest.json")
+done
+if ! jq -ces --argjson count "${#manifests[@]}" '
+	map({group, prefix}) | select(length == $count and length > 0 and
 	all(.[]; (.group | type == "string" and length > 0) and (.prefix | type == "string" and length > 0)))' \
-	"$here"/../../internal/gateway/packs/*/manifest.json >"$tmp/packs"; then
+	"${manifests[@]}" >"$tmp/packs" 2>/dev/null; then
 	bad "http: встроенные группы" "не удалось прочитать манифесты"
 	exit 1
 fi

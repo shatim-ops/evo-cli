@@ -259,7 +259,11 @@ run_cloud() {
 	GITHUB_ACTIONS="$actions" GITHUB_STEP_SUMMARY="$summary" FIXTURE_CASE="$scenario" \
 		KEY_ID=fixture SECRET=fixture PROJECT=fixture bash "$scripts/cloud-readonly.sh" >"$log" 2>&1 || rc=$?
 	[ "$rc" = "$expected" ] || fail "$scenario: код $rc вместо $expected"
-	grep -Fq '| http: журнал без аргументов | ok |' "$summary" || fail "$scenario: прогон прерван до конца HTTP-проверок"
+	case $scenario in
+	missing-manifest | broken-manifest)
+		grep -Fq '| http: встроенные группы | FAIL |' "$summary" || fail "$scenario: пропущена ошибка манифеста" ;;
+	*) grep -Fq '| http: журнал без аргументов | ok |' "$summary" || fail "$scenario: прогон прерван до конца HTTP-проверок" ;;
+	esac
 	if grep -Fq PRIVATE_MARKER "$log" "$summary"; then fail "$scenario: в отчёте сырые данные"; fi
 }
 
@@ -291,4 +295,9 @@ if grep -Fq 'sample-IAM' "$log" "$summary"; then fail 'публикация то
 
 run_cloud iam-failure '' 0
 grep -Fq '| форма ответа: monitoring, audit | skip |' "$summary" || fail 'сбой IAM прервал необязательные проверки'
+# Остальные манифесты остаются целыми.
+mv "$packs/fourth/manifest.json" "$tmp/saved-manifest.json"
+run_cloud missing-manifest '' 1
+echo 'PRIVATE_MARKER {' >"$packs/fourth/manifest.json"
+run_cloud broken-manifest '' 1
 echo 'cloud_readonly: ok'

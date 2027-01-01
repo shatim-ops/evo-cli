@@ -29,11 +29,11 @@ check "секреты и mcp" "classes=secrets${nl}before=${nl}after=mcp" "inter
 check "зависимости и CI" "classes=ci deps${nl}before=${nl}after=" "go.mod go.sum .github/workflows/ci.yml"
 check "ломающее" "classes=breaking docs${nl}before=${nl}after=" "CHANGELOG.md" 1
 check "пусто" "classes=${nl}before=${nl}after=" ""
-sensitive() { # ожидаемое yes|no, пути через пробел
+sensitive() { # ожидаемое yes|no, пути через пробел, классы реестра
 	local got
-	got=$(tr ' ' '\n' <<<"$2" | "$here/classify.sh" | grep '^sensitive=')
-	if [ "$got" = "sensitive=$1" ]; then echo "ok   $got $2"; else
-		echo "FAIL $2: ждали sensitive=$1, вышло «$got»"; fail=1
+	got=$(tr ' ' '\n' <<<"$2" | REGISTRY=${3:-} "$here/classify.sh" | grep '^sensitive=')
+	if [ "$got" = "sensitive=$1" ]; then echo "ok   $got $2${3:+ $3}"; else
+		echo "FAIL $2${3:+ $3}: ждали sensitive=$1, вышло «$got»"; fail=1
 	fi
 }
 for path in .github/scripts/preflight_merge.py internal/workflows/workflows_test.go .github/README.md \
@@ -45,6 +45,39 @@ sensitive yes "internal/tools/gate.go docs/internal/release-plan.md internal/cli
 sensitive no "internal/cli/help_test.go"
 sensitive no "docs/internal/release-plan.md"
 sensitive no ""
+# Защищённые пути и границы политики проверяем отдельно от исходного списка.
+for path in go.mod go.sum Dockerfile .goreleaser.yaml install.sh \
+	CLAUDE.md docs/RELEASING.md docs/internal/standalone/DECISIONS.md \
+	internal/testrules/classify_areas_test.go internal/testrules/README.md scripts/check-gateway.py \
+	internal/mcp/readonly.go internal/tools/project_bound.go internal/cli/mcp.go \
+	internal/tools/argcheck.go internal/tools/argrules.go internal/log/logger.go \
+	internal/tools/creds.go internal/cli/credentials.go internal/projectscope/policy.go \
+	internal/netguard/public.go internal/cli/modules.go; do
+	sensitive yes "$path"
+done
+for class in policy secrets breaking; do
+	sensitive yes internal/tools/tools_dns.go "$class"
+done
+sensitive no internal/tools/tools_dns.go "new-tool tool-change"
+
+# Чувствительность и области живых проверок независимы.
+live_areas() { # путь, до слияния, после слияния, чувствительность
+	local got
+	got=$("$here/classify.sh" <<<"$1" | grep -E '^(before|after|sensitive)=')
+	if [ "$got" != "before=$2${nl}after=$3${nl}sensitive=$4" ]; then
+		echo "FAIL $1: $got"; fail=1
+	else
+		echo "ok   области и чувствительность $1"
+	fi
+}
+live_areas internal/tools/tools_secret.go secrets "" yes
+live_areas internal/tools/tools_stack.go "" stack yes
+live_areas internal/tools/tools_dns.go dns "" no
+live_areas internal/tools/tools_secret_test.go "" "" no
+if ! printf '%s' go.mod | "$here/classify.sh" | grep -Fx 'sensitive=yes' >/dev/null ||
+	! printf '%s' go.mod | "$here/classify.sh" -z | grep -Fx 'sensitive=yes' >/dev/null; then
+	echo "FAIL путь без завершающего разделителя"; fail=1
+fi
 # Git передаёт такие имена без кавычек только с -z.
 if ! printf '%s\0' $'.github/путь\nс переносом.md' | "$here/classify.sh" -z | grep -Fx 'sensitive=yes' >/dev/null; then
 	echo "FAIL имя с переносом строки"; fail=1

@@ -6,7 +6,6 @@ package testrules
 
 import (
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -23,7 +22,7 @@ import (
 // cloud with no area named: on 12.11 the files of security group rules
 // and of subnets (tools_sg.go, tools_sg_create.go, tools_subnet.go) had
 // none, with sg_rule_create merged the same day. The rule reads
-// classify.sh as text. Also check that sensitivity and areas are independent.
+// classify.sh as text — no shell runs, so it holds on every runner.
 
 // toolFilesWithoutArea are the files internal/tools/tools*.go that
 // classify.sh gives no area, with the reason. A closed list: a new file
@@ -118,26 +117,5 @@ func TestClassify_EveryToolFileHasALiveArea(t *testing.T) {
 	sort.Strings(gone)
 	for _, rel := range gone {
 		t.Errorf("the test names %s, which is no file of tools: remove the line", rel)
-	}
-}
-
-func TestClassify_SensitivityKeepsLiveAreas(t *testing.T) {
-	for _, tc := range []struct{ file, before, after, sensitive string }{
-		{"internal/tools/tools_secret.go", "secrets", "", "yes"},
-		{"internal/tools/tools_stack.go", "", "stack", "yes"},
-		{"internal/tools/tools_dns.go", "dns", "", "no"},
-		{"internal/tools/tools_secret_test.go", "", "", "no"},
-	} {
-		cmd := exec.Command("bash", "../../.github/scripts/classify.sh")
-		cmd.Stdin = strings.NewReader(tc.file + "\n")
-		out, err := cmd.Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for key, want := range map[string]string{"before": tc.before, "after": tc.after, "sensitive": tc.sensitive} {
-			if !strings.Contains(string(out), "\n"+key+"="+want+"\n") {
-				t.Errorf("%s: want %s=%s, got %s", tc.file, key, want, out)
-			}
-		}
 	}
 }

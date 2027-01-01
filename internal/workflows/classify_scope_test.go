@@ -9,10 +9,12 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -279,19 +281,78 @@ func TestClassifyScope_PolicyCodeIsFoundByCode(t *testing.T) {
 	}
 }
 
-func checkClassifyPath(t *testing.T, path string, want ...string) {
+// PowerShell may resolve bash to the WSL launcher. Use the shell shipped
+// with Git and put its utilities first for scripts launched by the CI step.
+func classifyCommand(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command("bash", "../../.github/scripts/classify.sh")
-	cmd.Stdin = strings.NewReader(path + "\n")
-	cmd.Env = append(os.Environ(), "MIGRATION=", "REGISTRY=")
+	if runtime.GOOS != "windows" {
+		return exec.Command("bash", args...)
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{
+		filepath.Dir(filepath.Dir(git)), // Git/cmd/git.exe or Git/bin/git.exe
+		filepath.Join(os.Getenv("ProgramFiles"), "Git"),
+	} {
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		bin := filepath.Join(root, "bin")
+		usr := filepath.Join(root, "usr", "bin")
+		for _, dir := range []string{bin, usr} {
+			bash := filepath.Join(dir, "bash.exe")
+			if info, err := os.Stat(bash); err == nil && !info.IsDir() {
+				cmd := exec.Command(bash, args...)
+				cmd.Env = append(os.Environ(), "PATH="+usr+";"+bin+";"+os.Getenv("PATH"))
+				return cmd
+			}
+		}
+	}
+	t.Fatalf("Git Bash not found for %s", git)
+	return nil
+}
+
+type classifyCase struct {
+	path, registry string
+	want           []string
+}
+
+// Source the real script once per input in the same shell. Each run resets
+// its state and writes its own stdout record, so one match cannot mask a miss.
+func checkClassifyBatch(t *testing.T, cases []classifyCase) {
+	t.Helper()
+	const batch = `
+set -euo pipefail
+MIGRATION=
+while IFS= read -r -d '' file && IFS= read -r -d '' REGISTRY; do
+	. ../../.github/scripts/classify.sh <<<"$file"
+	printf '\0'
+done`
+	var input strings.Builder
+	for _, tc := range cases {
+		input.WriteString(tc.path)
+		input.WriteByte(0)
+		input.WriteString(tc.registry)
+		input.WriteByte(0)
+	}
+	cmd := classifyCommand(t, "-c", batch)
+	cmd.Stdin = strings.NewReader(input.String())
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("%s: %v", path, err)
+		t.Fatalf("classify.sh: %v", err)
 	}
-	lines := strings.Split(string(out), "\n")
-	for _, line := range want {
-		if !slices.Contains(lines, line) {
-			t.Errorf("%s: want %q, got %s", path, line, out)
+	records := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\x00")
+	if len(records) != len(cases)+1 || records[len(cases)] != "" {
+		t.Fatalf("classify.sh: expected %d complete records, got %d", len(cases), len(records)-1)
+	}
+	for i, tc := range cases {
+		lines := strings.Split(records[i], "\n")
+		for _, line := range tc.want {
+			if !slices.Contains(lines, line) {
+				t.Errorf("%s (REGISTRY=%q): want %q, got %s", tc.path, tc.registry, line, records[i])
+			}
 		}
 	}
 }
@@ -336,28 +397,64 @@ func TestWorkflows_ClassifyScopeCoversSensitiveCode(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for file, why := range required {
-		t.Run(file, func(t *testing.T) {
-			t.Log(why)
-			checkClassifyPath(t, file, "sensitive=yes")
-		})
+	var cases []classifyCase
+	for _, file := range slices.Sorted(maps.Keys(required)) {
+		cases = append(cases, classifyCase{file, "", []string{"sensitive=yes"}})
 	}
+	checkClassifyBatch(t, cases)
 }
 
 func TestWorkflows_ClassifyScopeExceptions(t *testing.T) {
-	for _, file := range []string{".github/README.md", ".github/scripts/preflight_merge.py",
-		".github/check_test.go", "internal/workflows/workflows_test.go", "internal/workflows/README.md"} {
-		checkClassifyPath(t, file, "sensitive=yes", "classes=ci")
+	checkClassifyBatch(t, []classifyCase{
+		{".github/README.md", "", []string{"sensitive=yes", "classes=ci"}},
+		{".github/scripts/preflight_merge.py", "", []string{"sensitive=yes", "classes=ci"}},
+		{".github/check_test.go", "", []string{"sensitive=yes", "classes=ci"}},
+		{"internal/workflows/workflows_test.go", "", []string{"sensitive=yes", "classes=ci"}},
+		{"internal/workflows/README.md", "", []string{"sensitive=yes", "classes=ci"}},
+		{"internal/cli/help_test.go", "", []string{"sensitive=no", "classes=tests"}},
+		{"internal/auth/auth_test.go", "", []string{"sensitive=no", "classes=tests"}},
+		{"docs/internal/release-plan.md", "", []string{"sensitive=no", "classes=docs", "macos=no"}},
+	})
+}
+
+// These rules are specific to the classifier, separate from sensitiveCode.
+func TestWorkflows_ClassifyProtectedPaths(t *testing.T) {
+	var cases []classifyCase
+	for class, paths := range map[string][]string{
+		"deps":  {"go.mod", "go.sum", "Dockerfile"},
+		"ci":    {".goreleaser.yaml", "install.sh"},
+		"docs":  {"CLAUDE.md", "docs/RELEASING.md", "docs/internal/standalone/DECISIONS.md", "internal/testrules/README.md"},
+		"tests": {"internal/testrules/classify_areas_test.go"},
+		"policy": {"internal/mcp/readonly.go", "internal/tools/project_bound.go", "internal/cli/mcp.go",
+			"internal/tools/argcheck.go", "internal/tools/argrules.go"},
+		"secrets": {"internal/log/logger.go", "internal/tools/creds.go", "internal/cli/credentials.go"},
+		"":        {"scripts/check-gateway.py", "internal/projectscope/policy.go", "internal/netguard/public.go", "internal/cli/modules.go"},
+	} {
+		for _, path := range paths {
+			want := []string{"sensitive=yes", "classes=" + class}
+			if path == "docs/internal/standalone/DECISIONS.md" {
+				want = append(want, "macos=no")
+			}
+			if path == "internal/mcp/readonly.go" {
+				want = append(want, "after=mcp")
+			}
+			cases = append(cases, classifyCase{path, "", want})
+		}
 	}
-	checkClassifyPath(t, "internal/cli/help_test.go", "sensitive=no", "classes=tests")
-	checkClassifyPath(t, "internal/auth/auth_test.go", "sensitive=no", "classes=tests")
-	checkClassifyPath(t, "docs/internal/release-plan.md", "sensitive=no", "classes=docs")
+	for _, class := range []string{"policy", "secrets", "breaking"} {
+		cases = append(cases, classifyCase{"internal/tools/tools_dns.go", class,
+			[]string{"sensitive=yes", "classes=" + class + " tools", "before=dns"}})
+	}
+	cases = append(cases, classifyCase{"internal/tools/tools_dns.go", "new-tool tool-change",
+		[]string{"sensitive=no", "classes=new-tool tool-change tools", "before=dns"}})
+	checkClassifyBatch(t, cases)
 }
 
 func TestWorkflows_ClassifyGatewayPacks(t *testing.T) {
-	for _, file := range []string{"adapter.json", "manifest.json"} {
-		checkClassifyPath(t, "internal/gateway/packs/new/"+file, "sensitive=yes")
-	}
+	checkClassifyBatch(t, []classifyCase{
+		{"internal/gateway/packs/new/adapter.json", "", []string{"sensitive=yes"}},
+		{"internal/gateway/packs/new/manifest.json", "", []string{"sensitive=yes"}},
+	})
 	w := readWorkflows(t)["api-contract.yml"]
 	for _, event := range []string{"push", "pull_request"} {
 		trigger, _ := w.On[event].(map[string]any)
@@ -376,8 +473,8 @@ func TestWorkflows_ClassifyRename(t *testing.T) {
 			script = step.Run
 		}
 	}
-	if !strings.Contains(script, "git diff --no-renames --name-only") {
-		t.Fatal("ci: classify must include the old path of a rename")
+	if !strings.Contains(script, "git diff --no-renames --name-only -z ") || !strings.Contains(script, "classify.sh -z ") {
+		t.Fatal("ci: classify must include both paths of a rename and use NUL delimiters")
 	}
 	dir := t.TempDir()
 	git := func(args ...string) string {
@@ -409,9 +506,9 @@ func TestWorkflows_ClassifyRename(t *testing.T) {
 		guardFixture(t, dir, file, string(b))
 	}
 	guardFixture(t, dir, "step.sh", script)
-	cmd := exec.Command("bash", "-eo", "pipefail", "step.sh")
+	cmd := classifyCommand(t, "-eo", "pipefail", "step.sh")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "BASE="+base, "REGISTRY=", "RUNNER_TEMP=.", "GITHUB_OUTPUT=output", "GITHUB_STEP_SUMMARY=summary")
+	cmd.Env = append(cmd.Environ(), "BASE="+base, "REGISTRY=", "RUNNER_TEMP=.", "GITHUB_OUTPUT=output", "GITHUB_STEP_SUMMARY=summary")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("classify step: %v: %s", err, out)
 	}
