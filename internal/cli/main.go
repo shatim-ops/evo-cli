@@ -451,63 +451,20 @@ func noArgs(cmd *cobra.Command, args []string) error {
 // a deployment and the records of the calls are of the same directory.
 var stateDir = os.Getwd
 
-// langValue validates the flag during Cobra parsing, even with --help.
-// The language itself has already been selected before the tree is built.
-type langValue string
-
-func (v *langValue) Type() string   { return "string" }
-func (v *langValue) String() string { return string(*v) }
-func (v *langValue) Set(s string) error {
-	if s != i18n.EN && s != i18n.RU {
-		return &flagParseError{i18n.T("--lang takes en or ru", "--lang принимает en или ru")}
+// Find needs the same flag arity as the executable root, without
+// binding or resetting any of the run's global flag variables.
+func probeRootFlags(cmd *cobra.Command) {
+	cmd.Flags().Bool("version", false, "")
+	fs := cmd.PersistentFlags()
+	for _, name := range []string{"json", "verbose", "no-color", "dry-run"} {
+		fs.Bool(name, false, "")
 	}
-	*v = langValue(s)
-	return nil
-}
-
-func rootFlags(cmd *cobra.Command) {
-	cmd.Flags().Bool("version", false, i18n.T("Print the version (as 'evo version')", "Версия (как 'evo version')"))
-	cmd.PersistentFlags().BoolVar(&flagJSON, "json", false, i18n.T("Output in JSON format", "Вывод в формате JSON"))
-	cmd.PersistentFlags().BoolVar(&flagVerbose, "verbose", false, i18n.T("Enable verbose logging", "Подробный журнал"))
-	cmd.PersistentFlags().BoolVar(&flagNoColor, "no-color", false, i18n.T("Disable colored output", "Без цвета"))
-	cmd.PersistentFlags().StringVar(&flagProfile, "profile", "", i18n.T("Credentials profile (default: $CLOUDRU_PROFILE or \"default\")",
-		"Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или \"default\")"))
-	noEmptyValue(cmd.PersistentFlags(), "profile")
-	cmd.PersistentFlags().BoolVarP(&flagYes, "yes", "y", false, i18n.T("The person's consent, given in advance, to operations that create paid resources or delete data: no prompt. An agent does not add it on its own",
-		"Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит"))
-	cmd.PersistentFlags().BoolVar(&flagDryRun, "dry-run", false, i18n.T("Show what would be created or deleted (with a cost estimate) and exit",
-		"Показать, что будет создано или удалено (с оценкой цены), и выйти"))
-	addScopeFlags(cmd)
-	moduleFlags(cmd)
-
-	cmd.PersistentFlags().Var(new(langValue), "lang", i18n.T("Language (en or ru)", "Язык (en или ru)"))
-	_ = cmd.PersistentFlags().MarkHidden("lang")
-}
-
-func addBaseCommands(cmd *cobra.Command) {
-	cmd.AddCommand(
-		newDeployCmd(),
-		newStatusCmd(),
-		newLogsCmd(),
-		newDestroyCmd(),
-		newCleanupCmd(),
-		newVerifyCmd(),
-		newInitCmd(),
-		newVersionCmd(),
-		newCrewCmd(),
-		newListZonesCmd(),
-		newListImagesCmd(),
-		newAgentCmd(),
-		newConfigureCmd(),
-		newLoginCmd(),
-		newLogoutCmd(),
-		newProjectCmd(),
-		newWhoamiCmd(),
-		newDoctorCmd(),
-		newIntentCmd(),
-		newHistoryCmd(),
-		newDiagCmd(),
-	)
+	fs.BoolP("yes", "y", false, "")
+	for _, name := range []string{"profile", "project-id", "region", "modules"} {
+		fs.String(name, "", "")
+	}
+	fs.String("module-token-source", "profile", "")
+	cmd.InitDefaultHelpFlag()
 }
 
 // Only flag definitions are needed to distinguish options from values.
@@ -559,55 +516,33 @@ func addStartupFlags(root *cobra.Command, args []string) func() {
 	}
 }
 
-// Use Cobra's own root and MCP flags: e.g. "mcp" in "--profile mcp vm
-// list" is a value. A healthcheck and help stay in the CLI language.
+// Only the server switches to English for its lifetime. Help and
+// healthcheck keep the CLI language, and JSON restores it on return.
 func startupLanguage(args []string) (lang string, server bool) {
 	if jsonRequested(args) {
 		return i18n.EN, false
 	}
-	lang = os.Getenv("CLOUDRU_LANG")
-	if lang == "" {
-		lang = os.Getenv("EVO_LANG")
-	}
-	if lang == "" {
-		lang = i18n.Lang()
-	}
-	explicit := placeOf(args, func(a string) bool { return a == "--lang" || strings.HasPrefix(a, "--lang=") }) != 0
-	if !explicit && !slices.Contains(args, "mcp") {
-		return lang, false
-	}
-	root := asGroup(&cobra.Command{Use: "evo"})
-	rootFlags(root)
-	root.InitDefaultHelpFlag()
-	root.AddCommand(newMCPCmd())
-	if mcpCommand(root, args) {
-		return i18n.EN, true
-	}
-	if !explicit {
-		return lang, false
-	}
-	// ParseAll consumes values and respects "--" without setting flags.
-	// Only a command-specific flag requires looking up local definitions.
-	fallback := lang
-	read := func(f *pflag.Flag, v string) error {
-		if f.Name == "lang" && (v == i18n.EN || v == i18n.RU) {
-			lang = v
+	if slices.Contains(args, "mcp") {
+		probe := asGroup(&cobra.Command{Use: "evo"})
+		probeRootFlags(probe)
+		probe.AddCommand(newMCPCmd())
+		if mcpCommand(probe, args) {
+			return i18n.EN, true
 		}
-		return nil
 	}
-	if err := root.Flags().ParseAll(args, read); err != nil || slices.Contains(args, "kubectl") {
-		lang = fallback
-		addBaseCommands(root)
-		addStartupFlags(root, args)
-		target, rest, _ := root.Find(args)
-		target.InitDefaultHelpFlag()
-		_ = target.Flags().ParseAll(rest, read)
-	}
-	return lang, false
+	return i18n.Lang(), false
+}
+
+func newRootCmd(argv ...string) *cobra.Command {
+	return buildRootCmd(argv, func() *tools.Registry {
+		reg := tools.New(cliEngineFactory)
+		declareStateDir(reg)
+		return reg
+	})
 }
 
 // The executable tree, completions and handlers share one registry.
-func newRootCmd(argv ...string) *cobra.Command {
+func buildRootCmd(argv []string, builtin func() *tools.Registry) *cobra.Command {
 	var reg *tools.Registry
 	var checks []tools.DoctorCheck
 	var loadErr error
@@ -699,9 +634,44 @@ func newRootCmd(argv ...string) *cobra.Command {
 	var versionText strings.Builder
 	_ = printVersion(&versionText, false, currentVersion())
 	cmd.SetVersionTemplate(versionText.String())
-	rootFlags(cmd)
-	cmd.AddCommand(newMCPCmd())
-	addBaseCommands(cmd)
+	cmd.Flags().Bool("version", false, i18n.T("Print the version (as 'evo version')", "Версия (как 'evo version')"))
+	cmd.PersistentFlags().BoolVar(&flagJSON, "json", false, i18n.T("Output in JSON format", "Вывод в формате JSON"))
+	cmd.PersistentFlags().BoolVar(&flagVerbose, "verbose", false, i18n.T("Enable verbose logging", "Подробный журнал"))
+	cmd.PersistentFlags().BoolVar(&flagNoColor, "no-color", false, i18n.T("Disable colored output", "Без цвета"))
+	cmd.PersistentFlags().StringVar(&flagProfile, "profile", "", i18n.T("Credentials profile (default: $CLOUDRU_PROFILE or \"default\")",
+		"Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или \"default\")"))
+	noEmptyValue(cmd.PersistentFlags(), "profile")
+	cmd.PersistentFlags().BoolVarP(&flagYes, "yes", "y", false, i18n.T("The person's consent, given in advance, to operations that create paid resources or delete data: no prompt. An agent does not add it on its own",
+		"Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит"))
+	cmd.PersistentFlags().BoolVar(&flagDryRun, "dry-run", false, i18n.T("Show what would be created or deleted (with a cost estimate) and exit",
+		"Показать, что будет создано или удалено (с оценкой цены), и выйти"))
+	addScopeFlags(cmd)
+	moduleFlags(cmd)
+
+	cmd.AddCommand(
+		newDeployCmd(),
+		newStatusCmd(),
+		newLogsCmd(),
+		newDestroyCmd(),
+		newCleanupCmd(),
+		newVerifyCmd(),
+		newInitCmd(),
+		newVersionCmd(),
+		newCrewCmd(),
+		newListZonesCmd(),
+		newListImagesCmd(),
+		newMCPCmd(),
+		newAgentCmd(),
+		newConfigureCmd(),
+		newLoginCmd(),
+		newLogoutCmd(),
+		newProjectCmd(),
+		newWhoamiCmd(),
+		newDoctorCmd(),
+		newIntentCmd(),
+		newHistoryCmd(),
+		newDiagCmd(),
+	)
 	// The MCP server creates its own registry after transport and project
 	// validation. No CLI command or completion runs on that path.
 	if !slices.Contains(argv, "mcp") || !mcpCommand(cmd, argv) {
@@ -712,8 +682,7 @@ func newRootCmd(argv ...string) *cobra.Command {
 			remove()
 		}
 		if opts.dir == "" {
-			reg = tools.New(cliEngineFactory)
-			declareStateDir(reg)
+			reg = builtin()
 		} else {
 			reg, checks, loadErr = mountCLI(cmd, opts)
 		}
