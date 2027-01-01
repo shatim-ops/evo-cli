@@ -91,11 +91,18 @@ if grep -Eq '^(secret_value|cert_private_key|k8s_kubeconfig|stack_status) yes=' 
 fi
 # Полный прогон без облака. У каждого варианта собственные ответы CLI,
 # журнал вызовов MCP и summary. Одинаковая заглушка отвечает по stdio и HTTP.
+scripts="$tmp/repo/.github/scripts"
+packs="$tmp/repo/internal/gateway/packs"
+mkdir -p "$scripts" "$packs"
+cp "$here"/{cloud-readonly,cloud_readonly_contracts,public_reason,mcp_stdio,delete_absent_verdict,response_shape}.sh "$scripts/"
+cp -R "$here"/../../internal/gateway/packs/. "$packs/"
+mkdir "$packs/fourth"
+echo '{"group":"fourth","prefix":"fourth_"}' >"$packs/fourth/manifest.json"
 world="$tmp/world"
 export FAKE_DIR="$world"
 mkdir -p "$world"
 reads=(list_zones list_images list_flavors list_disk_types list_subnets list_security_groups list_floating_ips vm_list disk_list)
-fake_evo_answer '' 0 0 "$(printf '%s\n' "${reads[@]}" | jq -Rsc 'split("\n")[:-1] | map({name:.,mutating:false})')"
+fake_evo_answer '' 0 0 "$(printf '%s\n' "${reads[@]}" | jq -Rsc 'split("\n")[:-1] | map({name:.,group:"core",mutating:false}) + [{name:"fourth_get",group:"fourth",mutating:true}]')"
 for i in "${!reads[@]}"; do
 	t=${reads[i]}
 	fake_evo_answer '' "$((i + 1))" 0 "$(jq -nc --arg t "$t" '{name:$t,inputSchema:{}}')"
@@ -145,6 +152,8 @@ def reply(request, readonly):
         result = {"serverInfo": {"name": "evo"}, "protocolVersion": "2025-06-18"}
     elif method == "tools/list":
         tools = json.loads((directory / ".0.json").read_text())
+        if transport == "curl" and scenario != "exposed":
+            tools = [tool for tool in tools if tool["group"] != "fourth"]
         if readonly:
             tools += [{"name": t, "annotations": {}} for t in ("stack_status", "k8s_kubeconfig")]
         result = {"tools": tools}
@@ -248,7 +257,7 @@ run_cloud() {
 	log="$FAKE_DIR/log"
 	summary="$FAKE_DIR/summary"
 	GITHUB_ACTIONS="$actions" GITHUB_STEP_SUMMARY="$summary" FIXTURE_CASE="$scenario" \
-		KEY_ID=fixture SECRET=fixture PROJECT=fixture bash "$here/cloud-readonly.sh" >"$log" 2>&1 || rc=$?
+		KEY_ID=fixture SECRET=fixture PROJECT=fixture bash "$scripts/cloud-readonly.sh" >"$log" 2>&1 || rc=$?
 	[ "$rc" = "$expected" ] || fail "$scenario: код $rc вместо $expected"
 	grep -Fq '| http: журнал без аргументов | ok |' "$summary" || fail "$scenario: прогон прерван до конца HTTP-проверок"
 	if grep -Fq PRIVATE_MARKER "$log" "$summary"; then fail "$scenario: в отчёте сырые данные"; fi
@@ -262,6 +271,10 @@ if grep -Fvx "$mask_line" "$log" | grep -F sample-IAM >/dev/null ||
 grep -Fq '| форма ответа: monitoring | ok |' "$summary" || fail 'пропущен monitoring'
 grep -Fq '| форма ответа: audit | ok |' "$summary" || fail 'пропущен audit'
 grep -Fxq dns_zone_get "$FAKE_DIR/rpc-calls" || fail 'карточка корректной зоны пропущена'
+
+run_cloud exposed '' 1
+grep -Fq '| http: tools/list | FAIL |' "$summary" || fail 'четвёртая группа доступна по HTTP'
+grep -Fq '| http: tools/list --read-only | FAIL |' "$summary" || fail 'четвёртая группа доступна по HTTP --read-only'
 
 run_cloud no-intent '' 1
 grep -Fq '| intent close | FAIL |' "$summary" || fail 'отсутствие intent close пропущено'

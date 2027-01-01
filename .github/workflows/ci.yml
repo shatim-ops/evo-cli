@@ -811,6 +811,8 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      sensitive: ${{ steps.paths.outputs.sensitive }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -840,14 +842,18 @@ jobs:
       # Ломающее — новый заголовок «### Миграция» в CHANGELOG.md или во
       # фрагменте changelog.d/, а не слово в тексте пункта.
       - name: классы по путям
+        id: paths
+        shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           REGISTRY: ${{ steps.registry.outputs.classes }}
         run: |
           MIGRATION=0
           if git diff "$BASE...HEAD" -- CHANGELOG.md changelog.d/ | grep -q '^+### Миграция'; then MIGRATION=1; fi
-          git diff --name-only "$BASE...HEAD" | MIGRATION=$MIGRATION .github/scripts/classify.sh |
-            .github/scripts/classify_summary.sh >> "$GITHUB_STEP_SUMMARY"
+          git diff --no-renames --name-only -z "$BASE...HEAD" |
+            MIGRATION=$MIGRATION .github/scripts/classify.sh -z > "$RUNNER_TEMP/classes"
+          grep -Ex 'sensitive=(yes|no)' "$RUNNER_TEMP/classes" >> "$GITHUB_OUTPUT"
+          .github/scripts/classify_summary.sh < "$RUNNER_TEMP/classes" >> "$GITHUB_STEP_SUMMARY"
 
   # Шаг 6 docs/RELEASING.md: после тега до передачи дел
   # (handoff/<версия>.md) PR в main не сливается; релизный PR (новый раздел

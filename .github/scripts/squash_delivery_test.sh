@@ -39,6 +39,15 @@ git checkout -q main
 squash one "one (#1)"
 s1=$(git rev-parse HEAD)
 check "доставленный squash: голова целиком" 0 "доставлена: дерево squash" "$s1" "$h1"
+# Воспроизводим выравнивание wc на BSD и на Linux.
+mkdir bin
+cat >bin/wc <<'SH'
+#!/bin/sh
+awk '{ n += NF } END { printf "%8d\n", n }'
+SH
+chmod +x bin/wc
+PATH="$repo/bin:$PATH" check "BSD wc: один родитель" 0 "доставлена" "$s1" "$h1"
+PATH="$repo/bin:$PATH" check "BSD wc: без родителей" 3 "не один родитель" "$s1^^" "$h1"
 check "доставленный squash: ветка без поздних" 0 "доставлена" "$s1" "$h1" one main
 # Предпосылка случая, не проверка скрипта: буквальная команда правила 2
 # на доставленном squash называет коммит ветки (#1968).

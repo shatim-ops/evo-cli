@@ -38,7 +38,7 @@ done
 # rev-list --parents печатает коммит и его родителей: у squash (один
 # родитель) — два слова, у коммита слияния — три.
 words=$(git rev-list --parents -n1 "$squash" | wc -w)
-if [ "$words" != 2 ]; then
+if [ "$words" -ne 2 ]; then
 	echo "разбор вручную: у $squash не один родитель — это не squash"
 	exit 3
 fi

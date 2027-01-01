@@ -5,12 +5,13 @@
 # §4). Печатает Markdown для summary прогона; ничего не блокирует.
 set -euo pipefail
 
-classes='' before='' after='' n=0
+classes='' before='' after='' sensitive='' n=0
 while IFS='=' read -r k v; do
 	case $k in
 	classes) classes=$v ;;
 	before) before=$v ;;
 	after) after=$v ;;
+	sensitive) sensitive=$v ;;
 	esac
 done
 
@@ -29,14 +30,19 @@ flags() { # области → флажки cloud-e2e; e2e — основной 
 
 echo "### Класс изменения: ${classes:-код без отдельного класса}"
 echo
+case $sensitive in
+yes) item "Чувствительные пути (sensitive=yes) — нужна независимая проверка до слияния." ;;
+no) echo "Чувствительные пути не затронуты (sensitive=no)." ;;
+*) echo "Нет корректного признака sensitive" >&2; exit 1 ;;
+esac
 for c in $classes; do
 	case $c in
 	policy)
 		item "Политика и согласие: новый путь мимо гейта — свой тест; новая декларация — свой тест-инвариант рядом с \`TestHTTPPolicy_ClosedList\`, \`TestReadOnly_*\`, \`TestProjectBound_*\`."
-		item "Политика и согласие: бриф «атака» (Grok или Cursor) до слияния или до тега minor — решение владельца." ;;
+		item "Политика и согласие: проверка сценариев обхода до слияния или до тега minor — решение владельца." ;;
 	secrets)
 		item "Секреты: тест, что значение секрета фейка не попадает ни в один вывод — stdout, stderr, лог, state, ответ MCP."
-		item "Секреты: внешний взгляд Fable или Grok до тега." ;;
+		item "Секреты: независимая проверка до тега." ;;
 	transport)
 		item "Транспорт: тест сбоя на шаге (обрыв, 429/5xx, таймаут) — ресурс учтён, состояние цело." ;;
 	output)
@@ -55,7 +61,7 @@ for c in $classes; do
 		item "Документация: без внутренних сведений Cloud.ru, реальных ID, IP и ключей." ;;
 	breaking)
 		item "Ломающее: «Миграция» в CHANGELOG, запись D в DECISIONS, строка в RELEASING — по правилу \`docs/RELEASING.md\`."
-		item "Ломающее: полный аудит Fable перед тегом." ;;
+		item "Ломающее: полный аудит перед тегом." ;;
 	esac
 done
 if [ -n "$before" ]; then
