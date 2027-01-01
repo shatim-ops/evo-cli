@@ -339,6 +339,13 @@ jobs:
         with:
           job: readonly
 
+  # Каждый sweep публикует отдельный блок cleanup в логе и сводке шага.
+  # Итоговые шаги для e2e — cleanup_core и cleanup_disk, для live —
+  # cleanup_area, для cleanup_only — cleanup_all. Предварительные проходы
+  # cleanup_vm и cleanup_fip проверяют только один вид каждый.
+  # status=clean требует полной проверки и filtered_live=0. При remaining
+  # count включает отказы удаления, при unknown ноль не доказывает чистоту.
+  # not_applicable задаёт только таблица областей в cloud-live.sh.
   e2e:
     needs: preflight
     environment: cloud-e2e
@@ -523,6 +530,7 @@ jobs:
           jq -e '.deployments | length == 0' .evo/state.json
 
       - name: Сирот evo-e2e-app-<прогон> нет (всегда)
+        id: cleanup_core
         if: always()
         env:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
@@ -533,6 +541,7 @@ jobs:
       # disk_list читает все страницы Compute и требует HTTP 200 на каждой.
       # Проверяем границу номера попытки и повторяем пустой список независимо.
       - name: Дисков evo-e2e-app-<прогон> без ВМ нет (всегда)
+        id: cleanup_disk
         if: always()
         env:
           CLOUDRU_PROJECT_ID: ${{ secrets.CLOUDRU_PROJECT_ID }}
@@ -541,25 +550,34 @@ jobs:
             evo tools call disk_list --json 2>/dev/null |
               jq -sce --arg p "evo-e2e-app-$RUN" '
                 if length != 1 then error("response") else .[0] end |
-                if (has("partial") and .partial != false) or (has("total") and .total != (.disks | length)) or
-                  ((.next_page_token // .nextPageToken // "") != "")
+                if .error != null or (has("partial") and .partial != false) or (has("truncated") and .truncated != false) or
+                  (has("has_more") and .has_more != false) or
+                  (has("total") and .total != (.disks | length)) or (has("count") and .count != (.disks | length)) or
+                  (has("offset") and .offset != 0) or (.next_page_token | IN(null, "") | not) or (.nextPageToken | IN(null, "") | not)
                 then error("partial") else .disks end |
                 if type != "array" or any(.[];
                   (.name | type != "string") or (.id | type != "string" or length == 0) or
                   (.state | type != "string")) or length != (unique_by(.id) | length)
                 then error("disks") else [.[] | select(.name == $p or (.name | startswith($p + "-")))] end' 2>/dev/null
           }
-          unknown() { echo "::error::disk cleanup=unknown: полный список дисков не подтверждён"; exit 2; }
+          report() {
+            # Только фиксированный статус и целое число, без строк disk_list.
+            printf '\n~~~\ncleanup kind=disk status=%s count=%d filtered_live=0\n~~~\n' "$1" "$2" |
+              tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          }
+          unknown() { report unknown 0; echo "::error::disk cleanup=unknown: полный список дисков не подтверждён"; exit 1; }
           for i in 1 2 3 4 5 6 7; do
             left=$(disks) || unknown
             if [ "$left" = "[]" ]; then
               left=$(disks) || unknown
-              [ "$left" != "[]" ] || { echo "disk cleanup=clean"; exit 0; }
+              [ "$left" != "[]" ] || { report clean 0; echo "disk cleanup=clean"; exit 0; }
             fi
             jq -e 'all(.[]; .state == "deleting")' <<<"$left" >/dev/null || break
             [ "$i" = 7 ] || sleep 30
           done
-          echo "::error::disk cleanup=remaining: после destroy остались диски прогона ($(jq length <<<"$left"))"
+          count=$(jq length <<<"$left")
+          report remaining "$count"
+          echo "::error::disk cleanup=remaining: после destroy остались диски прогона ($count)"
           exit 1
 
       # deploy открыл правило «evo:» для порта приложения — после destroy его
@@ -735,6 +753,7 @@ jobs:
 
       # Страховка, если скрипт оборвался до своей уборки (таймаут шага).
       - name: Остатков области нет (всегда)
+        id: cleanup_area
         if: always()
         env:
           AREA: ${{ matrix.area }}
@@ -744,7 +763,6 @@ jobs:
           CLOUDRU_S3_ACCESS_KEY: ${{ secrets.CLOUDRU_S3_ACCESS_KEY }}
           CLOUDRU_S3_SECRET_KEY: ${{ secrets.CLOUDRU_S3_SECRET_KEY }}
         run: |
-          command -v evo >/dev/null || { echo "evo не собран — ресурсов не создавалось"; exit 0; }
           .github/scripts/cloud-live.sh sweep "evo-e2e-$AREA-$(printf '%s' "$RUN" | tr -cd 'a-z0-9' | cut -c1-16)" "$AREA"
 
       # Журнал прогона: схема записи и --public (ни UUID, ни IP, ни
@@ -771,6 +789,11 @@ jobs:
   os-smoke:
     needs: preflight
     environment: cloud-e2e
+    # У каждой строки матрицы свой ключ, чтобы итоги не затирали друг друга.
+    outputs:
+      os_smoke_status_astra: ${{ steps.os_result.outputs.os_smoke_status_astra }}
+      os_smoke_status_redos: ${{ steps.os_result.outputs.os_smoke_status_redos }}
+      os_smoke_status_ubuntu: ${{ steps.os_result.outputs.os_smoke_status_ubuntu }}
     if: ${{ inputs.os_smoke && !inputs.cleanup_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -846,13 +869,17 @@ jobs:
         run: |
           evo image get "$IMAGE" --json > "$RUNNER_TEMP/card.json"
           jq '{name: .image.name, ready, available_in_project, fields_required, filled: [.fields[] | {name, filled_by}]}' "$RUNNER_TEMP/card.json"
-          avail=$(jq -r 'if .available_in_project == false then "false" else "true" end' "$RUNNER_TEMP/card.json")
+          avail=$(jq -ers 'select(length == 1) | .[0] |
+            select(.project_visibility_checked != false) |
+            if .available_in_project == false then "false"
+            elif (has("available_in_project") | not) or .available_in_project == true then "true"
+            else error("availability") end' "$RUNNER_TEMP/card.json")
           echo "AVAILABLE=$avail" >> "$GITHUB_ENV"
           if [ "$avail" != true ]; then
             # Явный пропуск, а не зелёный смоук ОС (строка плана 1.8
             # «сценарии cloud-e2e», п. 3): в сводке — «пропуск» с причиной.
             echo "::warning title=os-smoke пропущен::образ $IMAGE недоступен проекту — ОС не проверена, проверяется только отказ evo до создания"
-            echo "| os-smoke $IMAGE | **пропуск** | образ недоступен проекту: ВМ не создаётся, проверен только отказ evo (код 4) |" >> "$GITHUB_STEP_SUMMARY"
+            echo "**пропуск** создания ВМ для $IMAGE — образ недоступен проекту. Ожидается отказ evo с кодом 4." >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ "$avail" = true ] && [ "$NO_DOCKER" != true ]; then exit 0; fi
           mkdir -p os-app
@@ -874,6 +901,7 @@ jobs:
       # vm create кладёт ключ SSH и state в .evo/ рабочего каталога: create,
       # SSH и delete идут из одного каталога.
       - name: vm create --image по имени и --port
+        id: create_vm
         run: |
           mkdir -p os-vm && cd os-vm
           zone_id=$(evo list-zones --json | jq -r --arg n "$ZONE" '.[] | select(.name==$n) | .id')
@@ -899,11 +927,11 @@ jobs:
           jq '{status, ssh_user, disk_gb, ports: (.ports.opened // null), warning, error}' "$RUNNER_TEMP/vm.json"
           if [ "$AVAILABLE" != true ]; then
             # отказ до создания: код 4, ВМ нет
-            [ "$rc" = 4 ] && [ -z "$id" ] || { echo "::error::vm create с недоступным образом: код $rc, ждали 4 без ВМ"; exit 1; }
+            [ "$rc" = 4 ] && [ -z "$id" ] && [ -z "$ip" ] || { echo "::error::vm create с недоступным образом: код $rc, ждали 4 без ВМ"; exit 1; }
             echo "отказ до создания: код 4"
             exit 0
           fi
-          if [ "$rc" != 0 ] || [ -z "$ip" ]; then echo "::error::vm create: код $rc"; exit 1; fi
+          if [ "$rc" != 0 ] || [ -z "$id" ] || [ -z "$ip" ]; then echo "::error::vm create: код $rc"; exit 1; fi
           echo "VM_IP=$ip" >> "$GITHUB_ENV"
           user=$(jq -er '.ssh_user | strings' "$RUNNER_TEMP/vm.json")
           [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || exit 1
@@ -937,6 +965,7 @@ jobs:
           exit 1
 
       - name: SSH и os-release
+        id: check_os
         if: env.VM_ID != ''
         working-directory: os-vm
         run: |
@@ -1005,6 +1034,27 @@ jobs:
           done
           echo "::error::после vm delete осталось правило «evo:» для порта $PORT"
           exit 1
+
+      - name: Итог проверки ОС
+        id: os_result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CREATE_STATUS: ${{ steps.create_vm.outcome }}
+          SSH_STATUS: ${{ steps.check_os.outcome }}
+        run: |
+          status=FAIL
+          if [[ $JOB_STATUS == success && $CREATE_STATUS == success ]]; then
+            case "${AVAILABLE:-}:$SSH_STATUS" in
+              false:skipped) status=SKIP ;;
+              true:success) status=PASS ;;
+            esac
+          fi
+          echo "os_smoke_status_${OS_ID}=$status" | tee -a "$GITHUB_OUTPUT"
+          echo "os_smoke_status=$status" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+          printf '\n| ОС | Итог |\n|---|---|\n| %s | %s |\n' "$OS_ID" "$status" >> "$GITHUB_STEP_SUMMARY"
+          [[ $status != FAIL ]]
+
       - name: каталог ответов (без сырого файла)
         if: always()
         uses: ./.github/actions/answers
@@ -1107,6 +1157,7 @@ jobs:
           esac
 
       - name: ВМ evo-e2e-*
+        id: cleanup_vm
         env:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
         run: .github/scripts/cloud-live.sh sweep evo-e2e- cleanupvm
@@ -1135,6 +1186,7 @@ jobs:
           exit "$rc"
 
       - name: Floating IP fip-evo-e2e-*
+        id: cleanup_fip
         if: always()
         env:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
@@ -1144,6 +1196,7 @@ jobs:
       # Сетевые маршруты и тестовую группу с правилами убирает сам net
       # по квитанциям текущей попытки, в том числе в страховочном шаге.
       - name: Ресурсы live evo-e2e-*
+        id: cleanup_all
         if: always()
         env:
           KEY_ID: ${{ secrets.CLOUDRU_KEY_ID }}
