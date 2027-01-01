@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 )
 
 func TestUpgradePOST_DoesNotFollow307Or308Redirects(t *testing.T) {
@@ -23,6 +24,10 @@ func TestUpgradePOST_DoesNotFollow307Or308Redirects(t *testing.T) {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.Method == http.MethodPost {
 						posts.Add(1)
+					}
+					if r.URL.Path == "/redirected-target" {
+						t.Errorf("followed HTTP %d redirect with %s", status, r.Method)
+						return
 					}
 					w.Header().Set("Location", "/redirected-target")
 					w.WriteHeader(status)
@@ -43,9 +48,12 @@ func TestUpgradePOST_DoesNotFollow307Or308Redirects(t *testing.T) {
 				if got := posts.Load(); got != 1 {
 					t.Fatalf("POST count = %d, want exactly 1 (must not follow HTTP %d redirect)", got, status)
 				}
-				var ce *clierrors.CloudError
-				if !errors.As(err, &ce) || ce.Status != status {
-					t.Fatalf("expected CloudError with status %d, got %v", status, err)
+				var unknown *clierrors.UnknownResponseError
+				if !errors.As(err, &unknown) || unknown.Status != status {
+					t.Fatalf("expected UnknownResponseError with status %d, got %v", status, err)
+				}
+				if reason := clierrors.Reason(err); reason != clierrors.CodeAPIError || !intent.OutcomeUnknown(reason, unknown.Status) {
+					t.Fatalf("expected unknown outcome for HTTP %d, got %s", status, reason)
 				}
 			})
 		}

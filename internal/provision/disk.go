@@ -239,6 +239,9 @@ func validResizeReply(m map[string]any, diskID string) bool {
 	if !hasID && !hasSize || hasID && id != diskID {
 		return false
 	}
+	if s, ok := m["size"].(float64); hasSize && !(ok && s > 0) {
+		return false
+	}
 	switch e := m["error"].(type) {
 	case nil:
 		return true

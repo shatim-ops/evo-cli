@@ -60,6 +60,10 @@ func TestDiskResize_Response(t *testing.T) {
 		{"error-text", 200, "", `{"error":"failed","size":30}`, api},
 		{"other-disk", 200, "", `{"id":"other","size":30}`, api},
 		{"invalid-id", 200, "", `{"id":null,"size":30}`, api},
+		{"null-size", 200, "", `{"size":null}`, api},
+		{"string-size", 200, "", `{"size":"30"}`, api},
+		{"zero-size", 200, "", `{"size":0}`, api},
+		{"negative-size", 200, "", `{"size":-1}`, api},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var rejected atomic.Int32
