@@ -4,6 +4,16 @@
 # нужно: initialize и tools/list в облако не ходят. Сервер, не ответивший
 # за минуту, — ошибка шага, а не зависший job.
 set -euo pipefail
+# Сервер stdio всегда отвечает на английском. Для обеих локалей берём
+# размеры json.Marshal(ListTools()) из вывода go test -json.
+if [ "$1" = --sizes ]; then
+	jq -c '
+		select(.Action == "output" and (.Test // "" | startswith("TestToolsList_SizeBudget/"))) |
+		(.Test | split("/")) as $path |
+		.Output | capture("tools/list: (?<bytes>[0-9]+) bytes for [0-9]+ tools, budget (?<limit>[0-9]+)\\s*$") |
+		{lang:$path[1], mode:$path[2], bytes:(.bytes | tonumber), limit:(.limit | tonumber)}'
+	exit 0
+fi
 home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
 printf '%s\n' \

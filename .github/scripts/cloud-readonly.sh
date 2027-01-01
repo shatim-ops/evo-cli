@@ -327,11 +327,25 @@ call() {
 }
 
 # Встроенные группы шлюза недоступны по HTTP, в том числе с --read-only.
+# Оба признака берём из тех же манифестов, что и при сборке CLI.
+# Перечисляем каталоги: шаблон */manifest.json скрыл бы пропажу одного файла.
+manifests=()
+for pack in "$here"/../../internal/gateway/packs/*/; do
+	manifests+=("${pack}manifest.json")
+done
+if ! jq -ces --argjson count "${#manifests[@]}" '
+	map({group, prefix}) | select(length == $count and length > 0 and
+	all(.[]; (.group | type == "string" and length > 0) and (.prefix | type == "string" and length > 0)))' \
+	"${manifests[@]}" >"$tmp/packs" 2>/dev/null; then
+	bad "http: встроенные группы" "не удалось прочитать манифесты"
+	exit 1
+fi
 http_list() {
 	http "$1" "$token" "$list_req" "$2" >"$tmp/r" &&
 		[ "$(cat "$tmp/code")" = 200 ] &&
-		mcp_result 2 <"$tmp/r" | j -ce '.tools | arrays |
-			select(all(.[].name; test("^(cnapp|wf|repo)_") | not))' >"$tmp/http-tools"
+		mcp_result 2 <"$tmp/r" | jq -ce --slurpfile packs "$tmp/packs" '.tools | arrays |
+			select(all(.[].name; . as $name |
+				all($packs[0][].prefix; . as $prefix | $name | startswith($prefix) | not)))' >"$tmp/http-tools" 2>/dev/null
 }
 
 http 18080 "" "$init" >/dev/null
@@ -345,8 +359,8 @@ if [ "$(cat "$tmp/code")" = 200 ] && initialize_ok <"$tmp/r" && [ -n "$sa" ]; th
 http 18080 "$token" "$notify_init" "$sa" >/dev/null
 # Сверяем и число, и полный набор имён с доступной по HTTP частью реестра CLI.
 if http_list 18080 "$sa" && tool_names <"$tmp/http-tools" |
-	jq -e --slurpfile cli "$tmp/cli" '
-		($cli[0] | map(select(.group | IN("cnapp", "wf", "repo") | not) | .name) | sort) as $expected |
+	jq -e --slurpfile cli "$tmp/cli" --slurpfile packs "$tmp/packs" '
+		($cli[0] | map(select(.group | IN($packs[0][].group) | not) | .name) | sort) as $expected |
 		length == ($expected | length) and . == $expected' >/dev/null 2>&1; then
 	ok "http: tools/list"
 else

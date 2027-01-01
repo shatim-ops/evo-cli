@@ -43,7 +43,14 @@ jobs:
 
       # Потолки — в тестах internal/mcp, здесь не копируются.
       - name: потолки tools/list (internal/mcp)
-        run: go test ./internal/mcp -run '^(TestToolsList_SizeBudget|TestToolsList_DescriptionLimits)$' -count=1 -v
+        shell: bash
+        run: |
+          results="$RUNNER_TEMP/limits.json"
+          status=0
+          go test ./internal/mcp -run '^(TestToolsList_SizeBudget|TestToolsList_DescriptionLimits)$' -count=1 -json > "$results" || status=$?
+          jq -jr '.Output // empty' "$results"
+          .github/scripts/tools_list.sh --sizes < "$results" | .github/scripts/tools_list_growth.sh --summary
+          exit "$status"
 
       - name: рост tools/list против базы
         env:

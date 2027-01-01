@@ -6,7 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 fail=0
 check() { # имя, ожидаемый вывод, пути через пробел [, MIGRATION [, REGISTRY]]
 	local got
-	got=$(tr ' ' '\n' <<<"$3" | MIGRATION=${4:-} REGISTRY=${5:-} "$here/classify.sh" | grep -v '^macos=')
+	got=$(tr ' ' '\n' <<<"$3" | MIGRATION=${4:-} REGISTRY=${5:-} "$here/classify.sh" | grep -Ev '^(macos|sensitive)=')
 	if [ "$got" = "$2" ]; then echo "ok   $1"; else
 		echo "FAIL $1"; echo "  ждали: $2" | tr '\n' '|'; echo; echo "  вышло: $got" | tr '\n' '|'; echo
 		fail=1
@@ -29,6 +29,59 @@ check "секреты и mcp" "classes=secrets${nl}before=${nl}after=mcp" "inter
 check "зависимости и CI" "classes=ci deps${nl}before=${nl}after=" "go.mod go.sum .github/workflows/ci.yml"
 check "ломающее" "classes=breaking docs${nl}before=${nl}after=" "CHANGELOG.md" 1
 check "пусто" "classes=${nl}before=${nl}after=" ""
+sensitive() { # ожидаемое yes|no, пути через пробел, классы реестра
+	local got
+	got=$(tr ' ' '\n' <<<"$2" | REGISTRY=${3:-} "$here/classify.sh" | grep '^sensitive=')
+	if [ "$got" = "sensitive=$1" ]; then echo "ok   $got $2${3:+ $3}"; else
+		echo "FAIL $2${3:+ $3}: ждали sensitive=$1, вышло «$got»"; fail=1
+	fi
+}
+for path in .github/scripts/preflight_merge.py internal/workflows/workflows_test.go .github/README.md \
+	internal/patch/a.go internal/pager/pager.go internal/httpretry/httpretry.go \
+	internal/gateway/entry.go internal/gateway/packs/cnapp/adapter.json; do
+	sensitive yes "$path"
+done
+sensitive yes "internal/tools/gate.go docs/internal/release-plan.md internal/cli/help_test.go"
+sensitive no "internal/cli/help_test.go"
+sensitive no "docs/internal/release-plan.md"
+sensitive no ""
+# Защищённые пути и границы политики проверяем отдельно от исходного списка.
+for path in go.mod go.sum Dockerfile .goreleaser.yaml install.sh \
+	CLAUDE.md docs/RELEASING.md docs/internal/standalone/DECISIONS.md \
+	internal/testrules/classify_areas_test.go internal/testrules/README.md scripts/check-gateway.py \
+	internal/mcp/readonly.go internal/tools/project_bound.go internal/cli/mcp.go \
+	internal/tools/argcheck.go internal/tools/argrules.go internal/log/logger.go \
+	internal/tools/creds.go internal/cli/credentials.go internal/projectscope/policy.go \
+	internal/netguard/public.go internal/cli/modules.go; do
+	sensitive yes "$path"
+done
+for class in policy secrets breaking; do
+	sensitive yes internal/tools/tools_dns.go "$class"
+done
+sensitive no internal/tools/tools_dns.go "new-tool tool-change"
+
+# Чувствительность и области живых проверок независимы.
+live_areas() { # путь, до слияния, после слияния, чувствительность
+	local got
+	got=$("$here/classify.sh" <<<"$1" | grep -E '^(before|after|sensitive)=')
+	if [ "$got" != "before=$2${nl}after=$3${nl}sensitive=$4" ]; then
+		echo "FAIL $1: $got"; fail=1
+	else
+		echo "ok   области и чувствительность $1"
+	fi
+}
+live_areas internal/tools/tools_secret.go secrets "" yes
+live_areas internal/tools/tools_stack.go "" stack yes
+live_areas internal/tools/tools_dns.go dns "" no
+live_areas internal/tools/tools_secret_test.go "" "" no
+if ! printf '%s' go.mod | "$here/classify.sh" | grep -Fx 'sensitive=yes' >/dev/null ||
+	! printf '%s' go.mod | "$here/classify.sh" -z | grep -Fx 'sensitive=yes' >/dev/null; then
+	echo "FAIL путь без завершающего разделителя"; fail=1
+fi
+# Git передаёт такие имена без кавычек только с -z.
+if ! printf '%s\0' $'.github/путь\nс переносом.md' | "$here/classify.sh" -z | grep -Fx 'sensitive=yes' >/dev/null; then
+	echo "FAIL имя с переносом строки"; fail=1
+fi
 # macOS на PR (CLAUDE.md §4, решение владельца 03.11, #800): снимается, только
 # если все пути — docs/internal/*.md; любой другой путь или пустой список —
 # macOS есть.
@@ -61,7 +114,8 @@ has() { # имя, пути через пробел, ожидаемые стро�
 has "чек-лист: флажки cloud-e2e" "internal/tools/tools_dns.go internal/engine/deploy.go internal/tools/tools_pg.go" \
 	"с ветки PR — \`dns_smoke\`, основной прогон (флажки не нужны)." \
 	"из \`main\` (дорогие области): \`dbaas_smoke\`."
-has "чек-лист: только тесты" "internal/engine/deploy_test.go" "Дополнительных проверок сверх CI не нужно."
+has "чек-лист: CI" ".github/README.md" "Класс изменения: ci" "sensitive=yes"
+has "чек-лист: только тесты" "internal/engine/deploy_test.go" "sensitive=no" "Дополнительных проверок сверх CI не нужно."
 # Классы по diff реестра: tools/list базы и головы.
 reg() { # имя, ожидаемые классы через пробел, jq-правка списка базы
 	local base head got

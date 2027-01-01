@@ -24,6 +24,7 @@ on:
       # Сверка покрытия читает весь internal/**/*.go: новый запрос в любом
       # пакете без записи в описи валит проверку.
       - "internal/**/*.go"
+      - "internal/gateway/packs/**"
   pull_request:
     paths:
       - "scripts/api-contract*"
@@ -32,6 +33,7 @@ on:
       # Сверка покрытия читает весь internal/**/*.go: новый запрос в любом
       # пакете без записи в описи валит проверку.
       - "internal/**/*.go"
+      - "internal/gateway/packs/**"
 
 concurrency:
   group: api-contract-${{ github.ref }}

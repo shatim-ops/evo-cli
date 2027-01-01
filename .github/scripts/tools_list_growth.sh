@@ -10,8 +10,30 @@
 #   BODY=<описание PR> tools_list_growth.sh <base.json> <head.json>
 set -euo pipefail
 
-base=$(wc -c <"$1")
-head=$(wc -c <"$2")
+# Сводка по голове PR независима от сравнения с базой. Абсолютный
+# предел сообщает тест, под будущие изменения оставляем 4096 байт.
+if [ "$1" = --summary ]; then
+	report=$(jq -ser '
+		["default", "allow-project", "read-only", "both"] as $modes |
+		. as $sizes |
+		def size($lang; $mode):
+			[$sizes[] | select(.lang == $lang and .mode == $mode) | .bytes] |
+			if length == 1 then .[0] else error("tools/list: expected one size for \($lang)/\($mode)") end;
+		if length != 8 or (map(.limit) | unique | length) != 1 then error("tools/list: incomplete or inconsistent sizes") else . end |
+		.[0].limit as $limit | ($limit - 4096) as $working |
+		size("ru"; "allow-project") as $ru |
+		"### tools/list, байты", "",
+		"| Язык | \($modes | join(" | ")) |",
+		"|---|---:|---:|---:|---:|",
+		(("en","ru") as $lang | "| \($lang) | \($modes | map(size($lang; .) | tostring) | join(" | ")) |"), "",
+		"Остаток RU с `--allow-project` до рабочего потолка \($working) Б — \($working - $ru) Б, до абсолютного \($limit) Б — \($limit - $ru) Б."')
+	echo "$report"
+	[ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$report" >>"$GITHUB_STEP_SUMMARY"
+	exit 0
+fi
+
+base=$(wc -c <"$1" | tr -d '[:space:]')
+head=$(wc -c <"$2" | tr -d '[:space:]')
 growth=$((head - base))
 sign=''
 [ "$growth" -le 0 ] || sign=+
