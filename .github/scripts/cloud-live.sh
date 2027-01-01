@@ -591,7 +591,7 @@ sweep_list() {
 	lst_done "$1" "$2" >"$3" || return 1
 	# Один и тот же ресурс может встретиться в цикле, сверке и итоговом
 	# списке. Учитываем его один раз, даже если позже он исчезнет.
-	if [[ $done_only == 1 && -s $tmp/l.scoped ]]; then
+	if [[ -s $tmp/l.scoped ]]; then
 		local id
 		awk -F '\t' 'FILENAME == ARGV[1] { kept[$0]=1; next } !($0 in kept) { print $1 }' \
 			"$3" "$tmp/l.scoped" >"$tmp/dropped" || return 1

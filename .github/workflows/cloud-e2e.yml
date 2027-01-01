@@ -1050,7 +1050,7 @@ jobs:
               true:success) status=PASS ;;
             esac
           fi
-          echo "os_smoke_status_${OS_ID}=$status" >> "$GITHUB_OUTPUT"
+          echo "os_smoke_status_${OS_ID}=$status" | tee -a "$GITHUB_OUTPUT"
           echo "os_smoke_status=$status" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
           printf '\n| ОС | Итог |\n|---|---|\n| %s | %s |\n' "$OS_ID" "$status" >> "$GITHUB_STEP_SUMMARY"
           [[ $status != FAIL ]]

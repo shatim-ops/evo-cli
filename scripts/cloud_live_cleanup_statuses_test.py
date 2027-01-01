@@ -21,8 +21,19 @@ ROW = re.compile(r"cleanup kind=(\w+) status=(clean|remaining|unknown|not_applic
 CLEAN = ("clean", 0, 0)
 UNKNOWN = ("unknown", 0, 0)
 NA = ("not_applicable", 0, 0)
-VM = {"id": "12345678-1111-2222-3333-123456789abc", "name": "evo-e2e-app-r7a1-private"}
+VM = {"id": "00000000-1111-2222-3333-444455556666", "name": "evo-e2e-app-r7a1-private"}
 LIVE = {"id": "unmasked-id", "name": "evo-e2e-app-r8a1-live"}
+
+
+def find_bash():
+    for path in (shutil.which("bash"), "/opt/homebrew/bin/bash", "/usr/local/bin/bash"):
+        if path and os.access(path, os.X_OK):
+            if subprocess.run([path, "-c", "(( BASH_VERSINFO[0] >= 4 ))"]).returncode == 0:
+                return path
+    return None
+
+
+BASH = find_bash()
 
 
 def jobs(name):
@@ -43,6 +54,7 @@ def step(job, key):
     return result
 
 
+@unittest.skipUnless(BASH, "requires bash >= 4")
 class Sandbox(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -50,12 +62,13 @@ class Sandbox(unittest.TestCase):
         self.root = Path(tmp.name)
         self.summary = self.root / "summary"
         self.output = self.root / "output"
-        self.env = dict(PATH=f"{self.root}:{os.environ['PATH']}", RUN="r7a1", PROJECT="test",
+        # The stubs also use Bash via /usr/bin/env.
+        self.env = dict(PATH=f"{self.root}:{Path(BASH).parent}:{os.environ['PATH']}", RUN="r7a1", PROJECT="test",
                         GITHUB_RUN_NUMBER="7", GITHUB_RUN_ATTEMPT="1", GITHUB_WORKSPACE=str(ROOT),
                         GITHUB_STEP_SUMMARY=str(self.summary), GITHUB_OUTPUT=str(self.output),
                         GITHUB_ENV=str(self.root / "env"), RUNNER_TEMP=tmp.name, FAKE_DIR=tmp.name,
                         SWEEP_WAIT="0", SWEEP_PAUSE="0", TOKEN="fixture")
-        subprocess.run(["bash", "-c", '. "$1"; fake_evo_install "$FAKE_DIR"', "install",
+        subprocess.run([BASH, "-c", '. "$1"; fake_evo_install "$FAKE_DIR"', "install",
                         SCRIPTS / "fake_evo.sh"], env=self.env, check=True)
         self.stub("curl", """while [ "$#" -gt 0 ]; do
     if [ "$1" = -o ]; then dest=$2; fi
@@ -80,7 +93,7 @@ printf 200
     def execute(self, args, rc, **env):
         self.summary.write_text("")
         self.output.write_text("")
-        result = subprocess.run(["bash", "-eo", "pipefail", *args], cwd=self.root, timeout=30,
+        result = subprocess.run([BASH, "-eo", "pipefail", *args], cwd=self.root, timeout=30,
                                 env={**self.env, **env}, capture_output=True, text=True)
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
         return result.stdout
@@ -109,7 +122,7 @@ class Sweep(Sandbox):
             shutil.copy(SCRIPTS / filename, self.root)
         self.stub("e2e_live_runs.sh", """
 case "$1" in
-  keep) cat ;;
+  keep) awk -F '\t' '$2 !~ /(^|-)g20(-|$)/' ;;
   drop) awk -F '\t' '$2 !~ /-r8a1-/' ;;
   *) exit 2 ;;
 esac
@@ -222,6 +235,21 @@ esac
         self.assertEqual(rows["vm"], ("unknown", 0, 2))
         self.assertNotIn("destroy", (self.root / "evo-calls").read_text())
 
+    def test_keep_current_run(self):
+        prefix = "evo-e2e-ops-r7a1"
+        name = prefix + "-g20"
+        self.answer("vm_list", {"vms": [dict(VM, name=name)]})
+        self.answer("disk_list", {"disks": [dict(id="disk", name=name + "-boot", state="in_use")]})
+        self.answer("list_floating_ips", {"floating_ips": [
+            dict(id="address", name="fip-" + name, state="in_use", available=False)]})
+        stdout = self.execute(["cloud-live.sh", "sweep", prefix, "ops"], 0, PROBES="g10 g20")
+        rows = self.report(stdout)
+        for kind in ("vm", "disk", "fip"):
+            self.assertEqual(rows[kind], ("unknown", 0, 1), kind)
+            self.assertNotIn(f"{kind}: clean", stdout)
+        self.assertNotIn(f"остатков {prefix}* нет", stdout)
+        self.assertNotIn("yes=1", (self.root / "evo-calls").read_text())
+
     def test_mixed_and_repeated_filter(self):
         self.answer("vm_list", {"vms": [LIVE, VM]})
         self.answer("destroy", {})
@@ -273,8 +301,11 @@ class Workflows(Sandbox):
         result = step(job, "os_result")
         self.assertEqual(result["if"], "always()")
         self.assertEqual(result["env"]["JOB_STATUS"], "${{ job.status }}")
-        self.execute(["-c", result["run"]], int(expected == "FAIL"), **env)
+        stdout = self.execute(["-c", result["run"]], int(expected == "FAIL"), **env)
         marker = "os_smoke_status=" + expected
+        self.assertIn(marker, stdout.splitlines())
+        if "OS_ID" in env:
+            self.assertIn(f"os_smoke_status_{label}={expected}", stdout.splitlines())
         self.assertEqual(self.summary.read_text().splitlines()[0], marker)
         self.assertIn(f"| {label} | {expected} |", self.summary.read_text())
         self.assertIn(marker, self.output.read_text().splitlines())
