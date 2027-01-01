@@ -10,3 +10,6 @@ import "syscall"
 
 // oNoFollow makes the open of a symlink fail instead of following it.
 const oNoFollow = syscall.O_NOFOLLOW
+
+// Never wait for a writer if a FIFO replaces a regular file before open.
+const inputOpenFlags = syscall.O_NONBLOCK | syscall.O_CLOEXEC

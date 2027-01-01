@@ -272,15 +272,15 @@ func TestSecretFiles_Refusals(t *testing.T) {
 		{"neither, beside another", "cert", "import", []string{"byo"},
 			"--private-key or --private-key-file", ""},
 		{"no file", "secret", "create", []string{"app/db", "--value-file", missing},
-			"--value-file " + missing + ": the file was not read: ", ""},
+			"--value-file: file not found", ""},
 		// No value: a file or stdin with nothing but a newline (Fable
 		// audit, REL12-9).
 		{"empty file", "secret", "create", []string{"app/db", "--value-file", empty},
-			"--value-file " + empty + ": the file is empty", ""},
+			"--value-file: the file is empty", ""},
 		{"a BOM and a newline", "secret", "create", []string{"app/db", "--value-file", bomOnly},
-			"--value-file " + bomOnly + ": the file is empty", ""},
+			"--value-file: the file is empty", ""},
 		{"empty stdin", "pg", "user-create", []string{"c-1", "app", "--password-file", "-"},
-			"--password-file -: stdin is empty", ""},
+			"--password-file: stdin is empty", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := argsOf(tc.group, tc.verb, tc.argv...)
@@ -308,7 +308,7 @@ func TestSecretFiles_Refusals(t *testing.T) {
 		t.Errorf("neither: exit %d:\n%s", code, errOut)
 	}
 	_, errOut, code = execCLI(t, "secret", "create", "app/db", "--value-file", empty)
-	if code != clerrors.ExitGeneral || !strings.Contains(errOut, "--value-file "+empty+": файл пуст") {
+	if code != clerrors.ExitGeneral || !strings.Contains(errOut, "--value-file: файл пуст") {
 		t.Errorf("empty file: exit %d:\n%s", code, errOut)
 	}
 }

@@ -154,7 +154,11 @@ func TestWindowsReadCredentialsWarnsOnForeignACL(t *testing.T) {
 	if w := PrivateFileWarning(CredentialsPath()); w != "" {
 		t.Fatalf("свежий файл с предупреждением: %s", w)
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:(A;;FA;;;AU)")
+	private, err := privateSDDL(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString(private + "(A;;FR;;;AU)")
 	if err != nil {
 		t.Fatal(err)
 	}

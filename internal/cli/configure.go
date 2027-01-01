@@ -204,6 +204,9 @@ func (c *console) askSecret(ctx context.Context, prompt string) (string, error) 
 		if r.err != nil {
 			return "", r.err
 		}
+		if len(r.b) > secretLimit {
+			return "", &config.FileTooLargeError{MaxBytes: secretLimit}
+		}
 		return string(r.b), nil
 	case <-ctx.Done():
 		// ReadPassword turned echo off and will never restore it: the

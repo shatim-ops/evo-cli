@@ -5,7 +5,7 @@
 package config
 
 import (
-	"fmt"
+	"errors"
 	"io"
 	"os"
 
@@ -19,6 +19,9 @@ type FileTooLargeError struct {
 }
 
 func (e *FileTooLargeError) Error() string {
+	if e.Path == "" {
+		return i18n.Tf("Input exceeds the limit of %d bytes", "Размер ввода превышает %d байт", e.MaxBytes)
+	}
 	return i18n.Tf("%s exceeds maximum allowed size (%d bytes)", "Файл %s превышает допустимый размер (%d байт)", e.Path, e.MaxBytes)
 }
 
@@ -48,16 +51,22 @@ var lstatBeforeOpen = os.Lstat
 // checked to be the one Lstat saw. A file rewritten whole goes through
 // WriteFileAtomic instead: its rename replaces a link.
 func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
+	f, _, err := openNoFollow(path, flag, perm)
+	return f, err
+}
+
+func openNoFollow(path string, flag int, perm os.FileMode) (*os.File, bool, error) {
 	before, lerr := lstatBeforeOpen(path)
 	if lerr == nil && !before.Mode().IsRegular() {
-		return nil, notRegular(path)
+		return nil, false, notRegular(path)
 	}
-	f, err := os.OpenFile(path, flag|oNoFollow, perm)
+	// Delay truncation until the opened file and its permissions are verified.
+	f, err := os.OpenFile(path, flag&^os.O_TRUNC|oNoFollow|inputOpenFlags, perm)
 	if err != nil {
 		if after, aerr := os.Lstat(path); aerr == nil && !after.Mode().IsRegular() {
-			return nil, notRegular(path)
+			return nil, false, notRegular(path)
 		}
-		return nil, err
+		return nil, false, err
 	}
 	// The file opened is the one at path now, as itself: the one Lstat saw,
 	// or — created by this open — no link put in place between the two
@@ -68,13 +77,21 @@ func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
 	}
 	if err != nil || lerr != nil || !before.Mode().IsRegular() || !got.Mode().IsRegular() {
 		f.Close()
-		return nil, notRegular(path)
+		return nil, false, notRegular(path)
 	}
 	if !os.SameFile(before, got) {
 		f.Close()
-		return nil, &FileReplacedError{path}
+		return nil, false, &FileReplacedError{path}
 	}
-	return f, nil
+	readable, err := inputAccess(f, got)
+	if err == nil && flag&os.O_TRUNC != 0 {
+		err = f.Truncate(0)
+	}
+	if err != nil {
+		f.Close()
+		return nil, false, err
+	}
+	return f, readable, nil
 }
 
 // ReadFileNoFollow is os.ReadFile through OpenNoFollow: a file of evo that
@@ -122,7 +139,13 @@ func ReadFileNoFollowLimitChecked(path string, maxBytes int64, check func(*os.Fi
 	return io.ReadAll(f)
 }
 
-func notRegular(path string) error {
-	return fmt.Errorf(i18n.T("%s is not a regular file (a symlink?): evo does not write or read through it; delete it",
-		"%s — не обычный файл (символьная ссылка?): evo не пишет и не читает через него; удалите его"), path)
+var ErrNotRegular = errors.New("not a regular file")
+
+type notRegular string
+
+func (e notRegular) Unwrap() error { return ErrNotRegular }
+
+func (e notRegular) Error() string {
+	return i18n.Tf("%s is not a regular file (a symlink?): evo does not write or read through it; delete it",
+		"%s — не обычный файл (символьная ссылка?): evo не пишет и не читает через него; удалите его", string(e))
 }
