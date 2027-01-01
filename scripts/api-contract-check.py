@@ -108,7 +108,9 @@ Findings are `error` (the request contradicts the spec), `warn` (the spec
 says nothing, or the code reads a field the spec does not have) or `info`.
 Each request may carry "accepted": {"<finding id>": "<why>"} for known,
 deliberate deviations (live API behaviour that the spec lacks); those are
-reported as accepted and do not fail the run. Exit status is 1 when any
+matched by exact finding ID within that request. A full spec check fails
+on unused exceptions. Missing identity, state and price reads are errors.
+Exit status is 1 when any
 unaccepted error remains, so a changed spec that breaks a request shows up
 in CI.
 
@@ -1425,6 +1427,13 @@ def param_schema(p):
     return p.get("schema") or {k: p[k] for k in ("type", "enum", "maximum", "default") if k in p}
 
 
+def critical_read(path):
+    return field_name(path) in {
+        "id", "project_id", "projectId", "status", "state",
+        "price", "cost", "total_price_hour", "total_price_month",
+    }
+
+
 def check_request_checked(spec, req):
     out = []  # (level, id, text)
     budget_reasons = []
@@ -1581,12 +1590,15 @@ def check_request_checked(spec, req):
 
     # --- response fields read ---
     rs = success_schema(op)
-    for f in req.get("reads", []):
-        if rs is None:
-            add("warn", "response-undeclared", "успешный ответ не описан в спецификации")
-            break
-        if walk(rs, f) is None:
-            add("warn", f"read-unknown:{f}", f"код читает поле ответа `{f}`, которого нет в спецификации")
+    reads = req.get("reads", [])
+    if reads and rs is None:
+        level = "error" if any(map(critical_read, reads)) else "warn"
+        add(level, "response-undeclared", "успешный ответ не описан в спецификации")
+    else:
+        for f in reads:
+            if walk(rs, f) is None:
+                level = "error" if critical_read(f) else "warn"
+                add(level, f"read-unknown:{f}", f"код читает поле ответа `{f}`, которого нет в спецификации")
 
     # --- enums the code relies on ---
     for field, values in (req.get("enums") or {}).items():
@@ -1596,7 +1608,11 @@ def check_request_checked(spec, req):
             add("info", f"enum-undeclared:{field}", f"для `{field}` спецификация не задаёт enum")
             continue
         missing = [v for v in values if v not in enum]
-        if missing:
+        if critical_read(field):
+            # Accepting one compatibility spelling must not hide another loss.
+            for value in missing:
+                add("error", f"enum-unknown:{field}:{value}", f"значения `{value}` нет в перечне для `{field}`")
+        elif missing:
             add("warn", f"enum-unknown:{field}", f"код ждёт значения {missing} в `{field}`, в спецификации их нет (enum: {enum})")
 
     # --- statuses handled ---
@@ -2033,20 +2049,27 @@ def main():
     rows, used = check_coverage(contract, args.root)
     failed = sum(1 for r in rows if r[3] == "error")
 
-    def emit(svc, req, findings):
+    def emit(svc, req, findings, *, complete=False):
         nonlocal failed
         accepted = req.get("accepted") or {}
         where = f"{req['method']} {req['path']}"
-        if not findings:
+        matched = set()
+        if not findings and not (complete and accepted):
             rows.append((svc["name"], where, req.get("code", ""), "ok", "", ""))
         for level, fid, text in findings:
-            if fid != "schema-budget-exceeded" and (fid in accepted or any(fnmatch.fnmatch(fid, a) for a in accepted)):
-                why = accepted.get(fid) or next(v for a, v in accepted.items() if fnmatch.fnmatch(fid, a))
+            if fid != "schema-budget-exceeded" and fid in accepted:
+                matched.add(fid)
+                why = accepted[fid]
                 rows.append((svc["name"], where, req.get("code", ""), "accepted", fid, f"{text} — принято: {why}"))
                 continue
             if level == "error":
                 failed += 1
             rows.append((svc["name"], where, req.get("code", ""), level, fid, text))
+        if complete:
+            for fid in sorted(accepted.keys() - matched):
+                failed += 1
+                rows.append((svc["name"], where, req.get("code", ""), "error", f"accepted-stale:{fid}",
+                             "исключение больше не срабатывает для этого запроса"))
 
     specs = {}
     declared = console_fields(args.root)
@@ -2086,7 +2109,8 @@ def main():
                 fields_incomplete = True
             budget_findings = [_budget_finding(budget_reasons)] if budget_reasons else []
             refs = check_code_ref(req, used, embedded=embedded)
-            emit(svc, req, refs + req_findings + fields + console + budget_findings)
+            emit(svc, req, refs + req_findings + fields + console + budget_findings,
+                 complete=not args.update_fields and not budget_reasons)
 
     if console_names is not None or console_incomplete:
         if declared is None:

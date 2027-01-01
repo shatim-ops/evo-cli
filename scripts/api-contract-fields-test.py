@@ -2249,5 +2249,14 @@ class AdapterCoverage(unittest.TestCase):
         self.assertFalse(check.server_matches(dict(swagger, basePath="/v2"), self.service))
 
 
+def load_tests(loader, tests, pattern):
+    """Run the standalone checker tests in the same offline CI step."""
+    spec = importlib.util.spec_from_file_location("contract_tests", os.path.join(HERE, "api-contract-check-tests.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    tests.addTests(loader.loadTestsFromModule(module))
+    return tests
+
+
 if __name__ == "__main__":
     unittest.main()

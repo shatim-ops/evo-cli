@@ -13,12 +13,15 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -193,6 +196,9 @@ func (c *adapterCall) execute(ctx context.Context, begin func() error) (map[stri
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReplyBytes+1))
+	if path := os.Getenv(httpretry.EnvRecordAnswers); path != "" && err == nil {
+		c.recordAnswer(path, resp.StatusCode, raw)
+	}
 	if err != nil || len(raw) > maxReplyBytes {
 		return nil, sent, errProvider
 	}
@@ -216,6 +222,118 @@ func (c *adapterCall) execute(ctx context.Context, begin func() error) (map[stri
 	}
 	out, err := c.projectOutput(ctx, doc)
 	return out, sent, err
+}
+
+var adapterRecordMu sync.Mutex
+
+// Use the compiled route and the already bounded response, including
+// unexpected statuses. Recording never reads the request or sends it again.
+func (c *adapterCall) recordAnswer(path string, status int, raw []byte) {
+	r := c.route.Request
+	parts := strings.Split(r.Path, "/")
+	for i, part := range parts {
+		if strings.HasPrefix(part, "{") {
+			parts[i] = "{id}"
+		}
+	}
+	request := r.Method + " " + c.mod.Endpoint + strings.Join(parts, "/")
+	form, paths := "not-json", map[string]string{}
+	var body any
+	switch {
+	case len(raw) > maxReplyBytes:
+		form = "too-large"
+	case len(bytes.TrimSpace(raw)) == 0:
+		form = "empty"
+	case json.Unmarshal(raw, &body) == nil:
+		form = "json"
+		c.route.answerShape(body, paths)
+	}
+	line, err := json.Marshal(map[string]any{"request": request, "status": status, "form": form, "paths": paths})
+	if err != nil {
+		return
+	}
+
+	adapterRecordMu.Lock()
+	defer adapterRecordMu.Unlock()
+	f, err := config.OpenNoFollow(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|secureOpenFlags, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Mode().Perm() != 0o600 && f.Chmod(0o600) != nil {
+		return
+	}
+	_, _ = f.Write(append(line, '\n'))
+}
+
+// Match httpretry.AnswerShape's leaf notation. Even identifier-like keys
+// can be user data, so only names from the embedded selectors and standard
+// response envelopes survive. Mask before joining keys into paths.
+func (r adapterRoute) answerShape(body any, paths map[string]string) {
+	keys := map[string]bool{"code": true, "message": true, "id": true, "status": true, "operation_id": true}
+	add := func(pointer string) {
+		for k := range strings.SplitSeq(pointer, "/") {
+			if k != "" {
+				keys[k] = true
+			}
+		}
+	}
+	p := r.Response.Project
+	for _, path := range []string{r.Response.Items, p.Path, p.Link, p.EmbeddedID, p.PrefixPath} {
+		add(path)
+	}
+	for _, path := range r.Response.Fields {
+		add(path)
+	}
+	for path := range r.Response.Assert {
+		add(path)
+	}
+	if page := r.Request.Page; page != nil {
+		add(page.Total)
+		add(page.Next)
+	}
+	var visit func(any, string, int)
+	visit = func(value any, path string, depth int) {
+		if depth > maxDepth {
+			return
+		}
+		prefix := path
+		if prefix != "" {
+			prefix += "."
+		}
+		switch v := value.(type) {
+		case map[string]any:
+			if len(v) == 0 {
+				paths[path] = "object"
+			}
+			for key, child := range v {
+				if !keys[key] {
+					key = "*"
+				}
+				visit(child, prefix+key, depth+1)
+			}
+		case []any:
+			if len(v) == 0 {
+				paths[path] = "array"
+			}
+			for _, child := range v {
+				visit(child, prefix+"[]", depth+1)
+			}
+		case string:
+			paths[path] = "name"
+			if projectscope.IsUUID(v) {
+				paths[path] = "uuid"
+			}
+		case float64:
+			paths[path] = "number"
+		case bool:
+			paths[path] = "bool"
+		case nil:
+			paths[path] = "null"
+		}
+	}
+	visit(body, "", 0)
 }
 
 func (c *adapterCall) status(code int) error {

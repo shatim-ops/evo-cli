@@ -1,0 +1,36 @@
+{
+  "git.list": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"repositories":[{"id":"uuid","type":"name","name":"name","uri":"name","description":"name","visibility_level":"name","default_branch":"name"}],"total":"number"},
+      "required": {"id":"/id","name":"/name"}
+    }
+  ],
+  "git.get": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"id":"uuid","type":"name","name":"name","clone":{"repo_path":"name"},"description":"name","visibility_level":"name","default_branch":"name","size":"number","branches_count":"number","commits_count":"number"},
+      "required": {"id":"/id","name":"/name","size":"/size","branches_count":"/branches_count","commits_count":"/commits_count"}
+    }
+  ],
+  "git.create": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"id":"uuid","type":"name","name":"name","uri":"name","description":"name","visibility_level":"name","default_branch":"name"},
+      "required": {"id":"/id","name":"/name"}
+    },
+    {
+      "status": 201, "confirmed": false,
+      "body": {"id":"uuid","type":"name","name":"name","uri":"name","description":"name","visibility_level":"name","default_branch":"name"},
+      "required": {"id":"/id","name":"/name"}
+    },
+    {
+      "status": 202, "confirmed": false,
+      "body": {"id":"uuid","status":"name"}
+    }
+  ],
+  "git.delete": [
+    {"status": 200, "confirmed": false, "body": null},
+    {"status": 204, "confirmed": false, "body": null}
+  ]
+}
