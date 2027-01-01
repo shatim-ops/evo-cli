@@ -20,6 +20,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/patch"
 )
 
 // checkedArgs refuses, before the handler, the arguments CheckArgs refuses.
@@ -48,6 +49,11 @@ func checkedArgs(t Tool, next Handler) Handler {
 // handler takes them in more than one form ("80,443" for ports). The error
 // is USAGE, naming the argument.
 func CheckArgs(t Tool, args map[string]any) error {
+	if t.Decl.StrictPatchArgs {
+		if err := patch.CheckArgs(args); err != nil {
+			return err
+		}
+	}
 	if c := t.Decl.CreateName; t.Decl.Embedded && c.rule == "" {
 		// Report the name defect before the stricter module decoder
 		// turns a control character into a generic JSON failure.

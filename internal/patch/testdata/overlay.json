@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "../cli/patch_contract_test.go": "testdata/contract_test.go"
+  }
+}

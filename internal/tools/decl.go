@@ -24,6 +24,9 @@ type Decl struct {
 	Change changeRule
 	// StrictVMRef rejects ambiguous VM names and reports VM_NOT_FOUND.
 	StrictVMRef bool
+	// StrictPatchArgs requires explicit clears. Older tools keep their
+	// existing treatment of null and empty arguments.
+	StrictPatchArgs bool
 	// BindCreatePreview pins the resolved placement, settings and price in a consent session.
 	BindCreatePreview bool
 	// Admission selects the source of the project before resolving resources.

@@ -31,6 +31,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/jsoncheck"
 	"github.com/shatim-ops/evo-cli/internal/login"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/patch"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
@@ -345,7 +346,7 @@ func schemaParams(t tools.Tool) []param {
 		if items, ok := m["items"].(map[string]any); ok {
 			a.ItemType, _ = items["type"].(string)
 			min, _ := items["minLength"].(int)
-			a.ItemsNotEmpty = min > 0
+			a.ItemsNotEmpty = min > 0 || t.Decl.StrictPatchArgs
 		}
 		out = append(out, a)
 	}
@@ -595,7 +596,7 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, files ...
 		if name == "confirmed" {
 			continue // refused below with a hint
 		}
-		if v == nil && !t.Decl.External {
+		if v == nil && !t.Decl.External && !t.Decl.StrictPatchArgs {
 			delete(args, name) // null: as if not given
 			continue
 		}
@@ -723,6 +724,12 @@ func mergeJSONArgs(t tools.Tool, dst map[string]any, data []byte, from string) e
 		}
 	} else if err := json.Unmarshal(data, &m); err != nil {
 		return clerrors.New(clerrors.CodeUsage, from+": "+tools.JSONProblem(err), "")
+	}
+	// A later source (including --arg) must not hide an implicit clear.
+	if t.Decl.StrictPatchArgs {
+		if err := patch.CheckArgs(m); err != nil {
+			return err
+		}
 	}
 	for k, v := range m {
 		dst[k] = v
