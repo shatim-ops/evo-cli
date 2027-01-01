@@ -10,7 +10,8 @@
 - **Обычные файлы и конвейеры** (D148). Раньше подстановка `<(cmd)` в bash и zsh
   могла сработать или зависнуть. Теперь evo отклоняет FIFO и ссылки на них.
   Замените `evo secret create app --value-file <(cmd)` на
-  `cmd | evo secret create app --value-file -`. Для встроенных команд можно
+  `cmd | evo secret create app --value-file -`. В конвейере evo также отклоняет
+  `--value-file /dev/stdin`. Используйте `--value-file -`. Для встроенных команд можно
   использовать ссылку на обычный файл.
 - **Права доступа** (D148). Раньше evo принимала файлы с записью для всех.
   Теперь `o+w` или запись для Everyone, Authenticated Users либо Users в Windows

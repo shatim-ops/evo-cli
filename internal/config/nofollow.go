@@ -51,22 +51,17 @@ var lstatBeforeOpen = os.Lstat
 // checked to be the one Lstat saw. A file rewritten whole goes through
 // WriteFileAtomic instead: its rename replaces a link.
 func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
-	f, _, err := openNoFollow(path, flag, perm)
-	return f, err
-}
-
-func openNoFollow(path string, flag int, perm os.FileMode) (*os.File, bool, error) {
 	before, lerr := lstatBeforeOpen(path)
 	if lerr == nil && !before.Mode().IsRegular() {
-		return nil, false, notRegular(path)
+		return nil, notRegular(path)
 	}
-	// Delay truncation until the opened file and its permissions are verified.
+	// Delay truncation until the type and identity of the opened file are verified.
 	f, err := os.OpenFile(path, flag&^os.O_TRUNC|oNoFollow|inputOpenFlags, perm)
 	if err != nil {
 		if after, aerr := os.Lstat(path); aerr == nil && !after.Mode().IsRegular() {
-			return nil, false, notRegular(path)
+			return nil, notRegular(path)
 		}
-		return nil, false, err
+		return nil, err
 	}
 	// The file opened is the one at path now, as itself: the one Lstat saw,
 	// or — created by this open — no link put in place between the two
@@ -77,21 +72,21 @@ func openNoFollow(path string, flag int, perm os.FileMode) (*os.File, bool, erro
 	}
 	if err != nil || lerr != nil || !before.Mode().IsRegular() || !got.Mode().IsRegular() {
 		f.Close()
-		return nil, false, notRegular(path)
+		return nil, notRegular(path)
 	}
 	if !os.SameFile(before, got) {
 		f.Close()
-		return nil, false, &FileReplacedError{path}
+		return nil, &FileReplacedError{path}
 	}
-	readable, err := inputAccess(f, got)
+	err = checkDiskFile(f)
 	if err == nil && flag&os.O_TRUNC != 0 {
 		err = f.Truncate(0)
 	}
 	if err != nil {
 		f.Close()
-		return nil, false, err
+		return nil, err
 	}
-	return f, readable, nil
+	return f, nil
 }
 
 // ReadFileNoFollow is os.ReadFile through OpenNoFollow: a file of evo that
@@ -127,19 +122,18 @@ func ReadFileNoFollowLimitChecked(path string, maxBytes int64, check func(*os.Fi
 		if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
 			return nil, &FileTooLargeError{Path: path, MaxBytes: maxBytes}
 		}
-		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(data)) > maxBytes {
+		// The caller's check above governs this internal file. Share the
+		// byte limit with argument readers without reopening the path.
+		data, _, err := (LocalInput{Stream: f}).Read(maxBytes)
+		if errors.Is(err, ErrFileTooLarge) {
 			return nil, &FileTooLargeError{Path: path, MaxBytes: maxBytes}
 		}
-		return data, nil
+		return data, err
 	}
 	return io.ReadAll(f)
 }
 
-var ErrNotRegular = errors.New("not a regular file")
+var ErrNotRegular = i18n.Err("not a regular file", "не обычный файл")
 
 type notRegular string
 

@@ -7,23 +7,42 @@ package config
 import (
 	"errors"
 	"os"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func inputAccess(f *os.File, _ os.FileInfo) (bool, error) {
-	h := windows.Handle(f.Fd())
-	kind, err := windows.GetFileType(h)
+func checkDiskFile(f *os.File) error {
+	kind, err := windows.GetFileType(windows.Handle(f.Fd()))
 	if err != nil {
-		return false, err
+		return err
 	}
 	if kind != windows.FILE_TYPE_DISK {
-		return false, ErrNotRegular
+		return ErrNotRegular
+	}
+	return nil
+}
+
+// Only a successful volume query can establish that ACLs are unavailable.
+// An absent DACL on a volume with persistent ACLs grants full access.
+func hasPersistentACLs(flags uint32) bool {
+	return flags&windows.FILE_PERSISTENT_ACLS != 0
+}
+
+func inputAccess(f *os.File, _ os.FileInfo) (bool, error) {
+	h := windows.Handle(f.Fd())
+	var fsFlags uint32
+	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, &fsFlags, nil, 0); err != nil {
+		return false, err
+	}
+	if !hasPersistentACLs(fsFlags) {
+		return false, nil
 	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if errors.Is(err, windows.ERROR_NOT_SUPPORTED) {
-		return false, nil
+	defer runtime.KeepAlive(sd)
+	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+		return false, ErrUnsafeWrite
 	}
 	if err != nil {
 		return false, err
@@ -63,7 +82,7 @@ func inputACL(acl *windows.ACL) (bool, error) {
 		switch ace.Header.AceType {
 		case windows.ACCESS_ALLOWED_ACE_TYPE, windows.ACCESS_DENIED_ACE_TYPE:
 		default:
-			return false, os.ErrPermission
+			return false, ErrUnsafeWrite
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		key := sid.String()
@@ -86,7 +105,13 @@ func inputACL(acl *windows.ACL) (bool, error) {
 			continue
 		}
 		mask &^= denied[key] | all
-		if mask&write != 0 && (everyone || sid.IsWellKnown(windows.WinAuthenticatedUserSid) || sid.IsWellKnown(windows.WinBuiltinUsersSid)) {
+		if mask&write != 0 && (everyone ||
+			sid.IsWellKnown(windows.WinAuthenticatedUserSid) ||
+			sid.IsWellKnown(windows.WinBuiltinUsersSid) ||
+			sid.IsWellKnown(windows.WinAnonymousSid) ||
+			sid.IsWellKnown(windows.WinInteractiveSid) ||
+			sid.IsWellKnown(windows.WinNetworkSid) ||
+			sid.IsWellKnown(windows.WinBuiltinGuestsSid)) {
 			return false, ErrUnsafeWrite
 		}
 		if mask&windows.FILE_READ_DATA != 0 && key != user && !sid.IsWellKnown(windows.WinLocalSystemSid) && !sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {

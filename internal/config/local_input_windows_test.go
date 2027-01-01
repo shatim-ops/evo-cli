@@ -28,6 +28,33 @@ func testInputDACL(t *testing.T, sddl string) *windows.ACL {
 	return dacl
 }
 
+func TestLocalInputWindowsVolumeACLs(t *testing.T) {
+	for _, tc := range []struct {
+		flags uint32
+		want  bool
+	}{
+		{0, false}, {windows.FILE_UNICODE_ON_DISK, false},
+		{windows.FILE_PERSISTENT_ACLS, true},
+		{windows.FILE_UNICODE_ON_DISK | windows.FILE_PERSISTENT_ACLS, true},
+	} {
+		if hasPersistentACLs(tc.flags) != tc.want {
+			t.Errorf("volume flags %#x: expected persistent ACLs=%t", tc.flags, tc.want)
+		}
+	}
+}
+
+func TestLocalInputWindowsUnknownACE(t *testing.T) {
+	acl := testInputDACL(t, "D:P(A;;FR;;;AU)")
+	var ace *windows.ACCESS_ALLOWED_ACE
+	if err := windows.GetAce(acl, 0, &ace); err != nil {
+		t.Fatal(err)
+	}
+	ace.Header.AceType = 0xff
+	if _, err := inputACL(acl); !errors.Is(err, ErrUnsafeWrite) {
+		t.Fatalf("unknown ACE: %v", err)
+	}
+}
+
 func TestLocalInputWindowsACL(t *testing.T) {
 	if _, err := inputACL(nil); !errors.Is(err, ErrUnsafeWrite) {
 		t.Fatal("NULL DACL accepted")
@@ -39,6 +66,10 @@ func TestLocalInputWindowsACL(t *testing.T) {
 		{"(A;;FW;;;WD)", false, true},
 		{"(A;;FA;;;AU)", false, true},
 		{"(A;;0x2;;;BU)", false, true},
+		{"(A;;FW;;;AN)", false, true},
+		{"(A;;FW;;;IU)", false, true},
+		{"(A;;FW;;;NU)", false, true},
+		{"(A;;FW;;;BG)", false, true},
 		{"(A;;FR;;;BU)", true, false},
 		{"(A;OICIIO;FA;;;WD)", false, false},
 		{"(D;;FW;;;BU)(A;;FW;;;BU)", false, false},

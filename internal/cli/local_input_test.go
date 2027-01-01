@@ -131,6 +131,18 @@ func TestLocalInputTTY(t *testing.T) {
 	}
 }
 
+func TestLocalInputArrayUnicode(t *testing.T) {
+	p := param{Type: "array", ItemType: "string"}
+	for _, raw := range []string{`["\ud800"]`, "[\"\xff\"]"} {
+		if _, err := coerceArg(p, raw); clerrors.Reason(err) != clerrors.CodeUsage {
+			t.Errorf("invalid array encoding: %v", err)
+		}
+	}
+	if _, err := coerceArg(p, `["\ud83d\ude00"]`); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLocalInputObjects(t *testing.T) {
 	for _, raw := range []string{"{\"x\":\"\\ud800\"}", "{\"x\":\"\xff\"}"} {
 		_, err := localTree(t, strings.NewReader(raw), "k8s", "add-addon", addonClusterID, "test", "--config", "-")

@@ -8,6 +8,9 @@ package config
 
 import "os"
 
+// IsRegular already excludes special files on these platforms.
+func checkDiskFile(*os.File) error { return nil }
+
 func inputAccess(_ *os.File, info os.FileInfo) (bool, error) {
 	mode := info.Mode().Perm()
 	if mode&0o002 != 0 {

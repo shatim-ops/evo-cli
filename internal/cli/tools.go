@@ -814,6 +814,9 @@ func coerceArg(p param, value string) (any, error) {
 		return b, nil
 	case "array":
 		if strings.HasPrefix(strings.TrimSpace(value), "[") {
+			if !jsoncheck.ValidUnicode([]byte(value)) {
+				return nil, tools.JSONEncodingError()
+			}
 			var a []any
 			if err := json.Unmarshal([]byte(value), &a); err != nil {
 				return nil, stderrors.New(i18n.T("the value is not a JSON array", "значение — не массив JSON"))
