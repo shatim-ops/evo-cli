@@ -53,6 +53,33 @@ for why in 'строк: 7' 'принято: 3' 'хост вне описи: 2' '
 	grep -q "$why" "$work/err" || { echo "FAIL: в счёте нет «$why»"; cat "$work/err"; fail=1; }
 done
 
+# Для адаптеров путь включает префикс сервиса, а поля POST берутся
+# из ответа. Разные статусы одной операции не смешиваются.
+cat >"$work/adapters.jsonl" <<'J'
+{"request":"POST https://pipeline.cloud.ru/public-api/v1/project/private/application","status":200,"paths":{"id":"uuid","repository_id":"uuid"}}
+{"request":"POST https://pipeline.cloud.ru/public-api/v1/project/{id}/application","status":202,"paths":{"status":"name"}}
+{"request":"POST https://repo.cloud.ru/api/v1/project/private/repository","status":200,"paths":{"id":"uuid","visibility":"name"}}
+{"request":"POST https://repo.cloud.ru/api/v1/project/{id}/repository","status":202,"paths":{"uri":"name"}}
+{"request":"GET https://pipeline.cloud.ru/public-api/v1/project/{id}/application/list","status":200,"paths":{"applications.[].id":"uuid"}}
+{"request":"GET https://repo.cloud.ru/api/v1/project/{id}/repositories","status":200,"paths":{"repositories.[].id":"uuid"}}
+{"request":"POST https://repo.cloud.ru/project/{id}/repository","status":200}
+{"request":"POST https://repo.cloud.ru.invalid/api/v1/project/{id}/repository","status":200}
+{"request":"POST https://pipeline.cloud.ru/public-api/v10/project/{id}/application","status":202}
+J
+adapters=$(python3 -I "$here/answers_catalogue.py" --root "$root" --source s --date 2026-11-14 "$work/adapters.jsonl" 2>"$work/aerr")
+jq -e '
+  def records($request): map(select(.request == $request) | {status,paths}) | sort_by(.status);
+  length == 6 and
+  records("POST https://pipeline.cloud.ru/public-api/v1/project/{project_id}/application") ==
+    [{"status":200,"paths":{"id":"uuid"}},{"status":202,"paths":{"status":"name"}}] and
+  records("POST https://repo.cloud.ru/api/v1/project/{project_id}/repository") ==
+    [{"status":200,"paths":{"id":"uuid"}},{"status":202,"paths":{"uri":"name"}}] and
+  records("GET https://pipeline.cloud.ru/public-api/v1/project/{project_id}/application/list") ==
+    [{"status":200,"paths":{"applications.[].id":"uuid"}}] and
+  records("GET https://repo.cloud.ru/api/v1/project/{project_id}/repositories") ==
+    [{"status":200,"paths":{"repositories.[].id":"uuid"}}]
+' <<<"$adapters" >/dev/null || { echo "FAIL: каталог ответов адаптеров"; fail=1; }
+
 # Два ответа с разным типом одного поля — «?» и счёт таких полей.
 cat >"$work/kinds.jsonl" <<'J'
 {"request":"GET https://mk8s.api.cloud.ru/v3/clusters/{id}","status":200,"form":"json","paths":{"status":"name"}}

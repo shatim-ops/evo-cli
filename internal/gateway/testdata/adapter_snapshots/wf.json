@@ -1,0 +1,97 @@
+{
+  "app.list": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"applications": [
+        {"id":"uuid","project_id":"uuid","name":"name","branch":"name","port":"number","status":"name","run_id":"uuid","pipeline_id":"uuid","space_id":"uuid"}
+      ], "total":"number"},
+      "required": {"id":"/id","name":"/name","branch":"/branch"}
+    }
+  ],
+  "app.get": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"id":"uuid","project_id":"uuid","name":"name","branch":"name","port":"number","status":"name","run_id":"uuid","pipeline_id":"uuid","space_id":"uuid","run":{"status":"name"}},
+      "required": {"id":"/id","name":"/name","branch":"/branch"}
+    }
+  ],
+  "app.create": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"id":"uuid","project_id":"uuid","name":"name","branch":"name","port":"number","status":"name","run_id":"uuid","pipeline_id":"uuid","space_id":"uuid"},
+      "required": {"id":"/id","name":"/name","branch":"/branch"}
+    },
+    {
+      "status": 201, "confirmed": false,
+      "body": {"id":"uuid","project_id":"uuid","name":"name","branch":"name","port":"number","status":"name","run_id":"uuid","pipeline_id":"uuid","space_id":"uuid"},
+      "required": {"id":"/id","name":"/name","branch":"/branch"}
+    },
+    {
+      "status": 202, "confirmed": false,
+      "body": {"id":"uuid","status":"name"}
+    }
+  ],
+  "app.update": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"id":"uuid","project_id":"uuid","name":"name","branch":"name","port":"number","status":"name","run_id":"uuid","pipeline_id":"uuid","space_id":"uuid"},
+      "required": {"id":"/id","name":"/name","branch":"/branch"}
+    }
+  ],
+  "app.delete": [
+    {"status": 200, "confirmed": false, "body": null},
+    {"status": 204, "confirmed": false, "body": null}
+  ],
+  "app.deploy": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"deployment":{"application_id":"uuid","run_id":"uuid"}},
+      "required": {"id":"/deployment/run_id"}
+    }
+  ],
+  "app.deployments": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"deployments":[{"id":"uuid","application_id":"uuid","run_id":"uuid"}],"total":"number"},
+      "required": {"id":"/id","run_id":"/run_id"}
+    }
+  ],
+  "pipeline.list": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"pipelines":[{"id":"uuid","project_id":"uuid","name":"name","type":"name"}],"total":"number"},
+      "required": {"id":"/id","name":"/name","type":"/type"}
+    }
+  ],
+  "pipeline.get": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"id":"uuid","project_id":"uuid","name":"name","type":"name"},
+      "required": {"id":"/id","name":"/name","type":"/type"}
+    }
+  ],
+  "pipeline.run": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"id":"uuid"},
+      "required": {"id":"/id"}
+    }
+  ],
+  "run.list": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"runs":[{"id":"uuid","status":"name","branch":"name","pipeline_id":"uuid","pipeline":{"id":"uuid","project_id":"uuid"}}],"total":"number"},
+      "required": {"id":"/id","status":"/status","pipeline_id":"/pipeline/id"}
+    }
+  ],
+  "run.get": [
+    {
+      "status": 200, "confirmed": false,
+      "body": {"id":"uuid","status":"name","branch":"name","pipeline_id":"uuid","pipeline":{"id":"uuid","project_id":"uuid"}},
+      "required": {"id":"/id","status":"/status","pipeline_id":"/pipeline_id"}
+    }
+  ],
+  "run.stop": [
+    {"status": 204, "confirmed": false, "body": null}
+  ]
+}

@@ -11,7 +11,7 @@ output: a line passes only when its host is a service of the inventory
 and its path matches a template of scripts/api-contract.json or
 scripts/probe-requests.json — the request out is the template, not the
 record; a path of the body passes only when scripts/api-contract-fields.json
-lists it for that request (so the keys of labels and tags do not), and
+lists it for that request or an embedded adapter declares the read, and
 no field of the remote console passes at all (D110, #1860). What is
 dropped is counted on stderr by reason; nothing else of a record reaches
 stderr, which goes to a public log (#1862).
@@ -25,7 +25,6 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-API_HOST = re.compile(r"^([a-z0-9-]+)\.api\.cloud\.ru$")
 # The kinds httpretry.AnswerShape writes: the generator lets out a kind of
 # this set alone, so a writer that put a value there would not reach the
 # artifact («Риск», conclusion 226, У1).
@@ -38,18 +37,24 @@ CONSOLE_FIELD = re.compile(r"^(remote_console|vnc)_", re.IGNORECASE)
 
 
 def templates(root):
-    """(service, method) -> [path templates] from both inventories."""
-    out = {}
+    """Keep the wire origin and base path separate from spec-relative keys."""
+    out, origins, reads = {}, {}, {}
     with open(os.path.join(root, "scripts", "api-contract.json"), encoding="utf-8") as f:
         for s in json.load(f)["services"]:
+            svc = s["name"]
+            base = urlsplit(s.get("base_url", f"https://{svc}.api.cloud.ru"))
+            origins[base.netloc] = (svc, base.path.rstrip("/"))
             for q in s["requests"]:
-                out.setdefault((s["name"], q["method"]), set()).add(q["path"])
+                out.setdefault((svc, q["method"]), set()).add(q["path"])
+                if "base_url" in s:
+                    reads[svc, q["method"], q["path"]] = set(q.get("reads", ()))
     with open(os.path.join(root, "scripts", "probe-requests.json"), encoding="utf-8") as f:
         for p in json.load(f)["probes"]:
             for q in p["requests"]:
                 svc = q["spec"].split("/", 1)[0]
+                origins.setdefault(f"{svc}.api.cloud.ru", (svc, ""))
                 out.setdefault((svc, q["method"]), set()).add(q["path"])
-    return out
+    return out, origins, reads
 
 
 def match(tmpls, path):
@@ -84,10 +89,9 @@ def main():
     ap.add_argument("raw")
     a = ap.parse_args()
 
-    tmpl = templates(a.root)
+    tmpl, origins, reads = templates(a.root)
     with open(os.path.join(a.root, "scripts", "api-contract-fields.json"), encoding="utf-8") as f:
         fields = json.load(f)["requests"]
-    services = {svc for svc, _ in tmpl}
 
     count = {"строк": 0, "принято": 0, "не JSON": 0, "хост вне описи": 0, "путь вне описи": 0, "полей вне описи": 0, "полей с разным типом": 0, "видов вне набора": 0, "полей консоли": 0}
     entries = {}
@@ -112,16 +116,23 @@ def main():
         except (ValueError, KeyError, TypeError, AttributeError):
             count["не JSON"] += 1
             continue
-        m = API_HOST.match(u.hostname or "")
-        svc = m.group(1) if m else None
-        if svc not in services:
+        host = u.netloc.lower()
+        if u.scheme != "https" or host not in origins:
             count["хост вне описи"] += 1
             continue
-        t = match(tmpl.get((svc, method), ()), u.path)
+        svc, prefix = origins[host]
+        t = None
+        if u.path.startswith(prefix + "/"):
+            t = match(tmpl.get((svc, method), ()), u.path[len(prefix):])
         if t is None:
             count["путь вне описи"] += 1
             continue
         allowed = set(fields.get(f"{svc} {method} {t}", ()))
+        # For writes the field baseline describes the request body.
+        if (svc, method, t) in reads:
+            if method != "GET":
+                allowed.clear()
+            allowed.update(reads[svc, method, t])
         kept = {}
         for p, kind in paths.items():
             if any(CONSOLE_FIELD.match(seg.removesuffix("[]")) for seg in p.split(".")):
@@ -135,7 +146,7 @@ def main():
                 continue
             kept[p] = kind
         count["принято"] += 1
-        request = f"{method} https://{u.hostname}{t}"
+        request = f"{method} https://{host}{prefix}{t}"
         key = (request, status)
         e = entries.setdefault(key, {
             "id": slug(f"{svc}-{method}-{t}-{status}"),
