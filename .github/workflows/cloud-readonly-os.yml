@@ -18,6 +18,17 @@ permissions:
   contents: read
 
 jobs:
+  readonly-skipped:
+    if: ${{ github.ref != 'refs/heads/main' }}
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Чтения доступны только на main
+        run: |
+          echo "os_smoke_status=SKIP" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Чтения Windows и macOS доступны только на main." >> "$GITHUB_STEP_SUMMARY"
+
   readonly:
     environment: cloud-readonly
     if: ${{ github.ref == 'refs/heads/main' }}
@@ -86,6 +97,7 @@ jobs:
           done
 
       - name: Чтения CLI, инструменты, MCP stdio и HTTP
+        id: readings
         env:
           PROJECT: ${{ secrets.CLOUDRU_PROJECT_ID }}
           # Токен IAM для формы ответа monitoring и audit (E5).
@@ -94,3 +106,20 @@ jobs:
           CLOUDRU_S3_ACCESS_KEY: ${{ secrets.CLOUDRU_S3_ACCESS_KEY }}
           CLOUDRU_S3_SECRET_KEY: ${{ secrets.CLOUDRU_S3_SECRET_KEY }}
         run: .github/scripts/cloud-readonly.sh
+
+      - name: Итог проверки ОС
+        id: os_result
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          READ_STATUS: ${{ steps.readings.outcome }}
+          OS: ${{ matrix.os }}
+        run: |
+          case "$JOB_STATUS:$READ_STATUS" in
+            success:success) status=PASS ;;
+            success:skipped) status=SKIP ;;
+            *) status=FAIL ;;
+          esac
+          echo "os_smoke_status=$status" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+          printf '\n| ОС | Итог |\n|---|---|\n| %s | %s |\n' "$OS" "$status" >> "$GITHUB_STEP_SUMMARY"
+          [[ $status != FAIL ]]

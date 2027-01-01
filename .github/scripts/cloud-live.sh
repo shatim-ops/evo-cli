@@ -16,7 +16,7 @@
 #
 # Каждая область создаёт ресурсы с именами evo-e2e-<область>-<run>, в конце
 # (trap EXIT, и после провала тоже) удаляет всё со своим префиксом и
-# проверяет, что ничего не осталось; остаток — провал с видом и именем.
+# проверяет, что ничего не осталось. В акте только вид, статус и счётчики.
 #
 # Лог публичный: ID и IP маскируются (::add-mask::), ответы API целиком не
 # печатаются — только статусы, reason, коды HTTP и счётчики; текст ошибок —
@@ -251,6 +251,20 @@ route_unknown() {
 	jq -nc --arg m "$1" '{error:{reason:"API_ERROR",message:$m}}' >"$tmp/lst.err"
 	return 1
 }
+# У единственного ответа без продолжения счётчики должны совпасть с массивом.
+# Страницы тегов дочитывает lst_tags.
+complete_list='
+	def complete($key):
+		type == "object" and (.[$key] | type == "array") and .error == null and
+		((has("partial") | not) or .partial == false) and
+		((has("truncated") | not) or .truncated == false) and
+		((has("has_more") | not) or .has_more == false) and
+		((has("offset") | not) or .offset == 0) and
+		((has("total") | not) or .total == (.[$key] | length)) and
+		((has("count") | not) or .count == (.[$key] | length)) and
+		(.next_page_token | IN(null, "")) and
+		(if $key == "tags" then (.nextPageToken == null or (.nextPageToken | type == "string"))
+		 else (.nextPageToken | IN(null, "")) end);'
 # Только ID из ответа create или из принятой им операции. Восстановленный
 # evo после обрыва ID по совпадению подсети не доказывает принадлежность.
 lst_run_route() {
@@ -274,8 +288,9 @@ lst_run_route() {
 	fi
 	[[ $rid =~ ^[A-Za-z0-9-]+$ ]] || { route_unknown "некорректный ID в квитанции маршрута"; return 1; }
 	out=$(evo tools call vpc_routes --arg vpc_id="$vpc" --json 2>"$tmp/lst.err") || return 1
-	jq -e '(.routes | type == "array") and all(.routes[]; .id | type == "string" and length > 0) and
-		([.routes[].id] | length == (unique | length))' <<<"$out" >/dev/null || { route_unknown "нет списка маршрутов"; return 1; }
+	jq -es "$complete_list"'length == 1 and (.[0] | complete("routes") and
+		all(.routes[]; .id | type == "string" and length > 0) and
+		([.routes[].id] | length == (unique | length)))' <<<"$out" >/dev/null || { route_unknown "нет списка маршрутов"; return 1; }
 	if [ ! -e "$tmp/other-routes-reported" ]; then
 		other=$(jq --arg id "$rid" --arg cidrs "$ROUTE_CIDRS" '($cidrs | split(" ")) as $cs |
 			[.routes[] | select(.id != $id and (.subnet as $s | $cs | index($s)))] | length' <<<"$out") || return 1
@@ -298,7 +313,7 @@ lst_run_route() {
 list_rows() {
 	local field=$1 p=$2 selector=$3
 	# Один полный ответ. Пустой stdout, {} и null не доказывают отсутствие.
-	jq -rs --arg field "$field" --arg p "$p" --arg project "${PROJECT:-}" --arg mode "${sweep_view:-eligible}" '
+	jq -rs --arg field "$field" --arg p "$p" --arg project "${PROJECT:-}" --arg mode "${sweep_view:-eligible}" "$complete_list"'
 		def in_project:
 			((has("project_id") | not) or .project_id == $project) and
 			((has("projectId") | not) or .projectId == $project) and
@@ -313,8 +328,8 @@ list_rows() {
 			type == "object" and in_project and (resource_name | type == "string" and length > 0) and
 			(($field | IN("containers", "buckets", "secrets")) or
 				(.id | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9_-]{0,127}\\z")));
-		if length != 1 or (.[0] | type != "object" or (in_project | not) or .partial == true
-			or (.[$field] | type != "array" or any(.[]; valid_resource | not) or
+		if length != 1 or (.[0] | (complete($field) | not) or (in_project | not)
+			or (.[$field] | any(.[]; valid_resource | not) or
 				length != (unique_by(if $field | IN("containers", "buckets", "secrets") then resource_name else .id end) | length)))
 			then error("invalid collection") else .[0][$field][] end | '"$selector"'
 		| if all(.[]; type == "string" and length > 0 and (test("[[:cntrl:]]") | not))
@@ -419,7 +434,7 @@ lst_tags() {
 			case "$code" in 2??) ;; *) why="HTTP $code: $(api_why)"; break ;; esac
 			jq -e '(.tags | type == "array") and ((.nextPageToken // "") | type == "string")' "$tmp/api.json" >/dev/null 2>&1 || { why="ответ не объект или tags не массив"; break; }
 			list_rows tags "$1" '(.key // .tagKeyValue) as $k | select($k | startswith($p)) | [.id,$k]' <"$tmp/api.json" >>"$tmp/tags.l" || return 1
-			tok=$(jq -r '.nextPageToken // empty' "$tmp/api.json" 2>/dev/null) || tok=
+			tok=$(jq -r '.nextPageToken // empty' "$tmp/api.json" 2>/dev/null) || return 1
 			[ -n "$tok" ] || break
 			pages=$((pages + 1))
 			[ "$pages" -lt 50 ] || { why="страниц больше 50"; break; }
@@ -524,7 +539,7 @@ area_kinds() {
 	ops) echo "pplan backup vm fip disk subnet sg tag" ;;
 	opsevo) echo "backup vm fip disk sg" ;;
 	dbchange | k8schange | k8sevo | k8supgrade) echo "" ;; # ресурсов вне кластера не создают: кластер — у job
-	*) echo "${KINDS/route /}" ;;
+	*) return 1 ;;
 	esac
 }
 # lst_done ВИД ПРЕФИКС — lst для уборки. Префикс своего прогона (область и
@@ -573,13 +588,59 @@ sweep_list() {
 		# Не повторять неудачное обновление под перенаправлениями lst_done.
 		[ -n "${TOKEN:-}" ] || return 1 ;;
 	esac
-	lst_done "$1" "$2" >"$3"
+	lst_done "$1" "$2" >"$3" || return 1
+	# Один и тот же ресурс может встретиться в цикле, сверке и итоговом
+	# списке. Учитываем его один раз, даже если позже он исчезнет.
+	if [[ -s $tmp/l.scoped ]]; then
+		local id
+		awk -F '\t' 'FILENAME == ARGV[1] { kept[$0]=1; next } !($0 in kept) { print $1 }' \
+			"$3" "$tmp/l.scoped" >"$tmp/dropped" || return 1
+		while IFS= read -r id; do
+			filtered_live[$1:$id]=$1
+		done <"$tmp/dropped"
+	fi
 }
-# sweep ПРЕФИКС [ВИДЫ] — удалять ресурсы ПРЕФИКС* до 20 мин (удаления
-# асинхронны: балансировщик, ВМ, VPC), затем остаток — провал по каждому.
+
+# В акт попадают только константы и числа. count — известные остатки
+# и неподтверждённые удаления. Ноль при unknown не доказывает чистоту.
 sweep() {
-	local p=$1 kinds=${2:-$KINDS} kind id name left t0 state status=0 sweep_view=eligible cleanup_error
-	local -A scope_errors=() failed_deletes=()
+	local p=$1 kinds=${2-$KINDS} kind state rc_sweep=0 net_sg_state=unknown
+	local -A states=() counts=() filtered_live=() filtered_counts=()
+	sweep_resources "$p" "$kinds" || rc_sweep=1
+	states[net_sg]=$net_sg_state
+	if [[ $net_sg_state == remaining ]]; then counts[net_sg]=1; fi
+	for kind in "${filtered_live[@]}"; do
+		filtered_counts[$kind]=$(( ${filtered_counts[$kind]:-0} + 1 ))
+	done
+	{
+		echo
+		echo '~~~'
+		for kind in $KINDS net_sg; do
+			# В e2e диски проверяет отдельный шаг после уборки ВМ и адреса.
+			[[ ${3:-} != cleanupcore || $kind != disk ]] || continue
+			state=${states[$kind]:-unknown}
+			if [[ $done_only == 1 && ( $kind == route || $kind == net_sg ) ]]; then
+				# Узкие проходы не проверяют квитанции. За отказ всего
+				# cleanup_only отвечает полный проход со всеми видами.
+				state=unknown
+			elif [[ $kind == net_sg ]]; then
+				[[ " $kinds " == *" route "* ]] || state=not_applicable
+			elif [[ " $kinds " != *" $kind "* ]]; then
+				state=not_applicable
+			fi
+			printf 'cleanup kind=%s status=%s count=%d filtered_live=%d\n' \
+				"$kind" "$state" "${counts[$kind]:-0}" "${filtered_counts[$kind]:-0}"
+		done
+		echo '~~~'
+	} | redact | tee -a "$summary" || return 1
+	return "$rc_sweep"
+}
+
+# Удалять ресурсы ПРЕФИКС* до 20 мин (удаления асинхронны), затем
+# сверить каждый вид. Не проверенные из-за раннего отказа останутся unknown.
+sweep_resources() {
+	local p=$1 kinds=$2 kind id name left t0 state status=0 sweep_view=eligible cleanup_error
+	local -A scope_errors=() outstanding=()
 	local until=$(($(date +%s) + ${SWEEP_WAIT:-1200}))
 	case "$p" in evo-e2e-*) ;; *)
 		echo "::error::префикс не evo-e2e-*: такие ресурсы скрипт не трогает"
@@ -593,6 +654,7 @@ sweep() {
 		echo '::error::unknown: нет PROJECT или неверный формат проекта'
 		return 1
 	fi
+	command -v evo >/dev/null || { echo '::error::unknown: evo не собран'; return 1; }
 	local -x CLOUDRU_PROJECT_ID=$PROJECT
 	if [[ $p == "evo-e2e-net-$RUN" && " $kinds " == *" route "* ]]; then
 		cleanup_net_group || status=1
@@ -627,12 +689,12 @@ sweep() {
 				# Исчезновение из списка не подтверждает наше удаление.
 				# Отказ снимает только успешный повтор для той же пары.
 				if [ "$rc" = 0 ]; then
-					unset 'failed_deletes[$kind:$id]'
+					unset 'outstanding[$kind:$id]'
 				elif [[ $cleanup_error == unknown ]]; then
 					scope_errors[$kind]=unknown
 					break
 				else
-					failed_deletes[$kind:$id]=$kind
+					outstanding[$kind:$id]=$kind
 				fi
 			done <"$tmp/l"
 		done
@@ -643,24 +705,40 @@ sweep() {
 	sweep_view=all
 	for kind in $kinds; do
 		if ! sweep_list "$kind" "$p" "$tmp/l"; then
-			state=unknown
+			scope_errors[$kind]=unknown
 			echo "::error::$kind: список не прочитан"
 			[[ ${PROJECT:-} ]] || echo 'нет PROJECT'
-		elif [[ -n ${scope_errors[$kind]:-} ]]; then state=${scope_errors[$kind]}
-		elif [[ -s $tmp/l || " ${failed_deletes[*]} " == *" $kind "* ]]; then
+		else
+			# Объединение по виду и ID: отказ и строка итогового списка
+			# могут относиться к одному и тому же ресурсу.
+			while IFS=$'\t' read -r id name; do
+				outstanding[$kind:$id]=$kind
+			done <"$tmp/l"
+		fi
+		if [[ -n ${scope_errors[$kind]:-} ]]; then
+			state=unknown
+			status=1
+		elif [[ " ${outstanding[*]} " == *" $kind "* ]]; then
 			state=remaining
+			status=1
 			if [[ $kind == vm ]] && grep -q -- '-console$' "$tmp/l"; then
 				echo "::error::осталась ВМ с открытой консолью — закрыть консоль можно только удалением ВМ"
 			fi
+		elif [[ " ${filtered_live[*]} " == *" $kind "* ]]; then
+			# Штатный пропуск живой попытки не ломает узкую уборку.
+			state=unknown
 		else state=clean; fi
+		states[$kind]=$state
 		echo "$kind: $state"
-		[ "$state" = clean ] || status=1
+	done
+	for kind in "${outstanding[@]}"; do
+		counts[$kind]=$(( ${counts[$kind]:-0} + 1 ))
 	done
 	if [[ $done_only == 1 && " $kinds " == *" route "* ]]; then
 		echo 'net_sg: unknown'
 		status=1
 	fi
-	[ "$status" = 0 ] && echo "остатков $p* нет"
+	[[ $status == 0 && ${#filtered_live[@]} == 0 ]] && echo "остатков $p* нет"
 	[ "$status" = 0 ]
 }
 
@@ -753,13 +831,12 @@ net_create_group() {
 net_group_rules() {
 	api GET "$C1/security-groups/$sg/rules?offset=0&limit=100"
 	[ "$code" = 200 ] || return 1
-	jq -ce '
-		def uint($field): (has($field) | not) or (.[$field] | type == "number" and . >= 0 and . == floor);
-		select(uint("offset") and uint("total") and uint("limit"))
+	jq -ces "$complete_list"'
+		select(length == 1) | .[0] | select(complete("items"))
+		| select((has("limit") | not) or (.limit | type == "number" and . > 0 and . == floor))
 		| .items as $rules | ($rules | length) as $n | (.limit // 100) as $limit
-		| select(($rules | type) == "array" and (.offset // 0) == 0)
-		| select($limit > 0 and $n <= $limit and $n <= 100)
-		| select(.total == $n or ((.total // 0) == 0 and $n < $limit and $n < 100))
+		| select($n <= $limit and $n <= 100)
+		| select(has("total") or ($n < $limit and $n < 100))
 		| select(all($rules[]; .id | type == "string" and test("^[A-Za-z0-9-]{1,64}$")))
 		| select(([$rules[].id] | unique | length) == $n) | $rules' "$tmp/api.json"
 }
@@ -805,7 +882,8 @@ net_rules_owned() {
 
 cleanup_net_group() {
 	local state=unknown
-	if cleanup_receipted_group; then echo 'net_sg: clean'; return 0; fi
+	if cleanup_receipted_group; then net_sg_state=clean; echo 'net_sg: clean'; return 0; fi
+	net_sg_state=$state
 	echo "::error::net_sg: $state"
 	return 1
 }
@@ -815,17 +893,17 @@ cleanup_receipted_group() {
 	sg=$(jq -er '.group | strings | select(test("^[A-Za-z0-9-]{1,64}$"))' <<<"$receipt") || {
 		echo "::error::нет ID из ответа создания группы; требуется сверка остатка"; return 1;
 	}
+	owned=$(jq -ce 'select(.seen == true and (.defaults | type == "array" and all(.[]; type == "string" and test("^[A-Za-z0-9-]{1,64}$")))) | .defaults + [.rule | strings]' <<<"$receipt") || return 1
+	run_rules=$(jq -er 'if has("rule") and .rule != null then (.rule | strings | select(test("^[A-Za-z0-9-]{1,64}$"))) else "" end' <<<"$receipt") || return 1
 	mask "$sg"
 	iam_fresh || return 1
 	if ! net_group_detached; then
-		[ "$code" = 404 ] && jq -e '.seen == true' <<<"$receipt" >/dev/null && return 0
+		[ "$code" = 404 ] && return 0
 		echo "::error::не подтверждены ID, метка и отсутствие интерфейсов группы; уборка остановлена"; return 1
 	fi
 	# Уборка удаляет только правила из квитанции по их точным ID и созданную
 	# группу. Допустимы правило прогона и подтверждённые исходные правила;
 	# при появлении любого чужого правила группа и чужое правило остаются.
-	owned=$(jq -ce 'select(.defaults | type == "array" and all(.[]; type == "string" and test("^[A-Za-z0-9-]{1,64}$"))) | .defaults + [.rule | strings]' <<<"$receipt") || return 1
-	run_rules=$(jq -er 'if has("rule") and .rule != null then (.rule | strings | select(test("^[A-Za-z0-9-]{1,64}$"))) else "" end' <<<"$receipt") || return 1
 	rules=$(net_group_rules) || { echo "::error::список правил группы не подтверждён; группа оставлена"; return 1; }
 	if ! net_rules_owned "$rules" "$owned"; then
 		echo "::error::в группе есть правила вне квитанции; группа оставлена"; return 1
@@ -876,11 +954,11 @@ finish() {
 	set +e
 	bound_stop
 	if [ "$area" != sweep ]; then
+		printf '| %s | покрыто | %s | %s |\n' "$area" "${#covered[@]}" "${covered[*]:-—}" >>"$summary"
 		echo "== уборка $prefix*"
 		# Области без своих видов ресурсов (dbchange, k8schange) убирать нечего.
 		[ -z "$(area_kinds "$area")" ] || sweep "$prefix" "$(area_kinds "$area")" || failed=1
 		echo "прошли изменяющие инструменты (${#covered[@]}): ${covered[*]:-}"
-		printf '| %s | покрыто | %s | %s |\n' "$area" "${#covered[@]}" "${covered[*]:-—}" >>"$summary"
 	fi
 	rm -rf "$tmp"
 	[ "$failed" = 0 ] && [ "$rc_in" = 0 ] || exit 1
@@ -4987,9 +5065,13 @@ sweep)
 	area=sweep
 	p=${2:?нужен префикс, например evo-e2e-}
 	# sweep ПРЕФИКС [ОБЛАСТЬ]: с областью — только её виды; без — все.
-	if [ -n "${3:-}" ]; then kinds=$(area_kinds "$3"); else kinds=$KINDS; fi
+	kinds=$KINDS
+	if [[ -n ${3:-} ]] && ! kinds=$(area_kinds "$3"); then
+		echo '::error::unknown: неизвестная область уборки'
+		exit 1
+	fi
 	case "$p" in *-r[0-9]*a[0-9]*) ;; *) done_only=1 ;; esac
-	sweep "$p" "$kinds" || failed=1
+	sweep "$p" "$kinds" "${3:-}" || failed=1
 	;;
 *)
 	echo "::error::неизвестная область: $area"
