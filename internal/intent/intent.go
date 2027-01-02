@@ -137,9 +137,10 @@ type Intent struct {
 	S3VersionID string `json:"s3_version_id,omitempty"`
 	// Evidence retained when a network create was accepted but its progress
 	// receipt could not be saved or the call was interrupted after acceptance.
-	AcceptedID        string `json:"accepted_id,omitempty"`
-	AcceptedOperation string `json:"accepted_operation,omitempty"`
-	OperationMAC      []byte `json:"operation_mac,omitempty"`
+	AcceptedID          string `json:"accepted_id,omitempty"`
+	AcceptedOperation   string `json:"accepted_operation,omitempty"`
+	VerificationPending bool   `json:"verification_pending,omitempty"`
+	OperationMAC        []byte `json:"operation_mac,omitempty"`
 	// Note is what the next run says of the intent when the words of a
 	// call that the cloud did not answer do not fit it (evo login killed
 	// after its key: findings ledger 1.8, № 37); "" for a tool's call.
@@ -446,6 +447,69 @@ func MarkSent(in Intent) error {
 	return nil
 }
 
+// MarkAccepted checkpoints a successful send before the first verification GET.
+// The owner still holds the call lock. A cancelled request must not interrupt
+// the local commit, even if cancellation raced the HTTP response.
+func MarkAccepted(_ context.Context, in Intent) error {
+	in.Sent, in.VerificationPending = true, true
+	return checkpoint(in)
+}
+
+// checkpoint serializes final snapshots with acceptance. A caller may still
+// have the copy returned by Open. Never replace a newer proof with that copy,
+// or recreate a receipt already removed by a confirmed settlement.
+func checkpoint(in Intent) error {
+	if in.Dir == "" || !validID(in.ID) {
+		return os.ErrInvalid
+	}
+	root, err := OpenExistingIntentsRoot(in.Dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	// The sending goroutine owns the exclusive call lock through its
+	// final checkpoint. Only a later update needs the metadata lock.
+	if !openedHereLive(in.Dir, in.ID) {
+		lock, err := acquireReceiptMetaLock(root, in.Dir, in.ID, 0)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
+	cur, err := readReceiptInRoot(root, in.Dir, in.ID+".json", in.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Sent {
+		in.Sent = true
+	}
+	if !cur.SentAt.IsZero() {
+		in.SentAt = cur.SentAt
+	}
+	if in.Sent && in.SentAt.IsZero() {
+		in.SentAt = clock.Now()
+	}
+	if cur.AcceptedID != "" {
+		in.AcceptedID = cur.AcceptedID
+	}
+	if cur.AcceptedOperation != "" {
+		in.AcceptedOperation = cur.AcceptedOperation
+	}
+	if len(cur.OperationMAC) > 0 {
+		in.OperationMAC = cur.OperationMAC
+	}
+	if cur.VerificationPending {
+		in.VerificationPending = true
+		in.Name, in.Target, in.ProjectID = cur.Name, cur.Target, cur.ProjectID
+		in.Key, in.KeyFingerprint = cur.Key, cur.KeyFingerprint
+	}
+	return writeInRoot(root, in)
+}
+
+// LeaveSent releases the owner after a local storage error. Rename may
+// already have succeeded, so neither retry the write nor remove the file.
+func LeaveSent(in Intent) { releaseOwner(in) }
+
 const maxReceiptLockAttempts = 16
 
 type lockIdentityError struct{}
@@ -742,7 +806,7 @@ func End(in Intent, out history.Outcome) {
 	if in.EndedAt.IsZero() {
 		in.EndedAt = clock.Now()
 	}
-	_ = write(in)
+	_ = checkpoint(in)
 }
 
 // Keep records out in the journal while keeping the receipt open as ended for
@@ -752,7 +816,7 @@ func Keep(in Intent, out history.Outcome) {
 	defer releaseOwner(in)
 	journal(in, out)
 	in.Ended = true
-	_ = write(in)
+	_ = checkpoint(in)
 }
 
 // Dir is the directory of the intents of root's data directory: the calls
@@ -872,7 +936,7 @@ var (
 // any cloud write and is followed by a durable MarkSent before the first HTTP
 // write leaves the process.
 func needsDurableSync(in Intent) bool {
-	return in.External || !in.Counts || in.Sent || in.Ended || in.Held || in.FloatingIPRetained ||
+	return in.VerificationPending || in.External || !in.Counts || in.Sent || in.Ended || in.Held || in.FloatingIPRetained ||
 		in.AcceptedID != "" || in.AcceptedOperation != "" || !in.ObservedAt.IsZero() || !in.CutSend.IsZero()
 }
 
@@ -946,7 +1010,7 @@ func Hold(in Intent, out history.Outcome) {
 	out.Result = history.Unknown
 	journal(in, out)
 	in.Held = true
-	_ = write(in)
+	_ = checkpoint(in)
 }
 
 // notWritten is the refusal of a call whose intent could not be written:
@@ -1159,7 +1223,7 @@ func PendingFor(dir string, admit func(string) bool) []Intent {
 }
 
 func isAbandonedUnsent(in Intent) bool {
-	return in.Counts && !in.Sent && !in.Ended && !in.Held && in.Machine != "" && in.Machine == thisMachine() && !in.InFlight()
+	return !in.VerificationPending && in.AcceptedOperation == "" && in.AcceptedID == "" && in.Counts && !in.Sent && !in.Ended && !in.Held && in.Machine != "" && in.Machine == thisMachine() && !in.InFlight()
 }
 
 // PendingForChecked preserves readable receipts and reports an incomplete
@@ -1516,7 +1580,7 @@ func SettleRecordsWithIDs(dir string, done Intent, out history.Outcome, sameProj
 			kept = append(kept, in)
 			continue
 		}
-		if in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() || in.FloatingIPRetained || (in.Print != "" && in.Key == nil) {
+		if in.VerificationPending || in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() || in.FloatingIPRetained || (in.Print != "" && in.Key == nil) {
 			continue
 		}
 		if Close(in, out) == nil {

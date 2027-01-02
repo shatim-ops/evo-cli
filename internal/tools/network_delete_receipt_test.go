@@ -273,7 +273,7 @@ func TestAlreadyDeletedGatewayNeedsPriorObservation(t *testing.T) {
 			if tc.observed {
 				dir = readyGatewayDir(root)
 			}
-			if !r.saveMade(dir, networkMadeKey(mc), mc, eng) {
+			if !r.saveMade(t.Context(), dir, networkMadeKey(mc), mc, eng) {
 				t.Fatal("could not save gateway receipt")
 			}
 			path := filepath.Join(dir, networkMadeKey(mc))

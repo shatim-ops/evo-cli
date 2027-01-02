@@ -570,7 +570,7 @@ func listArgsFromCall(c created, args map[string]any, target string) (map[string
 // rememberMade keeps the create of the call of record rec when its answer
 // goes on. A false result means that the accepted create has no durable
 // receipt. Its sent intent can then continue to guard its target.
-func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer string, eng *engine.Engine) bool {
+func (r *Registry) rememberMade(ctx context.Context, rec intent.Intent, args map[string]any, answer string, eng *engine.Engine) bool {
 	id, next, nextArgs, ok := madeGoesOn(rec.Tool, answer)
 	root, rooted := r.stateDir()
 	if !ok {
@@ -652,7 +652,7 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 		}
 	}
 	mc.ArgsFingerprint = madeFingerprint(rec.Tool, canon, rec.Name, madeTarget)
-	return r.publishMade(dir, mc, eng, rec.ProjectID != "" && projectOfCall(eng, rec, args) == "")
+	return r.publishMade(ctx, dir, mc, eng, rec.ProjectID != "" && projectOfCall(eng, rec, args) == "")
 }
 
 func listByIDArgs(id string) map[string]any {
@@ -666,7 +666,7 @@ func madeFromIntent(rec intent.Intent, id string) madeCall {
 		StartedAt: clock.Now(), ArgsVersion: madeArgsVersion, ArgsFingerprint: rec.MadeFingerprint}
 }
 
-func (r *Registry) publishMade(dir string, mc madeCall, eng *engine.Engine, scoped bool) bool {
+func (r *Registry) publishMade(ctx context.Context, dir string, mc madeCall, eng *engine.Engine, scoped bool) bool {
 	key := madeFingerprintKey(mc.ArgsFingerprint)
 	if key == "" {
 		return false
@@ -678,10 +678,10 @@ func (r *Registry) publishMade(dir string, mc madeCall, eng *engine.Engine, scop
 	} else if decls[mc.Tool].RepeatCard != nil && mc.ProjectID != "" && mc.KeyFingerprint != "" {
 		key = ownerMadeKey(key, mc.ProjectID, mc.KeyFingerprint)
 	}
-	return r.saveMade(dir, key, mc, eng)
+	return r.saveMade(ctx, dir, key, mc, eng)
 }
 
-func (r *Registry) saveMade(dir, key string, mc madeCall, eng *engine.Engine) bool {
+func (r *Registry) saveMade(ctx context.Context, dir, key string, mc madeCall, eng *engine.Engine) bool {
 	b, err := json.Marshal(mc)
 	if err != nil {
 		return false
@@ -716,7 +716,7 @@ func (r *Registry) saveMade(dir, key string, mc madeCall, eng *engine.Engine) bo
 				return false
 			}
 			if networkCreate(mc.Tool) {
-				if prior.Tool != mc.Tool || !prior.sameNetworkMaker(eng) {
+				if prior.Tool != mc.Tool || !prior.sameNetworkMaker(ctx, eng) {
 					return false
 				}
 			} else if !(intent.Intent{Key: prior.Key, KeyFingerprint: prior.KeyFingerprint}).SameMaker(mc.Key, mc.KeyFingerprint) {
@@ -725,17 +725,6 @@ func (r *Registry) saveMade(dir, key string, mc madeCall, eng *engine.Engine) bo
 		}
 	}
 	return writeFileAtomicDurableInRoot(subRoot, dir, key, b) == nil
-}
-
-func (mc madeCall) sameNetworkMaker(eng *engine.Engine) bool {
-	if eng == nil {
-		return false
-	}
-	fingerprint := makerFingerprint(eng)
-	if mc.KeyFingerprint != "" && mc.KeyFingerprint != fingerprint {
-		return false
-	}
-	return (intent.Intent{Key: mc.Key, KeyFingerprint: mc.KeyFingerprint}).SameMaker(eng.Maker(), fingerprint)
 }
 
 // A bound server can recover an operation after restart only if the
@@ -769,7 +758,7 @@ func (mc madeCall) operationOwner() operationOwner {
 // admitted project and eng's key. Both direct *_operation recovery and repeat
 // paths use this single validator so mismatched receipts cannot register an
 // owner in another service group.
-func (r *Registry) verifySignedOperationReceipt(mc madeCall, expectedTool, group, opID string, eng *engine.Engine) (operationOwner, bool) {
+func (r *Registry) verifySignedOperationReceipt(ctx context.Context, mc madeCall, expectedTool, group, opID string, eng *engine.Engine) (operationOwner, bool) {
 	opID = strings.TrimSpace(opID)
 	if opID == "" || eng == nil {
 		return operationOwner{}, false
@@ -790,12 +779,13 @@ func (r *Registry) verifySignedOperationReceipt(mc madeCall, expectedTool, group
 	if owner.project == "" || owner.fingerprint == "" || projectscope.Canonical(eng.Config.ProjectID) != owner.project {
 		return operationOwner{}, false
 	}
-	if !mc.sameNetworkMaker(eng) || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng)) {
+	if !mc.sameNetworkMaker(ctx, eng) {
 		return operationOwner{}, false
 	}
-	if !projectscope.SameResourceID(mc.OperationID, opID) && !mc.deleting(eng) {
+	if !projectscope.SameResourceID(mc.OperationID, opID) && len(mc.DeleteMAC) == 0 {
 		return operationOwner{}, false
 	}
+	owner.fingerprint = makerFingerprint(eng)
 	return owner, true
 }
 
@@ -817,7 +807,11 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 		if err != nil || eng == nil {
 			return
 		}
-		candidate, ok := r.verifySignedOperationReceipt(mc, "", group, id, eng)
+		_, ok := r.verifySignedOperationReceipt(ctx, mc, "", group, id, eng)
+		if !ok {
+			return
+		}
+		candidate, ok := r.recoveredOwner(ctx, mc, eng)
 		if !ok {
 			return
 		}
@@ -865,7 +859,11 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 				candidate := mc.operationOwner()
 				eng, err := r.engineFor(withCallProject(ctx, candidate.project), nil)
 				if err != nil || eng == nil || projectscope.Canonical(eng.Config.ProjectID) != candidate.project ||
-					candidate.fingerprint == "" || !mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
+					candidate.fingerprint == "" || len(mc.DeleteMAC) == 0 {
+					continue
+				}
+				candidate, verified := r.recoveredOwner(ctx, mc, eng)
+				if !verified {
 					continue
 				}
 				if owner.project != "" && owner != candidate {
@@ -898,16 +896,19 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 // operation or an expired wait, an empty answer asks the reservation to
 // include the evidence in a new one-use decision.
 func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[string]any, mc madeCall, eng *engine.Engine, ready bool, receipt *networkDeletion) (answer string, listed map[string]any, absent bool) {
+	if !networkCreate(mc.Tool) {
+		return safeRetryStop(false), nil, false
+	}
 	if r.projectBound && (mc.ProjectID == "" || callProject(ctx) != projectscope.Canonical(mc.ProjectID)) {
 		return safeRetryStop(false), nil, false
 	}
 	if r.projectBound && mc.OperationID != "" {
 		opTool := receiptOperation(mc.Tool)
 		if opTool == "" {
-			if len(mc.OperationMAC) == 0 || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng)) {
+			if !mc.sameNetworkMaker(ctx, eng) {
 				return safeRetryStop(false), nil, false
 			}
-		} else if _, ok := r.verifySignedOperationReceipt(mc, mc.Tool, groupOf(opTool), mc.OperationID, eng); !ok {
+		} else if _, ok := r.verifySignedOperationReceipt(ctx, mc, mc.Tool, groupOf(opTool), mc.OperationID, eng); !ok {
 			return safeRetryStop(false), nil, false
 		}
 	}
@@ -956,7 +957,7 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 	}
 	if opID, ok := validCloudUUID(mc.OperationID); opTool != "" && ok {
 		if r.projectBound {
-			if owner, ok := r.verifySignedOperationReceipt(mc, mc.Tool, groupOf(opTool), opID, eng); ok {
+			if owner, ok := r.verifySignedOperationReceipt(ctx, mc, mc.Tool, groupOf(opTool), opID, eng); ok {
 				r.ops.rememberOwner(groupOf(opTool), opID, owner)
 			}
 		}
@@ -1305,14 +1306,14 @@ func gatewayReady(row map[string]any) bool {
 	return madeKind(st) == stateMade || strings.EqualFold(st, "running")
 }
 
-func (r *Registry) recordGatewayReady(mc madeCall, row map[string]any, eng *engine.Engine) bool {
+func (r *Registry) recordGatewayReady(ctx context.Context, mc madeCall, row map[string]any, eng *engine.Engine) bool {
 	root, ok := r.stateDir()
 	if !ok || !gatewayReady(row) {
 		return false
 	}
 	mc.Next = "snat_list"
 	mc.ID = madeReceiptID(mc.Tool, stringArg(row, "id"))
-	return r.saveMade(readyGatewayDir(root), networkMadeKey(mc), mc, eng)
+	return r.saveMade(ctx, readyGatewayDir(root), networkMadeKey(mc), mc, eng)
 }
 
 // verifyNetworkReceiptSubdirs checks both made/ and observed/ under intentsDir
@@ -1473,7 +1474,7 @@ func (g *networkReservation) reviewMade(ctx context.Context, r *Registry, args m
 				continue // The deletion was confirmed and its receipt retired.
 			}
 			if id := stringArg(row, "id"); id != "" {
-				if !g.readOnly && mc.DeleteOperation == "" && !ready && (g.tool != "snat_create" || r.recordGatewayReady(mc, row, g.engine)) {
+				if !g.readOnly && mc.DeleteOperation == "" && !ready && (g.tool != "snat_create" || r.recordGatewayReady(ctx, mc, row, g.engine)) {
 					forgetMadeOf(g.dirs[0], file.path)
 				}
 				return g.observedAnswer(id, mc.Name == g.name && mc.Target == g.target), nil, false
@@ -1576,7 +1577,7 @@ func findNetworkMade(ctx context.Context, subRoot *os.Root, dir string, entries 
 			}
 			continue
 		}
-		if p == "" || entry.Name() != networkMadeKey(candidate) || !candidate.sameNetworkMaker(eng) {
+		if p == "" || entry.Name() != networkMadeKey(candidate) || !candidate.receiptOwner(ctx, eng, want.ProjectID) {
 			return nil, false, nil
 		}
 		files = append(files, networkMadeFile{candidate, path, b})
@@ -1592,7 +1593,11 @@ func findNetworkMade(ctx context.Context, subRoot *os.Root, dir string, entries 
 // taken. A call by the same name with other arguments is another create,
 // the person's to make: another file. ok false when there is none.
 func (r *Registry) repeatOfMade(ctx context.Context, name string, args map[string]any) (text string, isErr, ok bool) {
-	return r.repeatOfMadeLocked(ctx, name, args, false)
+	text, isErr, ok = r.repeatOfMadeLocked(ctx, name, args, false)
+	if !ok && confirmAttempted(ctx) {
+		return r.resumeAcceptedNetwork(ctx, name, args)
+	}
+	return text, isErr, ok
 }
 
 func (r *Registry) repeatOfMadeLocked(ctx context.Context, name string, args map[string]any, lockHeld bool) (text string, isErr, ok bool) {
@@ -1981,7 +1986,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	if r.projectBound && (name == "cert_issue_le" || name == "dns_zone_create") && nextTool == asyncCreateOperation(name) {
 		opID := strings.TrimSpace(stringArg(step, "operation_id"))
 		grp := groupOf(nextTool)
-		if owner, ok := r.verifySignedOperationReceipt(mc, name, grp, opID, eng); ok && projectscope.SameResourceID(mc.OperationID, opID) {
+		if owner, ok := r.verifySignedOperationReceipt(ctx, mc, name, grp, opID, eng); ok && projectscope.SameResourceID(mc.OperationID, opID) {
 			r.ops.rememberOwner(grp, opID, owner)
 		} else if _, known := r.ops.lookup(grp, opID); !known {
 			// A receipt that fails type, group, project, or MAC validation

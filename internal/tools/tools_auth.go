@@ -1029,7 +1029,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				checks = append(checks, pendingCheck(CheckWarn, found))
 				continue
 			}
-			if !s.settleObservedIntent(in, id, row, eng) {
+			if !s.settleObservedIntent(ctx, in, id, row, eng) {
 				detail := noteFor(in, eng)
 				if found != "" {
 					detail += "; " + strings.TrimSuffix(found, settledRecordSuffix(ctx))

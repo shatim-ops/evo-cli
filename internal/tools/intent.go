@@ -40,6 +40,46 @@ type madeCreateScopeKey struct{}
 
 var madePublishLockTimeout = engine.PreviewLookupTimeout
 
+// markAccepted runs in the sending goroutine, before any follow-up GET.
+// Use the engine captured at open, even when the caller has disconnected.
+func markAccepted(ctx context.Context, operation, resource string) string {
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+	if own == nil || !own.hasOpen {
+		return ""
+	}
+	in := own.open
+	if in.ProjectID == "" {
+		in.ProjectID = own.deletedProject
+	}
+	op, _ := validCloudUUID(operation)
+	id := madeReceiptID(in.Tool, resource)
+	if op == "" && id == "" {
+		return ""
+	}
+	in.AcceptedOperation, in.AcceptedID = op, id
+	in.Sent, in.VerificationPending = true, true
+	if in.SentAt.IsZero() {
+		in.SentAt = clock.Now()
+	}
+	if eng := own.openEngine; eng != nil {
+		in.Key = pinnedMaker(ctx, eng)
+		in.KeyFingerprint = makerFingerprint(eng)
+		in.OperationMAC = networkReceipt(in).operationMAC(eng)
+	}
+	if err := intent.MarkAccepted(context.WithoutCancel(ctx), in); err != nil {
+		fields := map[string]any{"receipt_save_error": clierrors.CodeConfigInvalid}
+		if op != "" {
+			fields["operation_id"] = op
+		}
+		return errAnswer(clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.T("The cloud accepted the request, but evo could not save its receipt.", "Облако приняло запрос, но evo не удалось сохранить квитанцию."),
+			i18n.T("Check the resource before repeating the request.", "Проверьте ресурс перед повторной отправкой запроса."), err), fields)
+	}
+	own.open = in
+	forgetPending(ctx)
+	return ""
+}
+
 // beginIntent writes the intent of a consented call before it goes to the
 // cloud, at the one gate of consent (D35): a process cut between the
 // consent and the cloud's answer leaves it, and the next run names it
@@ -161,7 +201,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	noteStepIntent(ctx, rec.ID)
 	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
 		own.ids = append(own.ids, rec.ID)
-		own.open, own.hasOpen = rec, true
+		own.open, own.hasOpen, own.openEngine = rec, true, eng
 	}
 	forgetPending(ctx)
 	madeScope, _ := ctx.Value(madeCreateScopeKey{}).(string)
@@ -188,6 +228,12 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.Visibility = firstNonEmptyStr(rec.Visibility, own.open.Visibility)
 			rec.LinkedVPCID = firstNonEmptyStr(rec.LinkedVPCID, own.open.LinkedVPCID)
 			rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, own.open.AcceptedID)
+			rec.AcceptedOperation = firstNonEmptyStr(own.open.AcceptedOperation, rec.AcceptedOperation)
+			if len(own.open.OperationMAC) > 0 {
+				rec.OperationMAC = own.open.OperationMAC
+			}
+			rec.KeyFingerprint = firstNonEmptyStr(own.open.KeyFingerprint, rec.KeyFingerprint)
+			rec.VerificationPending = rec.VerificationPending || own.open.VerificationPending
 			rec.Sent = rec.Sent || own.open.Sent
 			rec.SentAt = own.open.SentAt
 			mergeRetainedFIPIntoIntent(&rec, engine.PriorRetainedFIP{
@@ -217,7 +263,14 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			return answer
 		}
-		if c, isCreate := createdOf(name); isCreate && c.id != "" && out.ResourceID != "" {
+		if (rec.Sent || callSent(ctx)) && strings.Contains(answer, `"receipt_save_error"`) {
+			var fields map[string]json.RawMessage
+			if json.Unmarshal([]byte(answer), &fields) == nil && fields["receipt_save_error"] != nil {
+				intent.LeaveSent(rec)
+				return answer
+			}
+		}
+		if c, isCreate := createdOf(name); isCreate && !networkCreate(name) && rec.AcceptedID == "" && c.id != "" && out.ResourceID != "" {
 			rec.AcceptedID = out.ResourceID
 		}
 		if groupOf(name) == "s3" {
@@ -226,11 +279,28 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 		}
 		if networkCreate(name) {
-			rec.AcceptedID = madeReceiptID(name, out.ResourceID)
+			rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, madeReceiptID(name, out.ResourceID))
 			if opID, ok := validCloudUUID(out.OperationID); ok {
-				rec.AcceptedOperation = opID
+				rec.AcceptedOperation = firstNonEmptyStr(rec.AcceptedOperation, opID)
 			}
-			rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
+			if len(rec.OperationMAC) == 0 {
+				rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
+			}
+		}
+		if rec.VerificationPending {
+			// A successful publication below hands recovery to the durable
+			// create receipt. Other intermediate answers keep the original intent.
+			_, _, _, publishing := madeGoesOn(name, answer)
+			status := answerStatus(answer)
+			var result map[string]json.RawMessage
+			if isErr {
+				_ = json.Unmarshal([]byte(answer), &result)
+			}
+			refused := string(result[apiRefusedField]) == "true"
+			if !refused && (status == "updating" || !publishing && status != "deleted" && status != "created" && status != "already_deleted") {
+				intent.End(rec, out)
+				return answer
+			}
 		}
 		if r.declOf(name).IntentZoneFromRegion && out.ResourceID != "" {
 			var parsed struct {
@@ -365,7 +435,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 					defer publishLock.Close()
 				}
 			}
-			published := lockErr == nil && r.rememberMade(rec, args, answer, eng)
+			published := lockErr == nil && r.rememberMade(ctx, rec, args, answer, eng)
 			if !published && (networkCreate(name) || rec.Key != nil || madeScope != "") {
 				rec.Sent = true
 				rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, madeReceiptID(name, id), madeReceiptID(name, out.ResourceID))
@@ -2897,7 +2967,7 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 					// Leave the receipt for doctor to verify and close.
 					continue
 				}
-				if r.settleObservedIntent(in, id, row, eng) {
+				if r.settleObservedIntent(ctx, in, id, row, eng) {
 					forgetPending(ctx)
 					continue
 				}
@@ -3052,7 +3122,7 @@ func (r *Registry) closeAsked(ctx context.Context, mine []intent.Intent) {
 	}
 	mcpSession := isMCPConsentSession(ctx)
 	for _, in := range mine {
-		if networkCreate(in.Tool) {
+		if in.VerificationPending || networkCreate(in.Tool) {
 			// A question leaves the evidence available to every process.
 			continue
 		}
@@ -3084,6 +3154,9 @@ func (r *Registry) CutCallAnswered(ctx context.Context, name string, args map[st
 	}
 	r.addressAnswered(args, interrupted)
 	for _, in := range r.cutCalls(ctx, name, args) {
+		if in.VerificationPending {
+			continue
+		}
 		// Answered, not known: the line stays unknown (closeAsked).
 		intent.Close(in, history.Outcome{Result: history.Unknown})
 	}
@@ -5326,4 +5399,128 @@ func embeddedProfile(ctx context.Context) (gateway.ProfileResolver, [16]byte) {
 	return func() (gateway.ProfileTokenSource, string, error) {
 		return eng.Auth.Token, fp, nil
 	}, key
+}
+
+// handOffDelete transfers verification to a durable deletion receipt. The
+// on-disk intent still protects the send until the normal finalizer runs.
+func handOffDelete(ctx context.Context, tool, id string) {
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+	if own != nil && own.hasOpen && own.open.Tool == tool && sameResourceID(own.open.AcceptedID, id) {
+		own.open.VerificationPending = false
+	}
+}
+
+// resumeAcceptedNetwork handles the gap between the successful HTTP response
+// and publication of a service-specific receipt. The create reservation for
+// routes, records and gateways already performs its own inventory check.
+// A repeat in this path can only read the operation, never send a mutation.
+func (r *Registry) resumeAcceptedNetwork(ctx context.Context, tool string, args map[string]any) (string, bool, bool) {
+	group := groupOf(tool)
+	if group != "vpc" && group != "dns" || networkCreate(tool) {
+		return "", false, false
+	}
+	deletion := decls[tool].Delete.arg
+	opTool := asyncCreateOperation(tool)
+	if deletion != "" {
+		opTool = group + "_operation"
+	}
+	if opTool == "" {
+		return "", false, false
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		return "", false, false
+	}
+	name, target := r.intentResource(tool, args)
+	for _, in := range r.pendingIn(ctx, root) {
+		if in.Tool != tool || !in.VerificationPending {
+			continue
+		}
+		if deletion != "" {
+			if !sameResourceID(in.AcceptedID, stringArg(args, deletion)) {
+				continue
+			}
+		} else if in.Name != name || !sameOptionalIntentTarget(in.Target, target) {
+			continue
+		}
+		project := projectscope.Canonical(in.ProjectID)
+		if p := callProject(ctx); p != "" && project != "" && p != project {
+			continue
+		}
+		eng, err := r.engineOfProjectCall(ctx, args)
+		if err != nil || eng == nil {
+			return safeRetryStop(false), true, true
+		}
+		if project != "" && projectscope.Canonical(eng.Config.ProjectID) != project {
+			continue
+		}
+		if in.InFlight() {
+			return safeRetryStop(true), true, true
+		}
+		opID, valid := validCloudUUID(in.AcceptedOperation)
+		if !valid || !networkReceipt(in).sameNetworkMaker(ctx, eng) {
+			return safeRetryStop(false), true, true
+		}
+		if r.projectBound {
+			if project == "" || !r.admitRecordProject(project) {
+				return safeRetryStop(false), true, true
+			}
+			r.ops.rememberOwner(groupOf(opTool), opID, operationOwner{project: project, fingerprint: makerFingerprint(eng)})
+		}
+		op, _ := r.Lookup(opTool)
+		answer, bad := op.Handler(ctx, map[string]any{"operation_id": opID})
+		if bad {
+			return answer, true, true
+		}
+		if !madeOperationMatches(answer, opID, in.AcceptedID) {
+			return safeRetryStop(false), true, true
+		}
+		var result map[string]any
+		if json.Unmarshal([]byte(answer), &result) != nil {
+			return safeRetryStop(false), true, true
+		}
+		if done, _ := result["done"].(bool); done {
+			if msg, code, failed := opFailure(result["error"]); failed {
+				intent.Close(in, history.Outcome{Result: history.Error, Reason: clierrors.CodeAPIError, OperationID: opID})
+				if deletion != "" {
+					text, bad := deleteOperationRefused(ctx, deleteWatch{tool: tool, ref: in.AcceptedID, opID: opID}, msg, code)
+					return text, bad, true
+				}
+				return answer, false, true
+			}
+			if deletion == "" && isOpOKError(result["error"]) {
+				resource := firstNonEmptyStr(in.AcceptedID, stringArg(result, "resource_id"), stringArg(result, "resourceId"))
+				if resource != "" {
+					intent.Close(in, history.Outcome{Result: history.Created, ResourceID: resource, OperationID: opID})
+					return toJSON(map[string]any{"status": "created", decls[tool].Created.id: resource, "operation_id": opID}), false, true
+				}
+			}
+			if deletion != "" && isOpOKError(result["error"]) {
+				intent.Close(in, history.Outcome{Result: history.Deleted, ResourceID: in.AcceptedID, OperationID: opID})
+				// A repeated delete of an absent top-level resource still
+				// reports already_deleted (or NOT_FOUND in a bound project).
+				if decls[tool].Delete.parent == "" {
+					kind := kindVPC
+					if group == "dns" {
+						kind = kindDNSZone
+					}
+					_, err := kind.card(pager.InventoryRead(ctx), &ownerCall{r: r, eng: eng}, in.AcceptedID)
+					if text, bad, gone := r.alreadyDeleted(tool, deletion, in.AcceptedID, err); gone {
+						return text, bad, true
+					}
+				}
+				out := map[string]any{"status": "deleted", "operation_id": opID, deletion: in.AcceptedID}
+				cloudText(out, deletion, "operation_id")
+				return toJSON(out), false, true
+			}
+		}
+		progress := map[string]any{"status": "waiting", "operation_id": opID}
+		if deletion != "" {
+			progress["status"] = "deleting"
+			progress["already_deleting"] = true
+		}
+		nextStep(progress, opTool, map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		return toJSON(progress), false, true
+	}
+	return "", false, false
 }

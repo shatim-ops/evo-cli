@@ -173,6 +173,9 @@ func (s *Registry) planSnatCreate(ctx context.Context, args map[string]any) (*Pl
 			}
 			return lostCreate(ctx, "snat_create", matching, i18n.T("SNAT gateway", "шлюз SNAT"), name, nil, "snat_list", fmt.Errorf(i18n.T("create SNAT gateway: %w", "создание шлюза SNAT: %w"), err))
 		}
+		if failure := markAccepted(ctx, "", stringArg(gw, "id")); failure != "" {
+			return failure, true
+		}
 		m := snatMadeNotes()
 		m.read = matching
 		return madeAnswer(ctx, eng, map[string]any{"nat_gateway": gw}, m)

@@ -229,10 +229,7 @@ func (r *Registry) deletionReceipts(ctx context.Context, create string) []networ
 					return nil
 				}
 			}
-			if projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(eng.Config.ProjectID) || mc.KeyFingerprint == "" || !mc.sameNetworkMaker(eng) {
-				continue
-			}
-			if mc.OperationID != "" && (len(mc.OperationMAC) == 0 || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng))) {
+			if projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(eng.Config.ProjectID) || mc.KeyFingerprint == "" || !mc.sameNetworkMaker(ctx, eng) {
 				continue
 			}
 			if mc.ID == "" && mc.OperationID == "" {
@@ -284,7 +281,7 @@ func (d networkDeletion) previouslySeen(ctx context.Context, id string) bool {
 	if mc.DeleteStartedAt != 0 || mc.DeleteOperation != "" {
 		// A completed create can predate an outstanding DELETE. Its old
 		// observation must not release the active sender's receipt.
-		return mc.deleting(d.eng) && (mc.DeleteOperation != "" || d.finishedDeleteSend(ctx))
+		return mc.ownsDelete(ctx, d.eng) && (mc.DeleteOperation != "" || d.finishedDeleteSend(ctx))
 	}
 	if d.observed {
 		return true
@@ -609,13 +606,13 @@ func (r *Registry) standaloneDeleteScope(ctx context.Context, args map[string]an
 	return eng, projectID, nil
 }
 
-func (r *Registry) newStandaloneDeleteReceipt(eng *engine.Engine, projectID, create, target, id, sender, op string) madeCall {
+func (r *Registry) newStandaloneDeleteReceipt(ctx context.Context, eng *engine.Engine, projectID, create, target, id, sender, op string) madeCall {
 	cleanOp, _ := validCloudUUID(op)
 	mc := madeCall{
 		Tool:            create,
 		Target:          target,
 		ProjectID:       projectID,
-		Key:             eng.Maker(),
+		Key:             pinnedMaker(ctx, eng),
 		KeyFingerprint:  makerFingerprint(eng),
 		ID:              id,
 		DeleteOperation: cleanOp,
@@ -667,7 +664,7 @@ func (r *Registry) standaloneDeletionReceipts(ctx context.Context, create string
 		if err != nil || eng == nil {
 			continue
 		}
-		if mc.KeyFingerprint == "" || !mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
+		if _, ok := r.recoveredOwner(ctx, mc, eng); !ok || len(mc.DeleteMAC) == 0 {
 			continue
 		}
 		receipts = append(receipts, networkDeletion{
@@ -715,7 +712,7 @@ func (r *Registry) loadStandaloneDeleteWithPolicy(ctx context.Context, root stri
 	}
 	if mc.Tool != create || mc.ID != id || mc.Target != target ||
 		projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(projectID) ||
-		!mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
+		!mc.ownsDelete(ctx, eng) {
 		return madeCall{}, nil, false, errors.New(i18n.T("delete receipt does not match this key or route", "квитанция удаления не соответствует этому ключу или маршруту"))
 	}
 	if mc.DeleteSender == deleteSucceededMarker {
@@ -885,7 +882,7 @@ func (r *Registry) recordStandaloneDeleteSucceeded(ctx context.Context, eng *eng
 	}
 	file := filepath.Join(networkDeleteDir(root), fileKey)
 	curData, readErr := config.ReadFileNoFollowLimit(file, maxReceiptFileBytes)
-	doneMC := r.newStandaloneDeleteReceipt(eng, projectID, create, target, id, deleteSucceededMarker, opID)
+	doneMC := r.newStandaloneDeleteReceipt(ctx, eng, projectID, create, target, id, deleteSucceededMarker, opID)
 	if errors.Is(readErr, os.ErrNotExist) {
 		_, writeErr := r.writeStandaloneDeleteLocked(root, rooted, fileKey, doneMC)
 		return writeErr == nil
@@ -899,7 +896,7 @@ func (r *Registry) recordStandaloneDeleteSucceeded(ctx context.Context, eng *eng
 	}
 	if cur.Tool != create || cur.ID != id || cur.Target != target ||
 		projectscope.Canonical(cur.ProjectID) != projectscope.Canonical(projectID) ||
-		!cur.sameNetworkMaker(eng) || !cur.deleting(eng) {
+		!cur.ownsDelete(ctx, eng) {
 		return false
 	}
 	if cur.DeleteSender == deleteSucceededMarker {
@@ -1029,7 +1026,7 @@ func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine
 
 	// Fast in-memory check before touching the filesystem or creating a lock file.
 	r.standaloneDeleteMu.Lock()
-	if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(eng) {
+	if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, eng) {
 		mc := active.mc
 		r.standaloneDeleteMu.Unlock()
 		return answered(deleteProgress(mc, "", "deleting"), false), true
@@ -1073,7 +1070,7 @@ func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine
 		}
 	}
 	r.standaloneDeleteMu.Lock()
-	if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(eng) {
+	if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, eng) {
 		mc := active.mc
 		unlock()
 		return answered(deleteProgress(mc, "", "deleting"), false), true
@@ -1192,7 +1189,7 @@ func (r *Registry) snapshotStandaloneRouteDeletes(ctx context.Context, vpcID str
 		if err != nil || eng == nil {
 			continue
 		}
-		if !mc.sameNetworkMaker(eng) || !mc.deleting(eng) {
+		if _, ok := r.recoveredOwner(ctx, mc, eng); !ok || len(mc.DeleteMAC) == 0 {
 			continue
 		}
 		candidates = append(candidates, standaloneRouteSnapshot{
@@ -1323,7 +1320,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		resolvePending := func(ctx context.Context, d *networkDeletion, priorAnswer string) (string, bool, bool) {
 			previous := d.made
 			if strings.TrimSpace(previous.DeleteOperation) == "" && previous.DeleteStartedAt != 0 {
-				if !previous.deleting(d.eng) {
+				if !previous.ownsDelete(ctx, d.eng) {
 					if priorAnswer != "" {
 						return "", false, false
 					}
@@ -1342,7 +1339,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			// A repeated delete keeps the original operation available across
 			// restarts, including while its first HTTP response is in flight.
 			if strings.TrimSpace(previous.DeleteOperation) != "" {
-				if !previous.deleting(d.eng) {
+				if !previous.ownsDelete(ctx, d.eng) {
 					if priorAnswer != "" {
 						return "", false, false
 					}
@@ -1374,7 +1371,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			fileKey := standaloneDeleteKey(create, standaloneProject, standaloneTarget, id)
 			flightKey := fileKey + "\x00" + makerFingerprint(standaloneEng)
 			r.standaloneDeleteMu.Lock()
-			if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+			if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 				mc := active.mc
 				r.standaloneDeleteMu.Unlock()
 				if priorAnswer != "" {
@@ -1426,13 +1423,13 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				case "already_deleted":
 					for i := range receipts {
 						d := &receipts[i]
-						if d.made.ID == id && d.made.DeleteStartedAt != 0 && d.made.deleting(d.eng) && d.senderActive(ctx, r, tool, args) {
+						if d.made.ID == id && d.made.DeleteStartedAt != 0 && d.made.ownsDelete(ctx, d.eng) && d.senderActive(ctx, r, tool, args) {
 							return answered(deleteProgress(d.made, "", "deleting"), false), nil
 						}
 					}
 					if d, _ := match(ctx, true); d != nil {
 						if _, hasUUIDOp := validCloudUUID(d.made.DeleteOperation); hasUUIDOp {
-							if !d.made.deleting(d.eng) {
+							if !d.made.ownsDelete(ctx, d.eng) {
 								return p, nil
 							}
 							switch state := r.readDeleteOperation(ctx, d.made); state {
@@ -1550,7 +1547,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					if err := lockAcquire(); err != nil {
 						return errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true
 					}
-					if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+					if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 						mc := active.mc
 						unlockAcquire()
 						return deleteProgress(mc, id, "deleting"), false
@@ -1614,7 +1611,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							if err := lockAcquire(); err != nil {
 								return deleteReadProgress(create, standaloneTarget, id), false
 							}
-							if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+							if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 								cur := active.mc
 								unlockAcquire()
 								return deleteProgress(cur, id, "deleting"), false
@@ -1650,7 +1647,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						if err := lockAcquire(); err != nil {
 							return errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true
 						}
-						if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+						if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 							mc := active.mc
 							unlockAcquire()
 							return deleteProgress(mc, id, "deleting"), false
@@ -1709,7 +1706,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					if d != nil {
 						previous := d.made
 						if strings.TrimSpace(previous.DeleteOperation) == "" && previous.DeleteStartedAt != 0 {
-							if !previous.deleting(d.eng) {
+							if !previous.ownsDelete(ctx, d.eng) {
 								unlockAcquire()
 								return safeRetryStop(false), true
 							}
@@ -1721,7 +1718,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							}
 						}
 						if strings.TrimSpace(previous.DeleteOperation) != "" {
-							if !previous.deleting(d.eng) {
+							if !previous.ownsDelete(ctx, d.eng) {
 								unlockAcquire()
 								return safeRetryStop(false), true
 							}
@@ -1742,7 +1739,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								if err := lockAcquire(); err != nil {
 									return deleteReadProgress(create, standaloneTarget, id), false
 								}
-								if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+								if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 									cur := active.mc
 									unlockAcquire()
 									return deleteProgress(cur, id, "deleting"), false
@@ -1758,7 +1755,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 										(prePollDelErr == nil && delErr == nil && bytes.Equal(curDel, prePollDelData))
 								}
 								if madeUnchanged && delUnchanged && genUnchanged {
-									doneMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, deleteSucceededMarker, previous.DeleteOperation)
+									doneMC := r.newStandaloneDeleteReceipt(ctx, standaloneEng, standaloneProject, create, standaloneTarget, id, deleteSucceededMarker, previous.DeleteOperation)
 									if _, writeErr := r.writeStandaloneDeleteLocked(root, rooted, fileKey, doneMC); writeErr == nil {
 										unlockAcquire()
 										d.replace(ctx, nil)
@@ -1786,7 +1783,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 									if json.Unmarshal(curMade, &nextMade) == nil &&
 										nextMade.Tool == create && nextMade.ID == id && nextMade.Target == standaloneTarget &&
 										projectscope.Canonical(nextMade.ProjectID) == projectscope.Canonical(standaloneProject) &&
-										nextMade.sameNetworkMaker(standaloneEng) && nextMade.deleting(standaloneEng) &&
+										nextMade.ownsDelete(ctx, standaloneEng) &&
 										nextMade.DeleteSender != deleteReturnedUnknown {
 										if nextMade.DeleteSender == deleteSucceededMarker {
 											unlockAcquire()
@@ -1813,7 +1810,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							if err := lockAcquire(); err != nil {
 								return errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true
 							}
-							if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+							if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 								cur := active.mc
 								unlockAcquire()
 								return deleteProgress(cur, id, "deleting"), false
@@ -1855,7 +1852,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					standaloneSenders[sender] = struct{}{}
 					standaloneSendersMu.Unlock()
 				}
-				pendingMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, sender, "")
+				pendingMC := r.newStandaloneDeleteReceipt(ctx, standaloneEng, standaloneProject, create, standaloneTarget, id, sender, "")
 				var pendingSnapshot []byte
 				if rooted {
 					var err error
@@ -1995,7 +1992,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				succeededPersisted := !rooted
 				switch {
 				case hasOpAccepted:
-					acceptedMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, "", op)
+					acceptedMC := r.newStandaloneDeleteReceipt(ctx, standaloneEng, standaloneProject, create, standaloneTarget, id, "", op)
 					savedOp = op
 					ownerMC = acceptedMC
 					if rooted {
@@ -2015,7 +2012,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				case !failed && (p.deleteDone || st == "deleted"):
 					// Retain succeeded evidence until reconciled with a fresh complete list.
 					if rooted && updateLockErr == nil {
-						doneMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, deleteSucceededMarker, op)
+						doneMC := r.newStandaloneDeleteReceipt(ctx, standaloneEng, standaloneProject, create, standaloneTarget, id, deleteSucceededMarker, op)
 						if _, writeErr := r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, doneMC); writeErr == nil {
 							succeededPersisted = true
 						}
@@ -2029,7 +2026,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						if updateLockErr != nil {
 							receiptErr = updateLockErr
 						} else {
-							acceptedMC := r.newStandaloneDeleteReceipt(standaloneEng, standaloneProject, create, standaloneTarget, id, deleteAcceptedNoOp, "")
+							acceptedMC := r.newStandaloneDeleteReceipt(ctx, standaloneEng, standaloneProject, create, standaloneTarget, id, deleteAcceptedNoOp, "")
 							_, receiptErr = r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, pendingSnapshot, acceptedMC)
 						}
 					}
@@ -2103,6 +2100,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					nextStep(extra, "vpc_routes", map[string]any{"vpc_id": vpcID})
 					return errAnswer(fmt.Errorf(i18n.T("save delete receipt after DELETE: %w", "сохранение квитанции удаления после DELETE: %w"), receiptErr), extra), true
 				}
+				if !failed && st == "deleting" && rooted && (succeededPersisted || madeBoundOp || !p.deleteDone) {
+					handOffDelete(ctx, tool, id)
+				}
 				return answer, failed
 			}
 			if d == nil {
@@ -2110,7 +2110,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			}
 			previous := d.made
 			if async && strings.TrimSpace(previous.DeleteOperation) == "" && previous.DeleteStartedAt != 0 {
-				if !previous.deleting(d.eng) {
+				if !previous.ownsDelete(ctx, d.eng) {
 					return safeRetryStop(false), true
 				}
 				if d.senderActive(ctx, r, tool, args) ||
@@ -2122,7 +2122,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			// A repeated delete keeps the original operation available across
 			// restarts, including while its first HTTP response is in flight.
 			if async && strings.TrimSpace(previous.DeleteOperation) != "" {
-				if !previous.deleting(d.eng) {
+				if !previous.ownsDelete(ctx, d.eng) {
 					return safeRetryStop(false), true
 				}
 				state := r.readDeleteOperation(ctx, previous)
@@ -2145,8 +2145,11 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			defer cancel()
 			st := answerStatus(answer)
 			if op, ok := validCloudUUID(answerOperationID(answer)); async && ok && (failed || st == "deleting" && !p.deleteDone) {
-				if d.bindDelete(ctx, id, op) && r.projectBound {
-					r.ops.rememberOwner(groupOf(tool), op, d.made.operationOwner())
+				if d.bindDelete(ctx, id, op) {
+					handOffDelete(ctx, tool, id)
+					if r.projectBound {
+						r.ops.rememberOwner(groupOf(tool), op, d.made.operationOwner())
+					}
 				}
 				return answer, failed
 			}
@@ -2223,7 +2226,6 @@ func (r *Registry) settleDeletedSNATIntent(ctx context.Context, eng *engine.Engi
 	if project == "" || (r.projectBound && !r.admitRecordProject(project)) {
 		return
 	}
-	fingerprint := makerFingerprint(eng)
 	var matched []intent.Intent
 	for _, dir := range intent.Dirs(root) {
 		records, err := intent.ReadRecords(dir, func(p string) bool {
@@ -2239,10 +2241,11 @@ func (r *Registry) settleDeletedSNATIntent(ctx context.Context, eng *engine.Engi
 			if in.Counts && !in.Sent && !in.Ended {
 				continue
 			}
-			if in.Key == nil || in.Key.Other(eng.Maker()) {
-				continue
-			}
-			if (r.projectBound || in.KeyFingerprint != "") && !in.SameMaker(eng.Maker(), fingerprint) {
+			if r.projectBound || in.KeyFingerprint != "" {
+				if !networkReceipt(in).receiptOwner(ctx, eng, project) {
+					continue
+				}
+			} else if in.Key == nil || in.Key.Other(eng.Maker()) {
 				continue
 			}
 			if in.AcceptedID != "" && in.AcceptedID != id {
@@ -2526,7 +2529,7 @@ func (mc madeCall) deleteWaitExpired(state deleteOperationState) bool {
 // the original creation remains subject to its own observation and operation.
 func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion, args map[string]any, listedID string, complete bool) (answer string, reviewCreation bool) {
 	mc := d.made
-	if !mc.deleting(d.eng) || mc.DeleteOperation != "" && mc.DeleteOperation == mc.OperationID {
+	if !mc.ownsDelete(ctx, d.eng) || mc.DeleteOperation != "" && mc.DeleteOperation == mc.OperationID {
 		return safeRetryStop(false), false
 	}
 	state := r.readDeleteOperation(ctx, mc)
@@ -2633,7 +2636,7 @@ func (r *Registry) networkOperationProofs(ctx context.Context, create, id string
 	}
 	for _, d := range r.deletionReceipts(ctx, create) {
 		created := d.made.OperationID == id
-		deleted := d.made.DeleteOperation == id && d.made.deleting(d.eng)
+		deleted := d.made.DeleteOperation == id && d.made.ownsDelete(ctx, d.eng)
 		if !created && !deleted {
 			continue
 		}
@@ -2646,7 +2649,7 @@ func (r *Registry) networkOperationProofs(ctx context.Context, create, id string
 		proofs = append(proofs, d)
 	}
 	for _, d := range r.standaloneDeletionReceipts(ctx, create) {
-		if d.made.DeleteOperation != id || !d.made.deleting(d.eng) {
+		if d.made.DeleteOperation != id || !d.made.ownsDelete(ctx, d.eng) {
 			continue
 		}
 		if len(proofs) > 0 && !agree(proofs[0].made, d.made) {

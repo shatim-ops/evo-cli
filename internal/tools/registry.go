@@ -1874,8 +1874,9 @@ type callRecords struct {
 	read    bool
 
 	// open is the record the call opened (beginIntent), with hasOpen.
-	open    intent.Intent
-	hasOpen bool
+	open       intent.Intent
+	openEngine *engine.Engine
+	hasOpen    bool
 	// held is the existing Held record this call continues (goesOn), with hasHeld.
 	// Updated in place when durability markers (such as FloatingIPRetained) are
 	// persisted before a retry write so cutSendOf never overwrites the file with

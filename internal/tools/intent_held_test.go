@@ -866,11 +866,11 @@ func TestUUIDCaseCanonicalization_HeldDeleteAndNetworkStop(t *testing.T) {
 		r.SetStateDir(root)
 
 		recUUID := intent.Intent{Tool: "disk_create", Name: "d-uuid", ProjectID: ownProject, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
-		if !r.rememberMade(recUUID, nil, `{"disk_id":"`+uuidUpper+`","next_tool":"disk_list"}`, eng) {
+		if !r.rememberMade(t.Context(), recUUID, nil, `{"disk_id":"`+uuidUpper+`","next_tool":"disk_list"}`, eng) {
 			t.Fatal("rememberMade uuid failed")
 		}
 		recOpaque := intent.Intent{Tool: "disk_create", Name: "d-opaque", ProjectID: ownProject, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
-		if !r.rememberMade(recOpaque, nil, `{"disk_id":"Disk-Case","next_tool":"disk_list"}`, eng) {
+		if !r.rememberMade(t.Context(), recOpaque, nil, `{"disk_id":"Disk-Case","next_tool":"disk_list"}`, eng) {
 			t.Fatal("rememberMade opaque failed")
 		}
 

@@ -347,6 +347,9 @@ func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (
 			}
 			return lostCreate(ctx, "dns_zone_create", reconcileList, i18n.T("DNS zone", "зона DNS"), name, nil, hint, fmt.Errorf(i18n.T("create zone: %w", "создание зоны: %w"), err))
 		}
+		if failure := markAccepted(ctx, op.ID, op.ResourceID); failure != "" {
+			return failure, true
+		}
 		out := map[string]any{"status": "creating", "visibility": vis, "operation_id": op.ID, "note": i18n.T("Async — poll dns_operation(operation_id); then dns_zones for the id (public zones return a verification_token to delegate).",
 			"Асинхронно — опрашивайте evo dns operation <operation_id>; затем id покажет evo dns zones (у публичной зоны есть verification_token для делегирования).")}
 		// The zone's id is in the create's answer: named at once (fault matrix,
@@ -452,6 +455,9 @@ func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (
 			op, err := cli.DeleteZone(ctx, vis, id)
 			if err != nil {
 				return s.deleteFailed("dns_zone_delete", id, fmt.Errorf(i18n.T("delete zone: %w", "удаление зоны: %w"), err))
+			}
+			if failure := markAccepted(ctx, op.ID, id); failure != "" {
+				return failure, true
 			}
 			return dnsZoneDeleted(ctx, args, cli, vis, id, op)
 		}}, nil
@@ -1061,6 +1067,9 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 			if _, ok := nonPlaceholderCloudID(rawOpID); !ok {
 				return lostCreate(ctx, "dns_record_create", z.records, i18n.T("DNS record", "запись DNS"), key, nil, "dns_records zone_id="+zoneID, fmt.Errorf(i18n.T("create record: %w", "создание записи: %w"), noID("operation")))
 			}
+			if failure := markAccepted(ctx, rawOpID, rawResID); failure != "" {
+				return failure, true
+			}
 			out := map[string]any{"status": "creating", "operation_id": rawOpID}
 			if strings.TrimSpace(rawResID) != "" {
 				out["record_id"] = rawResID
@@ -1127,6 +1136,9 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 			op, err := dnsDeleteRecord(ctx, cli, vis, id)
 			if err != nil {
 				return s.deleteFailed("dns_record_delete", id, fmt.Errorf(i18n.T("delete record: %w", "удаление записи: %w"), err))
+			}
+			if failure := markAccepted(ctx, op.ID, id); failure != "" {
+				return failure, true
 			}
 			read := func(ctx context.Context, operation string) (*dns.Operation, error) {
 				result, err := cli.GetOperation(ctx, operation)

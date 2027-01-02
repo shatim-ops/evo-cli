@@ -171,7 +171,7 @@ func TestNetworkDeleteAfterLostResponse(t *testing.T) {
 					}
 					live = !tc.gone
 				}
-				if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
+				if !r.saveMade(t.Context(), MadeDir(root), networkMadeKey(mc), mc, eng) {
 					t.Fatal("cannot save receipt")
 				}
 				file := filepath.Join(MadeDir(root), networkMadeKey(mc))

@@ -37,7 +37,7 @@ func (r *Registry) networkPreflightError(ctx context.Context, tool string, args 
 		return errResult(cause)
 	}
 	project := projectscope.Canonical(eng.Config.ProjectID)
-	fingerprint := makerFingerprint(eng)
+
 	for _, dir := range intent.Dirs(root) {
 		if ctx.Err() != nil {
 			return errResult(cause)
@@ -50,7 +50,7 @@ func (r *Registry) networkPreflightError(ctx context.Context, tool string, args 
 			if in.Tool != tool || in.Counts && !in.Sent {
 				continue
 			}
-			if (in.KeyFingerprint != "" && in.KeyFingerprint != fingerprint) || !in.SameMaker(eng.Maker(), fingerprint) {
+			if !networkReceipt(in).receiptOwner(ctx, eng, project) {
 				continue
 			}
 			if !possiblySameNetworkTarget(in, args, eng.Config.Region) {
