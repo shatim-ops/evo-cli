@@ -209,7 +209,7 @@ func TestDeleteOperationIDNextRead(t *testing.T) {
 		{"dns_zone_delete", "id", "dns_zone_get", "dns_operation"},
 		{"vpc_delete", "id", "vpc_get", "vpc_operation"},
 	} {
-		for _, raw := range []string{"  ", " " + dnsDeleteOp + " "} {
+		for _, raw := range []string{"", "  ", " " + dnsDeleteOp + " "} {
 			t.Run(tc.tool+"/"+strings.TrimSpace(raw), func(t *testing.T) {
 				faultToolsIsolate(t)
 				f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
@@ -234,6 +234,12 @@ func TestDeleteOperationIDNextRead(t *testing.T) {
 				}
 				m, text, failed := callNamed(t, r, tc.tool, args)
 				next, _ := m["next_args"].(map[string]any)
+				if tc.tool == "vpc_delete" && strings.TrimSpace(raw) == "" {
+					if !failed || m["status"] != "error" || m["reason"] != clierrors.CodeAPIError || !answerOutcomeUnknown(text) || m["operation_id"] != nil || next["operation_id"] != nil {
+						t.Fatalf("expected unknown VPC deletion without an operation ID: %s", text)
+					}
+					return
+				}
 				if failed || m["status"] != "deleting" {
 					t.Fatal(text)
 				}

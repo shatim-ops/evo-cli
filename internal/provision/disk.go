@@ -215,16 +215,45 @@ func (a *CloudRuAdapter) ResizeDisk(ctx context.Context, diskID string, sizeGB i
 	if projectID != "" {
 		path += "?project_id=" + url.QueryEscape(projectID)
 	}
-	resp, err := a.doWithRetry(ctx, http.MethodPut, path, body)
+	resp, err := a.computeRequest(httpretry.SingleSend(ctx), http.MethodPut, path, body, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	data, status, err := httpretry.ReadAPIResponse(resp.Request, resp, maxListBody)
+	if err != nil {
 		return nil, err
 	}
+	var m map[string]any
+	if status != http.StatusOK || json.Unmarshal(data, &m) != nil || !validResizeReply(m, diskID) {
+		return nil, clierrors.UnknownResponseWithID(status, resp.Request.Header.Get(httpretry.RequestIDHeader))
+	}
 	return m, nil
+}
+
+// A resize can return the disk ID, its size, or both. An unrelated
+// object or an error envelope cannot confirm the write.
+func validResizeReply(m map[string]any, diskID string) bool {
+	id, hasID := m["id"]
+	_, hasSize := m["size"]
+	if !hasID && !hasSize || hasID && id != diskID {
+		return false
+	}
+	if s, ok := m["size"].(float64); hasSize && !(ok && s > 0) {
+		return false
+	}
+	switch e := m["error"].(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(e) == ""
+	case map[string]any:
+		return len(e) == 0
+	case []any:
+		return len(e) == 0
+	default:
+		return false
+	}
 }
 
 // DeleteDisk deletes a disk by id.
