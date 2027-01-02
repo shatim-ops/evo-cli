@@ -151,24 +151,45 @@ func newConsole(in io.Reader, out io.Writer, interactive bool) *console {
 	return &console{in: bufio.NewReader(in), out: out, interactive: interactive}
 }
 
-// readLine reads one trimmed line, giving up when ctx is cancelled: the
-// CLI catches SIGINT, so a read that ignores ctx makes Ctrl-C do nothing.
-func (c *console) readLine(ctx context.Context) (string, error) {
+// readLine counts bytes before trimming, excluding LF or CRLF. A zero
+// limit leaves ordinary interactive answers unrestricted.
+func (c *console) readLine(ctx context.Context, maxBytes int) (string, error) {
 	type result struct {
 		line string
 		err  error
 	}
 	ch := make(chan result, 1)
 	go func() {
-		line, err := c.in.ReadString('\n')
-		if err != nil && (err != io.EOF || line == "") {
-			ch <- result{"", err}
-			return
+		var line strings.Builder
+		for ctx.Err() == nil {
+			b, err := c.in.ReadByte()
+			if b == '\n' || (err == io.EOF && line.Len() > 0) {
+				break
+			}
+			if err != nil {
+				ch <- result{"", err}
+				return
+			}
+			if maxBytes > 0 && line.Len() == maxBytes {
+				// Only CR can still be part of a terminator. Otherwise
+				// reject immediately, even if the pipe stays open.
+				if b == '\r' {
+					if next, err := c.in.ReadByte(); err == nil && next == '\n' {
+						break
+					}
+				}
+				ch <- result{"", &config.FileTooLargeError{MaxBytes: int64(maxBytes)}}
+				return
+			}
+			line.WriteByte(b)
 		}
-		ch <- result{strings.TrimSpace(line), nil}
+		ch <- result{strings.TrimSpace(line.String()), nil}
 	}()
 	select {
 	case r := <-ch:
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		return r.line, r.err
 	case <-ctx.Done():
 		fmt.Fprintln(c.out)
@@ -178,7 +199,7 @@ func (c *console) readLine(ctx context.Context) (string, error) {
 
 func (c *console) ask(ctx context.Context, prompt string) (string, error) {
 	fmt.Fprint(c.out, prompt)
-	return c.readLine(ctx)
+	return c.readLine(ctx, 0)
 }
 
 // askSecret reads one line without echo and returns it as typed (without
@@ -265,12 +286,17 @@ func runConfigure(ctx context.Context, opts configureOptions, con *console, prin
 	var secret string
 	switch {
 	case opts.secretStdin:
-		if secret, err = con.readLine(ctx); err != nil {
+		if secret, err = con.readLine(ctx, secretLimit); err != nil {
 			if ctx.Err() != nil {
-				return err
+				return ctx.Err()
 			}
-			return clerrors.Wrap(clerrors.CodeConfigInvalid, i18n.T("no secret on stdin", "в stdin нет секрета"),
-				i18n.T("Pipe the secret into 'evo configure --secret-stdin'", "Подайте секрет на stdin: printf '%s' \"$SECRET\" | evo configure --secret-stdin"), err)
+			if stderrors.Is(err, config.ErrFileTooLarge) {
+				return clerrors.New(clerrors.CodeConfigInvalid,
+					i18n.Tf("--secret-stdin: the first line exceeds %d bytes", "--secret-stdin: первая строка длиннее %d байт", secretLimit), "")
+			}
+			// A reader error may contain input bytes. Keep it out of --verbose.
+			return clerrors.New(clerrors.CodeConfigInvalid, i18n.T("no secret on stdin", "в stdin нет секрета"),
+				i18n.T("Pipe the secret into 'evo configure --secret-stdin'", "Подайте секрет на stdin: printf '%s' \"$SECRET\" | evo configure --secret-stdin"))
 		}
 	case con.interactive:
 		prompt := i18n.T("Secret: ", "Секрет: ")
