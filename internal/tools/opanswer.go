@@ -72,10 +72,13 @@ func (s *Registry) operation(ctx context.Context, tool string, args map[string]a
 	if w := pgInt(args, "wait_seconds", 0); w > 0 {
 		m, err = waitForOpJSON(ctx, min(w, opWaitMaxSeconds), fetch, wording...)
 	} else {
-		m, err = fetch(ctx)
+		m, _, err = OpReader(fetch).readOperation(ctx)
 	}
 	if err != nil {
 		return errResult(err), true
+	}
+	if ctx.Value(createReceiptRead{}) == nil && !isDryRun(ctx) && opTerminal(m) {
+		s.settleAcceptedOperation(ctx, tool, stringArg(args, "operation_id"), m)
 	}
 	addElapsed(m)
 	s.addResourceStatus(ctx, tool, m)

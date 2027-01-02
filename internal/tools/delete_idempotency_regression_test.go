@@ -2795,7 +2795,7 @@ func TestVpcRouteDelete_StaleCallerMadeSuccessPollStopsOnAdvancedGenWithoutNewRe
 				sameOp := base
 				sameOp.DeleteStartedAt += int64(time.Second)
 				sameOp.DeleteMAC = sameOp.deleteMAC(eng)
-				if !r.saveMade(MadeDir(dir), madeKey, sameOp, eng) {
+				if !r.saveMade(t.Context(), MadeDir(dir), madeKey, sameOp, eng) {
 					t.Fatal("failed to rewrite made/ receipt with same DeleteOperation")
 				}
 			},
@@ -2809,7 +2809,7 @@ func TestVpcRouteDelete_StaleCallerMadeSuccessPollStopsOnAdvancedGenWithoutNewRe
 				fresh.DeleteOperation = newDelOp
 				fresh.DeleteStartedAt += int64(time.Second)
 				fresh.DeleteMAC = fresh.deleteMAC(eng)
-				if !r.saveMade(MadeDir(dir), madeKey, fresh, eng) {
+				if !r.saveMade(t.Context(), MadeDir(dir), madeKey, fresh, eng) {
 					t.Fatal("failed to rewrite made/ receipt with new DeleteOperation")
 				}
 			},
@@ -2875,7 +2875,7 @@ func TestVpcRouteDelete_StaleCallerMadeSuccessPollStopsOnAdvancedGenWithoutNewRe
 			mc.OperationMAC = mc.operationMAC(eng)
 			mc.DeleteMAC = mc.deleteMAC(eng)
 			madeKey := networkMadeKey(mc)
-			if !r.saveMade(MadeDir(dir), madeKey, mc, eng) {
+			if !r.saveMade(t.Context(), MadeDir(dir), madeKey, mc, eng) {
 				t.Fatal("failed to save seeded made/ receipt")
 			}
 			madePath := filepath.Join(MadeDir(dir), madeKey)

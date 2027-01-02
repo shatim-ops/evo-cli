@@ -360,7 +360,7 @@ func TestMadeRepeat_CollectionListHTTP404PreservesReceiptAndBlocksSecondPost(t *
 				Canon:          r.canonArgs(tc.tool, tc.args),
 			}
 			ans := fmt.Sprintf(`{"status":"creating","disk":{"id":%q},"subnet_id":%q,"next_tool":%q}`, tc.resID, tc.resID, tc.listTool)
-			if !r.rememberMade(rec, tc.args, ans, eng) {
+			if !r.rememberMade(t.Context(), rec, tc.args, ans, eng) {
 				t.Fatalf("rememberMade failed for %s", tc.tool)
 			}
 
@@ -1074,7 +1074,7 @@ func TestDurableSync_RepeatCallsUnderPersistentEIO(t *testing.T) {
 			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
 			Canon: r.canonArgs("disk_create", map[string]any{"name": "d-sync"}),
 		}
-		if !r.rememberMade(rec, map[string]any{"name": "d-sync"}, fmt.Sprintf(`{"status":"creating","disk":{"id":%q},"next_tool":"disk_list"}`, dskID), eng) {
+		if !r.rememberMade(t.Context(), rec, map[string]any{"name": "d-sync"}, fmt.Sprintf(`{"status":"creating","disk":{"id":%q},"next_tool":"disk_list"}`, dskID), eng) {
 			t.Fatal("rememberMade failed when sync hooks succeed")
 		}
 		if fileSynced.Load() == 0 || dirSynced.Load() == 0 {
@@ -1083,7 +1083,7 @@ func TestDurableSync_RepeatCallsUnderPersistentEIO(t *testing.T) {
 
 		// Injecting EIO on dir sync makes saveMade return false.
 		madeSyncDir = func(string) error { return syscall.EIO }
-		if r.rememberMade(rec, map[string]any{"name": "d-sync"}, fmt.Sprintf(`{"status":"creating","disk":{"id":%q},"next_tool":"disk_list"}`, dskID), eng) {
+		if r.rememberMade(t.Context(), rec, map[string]any{"name": "d-sync"}, fmt.Sprintf(`{"status":"creating","disk":{"id":%q},"next_tool":"disk_list"}`, dskID), eng) {
 			t.Fatal("rememberMade must fail when dir sync returns EIO")
 		}
 		_ = root
@@ -1305,7 +1305,7 @@ func TestMadeRepeat_LegacyKeyCompatibilityAndDiskUUIDArgs(t *testing.T) {
 					NextArgs:       map[string]any{"operation_id": opID},
 					StartedAt:      clock.Now(),
 				}
-				if !r.saveMade(MadeDir(root), legacyKey, mc, eng) {
+				if !r.saveMade(t.Context(), MadeDir(root), legacyKey, mc, eng) {
 					t.Fatal("failed to persist legacy made receipt")
 				}
 
@@ -1359,7 +1359,7 @@ func TestMadeRepeat_LegacyKeyCompatibilityAndDiskUUIDArgs(t *testing.T) {
 					Canon: r2.canonArgs("disk_create", lowerArgs),
 				}
 				ans := fmt.Sprintf(`{"status":"creating","disk":{"id":%q},"next_tool":"disk_list","next_args":{"ids":[%q]}}`, diskID, diskID)
-				if !r2.rememberMade(rec, lowerArgs, ans, eng2) {
+				if !r2.rememberMade(t.Context(), rec, lowerArgs, ans, eng2) {
 					t.Fatal("rememberMade failed")
 				}
 				r2.Wrap("disk_list", func(Handler) Handler {

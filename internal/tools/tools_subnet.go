@@ -223,6 +223,7 @@ func (s *Registry) planSubnetCreate(ctx context.Context, args map[string]any) (*
 	preview.Add("description", req.Description)
 	preview.Price()
 	return &Plan{
+		provenVPCIDs: []string{vpcID},
 		Preview: map[string]any{
 			"message": i18n.Tf("subnet_create creates subnet %q %s in VPC %s.", "subnet_create создаёт подсеть %q %s в VPC %s.",
 				name, req.SubnetAddress, firstNonEmptyStr(vpcName, vpcID)),
@@ -352,6 +353,9 @@ func (s *Registry) planSubnetDelete(ctx context.Context, args map[string]any) (*
 			cloudText(out, "subnet_id")
 			return toJSON(out), false
 		})
+	if vpc := firstNonEmptyStr(stringArg(m, "vpc_id"), stringArg(m, "vpcId")); vpc != "" {
+		p.provenVPCIDs = []string{vpc}
+	}
 	if canDelete, ok := m["can_delete"].(bool); p.Execute != nil && ok && !canDelete {
 		return nil, clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("subnet %s cannot be deleted: Cloud.ru says resources are still in it (can_delete false)",

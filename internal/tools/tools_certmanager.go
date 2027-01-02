@@ -102,6 +102,9 @@ func (s *Registry) planCertIssueLE(ctx context.Context, args map[string]any) (*P
 			}
 			return text, isErr
 		}
+		if failure := markAccepted(ctx, rawOpID, ""); failure != "" {
+			return failure, true
+		}
 		// The operation does not name the certificate; the list does, at once
 		// (fault matrix, process audit 1.2.1).
 		var certID string

@@ -419,7 +419,7 @@ func TestVpcRouteDelete_StandaloneLostResponseAndRestartProtection(t *testing.T)
 			NextArgs:       map[string]any{"operation_id": receiptOperationID},
 		}
 		mc.OperationMAC = mc.operationMAC(eng)
-		if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
+		if !r.saveMade(t.Context(), MadeDir(root), networkMadeKey(mc), mc, eng) {
 			t.Fatal("cannot save made/ receipt")
 		}
 		return eng
@@ -599,7 +599,7 @@ func TestVpcRouteDelete_StandaloneLostResponseAndRestartProtection(t *testing.T)
 			target := "vpc_id=" + faultVPC
 			if receiptKind == "deleting" {
 				fileKey := standaloneDeleteKey("vpc_route_create", raProject, target, resMine)
-				pending := r.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, resMine, in.ID, "")
+				pending := r.newStandaloneDeleteReceipt(t.Context(), eng, raProject, "vpc_route_create", target, resMine, in.ID, "")
 				if _, err := r.writeStandaloneDeleteLocked(root, true, fileKey, pending); err != nil {
 					t.Fatal(err)
 				}
@@ -621,7 +621,7 @@ func TestVpcRouteDelete_StandaloneLostResponseAndRestartProtection(t *testing.T)
 				}
 				mc.OperationMAC = mc.operationMAC(eng)
 				mc.DeleteMAC = mc.deleteMAC(eng)
-				if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
+				if !r.saveMade(t.Context(), MadeDir(root), networkMadeKey(mc), mc, eng) {
 					t.Fatal("cannot save made/ receipt with dead sent-mark")
 				}
 			}
@@ -848,7 +848,7 @@ func TestVpcRoutes_StaleEmptyListDoesNotRetireNewerDeleteReceipt(t *testing.T) {
 	// While GET #1 is in flight, write a newer accepted no-op DELETE receipt.
 	target := "vpc_id=" + faultVPC
 	fileKey := standaloneDeleteKey("vpc_route_create", raProject, target, resMine)
-	newer := r.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, resMine, deleteAcceptedNoOp, "")
+	newer := r.newStandaloneDeleteReceipt(t.Context(), eng, raProject, "vpc_route_create", target, resMine, deleteAcceptedNoOp, "")
 	if _, err := r.writeStandaloneDeleteLocked(root, true, fileKey, newer); err != nil {
 		t.Fatal(err)
 	}
@@ -988,7 +988,7 @@ func TestVpcRouteDelete_NoReceiptMutationWithoutLockOrMatchingGeneration(t *test
 			}
 			heldLock = l
 			eng, _ := reg.engineFor(context.Background(), nil)
-			newer := reg.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, resMine, "", "00000000-0000-4000-8000-000000009999")
+			newer := reg.newStandaloneDeleteReceipt(t.Context(), eng, raProject, "vpc_route_create", target, resMine, "", "00000000-0000-4000-8000-000000009999")
 			newerBytes, _ = reg.writeStandaloneDeleteLocked(root, true, fileKey, newer)
 			// Return 409 definite refusal so the older sender would normally delete its own reservation.
 			http.Error(rec, `{"message":"conflict"}`, http.StatusConflict)
@@ -2113,7 +2113,7 @@ func TestRepeatCertIssueLE_ProjectBoundRejectsForeignServiceReceipt(t *testing.T
 	foreignMC.OperationMAC = foreignMC.operationMAC(eng)
 
 	// 1. Unified validator rejects mismatched tool/group.
-	if _, ok := r.verifySignedOperationReceipt(foreignMC, "cert_issue_le", "cert", opForeign, eng); ok {
+	if _, ok := r.verifySignedOperationReceipt(t.Context(), foreignMC, "cert_issue_le", "cert", opForeign, eng); ok {
 		t.Fatal("verifySignedOperationReceipt accepted a vpc_route_create receipt for cert_issue_le/cert")
 	}
 
@@ -2184,7 +2184,7 @@ func TestRouteDelete_ClearStandaloneDeletePreservesNewerOperationReceipt(t *test
 	}
 	target := "vpc_id=" + faultVPC
 	fileKey := standaloneDeleteKey("vpc_route_create", raProject, target, routeID)
-	mc := r.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, routeID, "", deleteOp)
+	mc := r.newStandaloneDeleteReceipt(t.Context(), eng, raProject, "vpc_route_create", target, routeID, "", deleteOp)
 	raw, err := r.writeStandaloneDeleteLocked(root, true, fileKey, mc)
 	if err != nil {
 		t.Fatal(err)
@@ -2270,7 +2270,7 @@ func TestRouteDelete_MadeSuccessPollPreservesConcurrentNewGeneration(t *testing.
 		}
 		mc.OperationMAC = mc.operationMAC(eng)
 		mc.DeleteMAC = mc.deleteMAC(eng)
-		if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
+		if !r.saveMade(t.Context(), MadeDir(root), networkMadeKey(mc), mc, eng) {
 			t.Fatal("failed to save seeded made/ receipt")
 		}
 
@@ -2328,7 +2328,7 @@ func TestRouteDelete_MadeSuccessPollPreservesConcurrentNewGeneration(t *testing.
 
 	t.Run("pending_generation_B", func(t *testing.T) {
 		runCase(t, func(t *testing.T, r *Registry, eng *engine.Engine, root, target, fileKey string) []byte {
-			newerMC := r.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, routeID, "", newDelOp)
+			newerMC := r.newStandaloneDeleteReceipt(t.Context(), eng, raProject, "vpc_route_create", target, routeID, "", newDelOp)
 			b, err := r.writeStandaloneDeleteLocked(root, true, fileKey, newerMC)
 			if err != nil {
 				t.Fatal(err)
@@ -2396,7 +2396,7 @@ func TestAsyncReceiptRead_IntentSizeLimitContextCancelAndTargetScopedSnapshot(t 
 	for i := 1; i <= 5; i++ {
 		rid := fmt.Sprintf("00000000-0000-4000-8000-00000000a50%d", i)
 		fk := standaloneDeleteKey("vpc_route_create", raProject, target, rid)
-		mc := r.newStandaloneDeleteReceipt(eng, raProject, "vpc_route_create", target, rid, deleteSucceededMarker, fmt.Sprintf("op-%d", i))
+		mc := r.newStandaloneDeleteReceipt(t.Context(), eng, raProject, "vpc_route_create", target, rid, deleteSucceededMarker, fmt.Sprintf("op-%d", i))
 		data, err := r.writeStandaloneDeleteLocked(root, true, fk, mc)
 		if err != nil {
 			t.Fatal(err)
@@ -2619,7 +2619,7 @@ func TestRouteDelete_FinishedDeleteSendHonorsContextCancelAndReleasesLock(t *tes
 	}
 	mc.OperationMAC = mc.operationMAC(eng)
 	mc.DeleteMAC = mc.deleteMAC(eng)
-	if !r.saveMade(MadeDir(root), networkMadeKey(mc), mc, eng) {
+	if !r.saveMade(t.Context(), MadeDir(root), networkMadeKey(mc), mc, eng) {
 		t.Fatal("failed to save seeded made/ receipt")
 	}
 

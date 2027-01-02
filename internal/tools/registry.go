@@ -1874,8 +1874,9 @@ type callRecords struct {
 	read    bool
 
 	// open is the record the call opened (beginIntent), with hasOpen.
-	open    intent.Intent
-	hasOpen bool
+	open       intent.Intent
+	openEngine *engine.Engine
+	hasOpen    bool
 	// held is the existing Held record this call continues (goesOn), with hasHeld.
 	// Updated in place when durability markers (such as FloatingIPRetained) are
 	// persisted before a retry write so cutSendOf never overwrites the file with
@@ -1893,6 +1894,8 @@ type callRecords struct {
 	// releaseLock releases a per-target ReserveTarget lock as soon as the
 	// durable sent mark is persisted on disk.
 	releaseLock func()
+
+	deleteDone bool // DELETE itself returned a successful terminal operation.
 
 	// deletedProject, deletedNames, and deletedParent carry the cloud-verified
 	// canonical project ID, name(s), and optional parent ("arg=id") read by a
@@ -2326,7 +2329,8 @@ func (r *Registry) buildUncheckedTool(t Tool, h Handler) Handler {
 		ctx = withCallAuthPin(ctx)
 		if r.projectBound {
 			boundOnce.Do(func() {
-				bound = r.admitCall(t, r.projectAndRefsTool(t, r.boundToProjects(t, r.intended(t, r.decorateTool(t, h)))))
+				checked := r.boundToProjects(t, r.intended(t, r.decorateTool(t, h)))
+				bound = r.admitCall(t, r.projectAndRefsTool(t, r.reconcileBoundDelete(t, checked)))
 			})
 			return bound(ctx, args)
 		}

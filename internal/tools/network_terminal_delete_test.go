@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ import (
 
 func TestNetworkRetryReadsAcceptedDeleteOutcome(t *testing.T) {
 	for _, resource := range []string{"record", "route"} {
-		for _, scenario := range []string{"recreate", "retry_delete_absent", "retry_delete_refused", "create_after_refusal", "pending", "still_visible", "different_resource", "different_operation", "incomplete_list"} {
+		for _, scenario := range []string{"recreate", "rotated", "rotated_wrong_resource", "rotated_wrong_parent", "retry_delete_absent", "retry_delete_refused", "create_after_refusal", "pending", "still_visible", "different_resource", "different_operation", "incomplete_list"} {
 			t.Run(resource+"/"+scenario, func(t *testing.T) {
 				faultToolsIsolate(t)
 				record := resource == "record"
@@ -70,11 +71,11 @@ func TestNetworkRetryReadsAcceptedDeleteOutcome(t *testing.T) {
 						switch scenario {
 						case "retry_delete_refused", "create_after_refusal":
 							op["error"] = map[string]any{"code": 9, "message": "deletion refused"}
-						case "different_resource":
+						case "different_resource", "rotated_wrong_resource":
 							op["resourceId"] = resForeign
 						case "different_operation":
 							op["id"] = resForeign
-						case "retry_delete_absent":
+						case "retry_delete_absent", "rotated", "rotated_wrong_parent":
 							op["resourceId"] = resMine
 						}
 						_ = json.NewEncoder(w).Encode(op)
@@ -99,10 +100,18 @@ func TestNetworkRetryReadsAcceptedDeleteOutcome(t *testing.T) {
 							http.Error(w, `{"code":5,"message":"record not found"}`, http.StatusNotFound)
 						}
 					case req.URL.Path == "/v1/publicZones":
+						if deletes > 0 && scenario == "rotated_wrong_parent" {
+							io.WriteString(w, `{"zones":[]}`)
+							break
+						}
 						fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example."}]}`, receiptZone)
 					case req.URL.Path == "/v1/privateZones":
 						io.WriteString(w, `{"zones":[]}`)
 					case req.URL.Path == "/v1/vpcs/"+faultVPC:
+						if deletes > 0 && scenario == "rotated_wrong_parent" {
+							fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, ownOther)
+							break
+						}
 						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
 					default:
 						t.Fatalf("unexpected %s %s", req.Method, req.URL)
@@ -118,6 +127,9 @@ func TestNetworkRetryReadsAcceptedDeleteOutcome(t *testing.T) {
 					t.Fatal(reply, deletes)
 				}
 				r = fresh()
+				if strings.HasPrefix(scenario, "rotated") {
+					rotateTestKey(r)
+				}
 				// A bound delete requires a live object to admit its ID. Exercise
 				// already_deleted through the ordinary server's idempotent delete.
 				if scenario != "retry_delete_absent" && scenario != "pending" {
@@ -126,15 +138,25 @@ func TestNetworkRetryReadsAcceptedDeleteOutcome(t *testing.T) {
 				visible = scenario == "retry_delete_refused" || scenario == "create_after_refusal" || scenario == "still_visible"
 				incomplete = scenario == "incomplete_list"
 				switch scenario {
+				case "rotated_wrong_parent", "rotated_wrong_resource":
+					callNamed(t, r, create, createArgs)
+					if posts != 1 || deletes != 1 || madeFiles(t, r) != 1 {
+						t.Fatal("unproven deletion")
+					}
 				case "retry_delete_absent":
 					m, reply, bad := callNamed(t, r, remove, deleteArgs)
 					if bad || m["status"] != "already_deleted" || madeFiles(t, r) != 0 || deletes != 1 || polls != 1 {
 						t.Fatalf("delete: %s, deletes=%d polls=%d receipts=%d", reply, deletes, polls, madeFiles(t, r))
 					}
 					fallthrough
-				case "recreate":
+				case "recreate", "rotated":
 					if _, reply, bad := callNamed(t, r, create, createArgs); bad || polls != 1 || posts != 2 || deletes != 1 {
 						t.Fatalf("recreate: %s, posts=%d deletes=%d polls=%d", reply, posts, deletes, polls)
+					}
+					if scenario == "rotated" {
+						if _, known := r.ops.lookup(groupOf(create), resOther); known {
+							t.Fatal("delete owner published")
+						}
 					}
 				case "create_after_refusal":
 					if m, reply, _ := callNamed(t, r, create, createArgs); m["existing_id"] != resMine || polls != 1 || madeFiles(t, r) != 1 || posts != 1 {

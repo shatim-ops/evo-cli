@@ -53,6 +53,23 @@ type deleteWatch struct {
 // operation. A variable only so that tests can shorten it.
 var deleteOutcomeWait = opWaitMaxSeconds
 
+// acceptedDeleteOutcome saves the receipt before any poll. A completed
+// DELETE response goes through the same resource check as a GET result.
+// With wait=false, deleteOutcome leaves verification to a later call.
+func acceptedDeleteOutcome(ctx context.Context, args map[string]any, w deleteWatch, op any) (string, bool) {
+	initial := opToMap(op)
+	if msg, code, failed := opFailure(initial["error"]); failed {
+		return deleteOperationRefused(ctx, w, msg, code)
+	}
+	if failure := markAccepted(ctx, stringArg(initial, "id"), w.ref); failure != "" {
+		return failure, true
+	}
+	if _, ok := validCloudUUID(w.opID); ok && w.read != nil && initial["done"] == true {
+		w.read = func(context.Context) (map[string]any, error) { return initial, nil }
+	}
+	return deleteOutcome(ctx, args, w)
+}
+
 // deleteOutcome is the answer of the delete w after the wait for its end;
 // with wait=false in the call's args it is deleting at once, reading
 // nothing (a script deleting many keeps its speed; the owner's decision
@@ -86,7 +103,22 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 		readCtx, cancel = context.WithTimeout(ctx, time.Duration(wait)*time.Second)
 		defer cancel()
 	}
-	m, err := waitForOpJSON(readCtx, wait, w.read)
+	options := opWaitText{resourceRead: !strings.HasSuffix(w.next, "_operation")}
+	if w.tool == "dns_record_delete" || w.tool == "vpc_delete" || w.tool == "dns_zone_delete" {
+		options.verify = func(_ context.Context, m map[string]any) (verificationState, error) {
+			var ids []string
+			for _, key := range []string{"resource_id", "resourceId"} {
+				if id := stringArg(m, key); id != "" {
+					ids = append(ids, canonicalResourceIDKey(id))
+				}
+			}
+			if len(ids) == 0 {
+				return Desired, nil
+			}
+			return classifySet(ids, []string{canonicalResourceIDKey(w.ref)}, nil), nil
+		}
+	}
+	m, err := waitForOpJSON(readCtx, wait, w.read, options)
 	// A transport can return the MCP cancellation cause instead of context.Canceled.
 	// Only the caller's cancellation interrupts a started delete; a read timeout leaves it pending.
 	if err != nil && callerErr(ctx) == context.Canceled {
@@ -99,8 +131,11 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 		}
 		return errAnswer(err, fields), true
 	}
-	if err == nil && m != nil {
-		if msg, code, failed := opFailure(m["error"]); failed {
+	if errors.Is(err, errVerificationConflict) {
+		fields["warning"] = err.Error()
+	}
+	if err == nil && m != nil && m["still_running"] != true {
+		if msg, code, failed := opFailure(m["error"]); opTerminal(m) && failed {
 			return deleteOperationRefused(ctx, w, msg, code)
 		}
 		if done, _ := m["done"].(bool); done && isOpOKError(m["error"]) {
@@ -115,7 +150,7 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 // error leaves the earlier create protected while the outcome is unknown.
 func deleteOperationRefused(ctx context.Context, w deleteWatch, msg, code any) (string, bool) {
 	err := deleteRefusal(ctx, w, msg, code)
-	if w.tool == "dns_record_delete" || w.tool == "vpc_route_delete" {
+	if acceptedDelete(w.tool) {
 		return errAnswer(err, map[string]any{apiRefusedField: true}), true
 	}
 	return errResult(err), true

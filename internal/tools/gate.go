@@ -194,6 +194,9 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if p.Execute == nil {
 			return p.answer, p.answerErr
 		}
+		if err := r.pendingMutationConflict(planCtx, name, planArgs, p); err != nil {
+			return errResult(err), true
+		}
 		previewToken, _ := args["preview_token"].(string)
 		var priorSig string
 		var hasPriorSig bool
@@ -333,14 +336,15 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			if p.provenProject != "" || len(p.provenNames) > 0 || p.provenParent != "" {
 				noteDeletedTarget(ctx, p.provenProject, p.provenNames, p.provenParent)
 			}
-			if p.provenVisibility != "" || len(p.provenVPCIDs) > 0 {
+			if p.provenVisibility != "" {
 				noteDeletedTargetScope(ctx, p.provenVisibility, p.provenVPCIDs)
 			}
 		} else {
 			if p.provenProject != "" {
 				noteIntentProject(ctx, p.provenProject)
 			}
-			if p.provenVisibility != "" || len(p.provenVPCIDs) > 0 {
+			// Other planners use VPC IDs only to detect conflicts in memory.
+			if t.Decl.IntentScope != nil {
 				firstVPC := ""
 				if len(p.provenVPCIDs) > 0 {
 					firstVPC = p.provenVPCIDs[0]

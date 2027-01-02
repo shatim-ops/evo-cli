@@ -15,6 +15,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -54,13 +55,13 @@ var opTerminalStates = map[string]bool{
 }
 
 // opTerminal reports whether an operation JSON map looks finished: an explicit
-// done=true, a terminal status/state string, or a non-null error field.
+// done flag takes precedence over contradictory status or error fields.
 func opTerminal(m map[string]any) bool {
 	if m == nil {
 		return false
 	}
-	if b, ok := m["done"].(bool); ok && b {
-		return true
+	if b, ok := m["done"].(bool); ok {
+		return b
 	}
 	for _, k := range []string{"status", "state", "phase"} {
 		if v, ok := m[k].(string); ok && opTerminalStates[strings.ToUpper(strings.TrimSpace(v))] {
@@ -89,7 +90,11 @@ func opToMap(v any) map[string]any {
 
 // opWaitText describes a pending operation when a service returns only a
 // done flag. The progress line and wait note do not change its API fields.
-type opWaitText struct{ pendingState, pendingNote string }
+type opWaitText struct {
+	pendingState, pendingNote string
+	verify                    opVerify
+	resourceRead              bool
+}
 
 // A distinct cause identifies the handler's own deadline while preserving
 // DeadlineExceeded for HTTP clients that return the context's cause.
@@ -97,12 +102,27 @@ var errOperationWaitExpired = errors.Join(context.DeadlineExceeded)
 
 // waitForOpJSON polls for the caller's time limit or the remaining MCP budget,
 // whichever comes first. The *_operation tools cap their wait_seconds argument.
-func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Context) (map[string]any, error), wording ...opWaitText) (map[string]any, error) {
+func waitForOpJSON(ctx context.Context, waitSeconds int, fetch OpReader, wording ...opWaitText) (map[string]any, error) {
+	var options opWaitText
+	if len(wording) > 0 {
+		options = wording[0]
+	}
+	tracker := OpTracker{Read: fetch, Verify: options.verify}
 	pollCtx, cancel := callCtx(ctx)
 	defer cancel()
+	if !options.resourceRead {
+		// Resource watches retain the transport policy of their service.
+		pollCtx = httpretry.Once(pollCtx)
+	}
 	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
 	if until, bounded := pollCtx.Deadline(); bounded && until.Before(deadline) {
 		deadline = until
+	}
+	firstRead := pollCtx
+	if waitSeconds > 0 {
+		var stop context.CancelFunc
+		pollCtx, stop = context.WithDeadlineCause(pollCtx, deadline, errOperationWaitExpired)
+		defer stop()
 	}
 	// cut: the budget, not the caller, ended a read or the sleep.
 	cut := func() bool {
@@ -116,12 +136,26 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Cont
 	})
 	defer wait.Done()
 	note := fmt.Sprintf("not done after waiting %d s; call again (wait_seconds) to keep waiting", waitSeconds)
-	if len(wording) > 0 {
-		note = wording[0].pendingNote
+	if options.pendingNote != "" {
+		note = options.pendingNote
 	}
 	var last map[string]any
+	failures := 0
 	for {
-		m, err := fetch(pollCtx)
+		if err := pollCtx.Err(); err != nil && (last != nil || failures > 0) {
+			if last != nil && cut() {
+				return stillRunning(last, note), nil
+			}
+			return last, err
+		}
+		readCtx := pollCtx
+		if firstRead != nil {
+			readCtx = firstRead
+			firstRead = nil
+		}
+		m, verification, meta, err := tracker.poll(readCtx, options.resourceRead)
+		now := time.Now()
+		remaining := deadline.Sub(now)
 		if err != nil {
 			if cut() {
 				if last != nil {
@@ -133,18 +167,37 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch func(context.Cont
 					return nil, pollCtx.Err()
 				}
 			}
-			return last, err
+			failures++
+			if options.resourceRead || failures >= 5 || !temporaryOpRead(err) || waitSeconds <= 0 || pollCtx.Err() != nil {
+				return last, err
+			}
+			backoff := min(opWaitFirstDelay, 250*time.Millisecond) << (failures - 1)
+			retryAfter := max(meta.RetryAfter, meta.RetryAt.Sub(now))
+			backoff = max(backoff, retryAfter)
+			if remaining <= backoff {
+				if last != nil && retryAfter > 0 {
+					return stillRunning(last, note), nil
+				}
+				return last, err
+			}
+			if sleepErr := sleepShowing(pollCtx, backoff, wait); sleepErr != nil {
+				if last != nil && cut() {
+					return stillRunning(last, note), nil
+				}
+				return last, sleepErr
+			}
+			continue
 		}
+		failures = 0
 		last = m
-		if opTerminal(m) {
+		if verification == Desired {
 			return m, nil
 		}
 		state := opState(m)
-		if len(wording) > 0 {
-			state = wording[0].pendingState
+		if options.pendingState != "" {
+			state = options.pendingState
 		}
 		wait.State(state)
-		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			return stillRunning(m, note), nil
 		}

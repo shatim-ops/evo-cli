@@ -1296,7 +1296,7 @@ func TestD119_LegacyAndAcceptedReceiptsRequireCompleteList(t *testing.T) {
 		}{
 			{"accepted_404_after_grace_incomplete_list", madeListGrace + 5*time.Minute, nil, http.StatusNotFound},
 			{"accepted_past_max_age_incomplete_list", madeMaxAge + time.Hour, map[string]any{"id": receiptOperationID, "done": false}, 0},
-			{"accepted_failed_incomplete_list", 0, map[string]any{"id": receiptOperationID, "done": false, "error": map[string]any{"code": 7, "message": "refused"}}, 0},
+			{"accepted_failed_incomplete_list", 0, map[string]any{"id": receiptOperationID, "done": true, "error": map[string]any{"code": 7, "message": "refused"}}, 0},
 		} {
 			t.Run(evidence+"/"+tc.name, func(t *testing.T) {
 				t.Setenv(config.EnvConfigDir, t.TempDir())

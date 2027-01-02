@@ -575,10 +575,11 @@ func (s *Registry) settleNetworkStepIntent(ctx context.Context, job *stack.Job, 
 				continue
 			}
 			if eng != nil && in.Key != nil {
-				if in.Key.Other(eng.Maker()) {
-					continue
-				}
-				if (s.projectBound || in.KeyFingerprint != "") && !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
+				if s.projectBound || in.KeyFingerprint != "" {
+					if !networkReceipt(in).receiptOwner(ctx, eng, project) {
+						continue
+					}
+				} else if in.Key.Other(eng.Maker()) {
 					continue
 				}
 			} else if s.projectBound {

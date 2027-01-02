@@ -14,7 +14,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -137,7 +136,7 @@ func networkTargetsOverlap(tool, name, target, oldName, oldTarget string) bool {
 
 // settleObservedIntent publishes retry evidence before closing a recovered
 // create. A failed publication must leave the original intent open.
-func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[string]any, eng *engine.Engine) bool {
+func (r *Registry) settleObservedIntent(ctx context.Context, in intent.Intent, id string, row map[string]any, eng *engine.Engine) bool {
 	if in.Tool == "snat_create" {
 		project := projectscope.Canonical(in.ProjectID)
 		if project == "" {
@@ -157,7 +156,7 @@ func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[str
 		if mc.StartedAt.IsZero() {
 			mc.StartedAt = clock.Now()
 		}
-		if !r.recordGatewayReady(mc, row, eng) {
+		if !r.recordGatewayReady(ctx, mc, row, eng) {
 			return false
 		}
 	}
@@ -175,10 +174,10 @@ func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[str
 				// unversioned receipt for conservative matching by scope.
 				mc.ArgsVersion = 0
 				key := madeFingerprintKey(in.Print)
-				if key == "" || !r.saveMade(MadeDir(root), key, mc, eng) {
+				if key == "" || !r.saveMade(ctx, MadeDir(root), key, mc, eng) {
 					return false
 				}
-			} else if !r.publishMade(MadeDir(root), mc, eng, false) {
+			} else if !r.publishMade(ctx, MadeDir(root), mc, eng, false) {
 				return false
 			}
 		}
@@ -741,11 +740,11 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				continue
 			}
 			active := in.InFlight()
-			if in.Counts && !in.Sent && !in.Held && !active && !in.Ended {
+			if in.Counts && !in.Sent && !in.Held && !active && !in.Ended && !in.VerificationPending && in.AcceptedID == "" && in.AcceptedOperation == "" {
 				continue
 			}
 			legacy := in.ProjectID == ""
-			if in.KeyFingerprint != "" && in.KeyFingerprint != fingerprint || !in.SameMaker(g.engine.Maker(), fingerprint) {
+			if !networkReceipt(in).receiptOwner(ctx, g.engine, g.project) {
 				return safeRetryStop(false)
 			}
 			if active || in.Held {
@@ -760,7 +759,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			}
 			in.Target = canonicalNetworkTarget(in.Target)
 			if legacy && (full && (in.Name != g.name || in.Target != g.target) ||
-				!slices.Equal(in.Parties, r.partiesOf(ctx, g.tool, args))) {
+				classifySet(in.Parties, r.partiesOf(ctx, g.tool, args), nil) != Desired) {
 				return safeRetryStop(false)
 			}
 			if legacy {
@@ -850,7 +849,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			}
 			if id != "" {
 				if !g.readOnly {
-					if !r.settleObservedIntent(in, id, row, g.engine) {
+					if !r.settleObservedIntent(ctx, in, id, row, g.engine) {
 						return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
 					}
 					forgetPending(ctx)

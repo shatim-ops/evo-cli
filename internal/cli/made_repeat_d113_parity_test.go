@@ -458,12 +458,12 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		pendingVis     string
-		clearReceiptID bool
+		omitResourceID bool
 	}{
-		{name: "public_pending_private_same_name_exists", pendingVis: "public", clearReceiptID: false},
-		{name: "public_pending_no_id_private_same_name_exists", pendingVis: "public", clearReceiptID: true},
-		{name: "private_pending_public_same_name_exists", pendingVis: "private", clearReceiptID: false},
-		{name: "private_pending_no_id_public_same_name_exists", pendingVis: "private", clearReceiptID: true},
+		{name: "public_pending_private_same_name_exists", pendingVis: "public", omitResourceID: false},
+		{name: "public_pending_no_id_private_same_name_exists", pendingVis: "public", omitResourceID: true},
+		{name: "private_pending_public_same_name_exists", pendingVis: "private", omitResourceID: false},
+		{name: "private_pending_no_id_public_same_name_exists", pendingVis: "private", omitResourceID: true},
 	} {
 		for _, surface := range []string{"cli_yes", "mcp_confirmed"} {
 			t.Run("dns_visibility_"+tc.name+"/"+surface, func(t *testing.T) {
@@ -475,6 +475,10 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 
 				var mu sync.Mutex
 				posts := 0
+				operation := `{"id":"` + opID + `","resourceId":"` + zoneID + `","done":false}`
+				if tc.omitResourceID {
+					operation = `{"id":"` + opID + `","done":false}`
+				}
 				inner := w.rt.extra
 				w.rt.extra = func(r *http.Request) (*http.Response, error) {
 					if r.URL.Host == "dns.api.cloud.ru" {
@@ -499,10 +503,10 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 							mu.Lock()
 							posts++
 							mu.Unlock()
-							_, _ = io.WriteString(rec, `{"id":"`+opID+`","resourceId":"`+zoneID+`","done":false}`)
+							_, _ = io.WriteString(rec, operation)
 							return rec.Result(), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/"+opID:
-							_, _ = io.WriteString(rec, `{"id":"`+opID+`","resourceId":"`+zoneID+`","done":false}`)
+							_, _ = io.WriteString(rec, operation)
 							return rec.Result(), nil
 						}
 					}
@@ -538,34 +542,6 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 				}
 				if got := countMade(w.dir); got != 1 {
 					t.Fatalf("expected 1 made receipt after initial create, got %d", got)
-				}
-				if tc.clearReceiptID {
-					entries, err := os.ReadDir(tools.MadeDir(w.dir))
-					if err != nil {
-						t.Fatal(err)
-					}
-					for _, e := range entries {
-						if !strings.HasSuffix(e.Name(), ".json") {
-							continue
-						}
-						p := filepath.Join(tools.MadeDir(w.dir), e.Name())
-						raw, err := os.ReadFile(p)
-						if err != nil {
-							t.Fatal(err)
-						}
-						var m map[string]any
-						if err := json.Unmarshal(raw, &m); err != nil {
-							t.Fatal(err)
-						}
-						delete(m, "id")
-						updated, err := json.Marshal(m)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if err := os.WriteFile(p, updated, 0o600); err != nil {
-							t.Fatal(err)
-						}
-					}
 				}
 
 				// Step 2: repeat past madeMaxAge while same-name zone exists ONLY in opposite visibility.

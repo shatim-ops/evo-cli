@@ -456,7 +456,7 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 	if len(warnings) > 0 {
 		out["warnings"] = warnings
 	}
-	return &Plan{createProject: cli.ProjectID(), createRequest: body, Preview: out, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{createProject: cli.ProjectID(), provenVPCIDs: []string{vpcID}, createRequest: body, Preview: out, Execute: func(ctx context.Context) (string, bool) {
 		op, err := cli.CreateNLB(ctx, body)
 		if err != nil || op.ID == "" {
 			if err == nil {

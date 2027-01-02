@@ -115,6 +115,9 @@ func (s *Registry) planVpcCreate(ctx context.Context, args map[string]any) (*Pla
 			}
 			return lostCreate(ctx, "vpc_create", list, "VPC", name, nil, "vpc_list", fmt.Errorf(i18n.T("create vpc: %w", "создание vpc: %w"), err))
 		}
+		if failure := markAccepted(ctx, op.ID, op.ResourceID); failure != "" {
+			return failure, true
+		}
 		out := map[string]any{"status": "creating", "operation_id": op.ID, "note": i18n.T("Async — poll vpc_operation(operation_id); then vpc_get for the status.",
 			"Асинхронно — опрашивайте evo vpc operation <operation_id>; затем статус покажет evo vpc get.")}
 		// The VPC's id is in the create's answer: named at once (fault matrix,
@@ -167,7 +170,8 @@ func (s *Registry) planVpcDelete(ctx context.Context, args map[string]any) (*Pla
 			if err != nil {
 				return s.deleteFailed("vpc_delete", id, fmt.Errorf(i18n.T("delete vpc: %w", "удаление vpc: %w"), err))
 			}
-			return deleteOutcome(ctx, args, opWatch("vpc_delete", id, map[string]any{"id": id}, op.ID, "vpc_operation", cli.GetOperation))
+			watch := opWatch("vpc_delete", id, map[string]any{"id": id}, op.ID, "vpc_operation", cli.GetOperation)
+			return acceptedDeleteOutcome(ctx, args, watch, op)
 		})
 	// Only this plan's card can supply its preview. Leave incomplete
 	// cards to namedProject's usual lookup and warning.
@@ -328,6 +332,9 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 		if _, ok := nonPlaceholderCloudID(rawOpID); !ok {
 			return lostCreate(ctx, "vpc_route_create", list, i18n.T("static route", "статический маршрут"), subnet, nil, "vpc_routes vpc_id="+vpcID, fmt.Errorf(i18n.T("create route: %w", "создание маршрута: %w"), noID("operation")))
 		}
+		if failure := markAccepted(ctx, rawOpID, rawResID); failure != "" {
+			return failure, true
+		}
 		out := map[string]any{"status": "creating", "operation_id": rawOpID}
 		if strings.TrimSpace(rawResID) != "" {
 			out["route_id"] = rawResID
@@ -453,7 +460,7 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	if prefix, err := netip.ParsePrefix(stringArg(route, "subnet")); err == nil {
 		provenNames = []string{prefix.Masked().String()}
 	}
-	p := &Plan{provenNames: provenNames, Preview: preview}
+	p := &Plan{provenProject: projectField(view.parent), provenParent: parentRef("vpc_id", vpcID), provenNames: provenNames, Preview: preview}
 	p.Execute = func(ctx context.Context) (string, bool) {
 		op, err := cli.DeleteRoute(ctx, vpcID, routeID)
 		if err != nil {
@@ -473,6 +480,9 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 			diagOpID, _ := validCloudID(op.ID)
 			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: diagOpID}
 			return deleteOperationRefused(ctx, watch, msg, code)
+		}
+		if failure := markAccepted(ctx, opID, routeID); failure != "" {
+			return failure, true
 		}
 		p.deleteDone = opID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
 		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": opID}

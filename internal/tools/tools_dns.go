@@ -347,6 +347,9 @@ func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (
 			}
 			return lostCreate(ctx, "dns_zone_create", reconcileList, i18n.T("DNS zone", "зона DNS"), name, nil, hint, fmt.Errorf(i18n.T("create zone: %w", "создание зоны: %w"), err))
 		}
+		if failure := markAccepted(ctx, op.ID, op.ResourceID); failure != "" {
+			return failure, true
+		}
 		out := map[string]any{"status": "creating", "visibility": vis, "operation_id": op.ID, "note": i18n.T("Async — poll dns_operation(operation_id); then dns_zones for the id (public zones return a verification_token to delegate).",
 			"Асинхронно — опрашивайте evo dns operation <operation_id>; затем id покажет evo dns zones (у публичной зоны есть verification_token для делегирования).")}
 		// The zone's id is in the create's answer: named at once (fault matrix,
@@ -470,7 +473,7 @@ func dnsZoneDeleted(ctx context.Context, args map[string]any, cli *dns.Client, v
 	}
 	w.hintEN = fmt.Sprintf("Check the zone with %s. Remove VPC links with %s. Other links are shown in the console under Evolution DNS → the zone → Links.", get, unlink)
 	w.hintRU = fmt.Sprintf("Проверьте зону с помощью «%s». Для снятия связи с VPC используйте «%s». Остальные связи видны в личном кабинете в разделе Evolution DNS → зона → Связи.", get, unlink)
-	return deleteOutcome(ctx, args, w)
+	return acceptedDeleteOutcome(ctx, args, w, op)
 }
 
 // dnsZoneLinked refuses the delete of a private zone linked to VPCs (D66):
@@ -1061,6 +1064,9 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 			if _, ok := nonPlaceholderCloudID(rawOpID); !ok {
 				return lostCreate(ctx, "dns_record_create", z.records, i18n.T("DNS record", "запись DNS"), key, nil, "dns_records zone_id="+zoneID, fmt.Errorf(i18n.T("create record: %w", "создание записи: %w"), noID("operation")))
 			}
+			if failure := markAccepted(ctx, rawOpID, rawResID); failure != "" {
+				return failure, true
+			}
 			out := map[string]any{"status": "creating", "operation_id": rawOpID}
 			if strings.TrimSpace(rawResID) != "" {
 				out["record_id"] = rawResID
@@ -1117,12 +1123,13 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 	if rName, rType := stringArg(rec, "name"), strings.ToLower(firstNonEmptyStr(stringArg(rec, "type"), stringArg(rec, "record_type"))); rName != "" && rType != "" {
 		provenNames = []string{strings.ToLower(rName) + "\x00" + rType}
 	}
-	provenParent := parentRef("zone_id", firstNonEmptyStr(stringArg(rec, "zoneId"), stringArg(rec, "zone_id")))
+	provenParent := parentRef("zone_id", firstNonEmptyStr(stringArg(rec, vis+"ZoneId"), stringArg(rec, vis+"_zone_id"), stringArg(rec, "zoneId"), stringArg(rec, "zone_id")))
 	return &Plan{
-		provenProject: firstNonEmptyStr(stringArg(rec, "projectId"), stringArg(rec, "project_id")),
-		provenNames:   provenNames,
-		provenParent:  provenParent,
-		Preview:       preview,
+		provenProject:    firstNonEmptyStr(projectField(rec), cli.ProjectID()),
+		provenVisibility: vis,
+		provenNames:      provenNames,
+		provenParent:     provenParent,
+		Preview:          preview,
 		Execute: func(ctx context.Context) (string, bool) {
 			op, err := dnsDeleteRecord(ctx, cli, vis, id)
 			if err != nil {
@@ -1139,9 +1146,6 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 			if watch.next == "dns_record_get" {
 				watch.nextArgs["type"] = vis
 			}
-			if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-				return deleteOperationRefused(ctx, watch, msg, code)
-			}
-			return deleteOutcome(ctx, args, watch)
+			return acceptedDeleteOutcome(ctx, args, watch, op)
 		}}, nil
 }

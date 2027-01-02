@@ -37,6 +37,7 @@ type networkOperationAPI struct {
 	operation      map[string]any
 	opStatus       int
 	incompleteList bool
+	visibleRoute   string
 }
 
 func (a *networkOperationAPI) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -82,7 +83,9 @@ func (a *networkOperationAPI) RoundTrip(req *http.Request) (*http.Response, erro
 	case path == "/v1/publicRecordsSole":
 		_, _ = io.WriteString(out, `{"records":[]}`)
 	case strings.HasSuffix(path, "/routes/static"):
-		if a.incompleteList {
+		if a.visibleRoute != "" {
+			_ = json.NewEncoder(out).Encode(map[string]any{"routes": []any{map[string]any{"id": a.visibleRoute, "subnet": "198.51.100.0/24", "status": "ACTIVE"}}})
+		} else if a.incompleteList {
 			_, _ = io.WriteString(out, `{"routes":[{"subnet":"broken"}]}`)
 		} else {
 			_, _ = io.WriteString(out, `{"routes":[]}`)
@@ -327,6 +330,9 @@ func TestNetworkCreateUnwritableReceiptKeepsSentIntent(t *testing.T) {
 		if _, text, bad := callNamed(t, restarted, "vpc_operation", step); bad || api.polls == 0 {
 			t.Fatalf("bound read of saved operation: %s", text)
 		}
+		if repaired && (len(intent.Pending(intent.Dir(root))) != 0 || madeFiles(t, restarted) != 1) {
+			t.Fatal("terminal receipt was not handed off after storage recovered")
+		}
 	}
 }
 
@@ -500,6 +506,9 @@ func TestNetworkReceiptsRequireTheOriginalAccessKey(t *testing.T) {
 			eng, err := build(over)
 			if eng != nil {
 				eng.Config.ServiceAccountID = "same-account"
+				// Neither credential has a verified subject. Equal profile
+				// strings alone must not authorize the second key.
+				eng.Auth = subToken{}
 				eng.Config.KeyID = key
 			}
 			return eng, err
@@ -529,7 +538,7 @@ func TestNetworkReceiptsRequireTheOriginalAccessKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := intent.Intent{Tool: "snat_create", Name: "evo-n", Target: "availability_zone_id=" + receiptZone, ProjectID: eng.Config.ProjectID, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
-	if other.rememberMade(rec, nil, `{"status":"created","nat_gateway":{"id":"other"}}`, eng) {
+	if other.rememberMade(t.Context(), rec, nil, `{"status":"created","nat_gateway":{"id":"other"}}`, eng) {
 		t.Fatal("another key replaced the receipt")
 	}
 	after, err := os.ReadFile(files[0])
@@ -608,7 +617,8 @@ func TestAcceptedNetworkOperationNeedsFreshConsentToRecreate(t *testing.T) {
 				incomplete bool
 				ask        bool
 			}{
-				{"operation failed", 0, map[string]any{"done": false, "error": map[string]any{"code": 7, "message": "refused"}}, 0, false, true},
+				{"running despite error", 0, map[string]any{"done": false, "error": map[string]any{"code": 7, "message": "refused"}}, 0, false, false},
+				{"operation failed", 0, map[string]any{"done": true, "error": map[string]any{"code": 7, "message": "refused"}}, 0, false, true},
 				{"done and absent after grace", madeListGrace + time.Second, map[string]any{"done": true}, 0, false, true},
 				{"operation missing after grace", madeListGrace + time.Second, nil, http.StatusNotFound, false, true},
 				{"running past lifetime", madeMaxAge + time.Hour, map[string]any{"done": false}, 0, false, true},
