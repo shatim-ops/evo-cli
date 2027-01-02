@@ -72,7 +72,7 @@ func TestProvisionMCP_AnswersWithinBudgetWhenReadsAreSlow(t *testing.T) {
 	r.SetStateDir(dir)
 	r.SetCallBudget(worldBudget)
 	m, text := callWithin(t, func(ctx context.Context) (string, bool) {
-		return r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
+		return withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true})
 	}, worldBudget+readsPastBudget)
 	if !cloud.created.Load() {
 		t.Fatalf("the VM was not created: %s", text)

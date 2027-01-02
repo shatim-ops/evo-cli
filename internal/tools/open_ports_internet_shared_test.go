@@ -136,7 +136,7 @@ func TestD105_ProvisionWithAPortNeedsNoWord(t *testing.T) {
 	if m["status"] != "confirmation_required" {
 		t.Fatalf("provision with a port, no consent: %v, want its question as before", m)
 	}
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "ports": []any{"8080"}, "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "ports": []any{"8080"}, "confirmed": true})
 	m = decode(t, text)
 	if isErr || m["reason"] == clerrors.CodeUsage || strings.Contains(text, allowInternetArg) {
 		t.Fatalf("provision with a port and the consent: %s, want the create as before", text)

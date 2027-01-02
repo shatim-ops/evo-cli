@@ -36,7 +36,7 @@ func TestProvision_ImageMetadataUbuntu2404Unchanged(t *testing.T) {
 	defer cancel()
 	cloud := &ubuntuCloud{cancelCloud{cancel: cancel}}
 	r, dir := cancelRegistry(t, cloud)
-	if _, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true}); !isErr {
+	if _, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true}); !isErr {
 		t.Fatal("ждали ответ об отмене после создания")
 	}
 	meta := cloud.createReq.ImageMetadata

@@ -19,7 +19,7 @@ func TestProvision_EmptyVMIDAdoptedByName(t *testing.T) {
 	cloud := &faultCloud{}
 	r, dir := faultToolsRegistry(t, cloud)
 	cloud.failNth("CreateVM", 1, faultEmpty)
-	text, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, _ := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if len(cloud.liveVMs()) != 1 {
 		t.Fatalf("vms=%v text=%s", cloud.liveVMs(), text)
 	}
@@ -37,7 +37,7 @@ func TestProvision_EmptyVMIDAdoptedByName(t *testing.T) {
 	}
 	vms, _ := cloud.creates()
 	cloud.disarm()
-	text2, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text2, _ := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if v2, _ := cloud.creates(); v2 != vms {
 		t.Fatalf("retry created another VM (%d→%d)\n%s", vms, v2, text2)
 	}

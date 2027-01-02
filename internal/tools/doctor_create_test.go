@@ -287,7 +287,7 @@ func TestDoctorKeepsTheVMIDReceivedBeforeProvisionWasInterrupted(t *testing.T) {
 	if !ok {
 		t.Fatal("missing provision tool")
 	}
-	text, failed := create.Handler(ctx, map[string]any{
+	text, failed := withTestApproval(create.Handler)(ctx, map[string]any{
 		"name": "qa-known", "no_public_ip": true, "confirmed": true,
 		"image_metadata": map[string]any{"public_key": provisionOwnerKey},
 	})

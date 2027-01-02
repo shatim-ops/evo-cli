@@ -501,6 +501,13 @@ type diskCloud struct {
 	madeID    string // the id the create answers; the UUID of d1 when ""
 }
 
+func (*diskCloud) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {
+	return nil, nil
+}
+func (*diskCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
+	return nil, nil
+}
+
 func (*diskCloud) SetToken(string) {}
 func (c *diskCloud) GetDisk(_ context.Context, id string) (map[string]any, error) {
 	return map[string]any{"id": id, "state": c.state()}, nil

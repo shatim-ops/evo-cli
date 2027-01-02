@@ -58,7 +58,7 @@ func (*productCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskTy
 func TestProvision_MissingFieldRefusedBeforeAnyMutation(t *testing.T) {
 	cloud := &productCloud{cancelCloud: cancelCloud{cancel: func() {}}}
 	r, _ := cancelRegistry(t, cloud)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr {
 		t.Fatalf("ждали отказ: %s", text)
 	}
@@ -77,7 +77,7 @@ func TestProvision_MissingFieldRefusedBeforeAnyMutation(t *testing.T) {
 	defer cancel()
 	cloud = &productCloud{cancelCloud: cancelCloud{cancel: cancel}}
 	r, _ = cancelRegistry(t, cloud)
-	r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true,
+	withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true,
 		"image_metadata": map[string]any{"admin_email": "ops@example.test", "name": 42.0}})
 	if cloud.creates != 1 {
 		t.Fatalf("CreateVM не вызван: %v", cloud.mutations)
@@ -100,7 +100,7 @@ func TestProvision_ArgumentRefusals(t *testing.T) {
 			cloud := &productCloud{cancelCloud: cancelCloud{cancel: func() {}}}
 			r, _ := cancelRegistry(t, cloud)
 			args["confirmed"] = true
-			text, isErr := r.handlers["provision"](context.Background(), args)
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 			if !isErr || !strings.Contains(text, "USAGE") {
 				t.Errorf("ответ: %s", text)
 			}
@@ -117,7 +117,7 @@ func TestProvision_ArgumentRefusals(t *testing.T) {
 func TestProvision_PreviewEchoesImagePortsFieldNames(t *testing.T) {
 	cloud := &productCloud{}
 	r, _ := cancelRegistry(t, cloud)
-	text, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "image": "Product 1",
+	text, _ := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "image": "Product 1",
 		"ports": []any{80.0, "53/udp"}, "image_metadata": map[string]any{"admin_email": "secret@example.test"}})
 	if strings.Contains(text, "secret@example.test") {
 		t.Errorf("значение поля в превью: %s", text)

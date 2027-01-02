@@ -505,8 +505,7 @@ func TestVerifiedReadStepRedisRussianFallback(t *testing.T) {
 			case "transport":
 				ctx = WithStepAvailability(ctx, func(tool Tool, _ map[string]any) bool { return tool.Name != "redis_operation" })
 			}
-			create, _ := r.Lookup("redis_create")
-			text, failed := create.Handler(ctx, map[string]any{"name": "cache", "cpu": 2, "ram": 4, "confirmed": true})
+			text, failed := testToolHandler(r, "redis_create")(ctx, map[string]any{"name": "cache", "cpu": 2, "ram": 4, "confirmed": true})
 			var out map[string]any
 			if failed || json.Unmarshal([]byte(text), &out) != nil || out["next_tool"] != "redis_list" ||
 				strings.Contains(text, "evo redis operation") || strings.Contains(text, "redis_operation") ||

@@ -264,7 +264,11 @@ func TestIntentState_HTTP4xxClassificationAgreesAcrossIntentAndTools(t *testing.
 				t.Errorf("HTTP %d: unknown outcome should warn to check disk_list, got: %s", tc.status, text)
 			}
 			// Retry with confirmed=true: 408/500 must ask instead of sending a second POST.
-			m2, text2, _ := callNamed(t, r, "backup_restore", args)
+			retry := callNamed
+			if tc.wantPending == 1 {
+				retry = callWithoutNewApproval
+			}
+			m2, text2, _ := retry(t, r, "backup_restore", args)
 			if posts != tc.wantPosts {
 				t.Errorf("HTTP %d: POST count after retry = %d, want %d (retry answer: %s)", tc.status, posts, tc.wantPosts, text2)
 			}
@@ -584,7 +588,7 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 		})
 		readOnlyIntentDir(t, dir)
 
-		m, text, _ := callNamed(t, r, "backup_restore", map[string]any{"backup_id": brBackup, "name": "restored-inflight", "confirmed": true, "wait": false})
+		m, text, _ := callWithoutNewApproval(t, r, "backup_restore", map[string]any{"backup_id": brBackup, "name": "restored-inflight", "confirmed": true, "wait": false})
 		if m["going_on"] == nil {
 			t.Fatalf("in-flight operation must still report going_on, got: %s", text)
 		}
@@ -645,7 +649,7 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		m, text, _ := callNamed(t, r, "backup_restore", map[string]any{"backup_id": brBackup, "name": "restored-inflight", "confirmed": true, "wait": false})
+		m, text, _ := callWithoutNewApproval(t, r, "backup_restore", map[string]any{"backup_id": brBackup, "name": "restored-inflight", "confirmed": true, "wait": false})
 		if m["going_on"] == nil {
 			t.Fatalf("in-flight operation must still report going_on, got: %s", text)
 		}

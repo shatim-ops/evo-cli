@@ -82,7 +82,7 @@ func TestProvision_NoUndeclaredDryRun(t *testing.T) {
 	}
 	// An undeclared argument is refused before the cloud (release QA,
 	// D-mcp 4), not silently taken or ignored.
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true, "dry_run": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true, "dry_run": true})
 	if !isErr || !strings.Contains(text, "USAGE") || !strings.Contains(text, "1 unknown argument(s)") || cloud.creates != 0 {
 		t.Fatalf("creates = %d, answer %s: an undeclared argument must be refused", cloud.creates, text)
 	}
@@ -108,7 +108,7 @@ func TestQAr3_Provision_VMRecordedBeforeWait(t *testing.T) {
 		}, nil
 	})
 	r.SetStateDir(dir)
-	_, _ = r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	_, _ = withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if cloud.polls == 0 {
 		t.Fatal("provision never waited for the VM")
 	}

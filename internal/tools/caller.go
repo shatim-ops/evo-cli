@@ -42,6 +42,8 @@ import (
 // another one (callTool: the steps of a stack) calls it without one: the
 // person ran the outer tool, not its steps.
 type Caller struct {
+	// ConfirmPreview carries CLI consent outside the MCP argument schema.
+	ConfirmPreview string
 	// Printer receives the engine's output; nil keeps it in the answer.
 	Printer *output.Printer
 	// Progress shows the stages of a long call to the person while it

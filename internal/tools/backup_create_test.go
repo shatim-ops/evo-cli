@@ -346,7 +346,7 @@ func TestBackupCreate_IDBeforeTheWait(t *testing.T) {
 	var lines []string
 	var mu sync.Mutex
 	ctx := context.WithValue(context.Background(), progressKey{}, func(s string) { mu.Lock(); lines = append(lines, s); mu.Unlock() })
-	text, _ := tl.Handler(ctx, map[string]any{"disk_id": bcDisk, "name": "before-change", "confirmed": true})
+	text, _ := withTestApproval(tl.Handler)(ctx, map[string]any{"disk_id": bcDisk, "name": "before-change", "confirmed": true})
 	mu.Lock()
 	defer mu.Unlock()
 	if len(lines) == 0 || !strings.Contains(lines[0], bcNew) || !strings.Contains(lines[0], "is being made") {

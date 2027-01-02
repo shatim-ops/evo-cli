@@ -185,7 +185,7 @@ func TestProvision_NotInStateQuotesSecondVMIDMention(t *testing.T) {
 				r.SetStateDir(dir)
 				r.projectBound = bound
 
-				text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 					"name":           "web",
 					"no_public_ip":   true,
 					"confirmed":      true,

@@ -219,7 +219,7 @@ func faultRun(t *testing.T, c faultMatrixCase, k int, kind string) (faultWorld, 
 	if module, ok := w.(*faultEmbedded); ok {
 		text = module.run(t, ctx, c, r, dir)
 	} else {
-		text, _ = r.handlers[c.tool](ctx, c.args)
+		text, _ = testToolHandler(r, c.tool)(ctx, c.args)
 	}
 	checkNoTerminalCodes(t, c.tool, text)
 	// The world's Timings are milliseconds.
@@ -290,7 +290,7 @@ func TestFault_Matrix(t *testing.T) {
 						checkCreatedID(t, c.tool, text, w)
 						w.disarm()
 						before := contractWrites(w.callLog())
-						again, _ := r.handlers[c.tool](context.Background(), c.args)
+						again, _ := r.handlers[c.tool](WithConsentSession(t.Context(), "retry"), c.args)
 						if module, ok := w.(*faultEmbedded); ok {
 							if contractWrites(w.callLog()) != before {
 								t.Fatal("repeat sent another write")

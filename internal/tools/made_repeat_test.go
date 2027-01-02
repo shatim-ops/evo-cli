@@ -209,7 +209,7 @@ func TestCreate_EveryCreateWhoseAnswerGoesOnIsInTheMigration(t *testing.T) {
 				if !goesOn || next != decls[c.tool].Op.ReadAfter || args["id"] != id || id == "" {
 					t.Fatal(first)
 				}
-				again, _ := r.handlers[c.tool](context.Background(), maps.Clone(c.args))
+				again, _ := testToolHandler(r, c.tool)(context.Background(), maps.Clone(c.args))
 				w.(*faultEmbedded).checkRepeat(t, c, r, dir, again)
 				if contractWrites(w.callLog()) != 1 {
 					t.Fatal("repeat sent another create")
@@ -217,7 +217,7 @@ func TestCreate_EveryCreateWhoseAnswerGoesOnIsInTheMigration(t *testing.T) {
 				return
 			}
 			_, r, _, _, _ := paidCreateWorld(t, c, 1000)
-			first, _ := r.handlers[c.tool](context.Background(), maps.Clone(c.args))
+			first, _ := testToolHandler(r, c.tool)(context.Background(), maps.Clone(c.args))
 			_, _, _, goesOn := madeGoesOn(c.tool, first)
 			// subnet_create's answer in this world is created at once: its
 			// waiting answer is TestSubnetCreate_*'s.
@@ -239,13 +239,13 @@ func TestCreate_ARepeatWhileItsOperationGoesOnSendsNoSecondCreate(t *testing.T) 
 		}
 		t.Run(c.tool, func(t *testing.T) {
 			api, r, _, _, _ := paidCreateWorld(t, c, 1000)
-			first, _ := r.handlers[c.tool](context.Background(), maps.Clone(c.args))
+			first, _ := testToolHandler(r, c.tool)(context.Background(), maps.Clone(c.args))
 			if _, _, _, goesOn := madeGoesOn(c.tool, first); !goesOn {
 				t.Skipf("the first call's answer does not go on in another read: %.600s", first)
 			}
 			ran[c.tool] = true
 			sent := creates(api)
-			text, _ := r.handlers[c.tool](context.Background(), maps.Clone(c.args))
+			text, _ := testToolHandler(r, c.tool)(context.Background(), maps.Clone(c.args))
 			if creates(api) != sent {
 				t.Fatalf("the repeat sent a second create: %d, were %d\n%s", creates(api), sent, text)
 			}

@@ -382,6 +382,11 @@ func completeToolNames(cmd *cobra.Command, args []string, _ string) ([]string, c
 
 // --- tools call ---
 
+func addConfirmPreviewFlag(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Confirm a previous preview", "Подтвердить предыдущее превью"))
+	_ = cmd.RegisterFlagCompletionFunc("confirm-preview", cobra.NoFileCompletions)
+}
+
 func newToolsCallCmd(reg *tools.Registry) *cobra.Command {
 	files := map[string]string{}
 	var (
@@ -400,7 +405,7 @@ func newToolsCallCmd(reg *tools.Registry) *cobra.Command {
 			return runToolsCall(cmd, args[0], argsFile, argsJSON, argPairs, wait, files)
 		},
 	}
-	cmd.Flags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Use the preview_token from a previous preview", "Использовать preview_token из предыдущего превью"))
+	addConfirmPreviewFlag(cmd)
 	cmd.Flags().StringArrayVar(&argPairs, "arg", nil, i18n.T("Tool argument as name=value (repeatable)", "Аргумент инструмента: имя=значение (флаг повторяется)"))
 	cmd.Flags().StringVar(&argsJSON, "args-json", "", i18n.T("Tool arguments as a JSON object", "Аргументы инструмента объектом JSON"))
 	cmd.Flags().StringVar(&argsFile, "args-file", "", i18n.T("Read tool arguments from a JSON file or stdin (-)", "Прочитать аргументы инструмента из файла JSON или stdin (-)"))
@@ -512,6 +517,9 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 			return moduleLookupError(cmd, unknown.Message, unknown.Hint)
 		}
 		return err
+	}
+	if cmd.Flags().Changed("confirm-preview") && flagConfirmPreview == "" && !hasPreviewToken(t) {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("Provide a non-empty --confirm-preview value.", "Укажите непустое значение --confirm-preview."), helpHint(cmd))
 	}
 	if cmd.Flags().Changed("confirm-preview") && (callArgs["preview_token"] != nil || flagConfirmPreview == "") {
 		return clerrors.New(clerrors.CodeUsage, i18n.T("Pass a non-empty preview_token either as an argument or with --confirm-preview, only once.", "Укажите непустой preview_token один раз, в аргументах или через --confirm-preview."), helpHint(cmd))
@@ -935,13 +943,18 @@ func applyWait(t tools.Tool, wait bool, args map[string]any) error {
 // tool in the words of deploy; 'evo tools call' shows the answer as is.
 // hints word a refusal for the caller (toolError).
 func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[string]any, human bool, hints toolHints) (string, error) {
-	if flagConfirmPreview != "" && args["preview_token"] == nil {
-		if !hasPreviewToken(t) {
+	var stamp string
+	if flagConfirmPreview != "" {
+		if !supportsConfirmPreview(t) {
 			return "", clerrors.New(clerrors.CodeUsage,
 				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))
 		}
-		args["preview_token"] = flagConfirmPreview
+		if hasPreviewToken(t) {
+			args["preview_token"] = flagConfirmPreview
+		} else {
+			stamp = flagConfirmPreview
+		}
 	}
 	var binding string
 	if human && !t.Decl.External {
@@ -958,7 +971,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 	}
 	// The stages of a long call go to stderr as it works (evo vm create:
 	// the wait for the VM); stdout gets only the tool's answer, unchanged.
-	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON})
+	ctx = tools.WithCaller(ctx, &tools.Caller{ConfirmPreview: stamp, Progress: cmdPrinter(cmd).OnStderr(), Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON})
 	opts := confirm.Options{Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON,
 		Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
 
@@ -1099,6 +1112,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			preview.Label = cmdLabel
 		}
 		ask := opts
+		if t.Decl.RequiresConfirmPreview() && (stamp == "" || resp["reason"] == clerrors.CodeConfirmationRequired) {
+			ask.PersonOnly = true
+			ask.NoPrompt = stamp != ""
+			ask.Hint = i18n.T("Review the change and repeat with --yes --confirm-preview and the fingerprint shown.", "Проверьте изменение и повторите команду с --yes --confirm-preview и показанным отпечатком.")
+		}
 		if interrupted != nil {
 			// The question names a call of this tool that was cut with
 			// its outcome unknown: a call now is one more change, and
@@ -1142,6 +1160,16 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 	}
 	if isErr {
+		if t.Decl.RequiresConfirmPreview() {
+			if latest := parseObject(text); latest["status"] == "confirmation_required" {
+				opts.NoPrompt, opts.PersonOnly = true, true
+				opts.Hint = i18n.T("Review the new preview and confirm again.", "Проверьте новое превью и подтвердите снова.")
+				preview := toolPreview(t.Name, latest)
+				preview.Label = cmdLabel
+				_, err := confirm.Ask(ctx, preview, opts)
+				return "", err
+			}
+		}
 		if human && !flagJSON && t.Name == "provision" {
 			if resp := parseObject(text); resp["status"] == "confirmation_required" && resp["preview"] != nil {
 				renderUpdatedPreview(cmd.ErrOrStderr(), t.Name, resp)
@@ -1261,6 +1289,21 @@ func parseObject(text string) map[string]any {
 	return m
 }
 
+func changeLines(resp map[string]any) []string {
+	var lines []string
+	if diff, ok := resp["diff"].([]any); ok {
+		for _, v := range diff {
+			if line, ok := v.(string); ok {
+				lines = append(lines, engine.PreviewText(line))
+			}
+		}
+	}
+	if stamp, _ := resp["confirm_preview"].(string); stamp != "" {
+		lines = append(lines, "--confirm-preview "+engine.PreviewText(stamp))
+	}
+	return lines
+}
+
 // toolPreview turns a confirmation_required answer into a confirm.Preview:
 // the message first, then every other field.
 func toolPreview(name string, resp map[string]any) confirm.Preview {
@@ -1311,6 +1354,11 @@ func toolPreviewForView(name string, resp map[string]any, view string) confirm.P
 		if k != "status" && k != "message" && k != "_untrusted" {
 			rest[k] = v
 		}
+	}
+	if lines := changeLines(resp); len(lines) > 0 {
+		p.Lines = append(p.Lines, lines...)
+		delete(rest, "diff")
+		delete(rest, "confirm_preview")
 	}
 	if lines := deployPortRuleLines(name, rest["port_rules"]); len(lines) > 0 {
 		p.Lines = append(p.Lines, lines...)
@@ -1518,6 +1566,12 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 			p.Lines = append(p.Lines, line)
 		}
 	}
+	if resp["preview_reason"] != nil {
+		if warning, _ := resp["warning"].(string); warning != "" {
+			p.Lines = append(p.Lines, engine.PreviewText(warning))
+		}
+	}
+	p.Lines = append(p.Lines, changeLines(resp)...)
 	p.Lines = append(p.Lines, deployPortRuleLines(name, resp["port_rules"])...)
 	if tok, _ := resp["preview_token"].(string); tok != "" {
 		p.Lines = append(p.Lines, i18n.Tf("preview token: %s", "токен превью: %s", engine.PreviewText(tok)))

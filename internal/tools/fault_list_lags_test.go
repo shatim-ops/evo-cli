@@ -45,9 +45,9 @@ func TestFault_Matrix_ListBehindALostCreate(t *testing.T) {
 			api := w.(*faultAPI)
 			api.lag = lag
 			w.failAt(k, faultLost)
-			first, _ := r.handlers[c.tool](ctx, c.args)
+			first, _ := testToolHandler(r, c.tool)(ctx, c.args)
 			w.disarm()
-			again, _ := r.handlers[c.tool](context.Background(), c.args)
+			again, _ := r.handlers[c.tool](WithConsentSession(t.Context(), "retry"), c.args)
 			cancel()
 			ran++
 			if n := len(w.billed()); n > clean && found[c.tool] == "" {

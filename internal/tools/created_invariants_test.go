@@ -97,6 +97,12 @@ func checkCreatedID(t *testing.T, tool, text string, w faultWorld) {
 	if json.Unmarshal([]byte(text), &res) != nil || res["status"] == "error" || res["reason"] != nil {
 		return
 	}
+	if res["status"] == "confirmation_required" {
+		if len(w.billed()) != 0 {
+			t.Errorf("%s re-asked after creating a billable object: %s", tool, text)
+		}
+		return
+	}
 	id := createdID(tool, res)
 	if id == "" {
 		t.Errorf("(c) %s answered success without the id at %q: %s", tool, decls[tool].Created.id, text)

@@ -73,7 +73,7 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 			t.Cleanup(func() { clock.Now = oldNow })
 			api, r, dir, k, ctx := paidCreateWorld(t, c, 1000)
 			api.failAt(k, faultLost)
-			r.handlers[c.tool](ctx, maps.Clone(c.args))
+			testToolHandler(r, c.tool)(ctx, maps.Clone(c.args))
 			api.disarm()
 			sent := creates(api)
 			if left := intent.Pending(dir); len(left) != 1 || !left[0].Ended {
@@ -86,7 +86,7 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 				other["description"] = "another"
 			}
 			if networkCreate(c.tool) {
-				earlyText, earlyErr := r.handlers[c.tool](context.Background(), other)
+				earlyText, earlyErr := r.handlers[c.tool](WithConsentSession(t.Context(), "retry"), other)
 				var early map[string]any
 				_ = json.Unmarshal([]byte(earlyText), &early)
 				earlyCut, _ := early["interrupted"].(map[string]any)
@@ -95,7 +95,7 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 				}
 				now = now.Add(networkVisibilityWindow + time.Second)
 			}
-			text, isErr := r.handlers[c.tool](context.Background(), other)
+			text, isErr := r.handlers[c.tool](WithConsentSession(t.Context(), "retry"), other)
 			var m map[string]any
 			_ = json.Unmarshal([]byte(text), &m)
 			if !isErr || m["status"] != "confirmation_required" || m["interrupted"] == nil || creates(api) != sent {
@@ -119,13 +119,13 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 				if token == "" {
 					t.Fatal("missing one-use retry confirmation")
 				}
-				r.handlers[c.tool](context.Background(), retry)
+				r.handlers[c.tool](WithConsentSession(t.Context(), "retry"), retry)
 				if creates(api) != sent {
 					t.Fatal("replayed consent sent another request")
 				}
 				retry["retry_confirmation"] = token
 			}
-			r.handlers[c.tool](context.Background(), retry)
+			testToolHandler(r, c.tool)(context.Background(), retry)
 			if creates(api) != sent+1 {
 				t.Errorf("the consented call after the question: create requests %d, want %d", creates(api), sent+1)
 			}
@@ -171,7 +171,7 @@ func TestPaidCreate_WhatIsListedIsNotAskedAbout(t *testing.T) {
 		t.Run(c.tool, func(t *testing.T) {
 			api, r, dir, k, ctx := paidCreateWorld(t, c, 1000)
 			api.failAt(k, faultLost)
-			r.handlers[c.tool](ctx, maps.Clone(c.args))
+			testToolHandler(r, c.tool)(ctx, maps.Clone(c.args))
 			api.disarm()
 			sent := creates(api)
 			if len(intent.Pending(dir)) != 1 {
@@ -181,7 +181,7 @@ func TestPaidCreate_WhatIsListedIsNotAskedAbout(t *testing.T) {
 			api.mu.Lock()
 			api.unlisted = nil
 			api.mu.Unlock()
-			text, _ := r.handlers[c.tool](context.Background(), maps.Clone(c.args))
+			text, _ := r.handlers[c.tool](WithConsentSession(t.Context(), "retry"), maps.Clone(c.args))
 			if strings.Contains(text, `"interrupted"`) || creates(api) != sent {
 				t.Errorf("the repeat once the resource is listed: create requests %d (were %d)\n%s", creates(api), sent, text)
 			}
@@ -219,14 +219,14 @@ func TestPaidCreate_NoRequestSentLeavesNoRecord(t *testing.T) {
 				}
 				api.failAt(k-at, faultCancel)
 				var isErr bool
-				text, isErr = r.handlers[c.tool](ctx, maps.Clone(c.args))
+				text, isErr = testToolHandler(r, c.tool)(ctx, maps.Clone(c.args))
 				api.disarm()
 				cut = isErr && creates(api) == 0
 			}
 			if left := intent.Pending(dir); len(left) != 0 {
 				t.Errorf("a call that sent nothing left a record: %+v\n%s", left, text)
 			}
-			again, _ := r.handlers[c.tool](context.Background(), maps.Clone(c.args))
+			again, _ := testToolHandler(r, c.tool)(context.Background(), maps.Clone(c.args))
 			if strings.Contains(again, `"interrupted"`) || creates(api) != 1 {
 				t.Errorf("the repeat of a call that sent nothing: create requests %d, want 1 and no question\n%s", creates(api), again)
 			}
@@ -446,7 +446,7 @@ func TestPaidCreate_TheQuestionOfAConsentedRepeatCarriesThePreview(t *testing.T)
 				defer func() { clock.Now = oldNow }()
 				api, r, _, k, ctx := paidCreateWorld(t, c, 1000)
 				api.failAt(k, faultLost)
-				r.handlers[c.tool](ctx, maps.Clone(c.args))
+				testToolHandler(r, c.tool)(ctx, maps.Clone(c.args))
 				api.disarm()
 				if networkCreate(c.tool) {
 					now = now.Add(networkVisibilityWindow + time.Second)
@@ -456,7 +456,7 @@ func TestPaidCreate_TheQuestionOfAConsentedRepeatCarriesThePreview(t *testing.T)
 					delete(args, "confirmed")
 				}
 				before := gets(api)
-				text, _ := r.handlers[c.tool](context.Background(), args)
+				text, _ := r.handlers[c.tool](WithConsentSession(t.Context(), "retry"), args)
 				var m map[string]any
 				_ = json.Unmarshal([]byte(text), &m)
 				if m["status"] != "confirmation_required" || m["interrupted"] == nil || creates(api) != 1 {
@@ -467,6 +467,13 @@ func TestPaidCreate_TheQuestionOfAConsentedRepeatCarriesThePreview(t *testing.T)
 			with, readsWith := repeat(true)
 			without, readsWithout := repeat(false)
 			for field, want := range without {
+				if field == "preview_id" {
+					// Independent sessions issue independent consent IDs.
+					if stringArg(with, "preview_id") == "" || with[field] == want {
+						t.Errorf("missing or reused preview id for %s", c.tool)
+					}
+					continue
+				}
 				if field == "interrupted" || field == "message" || field == "pending_operations" || field == "_untrusted" {
 					continue
 				}

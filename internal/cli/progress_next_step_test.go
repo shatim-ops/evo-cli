@@ -1133,7 +1133,7 @@ func TestProgress_LostCreateRecoveredNextStep(t *testing.T) {
 			if !ok {
 				t.Fatalf("tool %q not found", tc.tool)
 			}
-			text, isErr := tl.Handler(context.Background(), tc.args)
+			text, isErr := callWithApproval(tl, context.Background(), tc.args)
 			if isErr {
 				t.Fatalf("%s lostCreate returned error: %s", tc.tool, text)
 			}

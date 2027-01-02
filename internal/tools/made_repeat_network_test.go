@@ -444,7 +444,7 @@ func TestAcceptedSNATReceiptGuardsItsNameAndZone(t *testing.T) {
 		}
 	}
 	api.listedID, api.listedZone = id, receiptZone
-	m, answer, failed = callNamed(t, reg, "snat_create", first)
+	m, answer, failed = callWithoutNewApproval(t, reg, "snat_create", first)
 	if !failed || m["existing_id"] != id || madeFiles(t, reg) != 0 || api.posts != 1 {
 		t.Fatalf("listed: %d posts, %s", api.posts, answer)
 	}
@@ -708,7 +708,7 @@ func TestReadyGatewayRemovedOutsideTheStateDirectory(t *testing.T) {
 			}
 			api.listed = true
 			if evidence == "ready on a later repeat" {
-				if m, text, _ := callNamed(t, r, "snat_create", args); m["existing_id"] == nil {
+				if m, text, _ := callWithoutNewApproval(t, r, "snat_create", args); m["existing_id"] == nil {
 					t.Fatal(text)
 				}
 			}

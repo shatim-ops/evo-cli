@@ -49,7 +49,7 @@ func TestNextStep_VMGoneBetweenTheCallsIsNotMadeAgain(t *testing.T) {
 			cloud.mu.Unlock()
 			r := progressed(budgetComputeRegistry(t, cloud, dir, engine.Timings{}))
 
-			text, isErr := r.handlers[c.tool](context.Background(), c.args)
+			text, isErr := testToolHandler(r, c.tool)(context.Background(), c.args)
 			if isErr {
 				t.Fatalf("%s: %s", c.tool, text)
 			}

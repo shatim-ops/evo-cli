@@ -11075,7 +11075,7 @@ evo tools call <name> [flags]
       --arg stringArray          Аргумент инструмента: имя=значение (флаг повторяется)
       --args-file string         Прочитать аргументы инструмента из файла JSON или stdin (-)
       --args-json string         Аргументы инструмента объектом JSON
-      --confirm-preview string   Использовать preview_token из предыдущего превью
+      --confirm-preview string   Подтвердить предыдущее превью
   -h, --help                     Справка по call
       --wait                     Для инструментов с wait (provision, deploy_apply, удаления) — их аргумент wait, --wait=false отвечает сразу. Для инструментов с wait_seconds (*_operation, stack_status) — ждать конечного состояния, опрашивая с нарастающей паузой до предела инструмента
 ```

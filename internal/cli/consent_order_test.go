@@ -903,7 +903,7 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 			mu.Unlock()
 		}
 		for _, c := range consentCases(tl, base) {
-			if tl.Name == "deploy" {
+			if tl.Name == "deploy" || tl.Decl.Concurrency == tools.ConcurrencySnapshotGuard {
 				// Each independent consent case starts without an unconsumed
 				// preview left behind by the previous case's unconfirmed check.
 				tmp := t.TempDir()

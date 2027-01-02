@@ -77,7 +77,7 @@ const faultCluster = "00000000-0000-4000-8000-0000000000c1"
 func kubeBudget(tool string, args map[string]any) func(t *testing.T) (func(ctx context.Context) (string, bool), func()) {
 	return func(t *testing.T) (func(ctx context.Context) (string, bool), func()) {
 		r := budgeted(kubeWorld(t, `echo "${0##*/}: waiting"; exec sleep 600`))
-		return func(ctx context.Context) (string, bool) { return r.handlers[tool](ctx, args) }, nil
+		return func(ctx context.Context) (string, bool) { return testToolHandler(r, tool)(ctx, args) }, nil
 	}
 }
 
@@ -202,7 +202,7 @@ func computeBudget(tool string, args map[string]any, noDial bool, setup func(t *
 		cloud.slow = true
 		cloud.mu.Unlock()
 		r := budgeted(budgetComputeRegistry(t, cloud, dir, engine.Timings{}))
-		return func(ctx context.Context) (string, bool) { return r.handlers[tool](ctx, args) }, nil
+		return func(ctx context.Context) (string, bool) { return testToolHandler(r, tool)(ctx, args) }, nil
 	}}
 }
 
@@ -212,7 +212,7 @@ func apiBudget(tool string, args map[string]any, made ...faultResource) budgetWa
 	return budgetWait{run: func(t *testing.T) (func(context.Context) (string, bool), func()) {
 		a := &faultAPI{slow: true, made: append([]faultResource(nil), made...)}
 		r := budgeted(budgetAPIRegistry(t, a))
-		return func(ctx context.Context) (string, bool) { return r.handlers[tool](ctx, args) }, nil
+		return func(ctx context.Context) (string, bool) { return testToolHandler(r, tool)(ctx, args) }, nil
 	}}
 }
 
@@ -230,7 +230,7 @@ func vmPowerBudget(tool, state string) budgetWait {
 		cloud.setVMState(vm.ID, state)
 		r := budgeted(budgetComputeRegistry(t, cloud, t.TempDir(), engine.Timings{}))
 		args := map[string]any{"name": "web", "confirmed": true}
-		return func(ctx context.Context) (string, bool) { return r.handlers[tool](ctx, args) }, nil
+		return func(ctx context.Context) (string, bool) { return testToolHandler(r, tool)(ctx, args) }, nil
 	}}
 }
 
@@ -376,7 +376,7 @@ var mcpWaits = map[string]budgetWait{
 	// Named, as a confirmed call without a terminal must (P2).
 	"destroy": computeBudget("destroy", map[string]any{"name": "web", "confirmed": true}, false,
 		func(t *testing.T, r *Registry, _ string) {
-			if text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
+			if text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
 				t.Fatalf("provision before destroy: %s", text)
 			}
 		}),

@@ -28,7 +28,7 @@ func diskAnswer(t *testing.T, call func() (string, bool)) map[string]any {
 func TestDiskCreate_AttachAtTheLimitGoesOnWithDiskAttach(t *testing.T) {
 	r := progressed(budgetAPIRegistry(t, &faultAPI{slow: true}))
 	m := diskAnswer(t, func() (string, bool) {
-		return r.handlers["disk_create"](context.Background(),
+		return withTestApproval(r.handlers["disk_create"])(context.Background(),
 			map[string]any{"name": "data", "size_gb": 10, "attach_to": faultTargetVM, "confirmed": true})
 	})
 	next, _ := m["next_args"].(map[string]any)
@@ -63,7 +63,7 @@ func TestDiskCreate_ReadsTheDiskAfterTheAttach(t *testing.T) {
 	a := &faultAPI{}
 	r := budgetAPIRegistry(t, a)
 	m := diskAnswer(t, func() (string, bool) {
-		return r.handlers["disk_create"](context.Background(),
+		return withTestApproval(r.handlers["disk_create"])(context.Background(),
 			map[string]any{"name": "data", "size_gb": 10, "attach_to": faultTargetVM, "confirmed": true})
 	})
 	id, _ := m["disk_id"].(string)
@@ -90,7 +90,7 @@ func TestDiskCreate_ReadsTheDiskAfterTheAttach(t *testing.T) {
 func TestDiskCreate_AFailedReadAfterTheAttachSaysSo(t *testing.T) {
 	args := map[string]any{"name": "data", "size_gb": 10, "attach_to": faultTargetVM, "confirmed": true}
 	happy := &faultAPI{}
-	_, _ = budgetAPIRegistry(t, happy).handlers["disk_create"](context.Background(), args)
+	_, _ = withTestApproval(budgetAPIRegistry(t, happy).handlers["disk_create"])(context.Background(), args)
 	k := 0
 	for i, op := range happy.callLog() {
 		if strings.HasSuffix(op, "/attach") {
@@ -103,7 +103,7 @@ func TestDiskCreate_AFailedReadAfterTheAttachSaysSo(t *testing.T) {
 	a := &faultAPI{}
 	a.failAt(k, faultReject)
 	m := diskAnswer(t, func() (string, bool) {
-		return budgetAPIRegistry(t, a).handlers["disk_create"](context.Background(), args)
+		return withTestApproval(budgetAPIRegistry(t, a).handlers["disk_create"])(context.Background(), args)
 	})
 	if _, has := m["disk"]; has || !strings.Contains(fmt.Sprint(m["disk_note"]), "not read") {
 		t.Errorf("a failed read after the attach: %v (calls %v)", m, a.callLog())

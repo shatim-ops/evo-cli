@@ -94,7 +94,7 @@ func TestProvision_UnknownImageRefusedBeforePreview(t *testing.T) {
 				for k, v := range tc.args {
 					args[k] = v
 				}
-				text, isErr := r.handlers["provision"](context.Background(), args)
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 				var m map[string]any
 				if err := json.Unmarshal([]byte(text), &m); err != nil {
 					t.Fatalf("answer is not JSON: %v: %s", err, text)
@@ -156,7 +156,7 @@ func TestProvision_ExplicitSubnetRefusedBeforePreview(t *testing.T) {
 					}, nil
 				})
 				r.SetStateDir(t.TempDir())
-				text, isErr := r.handlers["provision"](context.Background(),
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(),
 					map[string]any{"name": "web", "subnet_id": tc.subnetID, "confirmed": confirmed})
 				if !isErr || !strings.Contains(text, tc.want) || !strings.Contains(text, clierrors.CodeConfigInvalid) {
 					t.Errorf("want CONFIG_INVALID «%s» before the question: %s", tc.want, text)
@@ -252,7 +252,7 @@ func TestProvision_UnknownFlavorRefusedBeforePreview(t *testing.T) {
 		t.Run("confirmed="+boolText(confirmed), func(t *testing.T) {
 			cloud := &imageShelfCloud{cancelCloud: cancelCloud{cancel: func() {}}, images: images}
 			r := zoneRegistry(t, cloud, config.Config{ProjectID: "p", Region: "z", KeyID: "k", Secret: "s"})
-			text, isErr := r.handlers["provision"](context.Background(),
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(),
 				map[string]any{"name": "web", "image": "Ubuntu-24.04", "flavor": "lowoct10-2-4", "confirmed": confirmed})
 			var m map[string]any
 			if err := json.Unmarshal([]byte(text), &m); err != nil {
@@ -328,7 +328,7 @@ func TestProvision_EmptyNameRefusedBeforePreview(t *testing.T) {
 			t.Run(fmt.Sprintf("%q/confirmed=%s", name, boolText(confirmed)), func(t *testing.T) {
 				cloud := &imageShelfCloud{cancelCloud: cancelCloud{cancel: func() {}}, images: images}
 				r, _ := cancelRegistry(t, cloud)
-				text, isErr := r.handlers["provision"](context.Background(),
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(),
 					map[string]any{"name": name, "image": "Ubuntu-24.04", "confirmed": confirmed})
 				var m map[string]any
 				if err := json.Unmarshal([]byte(text), &m); err != nil {

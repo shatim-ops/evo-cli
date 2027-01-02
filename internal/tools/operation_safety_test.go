@@ -59,7 +59,11 @@ func TestK8sAddNodePoolOperationWithoutPoolID(t *testing.T) {
 				args["name"] = tc.pool
 			}
 			for attempt := 0; attempt < 2; attempt++ {
-				out, text, failed := callNamed(t, r, "k8s_add_nodepool", args)
+				call := callNamed
+				if attempt == 1 {
+					call = callWithoutNewApproval
+				}
+				out, text, failed := call(t, r, "k8s_add_nodepool", args)
 				next, _ := out["next_args"].(map[string]any)
 				if posts.Load() != 1 || out["nodepool_id"] != nil {
 					t.Fatalf("attempt %d, posts=%d: %s", attempt, posts.Load(), text)

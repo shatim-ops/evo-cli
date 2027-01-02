@@ -58,10 +58,10 @@ func TestFault_Matrix_ListBehindALostCreate_Compute(t *testing.T) {
 			w, r, _ := c.world(t, cancel)
 			w.(lagging).lagBy(lag)
 			w.failAt(k, faultLost)
-			first, _ := r.handlers[c.tool](ctx, c.args)
+			first, _ := testToolHandler(r, c.tool)(ctx, c.args)
 			once := len(w.billed())
 			w.disarm()
-			again, _ := r.handlers[c.tool](context.Background(), c.args)
+			again, _ := r.handlers[c.tool](WithConsentSession(t.Context(), "retry"), c.args)
 			cancel()
 			ran[c.tool]++
 			if n := len(w.billed()); n > clean && found[c.tool] == "" {

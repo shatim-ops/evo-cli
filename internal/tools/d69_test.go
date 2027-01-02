@@ -57,7 +57,7 @@ func TestD69_ProvisionCancelledIsInterrupted(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r, _ := cancelRegistry(t, &cancelCloud{cancel: cancel})
-	text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true})
 	m := decode(t, text)
 	if !isErr || m["reason"] != "INTERRUPTED" || m["vm_id"] != "vm-made" {
 		t.Errorf("want INTERRUPTED with vm_id: %s", text)

@@ -849,7 +849,7 @@ func TestCreatesRequireCompleteServiceResponses(t *testing.T) {
 					}
 					return resp, nil
 				})
-				text, failed := r.handlers[c.tool](context.Background(), c.args)
+				text, failed := testToolHandler(r, c.tool)(context.Background(), c.args)
 				var answer struct{ Reason, Warning string }
 				if err := json.Unmarshal([]byte(text), &answer); err != nil || reads == 0 {
 					t.Fatalf("reads=%d, result=%s", reads, text)

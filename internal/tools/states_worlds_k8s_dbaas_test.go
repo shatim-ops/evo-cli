@@ -244,6 +244,9 @@ func TestStates_K8sAndDBaaS_EveryStateOfTheSpecHasAWorld(t *testing.T) {
 				if !ok {
 					t.Fatalf("k8sDbaasStateRows names %s, which is no tool", toolName)
 				}
+				if tl.Decl.BindsPreview() {
+					tl.Handler = withTestApproval(tl.Handler)
+				}
 				args := k8sDbaasStateArgs(toolName, confirmed)
 				text, isErr, pan := contractCall(tl, args, 5*time.Second)
 				if pan != "" {

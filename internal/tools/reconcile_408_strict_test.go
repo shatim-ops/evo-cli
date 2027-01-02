@@ -88,7 +88,7 @@ func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *tes
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			var listCalls atomic.Int32
+			var posted atomic.Bool
 			rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				rec := httptest.NewRecorder()
 				rec.Header().Set("Content-Type", "application/json")
@@ -96,12 +96,13 @@ func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *tes
 				case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/api/v1/disks/"):
 					_, _ = rec.WriteString(`{"id":"` + diskUUIDLower + `","name":"data","size":10,"state":"available","project_id":"` + raProject + `","availability_zone":{"name":"ru.AZ-1"}}`)
 				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/backups":
-					if listCalls.Add(1) == 1 {
+					if !posted.Load() {
 						_, _ = rec.WriteString(`{"items":[],"total":0}`)
 					} else {
 						_, _ = rec.WriteString(tc.afterList)
 					}
 				case req.Method == http.MethodPost && req.URL.Path == "/api/v1/backups":
+					posted.Store(true)
 					rec.WriteHeader(http.StatusRequestTimeout)
 					_, _ = rec.WriteString(`{"message":"request timeout"}`)
 				default:
@@ -155,7 +156,6 @@ func TestBackupRestore_408WithMultipleDisksKeepsPendingAndReturnsCandidates(t *t
 	const zoneID = "22222222-2222-4333-8444-555555555503"
 	root := t.TempDir()
 	var restorePosts atomic.Int32
-	var listDisksCalls atomic.Int32
 
 	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
@@ -166,7 +166,7 @@ func TestBackupRestore_408WithMultipleDisksKeepsPendingAndReturnsCandidates(t *t
 		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/disk-types":
 			_, _ = rec.WriteString(`{"items":[{"id":"` + diskTypeID + `","name":"SSD"}]}`)
 		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/disks":
-			if listDisksCalls.Add(1) == 1 {
+			if restorePosts.Load() == 0 {
 				_, _ = rec.WriteString(`{"items":[],"total":0}`)
 			} else {
 				now := time.Now().UTC().Format(time.RFC3339)
@@ -217,7 +217,7 @@ func TestBackupRestore_408WithMultipleDisksKeepsPendingAndReturnsCandidates(t *t
 	}
 
 	// Repeat with confirmed=true must ask for confirmation again and send 0 new POSTs.
-	m2, text2, _ := callNamed(t, r, "backup_restore", map[string]any{
+	m2, text2, _ := callWithoutNewApproval(t, r, "backup_restore", map[string]any{
 		"backup_id": backupID,
 		"name":      "restored",
 		"confirmed": true,

@@ -174,7 +174,7 @@ func TestPreview_NamesWhatTheWriteSends(t *testing.T) {
 			fake.reset()
 			newProcess()
 			flagJSON, flagDryRun, flagYes = false, false, false
-			text, _ := tl.Handler(context.Background(), args)
+			text, _ := callWithApproval(tl, context.Background(), args)
 			writes := fake.takeWrites()
 			done()
 			forgetRun(w)

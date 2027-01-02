@@ -49,6 +49,7 @@ type declSnap struct {
 	PlanArg                   string           `json:"plan_arg,omitempty"`
 	Admission                 projectAdmission `json:"admission,omitempty"`
 	StrictVMRef               bool             `json:"strict_vm_ref,omitempty"`
+	Concurrency               Concurrency      `json:"concurrency,omitempty"`
 	BindCreatePreview         bool             `json:"bind_create_preview,omitempty"`
 	Change                    string           `json:"change,omitempty"`
 	Embedded                  bool             `json:"embedded,omitempty"`
@@ -139,7 +140,8 @@ func declsSnapshot() map[string]declSnap {
 			PlanArg:                   tl.Decl.PlanArg,
 			Admission:                 tl.Decl.Admission,
 			StrictVMRef:               tl.Decl.StrictVMRef,
-			BindCreatePreview:         tl.Decl.BindCreatePreview,
+			BindCreatePreview:         tl.Decl.BindsPreview(),
+			Concurrency:               tl.Decl.Concurrency,
 			Change:                    changeSnap(tl.Decl.Change),
 			External:                  tl.Decl.External,
 			Embedded:                  tl.Decl.Embedded,

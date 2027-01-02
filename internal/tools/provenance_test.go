@@ -338,8 +338,7 @@ func TestJournalProvenanceAfterCLICreate(t *testing.T) {
 		t.Run(c.tool, func(t *testing.T) {
 			world := &faultAPI{made: []faultResource{{host: "vpc.api.cloud.ru", path: "/v1/vpcs", ID: faultVPC, Name: "net", before: true}}}
 			r := faultAPIRegistry(t, world)
-			create, _ := r.Lookup(c.tool)
-			answer, failed := create.Handler(WithCaller(context.Background(), &Caller{Yes: true}), c.args)
+			answer, failed := testToolHandler(r, c.tool)(WithCaller(context.Background(), &Caller{Yes: true}), c.args)
 			var result map[string]any
 			if failed || json.Unmarshal([]byte(answer), &result) != nil {
 				t.Fatal(answer)

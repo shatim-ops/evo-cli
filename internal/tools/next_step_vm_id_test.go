@@ -55,7 +55,7 @@ func TestNextStep_VMGoneRefusesWithoutANextStep(t *testing.T) {
 			cloud.mu.Unlock()
 			r := toctouBudgetRegistry(t, cloud, dir)
 			call := func(args map[string]any) (map[string]any, string, bool) {
-				text, isErr := r.handlers[c.tool](context.Background(), args)
+				text, isErr := testToolHandler(r, c.tool)(context.Background(), args)
 				var m map[string]any
 				if err := json.Unmarshal([]byte(text), &m); err != nil {
 					t.Fatalf("not JSON: %s", text)
@@ -115,7 +115,7 @@ func TestNextStep_VMThereIsAdopted(t *testing.T) {
 	cloud.slow = true
 	cloud.mu.Unlock()
 	r := progressed(budgetComputeRegistry(t, cloud, dir, engine.Timings{}))
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	var first map[string]any
 	if err := json.Unmarshal([]byte(text), &first); err != nil || isErr {
 		t.Fatalf("the first call: %s", text)
@@ -141,7 +141,7 @@ func TestNextStep_VMGoneHintAsksForANewConsentAndNamesTheLeftover(t *testing.T) 
 	faultToolsIsolate(t)
 	cloud := &faultCloud{slow: true}
 	r := progressed(budgetComputeRegistry(t, cloud, t.TempDir(), engine.Timings{}))
-	text, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, _ := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	var first map[string]any
 	if err := json.Unmarshal([]byte(text), &first); err != nil {
 		t.Fatal(err)
@@ -170,7 +170,7 @@ func TestNextStep_VMOfAnotherNameIsRefused(t *testing.T) {
 	faultToolsIsolate(t)
 	cloud := &faultCloud{slow: true}
 	r := progressed(budgetComputeRegistry(t, cloud, t.TempDir(), engine.Timings{}))
-	text, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, _ := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	var first map[string]any
 	if err := json.Unmarshal([]byte(text), &first); err != nil {
 		t.Fatal(err)
@@ -479,7 +479,7 @@ func TestNextStep_TOCTOU_TargetLostBetweenPreCheckAndExecution(t *testing.T) {
 		dir := t.TempDir()
 		r := toctouBudgetRegistry(t, cloud, dir)
 
-		text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 		var first map[string]any
 		if err := json.Unmarshal([]byte(text), &first); err != nil || isErr || first["status"] != "creating" {
 			t.Fatalf("first provision: isErr=%v %s", isErr, text)
@@ -530,7 +530,7 @@ func TestNextStep_TOCTOU_TargetLostBetweenPreCheckAndExecution(t *testing.T) {
 		dir := t.TempDir()
 		r := toctouBudgetRegistry(t, cloud, dir)
 
-		text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 		var first map[string]any
 		if err := json.Unmarshal([]byte(text), &first); err != nil || isErr || first["status"] != "creating" {
 			t.Fatalf("first provision: isErr=%v %s", isErr, text)
@@ -658,7 +658,7 @@ func TestProvision_ContinuedVM_CorruptAndUnreadableStatePreservesError(t *testin
 				dir := t.TempDir()
 				r := progressed(budgetComputeRegistry(t, cloud, dir, engine.Timings{}))
 
-				text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 				var first map[string]any
 				if err := json.Unmarshal([]byte(text), &first); err != nil || isErr || first["status"] != "creating" {
 					t.Fatalf("first provision: isErr=%v %s", isErr, text)

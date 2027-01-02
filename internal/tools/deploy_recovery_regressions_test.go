@@ -1286,7 +1286,7 @@ func TestProvision_RetainedBootFIPStatus_ENAndRU(t *testing.T) {
 					},
 				}
 				r, _ := fastRegistry(t, cloud, provisionCfg)
-				text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 					"name":           "web",
 					"image_metadata": map[string]any{"linux_password": "Secret-Boot-Test!"},
 					"confirmed":      true,
@@ -1339,7 +1339,7 @@ func TestProvision_UntypedQuotaError_RetainsBootFIP(t *testing.T) {
 		listFn:    func(provision.CreateVMRequest) ([]*provision.VM, error) { return nil, nil },
 	}
 	r, _ := fastRegistry(t, cloud, provisionCfg)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 		"name":           "web",
 		"image_metadata": map[string]any{"linux_password": "Secret-Quota-Test!"},
 		"confirmed":      true,

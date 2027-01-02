@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -360,7 +361,7 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 	newProcess()
 	flagJSON, flagDryRun, flagYes = false, false, false
 	tl, _ := newRegistry().Lookup(c.tool.Name)
-	r.text, r.isErr = tl.Handler(context.Background(), args)
+	r.text, r.isErr = callWithApproval(tl, context.Background(), args)
 	if (c.tool.Name == "k8s_upgrade" || c.tool.Name == "k8s_nodepool_upgrade" || c.tool.Decl.Embedded && c.tool.Mutating) && parseObject(r.text)["status"] == "confirmation_required" {
 		if len(takeWrites()) != 0 {
 			t.Fatalf("%s: first confirmed=true without preview wrote to the cloud", c.tool.Name)
@@ -368,7 +369,7 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 		if pid, _ := parseObject(r.text)["preview_id"].(string); pid != "" {
 			args["preview_id"] = pid
 		}
-		r.text, r.isErr = tl.Handler(context.Background(), args)
+		r.text, r.isErr = callWithApproval(tl, context.Background(), args)
 	}
 	r.toolWrites = takeWrites()
 	done()
@@ -717,4 +718,22 @@ func sortedKeysInt(m map[string]int) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// callWithApproval exercises the same two calls as a stateful MCP client.
+// A declined or interrupted preview never authorizes a write.
+func callWithApproval(t tools.Tool, ctx context.Context, args map[string]any) (string, bool) {
+	if t.Decl.BindsPreview() && args["confirmed"] == true {
+		ctx = tools.WithConsentSession(ctx, tools.NewEphemeralConsentSession("test"))
+		args = maps.Clone(args)
+		delete(args, "confirmed")
+		text, failed := t.Handler(ctx, args)
+		m := parseObject(text)
+		if m["preview_id"] == nil || m["interrupted"] != nil {
+			return text, failed
+		}
+		args["confirmed"] = true
+		args["preview_id"] = m["preview_id"]
+	}
+	return t.Handler(ctx, args)
 }
