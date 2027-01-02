@@ -50,7 +50,8 @@ import (
 // Plan is what a call of a gated tool will do, found out without a write.
 type Plan struct {
 	// Transition supplies the request and its concurrency precondition.
-	Transition *TransitionBinding
+	Transition   *TransitionBinding
+	snapshotHash [sha256.Size]byte
 	// Preview is the answer the consent is asked on, without its status:
 	// the gate answers it as confirmation_required.
 	Preview map[string]any
@@ -213,6 +214,7 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		bind := t.Decl.BindsPreview() && tr == nil && !p.resumingVM
 		var digest []byte
 		var signed bool
+		var issue previewIssue
 		var transitionID string
 		if p.Transition != nil || t.Decl.RequiresConfirmPreview() || t.Decl.Concurrency != ConcurrencyNone {
 			digest, err = p.bindTransition(planCtx, r, t)
@@ -224,17 +226,16 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			x := p.Transition
 			transitionID = string(transitionHash("session", consentSession(ctx), name, x.Kind, projectscope.Canonical(x.CanonicalID)))
 			if bind && caller != nil && caller.ConfirmPreview != "" {
-				signed = verifyTransitionPreview(x.Engine.Config.Secret, digest, caller.ConfirmPreview)
+				issue = verifyTransitionPreview(x.Engine.Config.Secret, digest, caller.ConfirmPreview)
+				signed = issue == previewOK
 				previewChanged = !signed
 			}
 			if !bind && HasConsentSession(ctx) && !isStatelessConsentSession(ctx) {
-				// Existing resize clients may confirm directly. When a
-				// preview was shown, retain its snapshot across the prompt.
-				if !confirmed {
-					r.recordPreviewBinding(consentSession(ctx), string(digest), transitionID)
-				} else if !r.acceptSnapshot(transitionID, string(digest)) {
-					return changedSnapshot()
+				issue, err = r.checkSnapshot(consentSession(ctx), transitionID, string(digest), p.snapshotHash, confirmed)
+				if err != nil {
+					return errResult(err), true
 				}
+				previewChanged = issue != previewOK
 			}
 		} else if bind && HasConsentSession(ctx) {
 			session := consentSession(ctx)
@@ -290,8 +291,6 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			id := stringArg(args, "preview_id")
 			if transitionID != "" {
 				id = transitionID
-			} else if bind && caller != nil && caller.ConfirmPreview != "" {
-				id = caller.ConfirmPreview
 			}
 			ask = !confirmed || !r.consumePreviewBinding(p.PreviewBinding, id)
 		}
@@ -300,7 +299,11 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			if err != nil {
 				return errResult(err), true
 			}
-			if (confirmed || previewChanged) && t.Decl.BindsPreview() {
+			if issue != previewOK {
+				out["preview_reason"] = issue
+				out["warning"] = issue.message()
+			}
+			if issue != previewOK || (confirmed || previewChanged) && t.Decl.BindsPreview() {
 				out["reason"] = clierrors.CodeConfirmationRequired
 			}
 			if previewExpired {
@@ -937,7 +940,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
-			if answerStatus(text) == "confirmation_required" && !(t.Decl.RequiresConfirmPreview() && callerOf(ctx) != nil) {
+			if answerStatus(text) == "confirmation_required" {
 				if err := r.checkWritableForConsent(ctx, t.Name); err != nil {
 					return errResult(err), true
 				}
@@ -1102,6 +1105,13 @@ func (x *TransitionBinding) ReserveTarget(ctx context.Context, r *Registry, proj
 	}
 	scope := string(transitionHash("resource", x.Kind, project, id))
 	lock, err := intent.LockCreate(ctx, intent.Dir(root), scope)
+	if err == context.Canceled || err == context.DeadlineExceeded {
+		message := i18n.T("Timed out waiting for another call to finish changing this resource.", "Истекло время ожидания. Ресурс меняет другой вызов.")
+		if err == context.Canceled {
+			message = i18n.T("Stopped waiting for another call to finish changing this resource.", "Ожидание отменено. Ресурс меняет другой вызов.")
+		}
+		return nil, clierrors.Wrap(clierrors.CodeServerBusy, message, "", err)
+	}
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeConfigInvalid, i18n.T("Cannot lock the resource.", "Не удалось заблокировать ресурс."), "", err)
 	}
@@ -1126,18 +1136,24 @@ func signTransitionPreview(secret string, digest []byte) string {
 	return base64.RawURLEncoding.EncodeToString(append(payload, transitionMAC(secret, payload)...))
 }
 
-func verifyTransitionPreview(secret string, digest []byte, token string) bool {
+func verifyTransitionPreview(secret string, digest []byte, token string) previewIssue {
 	const n = 8 + sha256.Size
 	enc := base64.RawURLEncoding.Strict()
 	if secret == "" || len(token) != enc.EncodedLen(n+sha256.Size) {
-		return false
+		return invalidStamp
 	}
 	b, err := enc.DecodeString(token)
 	if err != nil || len(b) != n+sha256.Size || !hmac.Equal(b[n:], transitionMAC(secret, b[:n])) {
-		return false
+		return invalidStamp
 	}
 	exp := time.Unix(0, int64(binary.BigEndian.Uint64(b)))
-	return !clock.Now().After(exp) && hmac.Equal(digest, b[8:n])
+	if clock.Now().After(exp) {
+		return expiredPreview
+	}
+	if !hmac.Equal(digest, b[8:n]) {
+		return changedRequest
+	}
+	return previewOK
 }
 
 // bindCreate materializes lazy pricing once per call. Only the HMAC and
@@ -1348,10 +1364,16 @@ type previewTargetEntry struct {
 	expires time.Time
 }
 
+type snapshotApproval struct {
+	previewBindingEntry
+	resource [sha256.Size]byte
+}
+
 type previewBindings struct {
-	mu      sync.Mutex
-	entries map[string]previewBindingEntry // keyed by one-use preview_id
-	targets map[string]previewTargetEntry  // keyed by session-scoped continuation key
+	snapshots map[string]snapshotApproval
+	mu        sync.Mutex
+	entries   map[string]previewBindingEntry // keyed by one-use preview_id
+	targets   map[string]previewTargetEntry  // keyed by session-scoped continuation key
 }
 
 func (b *previewBindings) pruneLocked(now time.Time) {
@@ -1417,18 +1439,41 @@ func (r *Registry) hasPreviewBinding(key, previewID string) bool {
 	return e.binding == key
 }
 
-func (r *Registry) acceptSnapshot(id, key string) bool {
-	r.previews.mu.Lock()
-	defer r.previews.mu.Unlock()
-	prior, ok := r.previews.entries[id]
-	if !ok {
-		return true
+// A direct resize has no mandatory token, so absence authorizes old
+// clients. Never prune an outstanding snapshot into that state. Keep
+// bounded hashes until confirmation, replacement or session close. At
+// capacity refuse new previews instead of evicting an existing guard.
+func (r *Registry) checkSnapshot(session, id, key string, resource [sha256.Size]byte, confirmed bool) (previewIssue, error) {
+	b := &r.previews
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	prior, seen := b.snapshots[id]
+	now := clock.Now()
+	issue := previewOK
+	if confirmed {
+		if !seen {
+			return previewOK, nil
+		}
+		switch {
+		case !prior.expires.After(now):
+			issue = expiredPreview
+		case prior.resource != resource:
+			issue = changedResource
+		case prior.binding != key:
+			issue = changedRequest
+		default:
+			delete(b.snapshots, id)
+			return previewOK, nil
+		}
 	}
-	if prior.binding != key || !prior.expires.After(clock.Now()) {
-		return false
+	if !seen && len(b.snapshots) >= previewBindingMaxSize {
+		return previewOK, clierrors.New(clierrors.CodeServerBusy, i18n.T("Too many pending resource previews.", "Слишком много неподтверждённых превью ресурсов."), i18n.T("Finish a pending request or close its session.", "Завершите ожидающий запрос или закройте его сессию."))
 	}
-	delete(r.previews.entries, id)
-	return true
+	if b.snapshots == nil {
+		b.snapshots = make(map[string]snapshotApproval)
+	}
+	b.snapshots[id] = snapshotApproval{previewBindingEntry: previewBindingEntry{session: session, binding: key, expires: now.Add(previewBindingTTL)}, resource: resource}
+	return issue, nil
 }
 
 func (r *Registry) consumePreviewBinding(key, previewID string) bool {
@@ -1527,6 +1572,11 @@ func (r *Registry) DropConsentSession(session string) {
 	}
 	r.previews.mu.Lock()
 	defer r.previews.mu.Unlock()
+	for k, e := range r.previews.snapshots {
+		if e.session == session {
+			delete(r.previews.snapshots, k)
+		}
+	}
 	for k, e := range r.previews.entries {
 		if e.session == session {
 			delete(r.previews.entries, k)

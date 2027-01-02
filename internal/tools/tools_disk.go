@@ -21,6 +21,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -735,6 +736,32 @@ func (s *Registry) planDiskDetach(ctx context.Context, args map[string]any) (*Pl
 		}}, nil
 }
 
+// A global disk GET can omit the owner entirely. An explicit but invalid
+// owner is not an omission. Every supplied spelling must agree.
+func diskResizeProject(card map[string]any, diskID, expected string) (string, error) {
+	var project string
+	for _, key := range []string{"project_id", "projectId", "project"} {
+		v, present := card[key]
+		if !present {
+			continue
+		}
+		if key == "project" {
+			nested, _ := v.(map[string]any)
+			v = nested["id"]
+		}
+		raw, _ := v.(string)
+		id, valid := projectscope.ValidResourceID(raw)
+		if !valid || raw != id || (project != "" && !projectscope.SameExactID(project, id)) {
+			return "", clierrors.New(clierrors.CodeAPIError, i18n.T("The disk card has an invalid or conflicting project.", "В карточке диска указан некорректный проект или проекты не совпадают."), "")
+		}
+		project = projectscope.Canonical(id)
+	}
+	if !diskProjectMatches(card, expected) || project != "" && expected != "" && !projectscope.SameExactID(project, expected) {
+		return "", notInProject(kindDisk, diskID)
+	}
+	return project, nil
+}
+
 // planDiskResize plans the growth of a disk in place (PUT {size}, gate.go).
 // Only grows: a smaller or the same size is refused before the question;
 // free-tier disks are rejected by the API.
@@ -760,13 +787,20 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 	// The disk before the question: a shrink the API refuses, the same
 	// size changes nothing — both failed after consent (G13-3, W5); a
 	// transient state is waited for or refused (D53).
-	d, err := settledDisk(ctx, eng, diskID)
+	expectedProj := firstNonEmptyStr(callProject(ctx), eng.Config.ProjectID)
+	d, err := settledDisk(provision.WithExpectedProject(ctx, expectedProj), eng, diskID)
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_resize", args)
 	}
-	if !diskProjectMatches(d, eng.Config.ProjectID) {
-		return nil, notInProject(kindDisk, diskID)
+	proven, err := diskResizeProject(d, diskID, expectedProj)
+	if err != nil {
+		return nil, err
 	}
+	if proven == "" && s.projectBound {
+		// admitCall has verified membership through diskOwnerKind's ListDisks.
+		proven = callProject(ctx)
+	}
+	targetProj := firstNonEmptyStr(proven, expectedProj)
 	cur, err := diskGrowth(d, diskID, sizeGB)
 	if err != nil {
 		return nil, err
@@ -783,8 +817,11 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 		host = i18n.T("the Bare Metal server", "сервере Bare Metal")
 	}
 	note := resizedNote(d, host, len(vms) > 0)
-	preview, err := s.completePreview(ctx, nil, engine.CreatePreview{Resource: engine.ResourceDiskResize, Name: diskID,
-		Disk: &deployplan.DiskSpec{SizeGB: sizeGB}})
+	spec := engine.CreatePreview{Resource: engine.ResourceDiskResize, Name: diskID, Disk: &deployplan.DiskSpec{SizeGB: sizeGB}}
+	if proven != "" {
+		spec.ProjectID, spec.ProjectFrom = proven, engine.OriginResource
+	}
+	preview, err := s.completePreview(ctx, eng, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -793,16 +830,20 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
-	return &Plan{provenProject: eng.Config.ProjectID, Preview: map[string]any{
+	return &Plan{provenProject: proven, Preview: map[string]any{
 		"message": i18n.Tf("disk_resize grows disk %s to %d GB (grow only; billable). NB: after resize you must grow the partition+filesystem on %s (e.g. growpart + resize2fs). Free-tier disks are rejected by the API.",
 			"disk_resize увеличит диск %s до %d ГБ (только увеличение; платно). После этого раздел и файловую систему на %s нужно расширить (например, growpart и resize2fs). Диски бесплатного тарифа API не увеличивает.", diskID, sizeGB, host),
 		"preview": preview,
 	}, Transition: &TransitionBinding{
-		Engine: eng, Kind: "disk", CanonicalID: diskID, Snapshot: d, Patch: patch, Body: body,
-		Diff: DiffPreview{Fields: []DiffField{{i18n.T("Size (GB)", "Размер (ГБ)"), strconv.Itoa(cur), strconv.Itoa(sizeGB)}}},
+		Engine: eng, TargetProject: targetProj, Kind: "disk", CanonicalID: diskID, Snapshot: d, Patch: patch, Body: body,
+		Diff:         DiffPreview{Fields: []DiffField{{i18n.T("Size (GB)", "Размер (ГБ)"), strconv.Itoa(cur), strconv.Itoa(sizeGB)}}},
+		SnapshotHint: i18n.T("Check the disk with evo disk get and request a new preview before retrying.", "Проверьте диск через evo disk get и запросите новое превью перед повтором."),
 		ReadSnapshot: func(ctx context.Context) (map[string]any, error) {
-			fresh, err := checkedDisk(ctx, eng.Cloud, diskID)
+			fresh, err := checkedDisk(provision.WithExpectedProject(ctx, targetProj), eng.Cloud, diskID)
 			if err != nil {
+				return nil, err
+			}
+			if _, err := diskResizeProject(fresh, diskID, targetProj); err != nil {
 				return nil, err
 			}
 			if _, err := diskGrowth(fresh, diskID, sizeGB); err != nil {
@@ -810,8 +851,17 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 			}
 			return fresh, nil
 		},
-		Send: func(ctx context.Context, _ []byte) (string, bool) {
-			d, err := eng.Cloud.ResizeDisk(ctx, diskID, sizeGB, eng.Config.ProjectID)
+		Send: func(ctx context.Context, body []byte) (string, bool) {
+			var d map[string]any
+			var err error
+			if sender, ok := eng.Cloud.(interface {
+				ResizeDiskBody(context.Context, string, []byte, string) (map[string]any, error)
+			}); ok {
+				d, err = sender.ResizeDiskBody(ctx, diskID, body, targetProj)
+			} else {
+				// CloudAPI implementations without a wire transport take the typed size.
+				d, err = eng.Cloud.ResizeDisk(ctx, diskID, sizeGB, targetProj)
+			}
 			if err != nil {
 				return errResult(fmt.Errorf(i18n.T("resize disk: %w", "изменение размера диска: %w"), err)), true
 			}

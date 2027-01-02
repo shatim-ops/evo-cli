@@ -285,6 +285,15 @@ func (d Decl) BindsPreview() bool { return d.BindCreatePreview || d.BindTransiti
 // the two-invocation requirement for unattended CLI updates.
 func (d Decl) RequiresConfirmPreview() bool { return d.BindTransitionPreview }
 
+// Derived fields must survive restoration of the original declaration in
+// staticToolTemplates. Also apply them when binding instance declarations.
+func (d Decl) withTransitionFields() Decl {
+	if (d.RequiresConfirmPreview() || d.Concurrency != ConcurrencyNone) && !slices.Contains(d.Untrusted.fields, "diff") {
+		d.Untrusted.fields = append(slices.Clone(d.Untrusted.fields), "diff")
+	}
+	return d
+}
+
 type Concurrency uint8
 
 const (
@@ -302,6 +311,9 @@ func init() {
 	decls = builtinDecls()
 	declareEmbedded(cliSpecs, toolsRU)
 	declareTexts()
+	for name, d := range decls {
+		decls[name] = d.withTransitionFields()
+	}
 	everySendIsAChange = changeIndex(decls)
 }
 
@@ -561,7 +573,7 @@ func builtinDecls() map[string]Decl {
 		// as the cloud names them.
 		"disk_attach": {IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}, {name: "vm", why: whyListed, party: partyVM}}, Untrusted: untrustedAnswer{fields: []string{"will_attach", "attached_vms", "result", "disk_state"}}},
 		"disk_detach": {Destructive: true, IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}, {name: "vm", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"will_detach", "attached_vms", "result"}}},
-		"disk_resize": {Concurrency: ConcurrencySnapshotGuard, IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}}, Untrusted: untrustedAnswer{fields: []string{"disk", "diff"}}},
+		"disk_resize": {Concurrency: ConcurrencySnapshotGuard, IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}}, Untrusted: untrustedAnswer{fields: []string{"disk"}}},
 		// The VMs a disk is attached to, as the cloud names them: the refusal
 		// of disk_delete (D59) names them for the way out. Names, not the
 		// output of a workload: no note.

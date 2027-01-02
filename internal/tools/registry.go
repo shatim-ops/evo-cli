@@ -2118,9 +2118,6 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 // sources. The original object-get contract has a closed two-key schema.
 func prepareTemplate(t *Tool) {
 	t.bindDecl()
-	if t.Decl.RequiresConfirmPreview() && !slices.Contains(t.Decl.Untrusted.fields, "diff") {
-		t.Decl.Untrusted.fields = append(slices.Clone(t.Decl.Untrusted.fields), "diff")
-	}
 	t.Mutating = isMutating(*t)
 	t.InputSchema["additionalProperties"] = false
 	if !takesConsent(*t) && !(t.Decl.External && t.Decl.Op.Kind == "") {
@@ -2274,6 +2271,7 @@ func (t *Tool) bindDecl() {
 	if reflect.ValueOf(t.Decl).IsZero() {
 		t.Decl = decls[t.Name]
 	}
+	t.Decl = t.Decl.withTransitionFields()
 	t.Group = t.Decl.group(t.Name)
 	t.CLI = t.Decl.CLI
 }

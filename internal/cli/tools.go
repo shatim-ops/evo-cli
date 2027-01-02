@@ -518,6 +518,9 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 		}
 		return err
 	}
+	if cmd.Flags().Changed("confirm-preview") && flagConfirmPreview == "" && !hasPreviewToken(t) {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("Provide a non-empty --confirm-preview value.", "Укажите непустое значение --confirm-preview."), helpHint(cmd))
+	}
 	if cmd.Flags().Changed("confirm-preview") && (callArgs["preview_token"] != nil || flagConfirmPreview == "") {
 		return clerrors.New(clerrors.CodeUsage, i18n.T("Pass a non-empty preview_token either as an argument or with --confirm-preview, only once.", "Укажите непустой preview_token один раз, в аргументах или через --confirm-preview."), helpHint(cmd))
 	}
@@ -941,8 +944,8 @@ func applyWait(t tools.Tool, wait bool, args map[string]any) error {
 // hints word a refusal for the caller (toolError).
 func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[string]any, human bool, hints toolHints) (string, error) {
 	var stamp string
-	if flagConfirmPreview != "" && args["preview_token"] == nil {
-		if !hasPreviewToken(t) && !t.Decl.BindsPreview() {
+	if flagConfirmPreview != "" {
+		if !supportsConfirmPreview(t) {
 			return "", clerrors.New(clerrors.CodeUsage,
 				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))
@@ -1161,7 +1164,9 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			if latest := parseObject(text); latest["status"] == "confirmation_required" {
 				opts.NoPrompt, opts.PersonOnly = true, true
 				opts.Hint = i18n.T("Review the new preview and confirm again.", "Проверьте новое превью и подтвердите снова.")
-				_, err := confirm.Ask(ctx, toolPreview(t.Name, latest), opts)
+				preview := toolPreview(t.Name, latest)
+				preview.Label = cmdLabel
+				_, err := confirm.Ask(ctx, preview, opts)
 				return "", err
 			}
 		}
@@ -1559,6 +1564,11 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 				line += i18n.Tf(" (expires %s)", " (действует до %s)", engine.PreviewText(exp))
 			}
 			p.Lines = append(p.Lines, line)
+		}
+	}
+	if resp["preview_reason"] != nil {
+		if warning, _ := resp["warning"].(string); warning != "" {
+			p.Lines = append(p.Lines, engine.PreviewText(warning))
 		}
 	}
 	p.Lines = append(p.Lines, changeLines(resp)...)

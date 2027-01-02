@@ -61,8 +61,10 @@ func (d DiffPreview) Lines(mode Concurrency) []string {
 type TransitionBinding struct {
 	Engine            *engine.Engine
 	Kind, CanonicalID string
+	TargetProject     string // Request scope, not necessarily proof of ownership.
 	Revision          string
 	Snapshot          map[string]any
+	SnapshotHint      string
 	ReadSnapshot      func(context.Context) (map[string]any, error)
 	Patch             any
 	Body              []byte
@@ -89,6 +91,18 @@ func transitionHash(parts ...string) []byte {
 func (p *Plan) bindTransition(ctx context.Context, r *Registry, t Tool) ([]byte, error) {
 	x := p.Transition
 	project := projectscope.Canonical(p.provenProject)
+	// diskOwnerKind uses list membership because the global disk GET can
+	// omit the owner. Only a legacy unbound resize may use the PUT scope
+	// for locking without claiming that the profile proves ownership.
+	if x != nil && x.TargetProject != "" {
+		target := projectscope.Canonical(x.TargetProject)
+		if project == "" && !t.Decl.RequiresConfirmPreview() && !t.Decl.BindsPreview() && t.Decl.Concurrency == ConcurrencySnapshotGuard {
+			project = target
+		}
+		if project != target {
+			return nil, invalidTransition()
+		}
+	}
 	if x == nil || x.Engine == nil || x.Kind == "" || project == "" || projectscope.Canonical(x.CanonicalID) == "" || x.Send == nil || len(x.Diff.Fields) == 0 || p.PreviewOf != nil {
 		return nil, invalidTransition()
 	}
@@ -123,6 +137,7 @@ func (p *Plan) bindTransition(ctx context.Context, r *Registry, t Tool) ([]byte,
 			return nil, invalidTransition()
 		}
 		proof = string(snapshot)
+		p.snapshotHash = sha256.Sum256(snapshot)
 	default:
 		return nil, invalidTransition()
 	}
@@ -181,12 +196,44 @@ func (x *TransitionBinding) send(ctx context.Context, r *Registry, mode Concurre
 		}
 		b, err := json.Marshal(fresh)
 		if err != nil || string(b) != proof {
-			return changedSnapshot()
+			return changedSnapshot(x.SnapshotHint)
 		}
 	}
 	return x.Send(ctx, body)
 }
 
-func changedSnapshot() (string, bool) {
-	return errResult(clierrors.New(clierrors.CodeConfirmationRequired, i18n.T("The resource changed. Review a new preview before confirming.", "Ресурс изменился. Перед подтверждением проверьте новое превью."), "")), true
+// A rejection keeps the public confirmation code. The more specific
+// preview_reason tells clients which part of the approval needs review.
+type previewIssue string
+
+const (
+	previewOK       previewIssue = ""
+	changedRequest  previewIssue = "changed_request"
+	changedResource previewIssue = "changed_resource"
+	expiredPreview  previewIssue = "expired"
+	invalidStamp    previewIssue = "invalid_stamp"
+)
+
+func (issue previewIssue) message() string {
+	switch issue {
+	case changedRequest:
+		return i18n.T("The request does not match the previous preview. Review the new preview and confirm again.", "Запрос не совпадает с предыдущим превью. Проверьте новое превью и подтвердите ещё раз.")
+	case changedResource:
+		return i18n.T("The resource changed. Review a new preview before confirming.", "Ресурс изменился. Перед подтверждением проверьте новое превью.")
+	case expiredPreview:
+		return i18n.T("The previous preview expired. Review the new preview and confirm again.", "Срок действия превью истёк. Проверьте новое превью и подтвердите ещё раз.")
+	case invalidStamp:
+		return i18n.T("The preview fingerprint is invalid. Use the fingerprint from the new preview.", "Отпечаток превью недействителен. Используйте отпечаток из нового превью.")
+	}
+	return ""
+}
+
+func changedSnapshot(hint string) (string, bool) {
+	// Only the read under lock is current. Do not return the older plan as
+	// a fresh preview or run planning again while holding the resource lock.
+	if hint == "" {
+		hint = i18n.T("Request a new preview without confirmation and review it before retrying.", "Запросите новое превью без подтверждения и проверьте его перед повтором.")
+	}
+	err := clierrors.New(clierrors.CodeConfirmationRequired, changedResource.message(), hint)
+	return errAnswer(err, map[string]any{"preview_reason": changedResource}), true
 }

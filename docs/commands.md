@@ -1037,12 +1037,11 @@ evo backup create <name> [flags]
 ### Options
 
 ```
-      --confirm-preview string   Подтвердить предыдущее превью
-      --description string       Описание
-      --disk-id string           Диск, копию которого сделать (из evo disk list); --vm-id или --disk-id
-  -h, --help                     Справка по create
-      --vm-id string             ВМ, копию которой сделать (из evo vm list); --vm-id или --disk-id
-      --wait                     false — ответить, как только облако приняло запрос. По умолчанию — ждать (MCP — до ~45 с) Выключить: --wait=false (по умолчанию true)
+      --description string   Описание
+      --disk-id string       Диск, копию которого сделать (из evo disk list); --vm-id или --disk-id
+  -h, --help                 Справка по create
+      --vm-id string         ВМ, копию которой сделать (из evo vm list); --vm-id или --disk-id
+      --wait                 false — ответить, как только облако приняло запрос. По умолчанию — ждать (MCP — до ~45 с) Выключить: --wait=false (по умолчанию true)
 ```
 
 ### Options inherited from parent commands
@@ -1233,12 +1232,11 @@ evo backup restore <backup-id> [flags]
 ### Options
 
 ```
-      --confirm-preview string   Подтвердить предыдущее превью
-      --description string       Описание нового диска
-      --disk-type string         Тип нового диска (имя или id, из evo disk types). По умолчанию — тип из копии, а если копия его не называет — тип платформы
-  -h, --help                     Справка по restore
-      --name string              Имя нового диска
-      --wait                     false — ответить, как только платформа приняла восстановление. По умолчанию — ждать, пока диск станет доступен (MCP — до ~45 с) Выключить: --wait=false (по умолчанию true)
+      --description string   Описание нового диска
+      --disk-type string     Тип нового диска (имя или id, из evo disk types). По умолчанию — тип из копии, а если копия его не называет — тип платформы
+  -h, --help                 Справка по restore
+      --name string          Имя нового диска
+      --wait                 false — ответить, как только платформа приняла восстановление. По умолчанию — ждать, пока диск станет доступен (MCP — до ~45 с) Выключить: --wait=false (по умолчанию true)
 ```
 
 ### Options inherited from parent commands
@@ -4005,12 +4003,11 @@ evo disk create <name> [flags]
 ### Options
 
 ```
-      --attach-to string         ВМ (имя или UUID): диск создаётся в её зоне и сразу к ней подключается
-      --confirm-preview string   Подтвердить предыдущее превью
-      --disk-type string         Тип диска: имя или UUID (список: evo disk types). По умолчанию — SSD
-  -h, --help                     Справка по create
-      --size-gb int              Размер диска, ГБ (обязательный; не больше 16384)
-      --zone string              Зона доступности: имя или UUID, вместо --attach-to (по умолчанию — зона из --region или профиля)
+      --attach-to string   ВМ (имя или UUID): диск создаётся в её зоне и сразу к ней подключается
+      --disk-type string   Тип диска: имя или UUID (список: evo disk types). По умолчанию — SSD
+  -h, --help               Справка по create
+      --size-gb int        Размер диска, ГБ (обязательный; не больше 16384)
+      --zone string        Зона доступности: имя или UUID, вместо --attach-to (по умолчанию — зона из --region или профиля)
 ```
 
 ### Options inherited from parent commands
@@ -4661,12 +4658,11 @@ evo dns zone-create <domain> [flags]
 ### Options
 
 ```
-      --confirm-preview string   Подтвердить предыдущее превью
-      --description string       Описание зоны (необязательно)
-  -h, --help                     Справка по zone-create
-      --name string              Отображаемое имя зоны (по умолчанию — домен)
-      --type string              Видимость зоны: public (по умолчанию) или private
-      --vpc-id string            Приватная зона: VPC, к которому она привязана (по умолчанию — VPC проекта по умолчанию)
+      --description string   Описание зоны (необязательно)
+  -h, --help                 Справка по zone-create
+      --name string          Отображаемое имя зоны (по умолчанию — домен)
+      --type string          Видимость зоны: public (по умолчанию) или private
+      --vpc-id string        Приватная зона: VPC, к которому она привязана (по умолчанию — VPC проекта по умолчанию)
 ```
 
 ### Options inherited from parent commands
@@ -5168,7 +5164,6 @@ evo image create <name> [flags]
 ### Options
 
 ```
-      --confirm-preview string       Подтвердить предыдущее превью
       --description string           Не больше 255 символов
       --disk-id string               UUID диска-источника
       --display-name string          Имя в консоли
@@ -5633,7 +5628,6 @@ evo k8s add-nodepool <cluster-id> [flags]
 ### Options
 
 ```
-      --confirm-preview string     Подтвердить предыдущее превью
       --count int                  Число рабочих узлов, постоянное (по умолчанию 2)
       --cpu int                    vCPU узла (по умолчанию 2)
       --disk-gb int                Диск узла, ГБ (по умолчанию 20)
@@ -5841,19 +5835,18 @@ evo k8s create [flags]
 ### Options
 
 ```
-      --cluster-sa-id string     UUID сервисного аккаунта кластера (как в evo k8s plan)
-      --confirm-preview string   Подтвердить предыдущее превью
-      --cpu int                  vCPU мастер-узла (как в evo k8s plan)
-      --flavor string            Flavor мастер-узлов (как в evo k8s plan)
-  -h, --help                     Справка по create
-      --kube-api-internet        Опубликовать kube-apiserver в интернет. Выключить: --kube-api-internet=false (по умолчанию true)
-      --master-count int         Число мастер-узлов: 1, 3 или 5 (по умолчанию 1)
-      --name string              Имя кластера (как в evo k8s plan)
-      --product string           Назначение кластера (как в evo k8s plan)
-      --ram-gb int               RAM мастер-узла, ГБ (как в evo k8s plan)
-      --subnet-id string         UUID или имя подсети для VIP мастер-узлов, в зоне кластера (как в evo k8s plan)
-      --version string           Версия Kubernetes (как в evo k8s plan)
-      --zone string              Зона: имя или UUID (как в evo k8s plan)
+      --cluster-sa-id string   UUID сервисного аккаунта кластера (как в evo k8s plan)
+      --cpu int                vCPU мастер-узла (как в evo k8s plan)
+      --flavor string          Flavor мастер-узлов (как в evo k8s plan)
+  -h, --help                   Справка по create
+      --kube-api-internet      Опубликовать kube-apiserver в интернет. Выключить: --kube-api-internet=false (по умолчанию true)
+      --master-count int       Число мастер-узлов: 1, 3 или 5 (по умолчанию 1)
+      --name string            Имя кластера (как в evo k8s plan)
+      --product string         Назначение кластера (как в evo k8s plan)
+      --ram-gb int             RAM мастер-узла, ГБ (как в evo k8s plan)
+      --subnet-id string       UUID или имя подсети для VIP мастер-узлов, в зоне кластера (как в evo k8s plan)
+      --version string         Версия Kubernetes (как в evo k8s plan)
+      --zone string            Зона: имя или UUID (как в evo k8s plan)
 ```
 
 ### Options inherited from parent commands
@@ -6666,7 +6659,6 @@ evo kafka create <name> [flags]
 
 ```
       --brokers int               Число брокеров, 3 — для реплицируемого кластера; проверяется по min_brokers и max_brokers конфигурации, если они есть
-      --confirm-preview string    Подтвердить предыдущее превью
       --cpu int                   vCPU, вместе с --ram: подбирает конфигурацию
       --description string        Описание
   -h, --help                      Справка по create
@@ -7080,7 +7072,6 @@ evo lb create <name> [flags]
 ### Options
 
 ```
-      --confirm-preview string   Подтвердить предыдущее превью
       --external                 Выделить публичный IP; без него балансировщик только внутренний. Выключить: --external=false (по умолчанию true)
       --hc-port int              Порт проверки состояния (по умолчанию — --target-port)
   -h, --help                     Справка по create
@@ -8132,7 +8123,6 @@ evo pg create <name> [flags]
 ```
       --backup-retention-days int   Срок хранения резервных копий, дней (по умолчанию 14)
       --backup-schedule string      Расписание резервных копий, CRON (по умолчанию '0 3 * * 0'; не чаще раза в 6 часов)
-      --confirm-preview string      Подтвердить предыдущее превью
       --cpu int                     vCPU, вместе с --ram: подбирает конфигурацию
       --description string          Описание
   -h, --help                        Справка по create
@@ -8947,7 +8937,6 @@ evo redis create <name> [flags]
 ### Options
 
 ```
-      --confirm-preview string    Подтвердить предыдущее превью
       --cpu int                   vCPU, вместе с --ram: подбирает конфигурацию
       --description string        Описание
   -h, --help                      Справка по create
@@ -10290,7 +10279,6 @@ evo snat create <name> [flags]
 
 ```
       --availability-zone-id string   UUID зоны доступности (вместо --zone)
-      --confirm-preview string        Подтвердить предыдущее превью
   -h, --help                          Справка по create
       --zone string                   ИМЯ зоны доступности, например ru.AZ-2 (необязательно; evo находит её UUID). По умолчанию — зона из настроек
 ```
@@ -10795,11 +10783,10 @@ evo tg create <name> [flags]
 ### Options
 
 ```
-      --confirm-preview string   Подтвердить предыдущее превью
-  -h, --help                     Справка по create
-      --interface-id string      UUID сетевого интерфейса (необязательно; по умолчанию evo берёт интерфейс ВМ)
-      --targets stringArray      Несколько целей: массив {id} (interface_id необязателен, evo находит его сам) (флаг повторяется или значения через запятую)
-      --vm-id string             UUID ВМ — единственной цели; интерфейс evo находит сам. Задаётся --vm-id или --targets, не оба
+  -h, --help                  Справка по create
+      --interface-id string   UUID сетевого интерфейса (необязательно; по умолчанию evo берёт интерфейс ВМ)
+      --targets stringArray   Несколько целей: массив {id} (interface_id необязателен, evo находит его сам) (флаг повторяется или значения через запятую)
+      --vm-id string          UUID ВМ — единственной цели; интерфейс evo находит сам. Задаётся --vm-id или --targets, не оба
 ```
 
 ### Options inherited from parent commands
@@ -11418,19 +11405,18 @@ evo vm create <name> [flags]
 ### Options
 
 ```
-      --cidr string              CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются
-      --confirm-preview string   Подтвердить предыдущее превью
-      --disk-size int            Размер загрузочного диска, ГБ (по умолчанию 10, но не меньше минимума образа)
-      --flavor string            Flavor ВМ: имя или UUID. По умолчанию — самый маленький lowcost не бесплатного уровня
-  -h, --help                     Справка по create
-      --image string             Образ: имя или UUID, например Ubuntu-24.04. Задаётся --image или --image-id, не оба
-      --image-id string          UUID образа
-      --meta stringArray         Поле метаданных образа, например admin_password=...; перекрывает заполненное evo, поле, которого в образе нет, отклоняется (поле=значение, флаг повторяется; значение может содержать '='. поле=- читает значение из stdin (не больше одного поля), поле=@файл — из файла без завершающего перевода строки: так пароль не попадает в командную строку и историю оболочки)
-      --no-public-ip             Приватная ВМ без floating IP: узел за балансировщиком или внутренний сервер
-      --port stringArray         Входящий порт для --cidr: 80, 53/udp (по умолчанию tcp), в общей группе безопасности зоны; evo vm delete удаляет правила, созданные evo (флаг повторяется или значения через запятую)
-      --subnet-id string         UUID или имя подсети (по умолчанию — подсеть в зоне ВМ)
-      --vm-id string             ВМ, которую продолжает вызов (next_args незаконченного вызова); ВМ больше нет — отказ, новая не создаётся
-      --wait                     Ждать ли ВМ: по умолчанию команда ждёт, пока ВМ запустится; --wait=false — ответ сразу, как облако приняло создание (статус creating), закончит повтор той же командой
+      --cidr string        CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются
+      --disk-size int      Размер загрузочного диска, ГБ (по умолчанию 10, но не меньше минимума образа)
+      --flavor string      Flavor ВМ: имя или UUID. По умолчанию — самый маленький lowcost не бесплатного уровня
+  -h, --help               Справка по create
+      --image string       Образ: имя или UUID, например Ubuntu-24.04. Задаётся --image или --image-id, не оба
+      --image-id string    UUID образа
+      --meta stringArray   Поле метаданных образа, например admin_password=...; перекрывает заполненное evo, поле, которого в образе нет, отклоняется (поле=значение, флаг повторяется; значение может содержать '='. поле=- читает значение из stdin (не больше одного поля), поле=@файл — из файла без завершающего перевода строки: так пароль не попадает в командную строку и историю оболочки)
+      --no-public-ip       Приватная ВМ без floating IP: узел за балансировщиком или внутренний сервер
+      --port stringArray   Входящий порт для --cidr: 80, 53/udp (по умолчанию tcp), в общей группе безопасности зоны; evo vm delete удаляет правила, созданные evo (флаг повторяется или значения через запятую)
+      --subnet-id string   UUID или имя подсети (по умолчанию — подсеть в зоне ВМ)
+      --vm-id string       ВМ, которую продолжает вызов (next_args незаконченного вызова); ВМ больше нет — отказ, новая не создаётся
+      --wait               Ждать ли ВМ: по умолчанию команда ждёт, пока ВМ запустится; --wait=false — ответ сразу, как облако приняло создание (статус creating), закончит повтор той же командой
 ```
 
 ### Options inherited from parent commands

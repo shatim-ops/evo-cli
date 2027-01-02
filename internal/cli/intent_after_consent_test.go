@@ -201,13 +201,22 @@ func TestGate_IntentBeforeTheCloudGoneAfter(t *testing.T) {
 					}
 					a["preview_id"] = id
 				}
-				answer, _ = tl.Handler(context.Background(), a)
+				if tl.Decl.BindsPreview() {
+					refusal, failed := tl.Handler(context.Background(), copyArgs(a))
+					seen.mu.Lock()
+					wrote := seen.seen
+					seen.mu.Unlock()
+					if !failed || parseObject(refusal)["reason"] != "CONFIRMATION_REQUIRED" || wrote || len(intentFiles(w.dir)) != 0 {
+						t.Fatalf("%s: expected refusal without a session, no write or intent: %s", key, clipLine(refusal))
+					}
+				}
+				answer, _ = callWithApproval(tl, context.Background(), a)
 			}
 			done()
 			seen.mu.Lock()
 			wrote, files := seen.seen, seen.files
 			seen.mu.Unlock()
-			if c.tool.Decl.Embedded && !wrote {
+			if (c.tool.Decl.Embedded || c.tool.Decl.BindsPreview()) && !wrote {
 				note(key, "%s: no write after consent: %s", surface, clipLine(answer))
 			}
 			if c.tool.Decl.Embedded && c.tool.Decl.Op.MutationKind == "delete" {
