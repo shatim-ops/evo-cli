@@ -381,6 +381,25 @@ func TestK8sAddAddon_RefusesUnmetRequirements(t *testing.T) {
 	}
 }
 
+func TestAddonConfig(t *testing.T) {
+	const want = `{"enabled":true,"replicas":2}`
+	for _, v := range []any{
+		map[string]any{"replicas": 2, "enabled": true},
+		`{ "replicas": 2, "enabled": true }`,
+	} {
+		got, keys, err := addonConfig(v)
+		if err != nil || got != want || !slices.Equal(keys, []string{"enabled", "replicas"}) {
+			t.Errorf("addonConfig(%T) = %q, %v, %v", v, got, keys, err)
+		}
+	}
+	for _, v := range []any{nil, "", " \t\n"} {
+		got, keys, err := addonConfig(v)
+		if err != nil || got != "" || keys != nil {
+			t.Errorf("addonConfig(%#v) = %q, %v, %v", v, got, keys, err)
+		}
+	}
+}
+
 func TestK8sAddAddon_BadArguments(t *testing.T) {
 	f := &fakeMK8s{}
 	r := addonRegistry(t, f)
