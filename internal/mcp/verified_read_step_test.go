@@ -162,3 +162,60 @@ func TestVerifiedReadStepAddressAndApproval(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifiedReadStepEngineErrors(t *testing.T) {
+	s := newTestServer(t)
+	check := func(source, next, reason, cause string, args map[string]any, want string) {
+		t.Helper()
+		out := map[string]any{"reason": reason, "cause": cause, "next_tool": next, "next_args": args}
+		if path, ok := args["compose_file"].(string); ok {
+			out["hint"] = "Resume with " + path
+		}
+		input := mustJSON(t, out)
+		got, bad := s.callHandler(t.Context(), func(context.Context, map[string]any) (string, bool) { return input, true }, source, nil)
+		var answer map[string]any
+		if !bad || json.Unmarshal([]byte(got), &answer) != nil || answer["reason"] != reason {
+			t.Fatal(got)
+		}
+		if want == "" {
+			if answer["next_tool"] != nil || answer["next_args"] != nil || strings.Contains(got, "outside-compose.yaml") {
+				t.Errorf("%s -> %s leaked: %s", source, next, got)
+			}
+			return
+		}
+		if answer["next_tool"] != want || mustJSON(t, answer["next_args"]) != mustJSON(t, args) {
+			t.Errorf("%s -> %s: %s", source, want, got)
+		}
+	}
+	vm := map[string]any{"vm_id": "00000000-0000-4000-8000-000000000001"}
+	compose := map[string]any{"compose_file": "compose.yaml", "compose_hash": "abc", "confirmed": true}
+	outside := map[string]any{"compose_file": "../outside-compose.yaml"}
+	plan := map[string]any{"plan_id": "plan-1", "confirmed": true}
+	for _, http := range []bool{false, true} {
+		if http {
+			s.restrictForHTTP(false)
+		}
+		for _, name := range []string{"deploy", "logs"} {
+			check(name, "vm_start", "SSH_TIMEOUT", "vm_stopped", vm, "vm_start")
+		}
+		check("logs", "vm_get", "SSH_TIMEOUT", "vm_in_transition", vm, "vm_get")
+		check("logs", "deploy", "DEPLOY_IN_PROGRESS", "", compose, "deploy")
+		check("logs", "deploy_apply", "DEPLOY_IN_PROGRESS", "", plan, "deploy_apply")
+		if http {
+			check("logs", "deploy", "DEPLOY_IN_PROGRESS", "", outside, "")
+		} else {
+			check("logs", "deploy", "DEPLOY_IN_PROGRESS", "", outside, "deploy")
+		}
+	}
+	if err := s.SetToolsets([]string{"deploy"}); err != nil {
+		t.Fatal(err)
+	}
+	check("logs", "vm_start", "SSH_TIMEOUT", "vm_stopped", vm, "")
+	if err := s.SetToolsets([]string{"deploy", "vm"}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetReadOnly()
+	check("logs", "vm_start", "SSH_TIMEOUT", "vm_stopped", vm, "vm_get")
+	check("logs", "deploy", "DEPLOY_IN_PROGRESS", "", compose, "")
+	check("logs", "deploy_apply", "DEPLOY_IN_PROGRESS", "", plan, "")
+}

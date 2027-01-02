@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
@@ -61,6 +62,10 @@ func (s VerifiedReadStep) put(out map[string]any) {
 	}
 	if old != "" && old != s.tool.Name {
 		delete(out, "next")
+		if old == "deploy" || old == "deploy_apply" {
+			args, _ := out["next_args"].(map[string]any)
+			removeSuggestion(out, stringArg(args, "compose_file"))
+		}
 		removeSuggestion(out, old)
 		if s.tool.Name != "" {
 			out["next"] = i18n.Tf("Check the resource with %s and next_args.", "Проверьте ресурс через %s с next_args.", s.tool.Name)
@@ -171,11 +176,27 @@ func (r *Registry) resourceStep(ctx context.Context, source string, call map[str
 	}
 	props, _ := t.InputSchema["properties"].(map[string]any)
 	if args == nil {
-		args = map[string]any{}
-		for _, key := range []string{"id", "name", "path", "vm_id", "disk_id", "image_id", "cluster_id", "nodepool_id", "backup_id", "record_id", "zone_id", "vpc_id", "type"} {
-			if props[key] != nil && stringArg(call, key) != "" {
-				args[key] = call[key]
+		// A write's name identifies its target, not a filter on the collection
+		// used for recovery (a VM and its floating IP can have different names).
+		from, _ := r.Lookup(source)
+		if c := from.Decl.Created; c.list == read {
+			args, ok = listArgsFromCall(c, call, "")
+			if !ok {
+				return VerifiedReadStep{}
 			}
+		}
+		if args == nil {
+			args = map[string]any{}
+			required, _ := t.InputSchema["required"].([]string)
+			for _, key := range []string{"id", "name", "path", "vm_id", "disk_id", "image_id", "cluster_id", "nodepool_id", "backup_id", "record_id", "zone_id", "vpc_id"} {
+				if stringArg(call, key) != "" && (slices.Contains(required, key) ||
+					slices.ContainsFunc(t.Decl.RequiredOneOf, func(group []string) bool { return slices.Contains(group, key) })) {
+					args[key] = call[key]
+				}
+			}
+		}
+		if t.Group == "dns" && props["type"] != nil && stringArg(call, "type") != "" {
+			args["type"] = call["type"]
 		}
 	}
 	if t.Decl.Embedded && stringArg(call, "id") != "" {
@@ -282,29 +303,47 @@ func (r *Registry) answerStep(ctx context.Context, source string, call, out map[
 	raw, _ := out["next_args"].(map[string]any)
 	t, found := r.Lookup(next)
 	if found && t.Mutating {
-		if !r.readOnly && liveWriteStep(source, next, out) && r.stepServed(ctx, t, raw) {
-			return VerifiedReadStep{tool: t, args: raw}
+		if liveWriteStep(source, next, out) {
+			if !r.readOnly && r.stepServed(ctx, t, raw) {
+				return VerifiedReadStep{tool: t, args: raw}
+			}
+			if next == "vm_start" && (source == "deploy" || source == "logs") {
+				// The engine selected the deployment. Neither call takes a VM ID.
+				id := firstNonEmptyStr(stringArg(raw, "vm_id"), stringArg(out, "vm_id"))
+				return r.liveCardStep(ctx, "vm_get", map[string]any{"vm_id": id})
+			}
 		}
 		if next != "k8s_kubectl" && next != "k8s_helm" && out["reason"] != nil && out["repeat_of"] == nil {
 			return r.resourceReadStep(ctx, source, call)
 		}
 	}
 	step := r.verifiedReadStep(ctx, source, call, next, raw)
-	if step.tool.Name == "" && liveResourceCard(source, next) && found {
-		// IDs from a live answer never expand the saved create allowlist.
+	if step.tool.Name == "" && liveResourceCard(source, next) {
+		return r.liveCardStep(ctx, next, raw)
+	}
+	return step
+}
+
+// IDs from a live answer never expand the saved create allowlist.
+func (r *Registry) liveCardStep(ctx context.Context, next string, raw map[string]any) VerifiedReadStep {
+	if t, found := r.Lookup(next); found {
 		if args, ok := cleanReadArgs(t, raw); ok && r.stepAvailable(ctx, t, args) {
 			return VerifiedReadStep{tool: t, args: args}
 		}
 	}
-	return step
+	return VerifiedReadStep{}
 }
 
 func liveWriteStep(source, next string, out map[string]any) bool {
 	if out["repeat_of"] != nil || out["interrupted"] != nil || out["going_on"] != nil || out["verification_pending"] != nil {
 		return false
 	}
-	if (source == "vm_resize" || source == "vm_reboot") && next == "vm_start" {
+	if next == "vm_start" && (source == "vm_resize" || source == "vm_reboot" ||
+		(source == "deploy" || source == "logs") && out["cause"] == "vm_stopped") {
 		return true
+	}
+	if source == "logs" && out["reason"] == clierrors.CodeDeployInProgress {
+		return next == "deploy" || next == "deploy_apply"
 	}
 	if out["reason"] != nil {
 		return false
@@ -345,7 +384,7 @@ func liveResourceCard(source, next string) bool {
 		return next == "vpc_get"
 	case "open_ports":
 		return next == "list_security_groups"
-	case "provision":
+	case "provision", "logs":
 		return next == "vm_get"
 	}
 	return false

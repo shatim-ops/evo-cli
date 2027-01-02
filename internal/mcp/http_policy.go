@@ -209,6 +209,11 @@ func (s *Server) stepAvailable(t tools.Tool, args map[string]any) bool {
 		return false
 	}
 	if http {
+		if t.Name == "deploy" || t.Name == "deploy_apply" {
+			if p, _ := args["compose_file"].(string); p != "" && insideWorkDir(p) != nil {
+				return false
+			}
+		}
 		if t.Name == "doctor" {
 			return false
 		}

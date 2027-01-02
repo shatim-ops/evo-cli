@@ -321,3 +321,64 @@ func TestVerifiedReadStepScrub(t *testing.T) {
 		t.Fatal(ans)
 	}
 }
+
+func TestVerifiedReadStepRecoverySelectors(t *testing.T) {
+	r := New(nil)
+	for _, tc := range []struct {
+		source, read string
+		call, want   map[string]any
+	}{
+		{"provision", "list_floating_ips", map[string]any{"name": "web-1"}, map[string]any{}},
+		{"wf_app_create", "wf_app_list", map[string]any{"name": "web-1", "project_id": raProject}, map[string]any{"project_id": raProject}},
+		{"dns_record_create", "dns_records", map[string]any{"zone_id": receiptZone, "name": "@"}, map[string]any{"zone_id": receiptZone}},
+		{"k8s_add_nodepool", "k8s_nodepools", map[string]any{"cluster_id": faultK8sCluster, "name": "pool"}, map[string]any{"cluster_id": faultK8sCluster}},
+		{"vm_stop", "vm_get", map[string]any{"name": "web-1"}, map[string]any{"name": "web-1"}},
+		{"ca_delete", "ca_get", map[string]any{"name": "web-1"}, map[string]any{"name": "web-1"}},
+		{"secret_delete", "secret_get", map[string]any{"path": "folder/item"}, map[string]any{"path": "folder/item"}},
+	} {
+		text := toJSON(map[string]any{"interrupted": map[string]any{"read_tool": tc.read}})
+		got := r.VerifyReadAnswer(t.Context(), tc.source, tc.call, text)
+		var out map[string]any
+		if json.Unmarshal([]byte(got), &out) != nil || out["next_tool"] != tc.read || toJSON(out["next_args"]) != toJSON(tc.want) {
+			t.Errorf("%s -> %s: want %v, got %s", tc.source, tc.read, tc.want, got)
+		}
+	}
+}
+
+func TestVerifiedReadStepDeploymentVM(t *testing.T) {
+	for _, source := range []string{"deploy", "logs"} {
+		r := New(nil)
+		check := func(cause, proposed, want string, args map[string]any, id string) {
+			t.Helper()
+			out := map[string]any{"reason": "SSH_TIMEOUT", "cause": cause, "next_tool": proposed, "next_args": args, "hint": "Use " + proposed}
+			if id != "" {
+				out["vm_id"] = id
+			}
+			got := r.VerifyReadAnswer(t.Context(), source, nil, toJSON(out))
+			var answer map[string]any
+			if json.Unmarshal([]byte(got), &answer) != nil || stringArg(answer, "next_tool") != want || want != proposed && strings.Contains(got, proposed) {
+				t.Fatal(source, got)
+			}
+			if want == "" {
+				if answer["next_args"] != nil {
+					t.Fatal(got)
+				}
+			} else if toJSON(answer["next_args"]) != toJSON(map[string]any{"vm_id": resMine}) {
+				t.Fatal(got)
+			}
+		}
+		args := map[string]any{"vm_id": resMine}
+		check("vm_stopped", "vm_start", "vm_start", args, "")
+		if source == "logs" {
+			check("vm_in_transition", "vm_get", "vm_get", args, "")
+		}
+		r.SetServed(func(name string) bool { return name != "vm_start" })
+		check("vm_stopped", "vm_start", "vm_get", args, "")
+		check("vm_stopped", "vm_start", "vm_get", nil, resMine)
+		r.SetServed(nil)
+		r.SetReadOnly()
+		check("vm_stopped", "vm_start", "vm_get", args, "")
+		r.SetServed(func(string) bool { return false })
+		check("vm_stopped", "vm_start", "", args, "")
+	}
+}
