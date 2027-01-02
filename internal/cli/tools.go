@@ -151,7 +151,7 @@ type toolInfo struct {
 }
 
 func newToolsListCmd(reg *tools.Registry) *cobra.Command {
-	var group string
+	var group, search string
 	cmd := &cobra.Command{
 		Use: "list",
 		Short: i18n.T("List the tools: name, group, whether it changes anything, description",
@@ -163,13 +163,21 @@ func newToolsListCmd(reg *tools.Registry) *cobra.Command {
 				return moduleLookupError(cmd, i18n.T("unknown group", "неизвестная группа"),
 					i18n.T("Groups: ", "Группы: ")+strings.Join(reg.Groups(), ", "))
 			}
-			var list []toolInfo
+			words := strings.Fields(strings.ToLower(search))
+			if cmd.Flags().Changed("search") && len(words) == 0 {
+				return clerrors.New(clerrors.CodeUsage, i18n.T("--search needs at least one word", "укажите хотя бы одно слово для --search"), "")
+			}
+			list := make([]toolInfo, 0)
 			for _, t := range registryOf(cmd).Tools() {
 				if group != "" && t.Group != group {
 					continue
 				}
+				line := toolSummary(t)
+				if len(words) > 0 && !matchesTool(t, line, words) {
+					continue
+				}
 				list = append(list, toolInfo{Name: t.Name, Group: t.Group, Mutating: t.Mutating, SideEffects: tools.HasSideEffects(t),
-					Description: t.Description, line: toolSummary(t)})
+					Description: t.Description, line: line})
 			}
 			// Registration order scatters a group over the list; by group,
 			// then by name, a group reads as one block.
@@ -182,24 +190,41 @@ func newToolsListCmd(reg *tools.Registry) *cobra.Command {
 			if p.IsJSON() {
 				return p.JSON(list)
 			}
+			if len(list) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), i18n.T("No matching tools.", "Подходящих инструментов не найдено."))
+				return nil
+			}
 			rows := make([][]string, len(list))
 			for i, t := range list {
 				mut := yesNo(t.Mutating)
 				if t.SideEffects {
 					mut = i18n.T("side effects", "побочно")
 				}
-				rows[i] = []string{t.Name, t.Group, mut, t.line}
+				rows[i] = []string{output.SanitizeCell(t.Name), output.SanitizeCell(t.Group), mut, output.SanitizeCell(t.line)}
 			}
 			p.Table([]string{i18n.T("NAME", "ИМЯ"), i18n.T("GROUP", "ГРУППА"), i18n.T("MUTATING", "МЕНЯЕТ"),
 				i18n.T("DESCRIPTION", "ОПИСАНИЕ")}, rows)
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&search, "search", "", i18n.T("Match all words in the name, group or descriptions (English and Russian)",
+		"Найти все слова в имени, группе или описаниях на русском и английском языках"))
+	_ = cmd.RegisterFlagCompletionFunc("search", cobra.NoFileCompletions)
 	cmd.Flags().StringVar(&group, "group", "", i18n.T("Show only this group (", "Только эта группа (")+strings.Join(reg.Groups(), ", ")+")")
 	_ = cmd.RegisterFlagCompletionFunc("group", func(cmd *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
 		return registryOf(cmd).Groups(), cobra.ShellCompDirectiveNoFileComp
 	})
 	return cmd
+}
+
+func matchesTool(t tools.Tool, line string, words []string) bool {
+	text := strings.ToLower(strings.Join([]string{t.Name, t.Group, t.Description, t.ShortRU, t.DescriptionRU, line}, " "))
+	for _, word := range words {
+		if !strings.Contains(text, word) {
+			return false
+		}
+	}
+	return true
 }
 
 // abbreviations end with a dot that does not end the sentence.
@@ -254,7 +279,8 @@ func toolSummary(t tools.Tool) string {
 // --- tools describe ---
 
 func newToolsDescribeCmd() *cobra.Command {
-	return &cobra.Command{
+	var field string
+	cmd := &cobra.Command{
 		Use:               "describe <name>",
 		Short:             i18n.T("Show a tool's description and arguments", "Описание и аргументы инструмента"),
 		Args:              cobra.ExactArgs(1),
@@ -263,6 +289,9 @@ func newToolsDescribeCmd() *cobra.Command {
 			t, err := lookupTool(cmd, args[0])
 			if err != nil {
 				return err
+			}
+			if cmd.Flags().Changed("field") {
+				return describeField(cmd, t, field)
 			}
 			p := cmdPrinter(cmd)
 			if p.IsJSON() {
@@ -299,6 +328,10 @@ func newToolsDescribeCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&field, "field", "", i18n.T("Describe one field by its dot-separated path, including fields of array items",
+		"Показать поле по пути через точку, в том числе внутри элемента массива"))
+	_ = cmd.RegisterFlagCompletionFunc("field", cobra.NoFileCompletions)
+	return cmd
 }
 
 // param is one argument of a tool, from its JSON schema.
@@ -318,9 +351,12 @@ type param struct {
 // schemaParams lists the tool's arguments, required first, then by name.
 // confirmed is left out: consent is given with --yes or at the prompt.
 func schemaParams(t tools.Tool) []param {
-	props, _ := t.InputSchema["properties"].(map[string]any)
+	return slices.DeleteFunc(schemaFields(t.InputSchema), func(p param) bool { return p.Name == "confirmed" })
+}
+
+func requiredFields(schema map[string]any) map[string]bool {
 	required := map[string]bool{}
-	switch r := t.InputSchema["required"].(type) {
+	switch r := schema["required"].(type) {
 	case []string:
 		for _, n := range r {
 			required[n] = true
@@ -332,11 +368,14 @@ func schemaParams(t tools.Tool) []param {
 			}
 		}
 	}
+	return required
+}
+
+func schemaFields(schema map[string]any) []param {
+	props, _ := schema["properties"].(map[string]any)
+	required := requiredFields(schema)
 	var out []param
 	for name, v := range props {
-		if name == "confirmed" {
-			continue
-		}
 		m, _ := v.(map[string]any)
 		a := param{Name: name, Required: required[name]}
 		a.Type, _ = m["type"].(string)
