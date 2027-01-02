@@ -31,6 +31,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/jsoncheck"
 	"github.com/shatim-ops/evo-cli/internal/login"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/patch"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
@@ -345,7 +346,7 @@ func schemaParams(t tools.Tool) []param {
 		if items, ok := m["items"].(map[string]any); ok {
 			a.ItemType, _ = items["type"].(string)
 			min, _ := items["minLength"].(int)
-			a.ItemsNotEmpty = min > 0
+			a.ItemsNotEmpty = min > 0 || t.Decl.StrictPatchArgs
 		}
 		out = append(out, a)
 	}
@@ -603,7 +604,7 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, files ...
 		if name == "confirmed" {
 			continue // refused below with a hint
 		}
-		if v == nil && !t.Decl.External {
+		if v == nil && !t.Decl.External && !t.Decl.StrictPatchArgs {
 			delete(args, name) // null: as if not given
 			continue
 		}
@@ -631,27 +632,34 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string, files ...
 			// (Астра, #2316).
 			return nil, unknownArgError(t, i18n.Tf("%s has no argument named by --arg number %d", "у %s нет аргумента, названного в --arg номер %d", t.Name, i+1))
 		}
-		if t.Name == "k8s_helm" && name == "set" && !strings.HasPrefix(strings.TrimSpace(value), "[") {
+		if !t.Decl.StrictPatchArgs && t.Name == "k8s_helm" && name == "set" && !strings.HasPrefix(strings.TrimSpace(value), "[") {
 			if value != "" {
 				prev, _ := args[name].([]any)
 				args[name] = append(prev, value)
 			}
 			continue
 		}
+		var v any
+		var err error
 		if t.Decl.External {
 			if t.CLI.SecretFiles[name] {
 				return nil, externalArgError(name)
 			}
-			v, err := externalArg(p, value)
+			v, err = externalArg(p, value)
 			if err != nil {
 				return nil, err
 			}
-			args[name] = v
-			continue
+		} else {
+			v, err = coerceArg(p, value)
+			if err != nil {
+				return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--arg %s: %v", name, err), "")
+			}
 		}
-		v, err := coerceArg(p, value)
-		if err != nil {
-			return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--arg %s: %v", name, err), "")
+		// Validate each occurrence before the next --arg can replace it.
+		if t.Decl.StrictPatchArgs {
+			if err := patch.CheckArgs(map[string]any{name: v}); err != nil {
+				return nil, err
+			}
 		}
 		args[name] = v
 	}
@@ -731,6 +739,12 @@ func mergeJSONArgs(t tools.Tool, dst map[string]any, data []byte, from string) e
 		}
 	} else if err := json.Unmarshal(data, &m); err != nil {
 		return clerrors.New(clerrors.CodeUsage, from+": "+tools.JSONProblem(err), "")
+	}
+	// A later source (including --arg) must not hide an implicit clear.
+	if t.Decl.StrictPatchArgs {
+		if err := patch.CheckArgs(m); err != nil {
+			return err
+		}
 	}
 	for k, v := range m {
 		dst[k] = v
