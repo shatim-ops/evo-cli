@@ -9,6 +9,11 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 func TestVerifiedReadStepTransport(t *testing.T) {
@@ -218,4 +223,111 @@ func TestVerifiedReadStepEngineErrors(t *testing.T) {
 	check("logs", "vm_start", "SSH_TIMEOUT", "vm_stopped", vm, "vm_get")
 	check("logs", "deploy", "DEPLOY_IN_PROGRESS", "", compose, "")
 	check("logs", "deploy_apply", "DEPLOY_IN_PROGRESS", "", plan, "")
+}
+
+func TestVerifiedReadStepDirectoryModule(t *testing.T) {
+	const project = "00000000-0000-4000-8000-0000000000ab"
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	list := tools.ExternalOp{
+		External: true, Kind: "list", Group: "sample", Name: "sample_list", Verb: "list",
+		Module: "sample", Version: "1", ManifestSHA256: strings.Repeat("a", 64), Address: "https://example.invalid",
+		GroupHelpRU: "Записи", GroupHelpEN: "Entries", DescriptionRU: "Список", DescriptionEN: "List",
+		InputSchema: map[string]any{"type": "object", "additionalProperties": false,
+			"properties": map[string]any{"project_id": map[string]any{"type": "string", "format": "uuid"}}},
+		ValidateArgs: func(map[string]any) error { return nil },
+		Handler: func(context.Context, map[string]any) (string, bool) {
+			t.Error("automatic module read")
+			return "{}", false
+		},
+	}
+	create := list
+	create.Name, create.Verb, create.Kind, create.Handler = "sample_create", "create", "mutation", nil
+	create.MutationKind, create.ObjectKind, create.ReadAfter, create.TokenSource = "create", "entry", list.Name, "env"
+	create.CallerFingerprint = func(context.Context) (string, error) { return "fixture", nil }
+	create.Plan = func(context.Context, map[string]any) (map[string]any, error) { return nil, nil }
+	cut := false
+	create.Send = func(ctx context.Context, args map[string]any, begin func() error) (string, bool) {
+		if err := begin(); err != nil {
+			return tools.ErrResult(err), true
+		}
+		if err := httpretry.NoteWriteStrict(ctx); err != nil {
+			return tools.ErrResult(err), true
+		}
+		if cut {
+			return `{"reason":"API_UNREACHABLE","error":"cut"}`, true
+		}
+		return mustJSON(t, map[string]any{"status": "created", "id": "a", "module_answer": map[string]any{"id": "a"},
+			"next_tool": list.Name, "next_args": map[string]any{"project_id": args["project_id"]}}), false
+	}
+	newServer := func(t *testing.T) *Server {
+		reg, err := tools.NewWithExternal(func(map[string]any) (*engine.Engine, error) {
+			e := &engine.Engine{StateDir: root}
+			e.Config.ProjectID = project
+			return e, nil
+		}, []tools.ExternalOp{create, list})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := NewWithRegistry(reg, "test")
+		s.SetStateDir(root)
+		s.SetProjectPolicy(projectscope.New([]string{project}))
+		if err := s.SetToolsets([]string{list.Group}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := newServer(t)
+	send := func(args map[string]any) map[string]any {
+		t.Helper()
+		preview, _, failed := callMCPTool(t, s, create.Name, args)
+		if !failed || preview["preview_id"] == nil {
+			t.Fatal("missing preview", preview["reason"])
+		}
+		args["confirmed"], args["preview_id"] = true, preview["preview_id"]
+		out, _, failed := callMCPTool(t, s, create.Name, args)
+		if failed != cut {
+			t.Fatal("unexpected mutation result", out["reason"])
+		}
+		return out
+	}
+	for _, args := range []map[string]any{{}, {"project_id": strings.ToUpper(project)}} {
+		out := send(args)
+		next, _ := out["next_args"].(map[string]any)
+		if out["next_tool"] != list.Name || len(next) != 1 || next["project_id"] != project {
+			t.Fatal("missing canonical project in follow-up", next)
+		}
+	}
+	cut = true
+	send(map[string]any{})
+	out, raw, failed := callMCPTool(t, s, create.Name, map[string]any{})
+	info, _ := out["interrupted"].(map[string]any)
+	if !failed || out["status"] != "confirmation_required" || info["read_tool"] != list.Name || out["next_tool"] != nil || out["next_args"] != nil {
+		t.Fatal("expected a manual recovery hint only")
+	}
+	// Recheck the same interrupted response under each transport restriction.
+	for _, mode := range []string{"toolsets", "http", "read-only"} {
+		t.Run(mode, func(t *testing.T) {
+			server := newServer(t)
+			switch mode {
+			case "toolsets":
+				if err := server.SetToolsets([]string{"vm"}); err != nil {
+					t.Fatal(err)
+				}
+			case "http":
+				server.DisableHTTPModules()
+			case "read-only":
+				server.SetReadOnly()
+			}
+			text, _ := server.callHandler(t.Context(), func(context.Context, map[string]any) (string, bool) { return raw, true }, create.Name, nil)
+			var filtered map[string]any
+			if json.Unmarshal([]byte(text), &filtered) != nil {
+				t.Fatal("invalid recovery response")
+			}
+			interrupted, _ := filtered["interrupted"].(map[string]any)
+			if interrupted == nil || interrupted["read_tool"] != nil || filtered["next_tool"] != nil || filtered["next_args"] != nil {
+				t.Errorf("interrupted=%t read=%v next=%v args=%t", interrupted != nil, interrupted["read_tool"], filtered["next_tool"], filtered["next_args"] != nil)
+			}
+		})
+	}
 }

@@ -415,12 +415,64 @@ func TestVerifiedReadStepModuleFollowUp(t *testing.T) {
 	check(WithStepAvailability(ctx, func(Tool, map[string]any) bool { return false }), false)
 	args["project_id"] = raProject
 	check(ctx, false)
+	delete(call, "project_id")
+	check(withCallProject(ctx, raProject), true)
+	check(withCallProject(ctx, sampleProject), false)
+	args["project_id"] = strings.ToUpper(raProject)
+	check(ctx, false)
+	args["project_id"] = "invalid"
+	check(ctx, false)
+	args["project_id"] = raProject
+	r.SetProjectPolicy(projectscope.New([]string{sampleProject}))
+	check(ctx, false)
 	args["project_id"] = sampleProject
+	check(ctx, true)
 	out["repeat_of"] = map[string]any{"id": "a"}
 	check(ctx, false)
 	delete(out, "repeat_of")
 	r.SetServed(func(name string) bool { return name != get.Name })
 	check(ctx, false)
+}
+
+func TestVerifiedReadStepModuleRecovery(t *testing.T) {
+	create, get := sampleMutation("create"), sampleExternalRead()
+	get.Kind, get.Module, get.ManifestSHA256 = "get", create.Module, create.ManifestSHA256
+	for _, mismatch := range []string{"matching", "manifest", "module", "declaration"} {
+		t.Run(mismatch, func(t *testing.T) {
+			source, read := create, get
+			read.Handler = func(context.Context, map[string]any) (string, bool) {
+				t.Fatal("automatic module read")
+				return "", true
+			}
+			switch mismatch {
+			case "manifest":
+				read.ManifestSHA256 = strings.Repeat("b", 64)
+			case "module":
+				read.Module, read.Group, read.Name = "other", "other", "other_get"
+				source.ReadAfter = read.Name
+			case "declaration":
+				source.ReadAfter = "sample_list"
+			}
+			r, err := NewWithExternal(nil, []ExternalOp{source, read})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := map[string]any{"status": "confirmation_required", "interrupted": map[string]any{"read_tool": read.Name}}
+			text := r.VerifyReadAnswer(t.Context(), source.Name, nil, toJSON(out))
+			var got map[string]any
+			if json.Unmarshal([]byte(text), &got) != nil {
+				t.Fatal(text)
+			}
+			info, _ := got["interrupted"].(map[string]any)
+			if (info["read_tool"] == read.Name) != (mismatch == "matching") || got["next_tool"] != nil || got["next_args"] != nil {
+				t.Fatal(text)
+			}
+			args := map[string]any{"project_id": sampleProject, "id": "a"}
+			if step := r.verifiedReadStep(t.Context(), source.Name, nil, read.Name, args); step.tool.Name != "" {
+				t.Fatal("automatic receipt read allowed")
+			}
+		})
+	}
 }
 
 func TestVerifiedReadStepRedisFallback(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 type stepAvailabilityKey struct{}
@@ -271,12 +272,20 @@ func (r *Registry) VerifyReadAnswer(ctx context.Context, source string, call map
 	interrupted, _ := out["interrupted"].(map[string]any)
 	ongoing, _ := out["going_on"].(map[string]any)
 	for _, ref := range []struct {
-		fields map[string]any
-		key    string
-	}{{out, "read_tool"}, {interrupted, "read_tool"}, {ongoing, "read"}} {
+		fields      map[string]any
+		key         string
+		interrupted bool
+	}{{out, "read_tool", false}, {interrupted, "read_tool", true}, {ongoing, "read", false}} {
 		read := stringArg(ref.fields, ref.key)
 		if read == "" || read == stringArg(out, "next_tool") {
 			continue
+		}
+		if ref.interrupted {
+			// A directory module may name a manual check without supplying
+			// arguments. Never turn this reference into an automatic step.
+			if op, t, ok := r.directoryModuleRead(source, read); ok && read == op.RecoveryRead() && r.readStepServed(ctx, t, nil) {
+				continue
+			}
 		}
 		step := r.resourceStep(ctx, source, call, read, nil)
 		if read == next || step.tool.Name == "" {
@@ -324,21 +333,29 @@ func (r *Registry) answerStep(ctx context.Context, source string, call, out map[
 	return step
 }
 
-// A directory module's declared follow-up is a suggestion for the caller
-// after a confirmed write. It never authorizes an automatic receipt read.
-func (r *Registry) liveModuleFollowUp(ctx context.Context, source string, call, out map[string]any, next string) bool {
-	if out["module_answer"] == nil || r.readOnly {
-		return false
-	}
+// Directory module hints are for the caller only. They never authorize
+// an automatic receipt read.
+func (r *Registry) directoryModuleRead(source, next string) (*ExternalOp, Tool, bool) {
 	from, ok := r.Lookup(source)
 	op := from.Decl.Op
-	if !ok || !from.Mutating || !from.Decl.External || from.Decl.Embedded || op == nil || op.Kind != "mutation" || op.ReadAfter != next {
-		return false
+	if r.readOnly || !ok || !from.Mutating || !from.Decl.External || from.Decl.Embedded || op == nil || op.Kind != "mutation" {
+		return nil, Tool{}, false
 	}
 	t, ok := r.Lookup(next)
 	read := t.Decl.Op
 	if !ok || !t.Decl.External || t.Decl.Embedded || t.Mutating || read == nil || (read.Kind != "get" && read.Kind != "list") ||
 		read.Module != op.Module || read.ManifestSHA256 != op.ManifestSHA256 || t.Group != from.Group {
+		return nil, Tool{}, false
+	}
+	return op, t, true
+}
+
+func (r *Registry) liveModuleFollowUp(ctx context.Context, source string, call, out map[string]any, next string) bool {
+	if out["module_answer"] == nil {
+		return false
+	}
+	op, t, ok := r.directoryModuleRead(source, next)
+	if !ok || op.ReadAfter != next {
 		return false
 	}
 	status := map[string]string{"create": "created", "update": "updated", "action": "accepted", "delete": "deletion_requested"}
@@ -347,8 +364,20 @@ func (r *Registry) liveModuleFollowUp(ctx context.Context, source string, call, 
 		return false
 	}
 	raw, _ := out["next_args"].(map[string]any)
-	if stringArg(raw, "project_id") == "" || stringArg(raw, "project_id") != stringArg(call, "project_id") ||
-		read.Kind == "get" && stringArg(raw, "id") != stringArg(out, "id") {
+	// The planner fills the profile default and normalizes UUIDs in its
+	// own input. The transport still has the original arguments.
+	project := stringArg(raw, "project_id")
+	if !projectscope.IsUUID(project) || project != projectscope.Canonical(project) || !r.admitRecordProject(project) {
+		return false
+	}
+	if id := stringArg(call, "project_id"); id != "" && projectscope.Canonical(id) != project {
+		return false
+	}
+	if id := callProject(ctx); id != "" && id != project {
+		return false
+	}
+	read := t.Decl.Op
+	if read.Kind == "get" && stringArg(raw, "id") != stringArg(out, "id") {
 		return false
 	}
 	args, ok := cleanReadArgs(t, raw)
