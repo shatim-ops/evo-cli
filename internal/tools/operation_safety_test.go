@@ -148,7 +148,7 @@ func TestPGBackupBoundServerRestartFollowsAllowedList(t *testing.T) {
 }
 
 func TestGoingOnNormalizesOperationID(t *testing.T) {
-	r := &Registry{}
+	r := New(nil)
 	for _, tc := range []struct {
 		raw              string
 		diagnostic, step any

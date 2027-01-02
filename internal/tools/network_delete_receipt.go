@@ -932,7 +932,7 @@ func (r *Registry) removeStandaloneDeleteIfSnapshot(ctx context.Context, root st
 	r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot)
 }
 
-func deleteSucceededAnswer(mc madeCall, id string) string {
+func deleteSucceededAnswer(eng *engine.Engine, mc madeCall, id string) string {
 	out := map[string]any{
 		"status":   "deleted",
 		"route_id": id,
@@ -941,7 +941,9 @@ func deleteSucceededAnswer(mc madeCall, id string) string {
 			"Предыдущая операция удаления этого маршрута уже завершилась успешно; список маршрутов может ещё отставать, поэтому повторный DELETE не отправлен.",
 		),
 	}
-	if op, ok := validCloudUUID(mc.DeleteOperation); ok {
+	// A matching service account after key rotation does not authenticate
+	// the operation ID in a local receipt.
+	if op, ok := validCloudUUID(mc.DeleteOperation); ok && mc.deleting(eng) {
 		out["operation_id"] = op
 	}
 	return toJSON(out)
@@ -1035,7 +1037,7 @@ func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine
 	if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, eng) {
 		mc := active.mc
 		r.standaloneDeleteMu.Unlock()
-		return answered(deleteProgress(mc, "", "deleting"), false), true
+		return answered(r.deleteProgress(ctx, mc, "", "deleting"), false), true
 	}
 	r.standaloneDeleteMu.Unlock()
 
@@ -1079,7 +1081,7 @@ func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine
 	if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, eng) {
 		mc := active.mc
 		unlock()
-		return answered(deleteProgress(mc, "", "deleting"), false), true
+		return answered(r.deleteProgress(ctx, mc, "", "deleting"), false), true
 	}
 	mc, snapshot, active, loadErr := r.loadStandaloneDeleteWithPolicy(ctx, root, rooted, eng, projectID, create, target, id, readOnly)
 	if loadErr != nil {
@@ -1102,7 +1104,7 @@ func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine
 	if _, hasUUIDOp := validCloudUUID(mc.DeleteOperation); !hasUUIDOp {
 		if standaloneSenderActive(intent.Dir(root), mc.DeleteSender) {
 			unlock()
-			return answered(deleteProgress(mc, "", "deleting"), false), true
+			return answered(r.deleteProgress(ctx, mc, "", "deleting"), false), true
 		}
 		if matchesPrePlan {
 			if !readOnly {
@@ -1112,16 +1114,16 @@ func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine
 			return nil, false
 		}
 		unlock()
-		return answered(deleteProgress(mc, "", "deleting"), false), true
+		return answered(r.deleteProgress(ctx, mc, "", "deleting"), false), true
 	}
 	unlock()
 
 	switch state := r.readDeleteOperation(ctx, mc); state {
 	case deletePending, deleteUnreadable:
-		return answered(deleteProgress(mc, "", "deleting"), false), true
+		return answered(r.deleteProgress(ctx, mc, "", "deleting"), false), true
 	case deleteMissing:
 		if !mc.deleteWaitExpired(state) {
-			return answered(deleteProgress(mc, "", "deleting"), false), true
+			return answered(r.deleteProgress(ctx, mc, "", "deleting"), false), true
 		}
 	case deleteSucceeded, deleteRefused:
 	}
@@ -1338,9 +1340,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					(previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending)) ||
 					d.deadSentDeletePending(ctx) {
 					if priorAnswer != "" {
-						return deleteProgressWithAnswer(previous, id, "deleting", priorAnswer), false, true
+						return r.deleteProgressWithAnswer(ctx, previous, id, "deleting", priorAnswer), false, true
 					}
-					return deleteProgress(previous, id, "deleting"), false, true
+					return r.deleteProgress(ctx, previous, id, "deleting"), false, true
 				}
 				return "", false, false
 			}
@@ -1356,9 +1358,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				state := r.readDeleteOperation(ctx, previous)
 				if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
 					if priorAnswer != "" {
-						return deleteProgressWithAnswer(previous, id, "deleting", priorAnswer), false, true
+						return r.deleteProgressWithAnswer(ctx, previous, id, "deleting", priorAnswer), false, true
 					}
-					return deleteProgress(previous, id, "deleting"), false, true
+					return r.deleteProgress(ctx, previous, id, "deleting"), false, true
 				}
 				if deleteReceiptReadOnlyInPreview(ctx, priorAnswer != "") {
 					d.made = previous.withoutDelete()
@@ -1383,9 +1385,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				mc := active.mc
 				r.standaloneDeleteMu.Unlock()
 				if priorAnswer != "" {
-					return deleteProgressWithAnswer(mc, id, "deleting", priorAnswer), false, true
+					return r.deleteProgressWithAnswer(ctx, mc, id, "deleting", priorAnswer), false, true
 				}
-				return deleteProgress(mc, id, "deleting"), false, true
+				return r.deleteProgress(ctx, mc, id, "deleting"), false, true
 			}
 			r.standaloneDeleteMu.Unlock()
 			if !rooted {
@@ -1399,26 +1401,26 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				if priorAnswer != "" {
 					return "", false, false
 				}
-				return deleteSucceededAnswer(mc, id), false, true
+				return deleteSucceededAnswer(standaloneEng, mc, id), false, true
 			}
 			if strings.TrimSpace(mc.DeleteOperation) == "" && mc.DeleteSender == deleteReturnedUnknown {
 				return "", false, false
 			}
 			if _, hasUUIDOp := validCloudUUID(mc.DeleteOperation); !hasUUIDOp {
 				if priorAnswer != "" {
-					return deleteProgressWithAnswer(mc, id, "deleting", priorAnswer), false, true
+					return r.deleteProgressWithAnswer(ctx, mc, id, "deleting", priorAnswer), false, true
 				}
-				return deleteProgress(mc, id, "deleting"), false, true
+				return r.deleteProgress(ctx, mc, id, "deleting"), false, true
 			}
 			state := r.readDeleteOperation(ctx, mc)
 			if state != deleteRefused && !(state == deleteMissing && mc.deleteWaitExpired(state)) {
 				if state == deleteSucceeded && priorAnswer == "" {
-					return deleteSucceededAnswer(mc, id), false, true
+					return deleteSucceededAnswer(standaloneEng, mc, id), false, true
 				}
 				if priorAnswer != "" {
-					return deleteProgressWithAnswer(mc, id, "deleting", priorAnswer), false, true
+					return r.deleteProgressWithAnswer(ctx, mc, id, "deleting", priorAnswer), false, true
 				}
-				return deleteProgress(mc, id, "deleting"), false, true
+				return r.deleteProgress(ctx, mc, id, "deleting"), false, true
 			}
 			if !readOnly {
 				r.removeStandaloneDeleteIfSnapshot(ctx, root, rooted, fileKey, flightKey, snapshot)
@@ -1432,7 +1434,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					for i := range receipts {
 						d := &receipts[i]
 						if d.made.ID == id && d.made.DeleteStartedAt != 0 && d.made.ownsDelete(ctx, d.eng) && d.senderActive(ctx, r, tool, args) {
-							return answered(deleteProgress(d.made, "", "deleting"), false), nil
+							return answered(r.deleteProgress(ctx, d.made, "", "deleting"), false), nil
 						}
 					}
 					if d, _ := match(ctx, true); d != nil {
@@ -1448,10 +1450,10 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								}
 								return p, nil
 							case deletePending, deleteUnreadable:
-								return answered(deleteProgress(d.made, "", "deleting"), false), nil
+								return answered(r.deleteProgress(ctx, d.made, "", "deleting"), false), nil
 							case deleteMissing:
 								if !d.made.deleteWaitExpired(state) {
-									return answered(deleteProgress(d.made, "", "deleting"), false), nil
+									return answered(r.deleteProgress(ctx, d.made, "", "deleting"), false), nil
 								}
 							}
 						}
@@ -1558,7 +1560,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 						mc := active.mc
 						unlockAcquire()
-						return deleteProgress(mc, id, "deleting"), false
+						return r.deleteProgress(ctx, mc, id, "deleting"), false
 					}
 					prePollGen, prePollGenOK := readGenLocked()
 					stale := rooted && (!hasExpectedGen || !prePollGenOK || prePollGen != expectedGen)
@@ -1607,22 +1609,22 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							if stale {
 								return safeRetryStop(false), true
 							}
-							return deleteSucceededAnswer(mc, id), false
+							return deleteSucceededAnswer(standaloneEng, mc, id), false
 						}
 						if _, hasUUIDOp := validCloudUUID(mc.DeleteOperation); !hasUUIDOp {
 							unlockAcquire()
-							return deleteProgress(mc, id, "deleting"), false
+							return r.deleteProgress(ctx, mc, id, "deleting"), false
 						}
 						unlockAcquire()
 						state := r.readDeleteOperation(ctx, mc)
 						if state == deleteSucceeded {
 							if err := lockAcquire(); err != nil {
-								return deleteReadProgress(create, standaloneTarget, id), false
+								return r.deleteReadProgress(ctx, create, standaloneTarget, id), false
 							}
 							if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 								cur := active.mc
 								unlockAcquire()
-								return deleteProgress(cur, id, "deleting"), false
+								return r.deleteProgress(ctx, cur, id, "deleting"), false
 							}
 							curGen, curGenOK := readGenLocked()
 							genUnchanged := !rooted || (hasExpectedGen && prePollGenOK && curGenOK && curGen == expectedGen && curGen == prePollGen)
@@ -1632,7 +1634,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								doneMC.signReceipt(ctx, standaloneEng)
 								if _, writeErr := r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot, doneMC); writeErr == nil {
 									unlockAcquire()
-									return deleteSucceededAnswer(mc, id), false
+									return deleteSucceededAnswer(standaloneEng, mc, id), false
 								}
 							}
 							if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
@@ -1643,14 +1645,14 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							unlockAcquire()
 							if curErr == nil && curActive && curMC.DeleteSender != deleteReturnedUnknown {
 								if curMC.DeleteSender == deleteSucceededMarker {
-									return deleteSucceededAnswer(curMC, id), false
+									return deleteSucceededAnswer(standaloneEng, curMC, id), false
 								}
-								return deleteProgress(curMC, id, "deleting"), false
+								return r.deleteProgress(ctx, curMC, id, "deleting"), false
 							}
-							return deleteReadProgress(create, standaloneTarget, id), false
+							return r.deleteReadProgress(ctx, create, standaloneTarget, id), false
 						}
 						if state != deleteRefused && !(state == deleteMissing && mc.deleteWaitExpired(state)) {
-							return deleteProgress(mc, id, "deleting"), false
+							return r.deleteProgress(ctx, mc, id, "deleting"), false
 						}
 						if err := lockAcquire(); err != nil {
 							return errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true
@@ -1658,7 +1660,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 							mc := active.mc
 							unlockAcquire()
-							return deleteProgress(mc, id, "deleting"), false
+							return r.deleteProgress(ctx, mc, id, "deleting"), false
 						}
 						// Re-read the generation after re-acquiring the lock (which was
 						// released during readDeleteOperation) so a concurrent replacement
@@ -1722,7 +1724,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								(previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending)) ||
 								d.deadSentDeletePending(ctx) {
 								unlockAcquire()
-								return deleteProgress(previous, id, "deleting"), false
+								return r.deleteProgress(ctx, previous, id, "deleting"), false
 							}
 						}
 						if strings.TrimSpace(previous.DeleteOperation) != "" {
@@ -1745,12 +1747,12 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							state := r.readDeleteOperation(ctx, previous)
 							if state == deleteSucceeded {
 								if err := lockAcquire(); err != nil {
-									return deleteReadProgress(create, standaloneTarget, id), false
+									return r.deleteReadProgress(ctx, create, standaloneTarget, id), false
 								}
 								if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 									cur := active.mc
 									unlockAcquire()
-									return deleteProgress(cur, id, "deleting"), false
+									return r.deleteProgress(ctx, cur, id, "deleting"), false
 								}
 								curGen, curGenOK := readGenLocked()
 								genUnchanged := !rooted || (hasExpectedGen && madePrePollGenOK && curGenOK && curGen == expectedGen && curGen == madePrePollGen)
@@ -1767,10 +1769,10 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 									if _, writeErr := r.writeStandaloneDeleteLocked(root, rooted, fileKey, doneMC); writeErr == nil {
 										unlockAcquire()
 										d.replace(ctx, nil)
-										return deleteSucceededAnswer(previous, id), false
+										return deleteSucceededAnswer(standaloneEng, previous, id), false
 									}
 									unlockAcquire()
-									return deleteReadProgress(create, standaloneTarget, id), false
+									return r.deleteReadProgress(ctx, create, standaloneTarget, id), false
 								}
 								// Generation changed while the poll was in flight: re-read the
 								// current receipt under the lock instead of returning a stale
@@ -1782,9 +1784,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 										if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
 											return safeRetryStop(false), true
 										}
-										return deleteSucceededAnswer(curMC, id), false
+										return deleteSucceededAnswer(standaloneEng, curMC, id), false
 									}
-									return deleteProgress(curMC, id, "deleting"), false
+									return r.deleteProgress(ctx, curMC, id, "deleting"), false
 								}
 								if curErr == nil && madeErr == nil {
 									var nextMade madeCall
@@ -1798,11 +1800,11 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 											if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
 												return safeRetryStop(false), true
 											}
-											return deleteSucceededAnswer(nextMade, id), false
+											return deleteSucceededAnswer(standaloneEng, nextMade, id), false
 										}
 										if !madeUnchanged && strings.TrimSpace(nextMade.DeleteOperation) != strings.TrimSpace(previous.DeleteOperation) {
 											unlockAcquire()
-											return deleteProgress(nextMade, id, "deleting"), false
+											return r.deleteProgress(ctx, nextMade, id, "deleting"), false
 										}
 									}
 								}
@@ -1810,10 +1812,10 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								if curErr == nil && rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
 									return safeRetryStop(false), true
 								}
-								return deleteReadProgress(create, standaloneTarget, id), false
+								return r.deleteReadProgress(ctx, create, standaloneTarget, id), false
 							}
 							if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
-								return deleteProgress(previous, id, "deleting"), false
+								return r.deleteProgress(ctx, previous, id, "deleting"), false
 							}
 							if err := lockAcquire(); err != nil {
 								return errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true
@@ -1821,7 +1823,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.ownsDelete(ctx, standaloneEng) {
 								cur := active.mc
 								unlockAcquire()
-								return deleteProgress(cur, id, "deleting"), false
+								return r.deleteProgress(ctx, cur, id, "deleting"), false
 							}
 							curGen, curGenOK := readGenLocked()
 							genUnchanged := !rooted || (hasExpectedGen && madePrePollGenOK && curGenOK && curGen == expectedGen && curGen == madePrePollGen)
@@ -2098,7 +2100,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 						// Preserve the unknown outcome and its read-only next step.
 						var out map[string]any
 						if json.Unmarshal([]byte(answer), &out) == nil && out != nil {
-							out["warning"] = i18n.T("Could not update the local deletion receipt. Check vpc_routes before retrying.", "Не удалось обновить локальную квитанцию удаления. Перед повтором проверьте маршруты через vpc_routes.")
+							out["warning"] = i18n.T("Could not update the local deletion receipt.", "Не удалось обновить локальную квитанцию удаления.")
 							answer = toJSON(out)
 						}
 						return answer, true
@@ -2110,20 +2112,20 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							"route_id":     id,
 							"operation_id": opID,
 							"warning": i18n.T(
-								"The deletion was accepted with operation_id, but the local delete receipt could not be updated. Poll vpc_operation to confirm its outcome.",
-								"Удаление принято с operation_id, но обновить локальную квитанцию удаления не удалось. Опрашивайте vpc_operation, чтобы узнать исход."),
+								"The deletion was accepted with operation_id, but the local delete receipt could not be updated.",
+								"Удаление принято с operation_id, но обновить локальную квитанцию удаления не удалось."),
 						}
-						nextStep(extra, receiptOperation(create), map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+						r.verifiedReadStep(ctx, tool, args, receiptOperation(create), map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds}).put(extra)
 						return errAnswer(fmt.Errorf(i18n.T("save delete receipt after DELETE: %w", "сохранение квитанции удаления после DELETE: %w"), receiptErr), extra), true
 					}
 					extra := map[string]any{
 						"status":   "deleting",
 						"route_id": id,
 						"warning": i18n.T(
-							"The deletion was accepted without an operation_id, but the local delete receipt could not be updated. Check vpc_routes to confirm its outcome.",
-							"Удаление принято без operation_id, но обновить локальную квитанцию удаления не удалось. Проверьте vpc_routes, чтобы узнать исход."),
+							"The deletion was accepted without an operation_id, but the local delete receipt could not be updated.",
+							"Удаление принято без operation_id, но обновить локальную квитанцию удаления не удалось."),
 					}
-					nextStep(extra, "vpc_routes", map[string]any{"vpc_id": vpcID})
+					r.verifiedReadStep(ctx, tool, args, "vpc_routes", map[string]any{"vpc_id": vpcID}).put(extra)
 					return errAnswer(fmt.Errorf(i18n.T("save delete receipt after DELETE: %w", "сохранение квитанции удаления после DELETE: %w"), receiptErr), extra), true
 				}
 				if !failed && st == "deleting" && (p.deleteDone || rooted) {
@@ -2142,7 +2144,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				if d.senderActive(ctx, r, tool, args) ||
 					(previous.DeleteSender == deleteAcceptedNoOp && !previous.deleteWaitExpired(deletePending)) ||
 					d.deadSentDeletePending(ctx) {
-					return deleteProgress(previous, id, "deleting"), false
+					return r.deleteProgress(ctx, previous, id, "deleting"), false
 				}
 			}
 			// A repeated delete keeps the original operation available across
@@ -2153,7 +2155,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				}
 				state := r.readDeleteOperation(ctx, previous)
 				if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
-					return deleteProgress(previous, id, "deleting"), false
+					return r.deleteProgress(ctx, previous, id, "deleting"), false
 				}
 				previous = previous.withoutDelete()
 				if !d.replace(ctx, &previous) {
@@ -2634,7 +2636,7 @@ func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion,
 			cancel()
 		}
 		if ctx != nil && ctx.Err() != nil {
-			return deleteProgress(mc, listedID, "waiting"), false
+			return r.deleteProgress(ctx, mc, listedID, "waiting"), false
 		}
 		if gone {
 			if deleteReceiptModeOf(ctx) == deleteReceiptReadOnly {
@@ -2651,14 +2653,14 @@ func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion,
 			return "", false
 		}
 	}
-	return deleteProgress(mc, listedID, "waiting"), false
+	return r.deleteProgress(ctx, mc, listedID, "waiting"), false
 }
 
-func deleteReadProgress(create, target, id string) string {
-	return deleteProgress(madeCall{Tool: create, Target: target, ID: id}, id, "deleting")
+func (r *Registry) deleteReadProgress(ctx context.Context, create, target, id string) string {
+	return r.deleteProgress(ctx, madeCall{Tool: create, Target: target, ID: id}, id, "deleting")
 }
 
-func deleteProgressBody(mc madeCall, listedID, status string) map[string]any {
+func (r *Registry) deleteProgressBody(ctx context.Context, mc madeCall, listedID, status string) map[string]any {
 	out := map[string]any{"status": status, "message": i18n.T("The deletion is still unresolved. Check its progress before creating this resource again.", "Исход удаления ещё не известен. Проверьте его перед повторным созданием ресурса.")}
 	if status == "deleting" {
 		out["already_deleting"] = true
@@ -2666,23 +2668,22 @@ func deleteProgressBody(mc madeCall, listedID, status string) map[string]any {
 	if listedID != "" && listedID == mc.ID {
 		out["existing_id"] = listedID
 	}
+	parent, _ := listArgsFromCall(decls[mc.Tool].Created, nil, mc.Target)
 	if op, ok := validCloudUUID(mc.DeleteOperation); ok {
 		out["operation_id"] = op
-		nextStep(out, receiptOperation(mc.Tool), map[string]any{"operation_id": op, "wait_seconds": opWaitMaxSeconds})
-	} else if mc.Tool == "dns_record_create" {
-		nextStep(out, "dns_records", map[string]any{"zone_id": strings.TrimPrefix(mc.Target, "zone_id=")})
+		r.verifiedReadStep(ctx, mc.Tool, parent, receiptOperation(mc.Tool), map[string]any{"operation_id": op, "wait_seconds": opWaitMaxSeconds}).put(out)
 	} else {
-		nextStep(out, "vpc_routes", map[string]any{"vpc_id": strings.TrimPrefix(mc.Target, "vpc_id=")})
+		r.resourceReadStep(ctx, mc.Tool, parent).put(out)
 	}
 	return out
 }
 
-func deleteProgress(mc madeCall, listedID, status string) string {
-	return toJSON(deleteProgressBody(mc, listedID, status))
+func (r *Registry) deleteProgress(ctx context.Context, mc madeCall, listedID, status string) string {
+	return toJSON(r.deleteProgressBody(ctx, mc, listedID, status))
 }
 
-func deleteProgressWithAnswer(mc madeCall, listedID, status, priorAnswer string) string {
-	out := deleteProgressBody(mc, listedID, status)
+func (r *Registry) deleteProgressWithAnswer(ctx context.Context, mc madeCall, listedID, status, priorAnswer string) string {
+	out := r.deleteProgressBody(ctx, mc, listedID, status)
 	if priorAnswer != "" {
 		var prior map[string]any
 		if json.Unmarshal([]byte(priorAnswer), &prior) == nil {

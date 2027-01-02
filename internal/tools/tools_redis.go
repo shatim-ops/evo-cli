@@ -265,9 +265,26 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 			return lostCreate(ctx, "redis_create", list, i18n.T("Redis cluster", "кластер Redis"), name, willCreate, "redis_get cluster_id", fmt.Errorf(i18n.T("create cluster: %w", "создание кластера: %w"), err))
 		}
 		out := map[string]any{"status": "creating", "operation_id": op.ID, "cluster_id": op.ResourceID,
-			"created": willCreate, "note": i18n.T(fmt.Sprintf("Async (~minutes). Poll redis_operation(operation_id); then redis_get for status READY + redis_hosts. redis_get and redis_list report replicas as hosts per shard, the master included (%d here).", replicas+1),
-				fmt.Sprintf("Асинхронно (несколько минут). %s; %s — до статуса READY и redis_hosts. evo redis get и evo redis list считают реплики хостами шарда вместе с мастером (здесь %d).", cliOpHintRU("redis", op.ID), clusterReadRU("redis", op.ResourceID), replicas+1))}
+			"created": willCreate, "note": i18n.Tf("Redis reports replicas as hosts per shard, including the master (%d here).",
+				"Redis считает реплики хостами шарда вместе с мастером (здесь %d).", replicas+1)}
 		s.goingOn(ctx, out, "redis_operation", op.ID, op.ResourceID, nil)
+		// The unrestricted CLI also shows opaque operation IDs in the note.
+		// On a server keep polling instructions in next so a later ownership
+		// check can replace them without losing the replica count.
+		cliNote := i18n.Lang() == i18n.RU && !s.projectBound && s.served == nil && ctx.Value(stepAvailabilityKey{}) == nil
+		if id, ok := validCloudID(op.ID); ok && (cliNote || out["next_tool"] == "redis_operation") {
+			hint := i18n.T("Async (~minutes). Poll redis_operation(operation_id); then redis_get for status READY + redis_hosts.",
+				fmt.Sprintf("Асинхронно (несколько минут). %s; %s — до статуса READY и redis_hosts.", cliOpHintRU("redis", id), clusterReadRU("redis", op.ResourceID)))
+			if cliNote {
+				out["note"] = hint + " " + stringArg(out, "note")
+				cloudText(out, "note")
+			} else {
+				out["next"] = hint
+			}
+		}
+		if out["next_args"] != nil {
+			cloudText(out, "next_args")
+		}
 		return toJSON(out), false
 	}}, nil
 }

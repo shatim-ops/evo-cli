@@ -21,7 +21,7 @@ import (
 
 // The repeat of a create whose step goes on (made/) runs that step only
 // when it is a read: a step that writes — disk_attach of disk_create with
-// attach_to — is named, with no consent in its arguments, and not sent.
+// attach_to — is neither suggested nor sent.
 // The call that repeats has not consented: nothing is written for it
 // (A19-1, the release audit of 1.9 rc.1, #2418).
 func TestMadeRepeat_AStepThatWritesIsNotRunWithoutConsent(t *testing.T) {
@@ -56,11 +56,8 @@ func TestMadeRepeat_AStepThatWritesIsNotRunWithoutConsent(t *testing.T) {
 	if m["status"] == "attached" {
 		t.Errorf("the repeat without consent answers attached: %s", text)
 	}
-	if m["next_tool"] != "disk_attach" {
-		t.Errorf("the repeat does not name the step that is left: %s", text)
-	}
-	if next, _ := m["next_args"].(map[string]any); next["confirmed"] != nil {
-		t.Errorf("the step the repeat names carries a consent this call did not give: %v", next)
+	if m["next_tool"] != nil || m["next_args"] != nil || strings.Contains(text, "disk_attach") {
+		t.Errorf("the repeat suggested a write: %s", text)
 	}
 }
 
@@ -222,8 +219,8 @@ func TestMadeRepeat_NoCreateRunsAWriteStepWithoutConsent(t *testing.T) {
 // A file of made/ of the key of the call runs as its step only a read of
 // the resource the create makes — its list, or a read of the same group
 // that names a resource by its id and holds no secret: any other read the
-// file names (history, deploy_plan with a path of the machine) is named,
-// not run, and its answer does not stand for the repeat's (A19-42, #2470).
+// file names (history, deploy_plan with a path of the machine) is neither
+// suggested nor run.
 func TestMadeRepeat_AStepOfAnotherKindIsNotRun(t *testing.T) {
 	for _, next := range []struct {
 		tool string
@@ -253,6 +250,9 @@ func TestMadeRepeat_AStepOfAnotherKindIsNotRun(t *testing.T) {
 		m, text, _ := callNamed(t, r, "backup_restore", args)
 		if _, read := m["repeat_of"]; !read {
 			t.Fatalf("%s: the world no longer reads the file of made/: %s", next.tool, text)
+		}
+		if m["next_tool"] != nil || m["next_args"] != nil || strings.Contains(text, next.tool) {
+			t.Errorf("unrelated step in repeat: %s", text)
 		}
 		if _, ran := m[next.field]; ran || m["status"] != "waiting" {
 			t.Errorf("%s: the repeat ran a step that reads another thing than the resource (status %v): %.400s", next.tool, m["status"], text)

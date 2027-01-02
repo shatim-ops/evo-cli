@@ -22,6 +22,9 @@ import (
 func outer(t Tool, h Handler) Handler {
 	return journaled(t.Name, t.InputSchema, checkedArgs(t, func(ctx context.Context, args map[string]any) (string, bool) {
 		ctx = secretsent.Watch(httpretry.TraceRequests(ctx))
+		if t.Mutating {
+			ctx = context.WithValue(ctx, operationSourceKey{}, operationSource{t.Name, args})
+		}
 		text, isErr := h(ctx, args)
 		text = secretWriteAnswer(ctx, t.Name, args, text, isErr)
 		if isErr {

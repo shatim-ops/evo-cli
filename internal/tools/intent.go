@@ -215,6 +215,11 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	forgetPending(ctx)
 	madeScope, _ := ctx.Value(madeCreateScopeKey{}).(string)
 	return func(answer string, errFlag ...bool) string {
+		// Only this intent sees the write counter installed by the gate.
+		// A replay can name an operation but cannot establish its owner.
+		if pending, _ := ctx.Value(pendingOperationKey{}).(*pendingOperation); pending != nil && pending.tool == name {
+			pending.sent = callSent(ctx)
+		}
 		isErr := len(errFlag) > 0 && errFlag[0]
 		// Whatever the end does to the record, the call reads the
 		// directory anew after it.

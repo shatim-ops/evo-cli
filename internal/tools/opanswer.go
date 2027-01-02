@@ -247,8 +247,15 @@ func (s *Registry) goingOn(ctx context.Context, ans map[string]any, opTool, opID
 	if _, has := ans["operation_id"]; has {
 		ans["operation_id"] = clean
 	}
-	nextStep(ans, opTool, map[string]any{"operation_id": clean, "wait_seconds": opWaitMaxSeconds})
+	s.freshOperationStep(ctx, ans, opTool, clean)
+	if ans["next_tool"] != opTool {
+		opTool = ""
+	}
 	s.goingOnResourceStatus(ctx, ans, opTool, id, listed)
+	if opTool == "" && ans["resource_status_note"] != nil {
+		ans["resource_status_note"] = i18n.T("The create was accepted. Its current state is uncertain. Do not create it again.",
+			"Создание принято. Текущее состояние неизвестно. Не создавайте ресурс повторно.")
+	}
 }
 
 // goingOnResourceStatus reads the current resource state once within
