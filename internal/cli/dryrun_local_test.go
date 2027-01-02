@@ -56,6 +56,7 @@ var localDryRuns = map[string]localDryRun{
 	"evo configure":             {args: []string{"configure", "--key-id", "k2", "--secret-stdin"}, stdin: "fixture-secret-dry-run\n", writes: true},
 	"evo login":                 {args: []string{"login"}},
 	"evo logout":                {args: []string{"logout"}, writes: true},
+	"evo configure context":     {args: []string{"configure", "context"}},
 	"evo configure list":        {args: []string{"configure", "list"}},
 	"evo configure delete":      {args: []string{"configure", "delete", "default"}, writes: true},
 	"evo configure s3":          {args: []string{"configure", "s3", "--tenant-id", "t"}, writes: true},

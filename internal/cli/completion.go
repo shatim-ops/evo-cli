@@ -30,6 +30,9 @@ import (
 // that held a registry would keep it for good.
 func completeValues(tool string, args ...string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, positionals []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
+		if localReadOnlyCommand(cmd) {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
 		reg := registryOf(cmd)
 		if completionProjectIDInvalid(cmd) || isExternalCommand(reg, cmd, positionals) {
 			return nil, cobra.ShellCompDirectiveNoFileComp

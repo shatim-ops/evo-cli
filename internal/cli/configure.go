@@ -129,7 +129,7 @@ func newConfigureCmd() *cobra.Command {
 		"Зона доступности по умолчанию для профиля: имя (ru.AZ-2) или UUID; сохраняется UUID"))
 	noEmptyScope(cmd.Flags())
 
-	cmd.AddCommand(newConfigureListCmd(), newConfigureDeleteCmd(), newConfigureS3Cmd())
+	cmd.AddCommand(newConfigureContextCmd(), newConfigureListCmd(), newConfigureDeleteCmd(), newConfigureS3Cmd())
 	return cmd
 }
 

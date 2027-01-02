@@ -4,6 +4,54 @@
 
 package cli
 
+import (
+	"slices"
+	"strings"
+
+	"github.com/spf13/cobra"
+)
+
+// Cobra registers __complete only inside ExecuteContextC. Give the
+// startup probe its own placeholder so Find handles leading flags and
+// their values exactly as in the executable tree, even before migration.
+func probeLocal(args []string) (*cobra.Command, []string) {
+	if !slices.Contains(args, "context") && !slices.Contains(args, cobra.ShellCompRequestCmd) && !slices.Contains(args, cobra.ShellCompNoDescRequestCmd) {
+		return nil, nil
+	}
+	root := &cobra.Command{Use: "evo"}
+	probeRootFlags(root)
+	configure := &cobra.Command{Use: "configure"}
+	// Find would otherwise consume "context" as the flag's value.
+	configure.Flags().Bool("secret-stdin", false, "")
+	configure.InitDefaultHelpFlag()
+	configure.AddCommand(&cobra.Command{Use: "context"})
+	root.AddCommand(configure, &cobra.Command{
+		Use:     cobra.ShellCompRequestCmd,
+		Aliases: []string{cobra.ShellCompNoDescRequestCmd},
+	})
+	cmd, rest, _ := root.Find(args)
+	return cmd, rest
+}
+
+func localReadOnly(args []string) bool {
+	cmd, _ := probeLocal(args)
+	return localReadOnlyCommand(cmd)
+}
+
+// Completion itself must skip startup side effects. For module loading
+// and cloud suggestions the same rule applies to the target command.
+func localReadOnlyCommand(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	_, sub, _ := strings.Cut(cmd.CommandPath(), " ")
+	switch sub {
+	case "configure context", cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd:
+		return true
+	}
+	return false
+}
+
 // localCommand is a command of the CLI that calls no registry tool, and why.
 type localCommand struct {
 	Path   string // as cobra's CommandPath: "evo configure list"
@@ -23,6 +71,7 @@ var localCommands = []localCommand{
 	{"evo intent close", "ручное решение оператора об одной версии квитанции на его машине (Unix)"},
 	{"evo login", "вход человека в браузере и страница согласия на loopback-порту его машины; ключ записывается в профиль на диске; у MCP-сервера инструмента нет — браузер и порт на машине человека"},
 	{"evo logout", "удаляет ключ, созданный evo login, его же токеном, и профиль на диске той машины, где стоит evo"},
+	{"evo configure context", "показывает настройки и их источники на этой машине без чтения ключей и обращения к облаку"},
 	{"evo configure list", "читает профили с диска"},
 	{"evo configure delete", "удаляет профиль с диска"},
 	{"evo configure s3", "пишет ключи S3 в профиль на диске той машины, где стоит evo, из его ключа доступа; MCP-клиент ключей не передаёт по контракту (docs/mcp.md)"},
