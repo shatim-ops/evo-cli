@@ -550,6 +550,8 @@ func TestPreWriteComputeLists_RequireTotal(t *testing.T) {
 				var posts int
 				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
 					switch {
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/price-calculation"):
+						http.NotFound(w, r)
 					case r.Method == http.MethodPost && r.URL.Path == tool.postPath:
 						posts++
 						if tc.wantError {

@@ -91,7 +91,7 @@ func TestResumeVM_ExternalUserFIPNotDeletedByDefaultDestroy(t *testing.T) {
 
 	t.Run("user_fip_default_destroy_zero_deletes", func(t *testing.T) {
 		cloud, r, dir, vmID, _ := setupCreatingVM(t, "my-static-corp-ip")
-		resText, isErr := r.handlers["provision"](context.Background(), map[string]any{
+		resText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 			"name":      "web",
 			"confirmed": true,
 		})
@@ -124,7 +124,7 @@ func TestResumeVM_ExternalUserFIPNotDeletedByDefaultDestroy(t *testing.T) {
 
 	t.Run("user_fip_folder_destroy_zero_deletes", func(t *testing.T) {
 		cloud, r, dir, vmID, _ := setupCreatingVM(t, "fip-web-r1")
-		if resText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
+		if resText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
 			t.Fatalf("resume provision failed: %s", resText)
 		}
 		// Ensure fip-web-r1 is NOT treated as an evo boot FIP!
@@ -158,7 +158,7 @@ func TestResumeVM_ExternalUserFIPNotDeletedByDefaultDestroy(t *testing.T) {
 
 	t.Run("user_fip_explicit_release_ip_true_deletes_once", func(t *testing.T) {
 		cloud, r, _, vmID, _ := setupCreatingVM(t, "my-static-corp-ip")
-		if resText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
+		if resText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
 			t.Fatalf("resume provision failed: %s", resText)
 		}
 		prevText, _ := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "release_ip": true})
@@ -176,7 +176,7 @@ func TestResumeVM_ExternalUserFIPNotDeletedByDefaultDestroy(t *testing.T) {
 
 	t.Run("evo_fip_default_destroy_deletes_once", func(t *testing.T) {
 		cloud, r, dir, vmID, fipID := setupCreatingVM(t, provision.DefaultBootFIPName("web"))
-		if resText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
+		if resText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
 			t.Fatalf("resume provision failed: %s", resText)
 		}
 		sf, err := state.Read(state.DefaultPath(dir))
@@ -605,7 +605,7 @@ func TestFIPDriftAfterConsentCheck_StopsBeforePOST(t *testing.T) {
 		}
 
 		// Confirmed call passes consent check (call 2), then drifts at CreateBootFIP (call 3).
-		driftText, driftErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		driftText, driftErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 		if !driftErr {
 			t.Fatalf("provision proceeded despite post-consent FIP drift: %s", driftText)
 		}
@@ -618,7 +618,7 @@ func TestFIPDriftAfterConsentCheck_StopsBeforePOST(t *testing.T) {
 		}
 
 		// Confirming the updated preview succeeds with wantNext.
-		doneText, doneErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		doneText, doneErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 		if doneErr {
 			t.Fatalf("confirmed provision after re-preview failed: %s", doneText)
 		}
@@ -745,7 +745,7 @@ func TestPreviewSig_ScopedTTLMaxAndDirectCLIYes(t *testing.T) {
 			Yes:     true,
 			Printer: output.NewWithWriter(&buf, output.ModeText, false),
 		})
-		resText, isErr := r.handlers["provision"](cliCtx, map[string]any{"name": "web", "confirmed": true})
+		resText, isErr := withTestApproval(r.handlers["provision"])(cliCtx, map[string]any{"name": "web", "confirmed": true})
 		if isErr {
 			t.Fatalf("direct CLI --yes provision failed: %s", resText)
 		}
@@ -928,7 +928,7 @@ func TestFIP_PreExistingFreeBootFIP_NotHijackedOrDeleted_ProvisionAndDeploy(t *t
 			t.Fatalf("provision preview = (%q, %q), want (confirmation_required, %q): %s", st, fipName, wantNext, prevText)
 		}
 
-		resText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "qa-vm-1", "confirmed": true})
+		resText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "qa-vm-1", "confirmed": true})
 		if !isErr {
 			t.Fatalf("confirmed provision succeeded despite CreateVM failure: %s", resText)
 		}
@@ -960,7 +960,7 @@ func TestFIP_PreExistingFreeBootFIP_NotHijackedOrDeleted_ProvisionAndDeploy(t *t
 		})
 		r, _ := faultToolsRegistryOver(t, cloud)
 
-		resText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "qa-vm-1", "confirmed": true})
+		resText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "qa-vm-1", "confirmed": true})
 		if !isErr {
 			t.Fatalf("confirmed provision succeeded despite CreateVM failure: %s", resText)
 		}
@@ -1137,7 +1137,7 @@ func TestProvisionWaitFalseBootFIP400_ForeignFIPPreservedOnDestroy(t *testing.T)
 		cloud.failCreateFIP.Store(true)
 		r, dir := faultToolsRegistryOver(t, cloud)
 
-		provText, provErr := r.handlers["provision"](context.Background(), map[string]any{
+		provText, provErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 			"name":      "web",
 			"wait":      false,
 			"confirmed": true,

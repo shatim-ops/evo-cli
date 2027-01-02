@@ -252,7 +252,7 @@ func TestLostGatewayNeedsUniqueLiveNameTypeAndZone(t *testing.T) {
 			out, text, failed := callNamed(t, r, "snat_create", map[string]any{"name": name, "confirmed": true})
 			root, _ := r.stateDir()
 			open := intent.Pending(intent.Dir(root))
-			if posts != 1 || zones != 1 || failed == tc.found || (stringArg(out, "nat_gateway_id") == resMine) != tc.found || (len(open) == 0) != tc.found {
+			if posts != 1 || zones != 2 || failed == tc.found || (stringArg(out, "nat_gateway_id") == resMine) != tc.found || (len(open) == 0) != tc.found {
 				t.Fatalf("posts=%d zones=%d open=%+v: %s", posts, zones, open, text)
 			}
 			if tc.found && historyOutcome("snat_create", nil, text).Result != history.Found {

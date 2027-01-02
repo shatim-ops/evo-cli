@@ -6,11 +6,13 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -762,18 +764,12 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return settlingPlan(err, diskID, "disk_resize", args)
 	}
-	if cur, ok := numberValue(d["size"]); ok {
-		switch {
-		case float64(sizeGB) < cur:
-			return nil, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("disk %s has %v GB: disk_resize only grows it, size_gb must be larger", "у диска %s %v ГБ: disk_resize только увеличивает, size_gb должен быть больше", diskID, cur),
-				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
-		case float64(sizeGB) == cur:
-			return nil, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("disk %s already has the requested size: size_gb must be larger than the current size",
-					"диск %s уже имеет запрошенный размер: size_gb должен быть больше текущего", diskID),
-				i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
-		}
+	if !diskProjectMatches(d, eng.Config.ProjectID) {
+		return nil, notInProject(kindDisk, diskID)
+	}
+	cur, err := diskGrowth(d, diskID, sizeGB)
+	if err != nil {
+		return nil, err
 	}
 	vms, servers, vmsKnown, serversKnown := parseDiskAttachments(d)
 	_, reported := d["vms"]
@@ -792,17 +788,54 @@ func (s *Registry) planDiskResize(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
-	return &Plan{Preview: map[string]any{
+	patch := map[string]int{"size": sizeGB}
+	body, err := json.Marshal(patch)
+	if err != nil {
+		return nil, err
+	}
+	return &Plan{provenProject: eng.Config.ProjectID, Preview: map[string]any{
 		"message": i18n.Tf("disk_resize grows disk %s to %d GB (grow only; billable). NB: after resize you must grow the partition+filesystem on %s (e.g. growpart + resize2fs). Free-tier disks are rejected by the API.",
 			"disk_resize увеличит диск %s до %d ГБ (только увеличение; платно). После этого раздел и файловую систему на %s нужно расширить (например, growpart и resize2fs). Диски бесплатного тарифа API не увеличивает.", diskID, sizeGB, host),
 		"preview": preview,
-	}, Execute: func(ctx context.Context) (string, bool) {
-		d, err := eng.Cloud.ResizeDisk(ctx, diskID, sizeGB, eng.Config.ProjectID)
-		if err != nil {
-			return errResult(fmt.Errorf(i18n.T("resize disk: %w", "изменение размера диска: %w"), err)), true
-		}
-		return toJSON(map[string]any{"status": "resized", "disk": d, "note": note}), false
-	}}, nil
+	}, Transition: &TransitionBinding{
+		Engine: eng, Kind: "disk", CanonicalID: diskID, Snapshot: d, Patch: patch, Body: body,
+		Diff: DiffPreview{Fields: []DiffField{{i18n.T("Size (GB)", "Размер (ГБ)"), strconv.Itoa(cur), strconv.Itoa(sizeGB)}}},
+		ReadSnapshot: func(ctx context.Context) (map[string]any, error) {
+			fresh, err := checkedDisk(ctx, eng.Cloud, diskID)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := diskGrowth(fresh, diskID, sizeGB); err != nil {
+				return nil, err
+			}
+			return fresh, nil
+		},
+		Send: func(ctx context.Context, _ []byte) (string, bool) {
+			d, err := eng.Cloud.ResizeDisk(ctx, diskID, sizeGB, eng.Config.ProjectID)
+			if err != nil {
+				return errResult(fmt.Errorf(i18n.T("resize disk: %w", "изменение размера диска: %w"), err)), true
+			}
+			return toJSON(map[string]any{"status": "resized", "disk": d, "note": note}), false
+		}}}, nil
+}
+
+func diskGrowth(d map[string]any, diskID string, sizeGB int) (int, error) {
+	cur, ok := numberValue(d["size"])
+	if !ok || cur <= 0 || cur > provision.MaxDiskGB || cur != float64(int(cur)) {
+		return 0, clierrors.New(clierrors.CodeAPIError, i18n.T("The disk card has no valid size.", "В карточке диска нет корректного размера."), i18n.T("Check the disk with evo disk get.", "Проверьте диск через evo disk get."))
+	}
+	switch {
+	case float64(sizeGB) < cur:
+		return 0, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("disk %s has %v GB: disk_resize only grows it, size_gb must be larger", "у диска %s %v ГБ: disk_resize только увеличивает, size_gb должен быть больше", diskID, cur),
+			i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
+	case float64(sizeGB) == cur:
+		return 0, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("disk %s already has the requested size: size_gb must be larger than the current size",
+				"диск %s уже имеет запрошенный размер: size_gb должен быть больше текущего", diskID),
+			i18n.T("Pass a size larger than the current one.", "Укажите размер больше текущего."))
+	}
+	return int(cur), nil
 }
 
 // resizedNote is the next step after disk_resize of disk (as the plan read

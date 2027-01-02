@@ -143,7 +143,7 @@ func TestProvisionRetry_FlipListPreservesSinglePost(t *testing.T) {
 		})
 
 		args := provisionAuditBaseArgs(projA, "vm-flip")
-		_, isErr := r.handlers["provision"](context.Background(), args)
+		_, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 		if !isErr || cloud.posts() != 1 {
 			t.Fatalf("initial lost POST: err=%v posts=%d, want err=true posts=1", isErr, cloud.posts())
 		}
@@ -172,7 +172,7 @@ func TestProvisionRetry_FlipListPreservesSinglePost(t *testing.T) {
 		}
 		cloud.mu.Unlock()
 
-		text, isErr := r.handlers["provision"](context.Background(), args)
+		text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 		if !isErr || answerReason(text) != clierrors.CodeUsage || cloud.posts() != 1 {
 			t.Fatalf("flip-list retry must refuse with USAGE and keep posts=1: err=%v posts=%d %s", isErr, cloud.posts(), text)
 		}
@@ -193,7 +193,7 @@ func TestProvisionRetry_FlipListPreservesSinglePost(t *testing.T) {
 
 		args := provisionAuditBaseArgs(projA, "vm-timeout-flip")
 		args["wait"] = true
-		text1, isErr1 := r.handlers["provision"](context.Background(), args)
+		text1, isErr1 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 		var m1 map[string]any
 		_ = json.Unmarshal([]byte(text1), &m1)
 		vmID := stringArg(m1, "vm_id")
@@ -215,12 +215,12 @@ func TestProvisionRetry_FlipListPreservesSinglePost(t *testing.T) {
 		}
 		cloud.mu.Unlock()
 
-		text2, isErr2 := r.handlers["provision"](context.Background(), args)
+		text2, isErr2 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 		if !isErr2 || cloud.posts() != 1 {
 			t.Fatalf("retry after timeout with flip-list must fail without second POST: err=%v posts=%d %s", isErr2, cloud.posts(), text2)
 		}
 		// A third call while ListVMs is empty and GetVM is 404 must STILL keep posts == 1.
-		text3, isErr3 := r.handlers["provision"](context.Background(), args)
+		text3, isErr3 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 		if !isErr3 || cloud.posts() != 1 {
 			t.Fatalf("third call after flaky flip-list must still keep posts=1: err=%v posts=%d %s", isErr3, cloud.posts(), text3)
 		}
@@ -246,7 +246,7 @@ func TestProvisionRetry_UnnamedMCPBlockedAcrossSeconds(t *testing.T) {
 	})
 
 	args := provisionAuditBaseArgs(projA, "")
-	text1, isErr1 := r.handlers["provision"](context.Background(), args)
+	text1, isErr1 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	if !isErr1 || cloud.posts() != 1 {
 		t.Fatalf("initial unnamed lost create: err=%v posts=%d %s", isErr1, cloud.posts(), text1)
 	}
@@ -256,7 +256,7 @@ func TestProvisionRetry_UnnamedMCPBlockedAcrossSeconds(t *testing.T) {
 
 	// Retry in the next second without name: must require fresh retry_confirmation, POST stays 1.
 	now = now.Add(2 * time.Second)
-	text2, isErr2 := r.handlers["provision"](context.Background(), args)
+	text2, isErr2 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	var m2 map[string]any
 	_ = json.Unmarshal([]byte(text2), &m2)
 	interrupted, _ := m2["interrupted"].(map[string]any)
@@ -269,7 +269,7 @@ func TestProvisionRetry_UnnamedMCPBlockedAcrossSeconds(t *testing.T) {
 	now = now.Add(2 * time.Second)
 	approved := provisionAuditBaseArgs(projA, "")
 	approved["retry_confirmation"] = token
-	text3, isErr3 := r.handlers["provision"](context.Background(), approved)
+	text3, isErr3 := withTestApproval(r.handlers["provision"])(context.Background(), approved)
 	if isErr3 || answerStatus(text3) != "creating" || cloud.posts() != 2 {
 		t.Fatalf("approved unnamed retry failed: err=%v posts=%d %s", isErr3, cloud.posts(), text3)
 	}
@@ -291,7 +291,7 @@ func TestProvisionContinue_BoundUUIDNeverCreatesSecondVM(t *testing.T) {
 		})
 
 		args := provisionAuditBaseArgs(projA, "vm-held")
-		text1, isErr1 := r.handlers["provision"](context.Background(), args)
+		text1, isErr1 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 		var m1 map[string]any
 		_ = json.Unmarshal([]byte(text1), &m1)
 		origID := stringArg(m1, "vm_id")
@@ -309,7 +309,7 @@ func TestProvisionContinue_BoundUUIDNeverCreatesSecondVM(t *testing.T) {
 		}
 		cloud.mu.Unlock()
 
-		text2, isErr2 := r.handlers["provision"](context.Background(), args)
+		text2, isErr2 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 		var m2 map[string]any
 		_ = json.Unmarshal([]byte(text2), &m2)
 		if !isErr2 || m2["reason"] != clierrors.CodeVMNotFound || cloud.posts() != 1 {
@@ -336,7 +336,7 @@ func TestProvisionContinue_BoundUUIDNeverCreatesSecondVM(t *testing.T) {
 			})
 
 			args := provisionAuditBaseArgs(projA, "vm-next")
-			text1, isErr1 := r.handlers["provision"](context.Background(), args)
+			text1, isErr1 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 			var m1 map[string]any
 			_ = json.Unmarshal([]byte(text1), &m1)
 			origID := stringArg(m1, "vm_id")
@@ -359,7 +359,7 @@ func TestProvisionContinue_BoundUUIDNeverCreatesSecondVM(t *testing.T) {
 			}
 			cloud.mu.Unlock()
 
-			text2, isErr2 := r.handlers["provision"](context.Background(), nextArgs)
+			text2, isErr2 := withTestApproval(r.handlers["provision"])(context.Background(), nextArgs)
 			var m2 map[string]any
 			_ = json.Unmarshal([]byte(text2), &m2)
 			if !isErr2 || m2["reason"] != clierrors.CodeVMNotFound || cloud.posts() != 1 {
@@ -389,7 +389,7 @@ func TestProvisionRetry_ApprovedRetryRefusedKeepsOriginalReceipt(t *testing.T) {
 
 	args := provisionAuditBaseArgs(projA, "vm-refused-retry")
 	// POST #1: lost response -> opens receipt R1.
-	_, isErr1 := r.handlers["provision"](context.Background(), args)
+	_, isErr1 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	if !isErr1 || cloud.posts() != 1 {
 		t.Fatalf("POST #1 expected error and posts=1, got err=%v posts=%d", isErr1, cloud.posts())
 	}
@@ -400,7 +400,7 @@ func TestProvisionRetry_ApprovedRetryRefusedKeepsOriginalReceipt(t *testing.T) {
 	origReceiptID := pending1[0].ID
 
 	// Obtain retry_confirmation token.
-	textTok, isErrTok := r.handlers["provision"](context.Background(), args)
+	textTok, isErrTok := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	var mTok map[string]any
 	_ = json.Unmarshal([]byte(textTok), &mTok)
 	interrupted, _ := mTok["interrupted"].(map[string]any)
@@ -421,7 +421,7 @@ func TestProvisionRetry_ApprovedRetryRefusedKeepsOriginalReceipt(t *testing.T) {
 
 	approved := provisionAuditBaseArgs(projA, "vm-refused-retry")
 	approved["retry_confirmation"] = token
-	text2, isErr2 := r.handlers["provision"](context.Background(), approved)
+	text2, isErr2 := withTestApproval(r.handlers["provision"])(context.Background(), approved)
 	if !isErr2 || cloud.posts() != 2 {
 		t.Fatalf("POST #2 expected HTTP 400 error and posts=2: err=%v posts=%d %s", isErr2, cloud.posts(), text2)
 	}
@@ -433,7 +433,7 @@ func TestProvisionRetry_ApprovedRetryRefusedKeepsOriginalReceipt(t *testing.T) {
 	}
 
 	// Blind confirmed=true repeat (no retry_confirmation) MUST be blocked; total POST stays 2.
-	text3, isErr3 := r.handlers["provision"](context.Background(), args)
+	text3, isErr3 := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	if !isErr3 || answerStatus(text3) != "confirmation_required" || cloud.posts() != 2 {
 		t.Fatalf("blind retry after HTTP 400 must be blocked with posts=2: err=%v posts=%d %s", isErr3, cloud.posts(), text3)
 	}
@@ -490,7 +490,7 @@ func TestProvisionRetry_ConcurrentSharedStateDirMaxOnePost(t *testing.T) {
 				go func(idx int) {
 					defer wg.Done()
 					<-start
-					_, _ = regs[idx].handlers["provision"](context.Background(), provisionAuditBaseArgs(projA, tc.name))
+					_, _ = withTestApproval(regs[idx].handlers["provision"])(context.Background(), provisionAuditBaseArgs(projA, tc.name))
 				}(i)
 			}
 			close(start)
@@ -545,7 +545,7 @@ func TestProvisionRetry_AmbiguousIDLessReceiptsNotClosedBySingleVM(t *testing.T)
 		}
 	}
 
-	text, isErr := r.handlers["provision"](context.Background(), provisionAuditBaseArgs(projA, "vm-ambig"))
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), provisionAuditBaseArgs(projA, "vm-ambig"))
 	if !isErr || cloud.posts() != 0 {
 		t.Fatalf("ambiguous ID-less receipts must stop with 0 POSTs: err=%v posts=%d %s", isErr, cloud.posts(), text)
 	}
@@ -657,7 +657,7 @@ func TestProvisionReceipt_LockWaitDeadlineAndCancelLocalized(t *testing.T) {
 				defer cancel()
 
 				args := map[string]any{"confirmed": true}
-				text, isErr := r.handlers["provision"](ctx, args)
+				text, isErr := withTestApproval(r.handlers["provision"])(ctx, args)
 				if !isErr {
 					t.Fatalf("expected error while target lock is held, got ok: %s", text)
 				}

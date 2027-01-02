@@ -130,7 +130,7 @@ func TestProvision_MetaPublicKey_DSAAndCorruptedAndEd25519(t *testing.T) {
 		cloud := &ubuntuCloud{cancelCloud{cancel: cancel}}
 		r, _ := cancelRegistry(t, cloud)
 
-		text, isErr := r.handlers["provision"](ctx, map[string]any{
+		text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{
 			"name":           "web",
 			"image_metadata": map[string]any{"public_key": dsaKey},
 		})
@@ -158,7 +158,7 @@ func TestProvision_MetaPublicKey_DSAAndCorruptedAndEd25519(t *testing.T) {
 		cloud := &ubuntuCloud{cancelCloud{cancel: cancel}}
 		r, _ := cancelRegistry(t, cloud)
 
-		text, isErr := r.handlers["provision"](ctx, map[string]any{
+		text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{
 			"name":           "web",
 			"image_metadata": map[string]any{"public_key": "not-a-public-key"},
 		})
@@ -183,7 +183,7 @@ func TestProvision_MetaPublicKey_DSAAndCorruptedAndEd25519(t *testing.T) {
 		cloud := &ubuntuCloud{cancelCloud{cancel: cancel}}
 		r, _ := cancelRegistry(t, cloud)
 
-		text, isErr := r.handlers["provision"](ctx, map[string]any{
+		text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{
 			"name":           "web",
 			"image_metadata": map[string]any{"public_key": edKey},
 		})
@@ -623,7 +623,7 @@ func TestProvision_DSA_BeforeConsent_UnavailableCatalogAndLostFIP(t *testing.T) 
 				cloud := &unavailableDetailsFaultCloud{faultCloud: base}
 				r, _ := newNamedImageRegistry(t, cloud, "", "ubuntu-22.04")
 
-				text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 					"name":           "web",
 					"image_metadata": map[string]any{"public_key": tc.key},
 				})
@@ -652,7 +652,7 @@ func TestProvision_DSA_BeforeConsent_UnavailableCatalogAndLostFIP(t *testing.T) 
 			cloud := &unavailableDetailsFaultCloud{faultCloud: base}
 			r, _ := newNamedImageRegistry(t, cloud, "", "ubuntu-22.04")
 
-			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 				"name":           "web",
 				"image_metadata": map[string]any{"public_key": edKey},
 			})
@@ -709,7 +709,7 @@ func TestProvision_DSA_BeforeConsent_UnavailableCatalogAndLostFIP(t *testing.T) 
 					}
 
 					fipBefore := countCallPrefix(base.callLog(), "CreateFloatingIP")
-					text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+					text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 						"name":           "web",
 						"image_metadata": map[string]any{"public_key": tc.key},
 					})
@@ -766,7 +766,7 @@ func TestProvision_DSA_BeforeConsent_UnavailableCatalogAndLostFIP(t *testing.T) 
 					t.Fatal(err)
 				}
 
-				text, _ := r.handlers["provision"](context.Background(), map[string]any{
+				text, _ := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 					"name":           "web",
 					"image_metadata": map[string]any{"public_key": edKey},
 				})
@@ -1528,7 +1528,7 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 			}
 
 			// 3. provision via image_metadata.public_key reaches confirmation_required
-			provText, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			provText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 				"name":           "web3",
 				"image_metadata": map[string]any{"public_key": tc.key},
 			})
@@ -1654,7 +1654,7 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 
 		t.Run("provision_meta_public_key_schema_refused_"+tc.name, func(t *testing.T) {
 			r, _, base, _ := newZeroCallRegistry(t)
-			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 				"name":           "web",
 				"image_metadata": map[string]any{"public_key": tc.key},
 			})
@@ -1735,7 +1735,7 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 				if withVMID {
 					args["vm_id"] = "00000000-0000-4000-8000-000000000099"
 				}
-				text, isErr := r.handlers["provision"](context.Background(), args)
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 				if !isErr {
 					t.Fatalf("withVMID=%v: expected CONFIG_INVALID for DSA user_authorized_keys, got: %s", withVMID, text)
 				}
@@ -1827,7 +1827,7 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 			t.Errorf("saved MetaStatic = %v", saved.MetaStatic)
 		}
 
-		provText, isErr := r.handlers["provision"](context.Background(), map[string]any{
+		provText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 			"name": "web2",
 			"image_metadata": map[string]any{
 				"custom_key": "no-pty " + edKey,

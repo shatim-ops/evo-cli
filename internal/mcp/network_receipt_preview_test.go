@@ -243,7 +243,7 @@ func TestMCP_NetworkCreatePreviewPreservesCreateReceipts(t *testing.T) {
 
 			// Seed an authentic active create receipt via one confirmed call while the resource is still creating.
 			seedArgs := maps.Clone(tc.args)
-			if tl, _ := s.reg.Lookup(tc.tool); tl.Decl.BindCreatePreview {
+			if tl, _ := s.reg.Lookup(tc.tool); tl.Decl.BindsPreview() {
 				preview, _, _ := callMCPTool(t, s, tc.tool, tc.args)
 				seedArgs["preview_id"] = preview["preview_id"]
 			}
@@ -302,5 +302,27 @@ func TestMCP_NetworkCreatePreviewPreservesCreateReceipts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHTTPStatelessBoundCreateRequiresSession(t *testing.T) {
+	api := &mcpNetworkTestAPI{}
+	server, _ := newMCPNetworkServer(t, api)
+	h := NewHTTPHandler(server, HTTPOptions{BearerToken: testToken})
+	defer h.Close()
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	for _, confirmed := range []bool{false, true} {
+		req := fmt.Sprintf(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"snat_create","arguments":{"name":"nat-mcp","availability_zone_id":%q,"confirmed":%t}}}`, mcpNetAZ, confirmed)
+		resp := post(t, ts, req, nil)
+		var rpc map[string]any
+		decodeBody(t, resp, &rpc)
+		body, failed := decodeToolResult(t, rpc)
+		if !failed || body["status"] != "confirmation_required" || api.posts.Load() != 0 || body["preview_id"] != nil {
+			t.Fatal(body)
+		}
+		if confirmed && !strings.Contains(fmt.Sprint(body["hint"]), "Mcp-Session-Id") {
+			t.Fatal(body)
+		}
 	}
 }

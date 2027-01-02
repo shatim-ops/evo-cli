@@ -31,7 +31,7 @@ import (
 func TestDiskCreate_ADiskStillBeingMadeIsNotCreated(t *testing.T) {
 	a := &faultAPI{slow: true}
 	r := diskWorldRegistry(t, a)
-	text, isErr := r.handlers["disk_create"](context.Background(), map[string]any{
+	text, isErr := withTestApproval(r.handlers["disk_create"])(context.Background(), map[string]any{
 		"name": "data", "size_gb": 10, "zone": "ru.AZ-1", "confirmed": true,
 	})
 	var m map[string]any
@@ -52,7 +52,7 @@ func TestDiskCreate_ADiskStillBeingMadeIsNotCreated(t *testing.T) {
 func TestDiskCreate_AnAvailableDiskIsCreated(t *testing.T) {
 	a := &faultAPI{}
 	r := diskWorldRegistry(t, a)
-	text, isErr := r.handlers["disk_create"](context.Background(), map[string]any{
+	text, isErr := withTestApproval(r.handlers["disk_create"])(context.Background(), map[string]any{
 		"name": "data", "size_gb": 10, "zone": "ru.AZ-1", "confirmed": true,
 	})
 	var m map[string]any

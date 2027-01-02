@@ -20,7 +20,7 @@ import (
 func TestFault_Provision_BootFIPCreatingIsWaitedFor(t *testing.T) {
 	cloud := &faultCloud{fipSettle: 3}
 	r, _ := faultToolsRegistry(t, cloud)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if isErr {
 		t.Fatalf("provision: %s\nlog=%v", text, cloud.callLog())
 	}
@@ -36,7 +36,7 @@ func TestFault_Provision_BootFIPCreatingIsWaitedFor(t *testing.T) {
 func TestFault_Provision_BootFIPNotReadyGoesOnAfterBoot(t *testing.T) {
 	cloud := &faultCloud{fipSettleUntilVM: true}
 	r, dir := faultToolsRegistry(t, cloud)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if isErr || strings.Contains(text, "NOT released") {
 		t.Fatalf("provision: %s\nlog=%v", text, cloud.callLog())
 	}

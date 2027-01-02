@@ -748,7 +748,7 @@ func TestNetworkCreate_UnconfirmedPreviewDoesNotMutateCreateReceipts(t *testing.
 			// 4. Control: confirmed=true still performs receipt retirement / observed/ recording.
 			argsConfirmed := maps.Clone(tc.args)
 			argsConfirmed["confirmed"] = true
-			out, text, failed = callNamed(t, r, tc.tool, argsConfirmed)
+			out, text, failed = callWithoutNewApproval(t, r, tc.tool, argsConfirmed)
 			if !failed || out["existing_id"] != resID || api.writes != 0 {
 				t.Fatalf("confirmed %s: failed=%v writes=%d text=%s", tc.tool, failed, api.writes, text)
 			}

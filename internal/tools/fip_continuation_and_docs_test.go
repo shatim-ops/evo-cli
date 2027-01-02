@@ -253,7 +253,7 @@ func TestProvision_InvalidFIPAddressRejected(t *testing.T) {
 				badIP:      badIP,
 			}
 			r, dir := faultToolsRegistryOver(t, cloud)
-			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 				"name":      "bad-ip-vm",
 				"confirmed": true,
 			})

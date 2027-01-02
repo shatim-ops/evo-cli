@@ -960,7 +960,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 				cloud.hideVMUntilCreate = true
 			}
 
-			text, isErr := r.handlers["provision"](context.Background(), args)
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 			if isErr {
 				t.Fatalf("provision with steady confirmed down failed: %s", text)
 			}

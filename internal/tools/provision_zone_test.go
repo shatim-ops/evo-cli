@@ -88,7 +88,7 @@ func TestProvision_NoSubnetOrGroupInZoneRefusedBeforeAnyMutation(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/confirmed=%v", name, confirmed), func(t *testing.T) {
 				cloud := &otherZoneCloud{cancelCloud: cancelCloud{cancel: func() {}}, subnets: tc.subnets, groups: tc.groups}
 				r, _ := cancelRegistry(t, cloud)
-				text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": confirmed})
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": confirmed})
 				if !isErr {
 					t.Fatalf("ждали отказ: %s", text)
 				}
@@ -120,7 +120,7 @@ func TestProvision_ClosedZoneRefusedBeforeAnyMutation(t *testing.T) {
 		subnets: []*provision.Subnet{{ID: "sn-3", Name: "Default_ru.AZ-3", AvailabilityZoneID: "z", Default: true}},
 		groups:  []*provision.SecurityGroup{{ID: "sg-3", Name: "SSH-access_ru.AZ-3", AvailabilityZoneID: "z"}}}
 	r, _ := cancelRegistry(t, cloud)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr || !strings.Contains(text, "CONFIG_INVALID") || !strings.Contains(text, "ru.AZ-3") || !strings.Contains(text, "ru.AZ-1") {
 		t.Errorf("ответ: %s", text)
 	}
@@ -144,7 +144,7 @@ func TestProvision_TakesZoneSubnetAndGroup(t *testing.T) {
 			{ID: "sg-3", Name: "SSH-access_ru.AZ-3", AvailabilityZoneID: "z"},
 		}}
 	r, _ := cancelRegistry(t, cloud)
-	r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
+	withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true})
 	if cloud.creates != 1 {
 		t.Fatalf("CreateVM не вызван: %v", cloud.mutations)
 	}
@@ -189,7 +189,7 @@ func TestProvision_ExplicitSubnetZoneNameAndGroupListRefused(t *testing.T) {
 				}, nil
 			})
 			r.SetStateDir(t.TempDir())
-			text, isErr := r.handlers["provision"](context.Background(), args)
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 			if !isErr || !strings.Contains(text, tc.want) {
 				t.Errorf("ответ: %s", text)
 			}
@@ -204,7 +204,7 @@ func TestProvision_ExplicitSubnetZoneNameAndGroupListRefused(t *testing.T) {
 func TestProvision_BadNameRefusedBeforeAnyMutation(t *testing.T) {
 	cloud := &otherZoneCloud{cancelCloud: cancelCloud{cancel: func() {}}}
 	r, _ := cancelRegistry(t, cloud)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "1web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "1web", "confirmed": true})
 	if !isErr || !strings.Contains(text, "USAGE") || len(cloud.mutations) > 0 {
 		t.Errorf("ответ %s, изменения %v", text, cloud.mutations)
 	}
@@ -275,7 +275,7 @@ func TestProvision_ZoneByName(t *testing.T) {
 				t.Errorf("зона превью: %s", text)
 			}
 			args["confirmed"] = true
-			r.handlers["provision"](ctx, args)
+			withTestApproval(r.handlers["provision"])(ctx, args)
 			if cloud.creates != 1 || cloud.createReq.AvailabilityZoneID != "z" {
 				t.Errorf("CreateVM %d раз, зона %q: %v", cloud.creates, cloud.createReq.AvailabilityZoneID, cloud.mutations)
 			}

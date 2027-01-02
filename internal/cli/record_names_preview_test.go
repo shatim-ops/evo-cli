@@ -63,7 +63,7 @@ func TestCutCall_RecordNamesWhatThePreviewNamed(t *testing.T) {
 			fake.reset()
 			newProcess()
 			tl, _ := newRegistry().Lookup(c.tool.Name)
-			text, _ := tl.Handler(context.Background(), a)
+			text, _ := callWithApproval(tl, context.Background(), a)
 			return text
 		}
 		forgetRun(w)

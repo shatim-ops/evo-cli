@@ -9,6 +9,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -48,6 +49,8 @@ import (
 
 // Plan is what a call of a gated tool will do, found out without a write.
 type Plan struct {
+	// Transition supplies the request and its concurrency precondition.
+	Transition *TransitionBinding
 	// Preview is the answer the consent is asked on, without its status:
 	// the gate answers it as confirmation_required.
 	Preview map[string]any
@@ -183,7 +186,7 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			planCtx = context.WithValue(planCtx, confirmAttemptedKey{}, confirmed)
 		}
 		planArgs := args
-		if t.Decl.BindCreatePreview {
+		if t.Decl.BindsPreview() {
 			// Consent metadata must not be echoed as a resource parameter.
 			planArgs = withoutConsent(args)
 		}
@@ -191,7 +194,7 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if err != nil {
 			return errResult(err), true
 		}
-		if p.Execute == nil {
+		if p.Execute == nil && p.Transition == nil {
 			return p.answer, p.answerErr
 		}
 		if err := r.pendingMutationConflict(planCtx, name, planArgs, p); err != nil {
@@ -203,16 +206,39 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		previewChanged := false
 		previewExpired := false
 		tokenOnly := false
-		directCLIYes := false
-		if c := callerOf(ctx); c != nil && c.Yes {
-			directCLIYes = true
-		}
-		// Stack steps run under the job's approval. Top-level CLI and MCP
-		// calls carry an explicit consent session, including stateless HTTP.
-		if t.Decl.BindCreatePreview && !p.resumingVM && tr == nil && HasConsentSession(ctx) {
+		caller := callerOf(ctx)
+		directCLIYes := caller != nil && caller.Yes
+		// Only stack_apply steps (the job owns consent) and a verified
+		// provision continuation (no new VM) can skip create binding.
+		bind := t.Decl.BindsPreview() && tr == nil && !p.resumingVM
+		var digest []byte
+		var signed bool
+		var transitionID string
+		if p.Transition != nil || t.Decl.RequiresConfirmPreview() || t.Decl.Concurrency != ConcurrencyNone {
+			digest, err = p.bindTransition(planCtx, r, t)
+			if err != nil {
+				return errResult(err), true
+			}
+			// No new MCP argument. A session has one outstanding preview
+			// per target and tool. The value also binds all request bytes.
+			x := p.Transition
+			transitionID = string(transitionHash("session", consentSession(ctx), name, x.Kind, projectscope.Canonical(x.CanonicalID)))
+			if bind && caller != nil && caller.ConfirmPreview != "" {
+				signed = verifyTransitionPreview(x.Engine.Config.Secret, digest, caller.ConfirmPreview)
+				previewChanged = !signed
+			}
+			if !bind && HasConsentSession(ctx) && !isStatelessConsentSession(ctx) {
+				// Existing resize clients may confirm directly. When a
+				// preview was shown, retain its snapshot across the prompt.
+				if !confirmed {
+					r.recordPreviewBinding(consentSession(ctx), string(digest), transitionID)
+				} else if !r.acceptSnapshot(transitionID, string(digest)) {
+					return changedSnapshot()
+				}
+			}
+		} else if bind && HasConsentSession(ctx) {
 			session := consentSession(ctx)
-			// Stateless provision already has a one-use capability. Bind its
-			// signature to the same resolved inputs instead of a transient session.
+			// Stateless provision has a one-use capability of its own.
 			tokenOnly = isStatelessConsentSession(ctx) && supportsPreviewToken(name) && p.PreviewKey != "" && p.PreviewSig != ""
 			if tokenOnly {
 				session = "stateless"
@@ -224,6 +250,9 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 				p.PreviewSig, p.PreviewBinding = p.PreviewBinding, ""
 				previewChanged = confirmed && previewToken == ""
 			}
+		}
+		if bind && confirmed && !signed && (!HasConsentSession(ctx) || (!tokenOnly && p.PreviewBinding == "")) {
+			return errResult(clierrors.New(clierrors.CodeConfirmationRequired, i18n.T("Preview consent requires a session.", "Для подтверждения превью нужна сессия."), "")), true
 		}
 		if confirmed && NeedsConsent(t, args) && p.PreviewKey != "" && p.PreviewSig != "" {
 			sig, status := r.lookupPreviewSig(ctx, p.PreviewKey, previewToken, tokenOnly)
@@ -256,16 +285,22 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 				previewChanged = true
 			}
 		}
-		ask := (!confirmed || previewChanged) && NeedsConsent(t, args)
-		if p.PreviewBinding != "" && !ask {
-			ask = !r.consumePreviewBinding(p.PreviewBinding, stringArg(args, "preview_id"))
+		ask := (!confirmed || previewChanged) && (bind || NeedsConsent(t, args))
+		if p.PreviewBinding != "" && !ask && !signed {
+			id := stringArg(args, "preview_id")
+			if transitionID != "" {
+				id = transitionID
+			} else if bind && caller != nil && caller.ConfirmPreview != "" {
+				id = caller.ConfirmPreview
+			}
+			ask = !confirmed || !r.consumePreviewBinding(p.PreviewBinding, id)
 		}
 		if ask {
 			out, err := previewResponse(ctx, p, confirmed)
 			if err != nil {
 				return errResult(err), true
 			}
-			if confirmed && t.Decl.BindCreatePreview {
+			if (confirmed || previewChanged) && t.Decl.BindsPreview() {
 				out["reason"] = clierrors.CodeConfirmationRequired
 			}
 			if previewExpired {
@@ -312,11 +347,17 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 					r.clearPreviewTarget(p.PreviewTargetKey)
 				}
 			}
-			if p.PreviewBinding != "" && !isStatelessConsentSession(ctx) {
-				id := newPreviewID()
-				out["preview_id"] = id
+			if caller != nil && bind && p.Transition != nil {
+				out["confirm_preview"] = signTransitionPreview(p.Transition.Engine.Config.Secret, digest)
+			}
+			if p.PreviewBinding != "" && !isStatelessConsentSession(ctx) && (transitionID == "" || HasConsentSession(ctx)) {
+				id := transitionID
+				if id == "" {
+					id = newPreviewID()
+					out["preview_id"] = id
+				}
 				if pending, _ := ctx.Value(pendingPreviewBindingKey{}).(*pendingPreviewBinding); pending != nil {
-					*pending = pendingPreviewBinding{session: p.PreviewSession, key: p.PreviewBinding, previewID: id, verify: p.PreviewVerify}
+					*pending = pendingPreviewBinding{session: p.PreviewSession, key: p.PreviewBinding, previewID: id, implicit: transitionID != "", verify: p.PreviewVerify}
 				} else {
 					r.recordPreviewBinding(p.PreviewSession, p.PreviewBinding, id)
 				}
@@ -356,6 +397,9 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			if bound, ok := r.lookupPreviewTarget(p.PreviewTargetKey); ok && bound.hasBinding() {
 				ctx = withPreviewTarget(ctx, bound)
 			}
+		}
+		if p.Transition != nil && confirmed {
+			ctx = withConfirmAttempted(ctx)
 		}
 		if tr != nil {
 			tr.executed = true
@@ -893,7 +937,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
-			if answerStatus(text) == "confirmation_required" {
+			if answerStatus(text) == "confirmation_required" && !(t.Decl.RequiresConfirmPreview() && callerOf(ctx) != nil) {
 				if err := r.checkWritableForConsent(ctx, t.Name); err != nil {
 					return errResult(err), true
 				}
@@ -1046,6 +1090,56 @@ func nextSameCall(answer map[string]any, tool string, args map[string]any) {
 	nextStep(answer, tool, next)
 }
 
+// ReserveTarget shares a lock across all mutations of this resource.
+// It is owned by send, never by markSent (which runs before the response).
+func (x *TransitionBinding) ReserveTarget(ctx context.Context, r *Registry, project, id string) (func(), error) {
+	if !confirmAttempted(ctx) || isDryRun(ctx) {
+		return nil, invalidTransition()
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		return nil, errNoStateDir()
+	}
+	scope := string(transitionHash("resource", x.Kind, project, id))
+	lock, err := intent.LockCreate(ctx, intent.Dir(root), scope)
+	if err != nil {
+		return nil, clierrors.Wrap(clierrors.CodeConfigInvalid, i18n.T("Cannot lock the resource.", "Не удалось заблокировать ресурс."), "", err)
+	}
+	return func() { _ = lock.Close() }, nil
+}
+
+const transitionTTL = 15 * time.Minute
+
+func transitionMAC(secret string, payload []byte) []byte {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("evo/cli-preview-v1\x00"))
+	mac.Write(payload)
+	return mac.Sum(nil)
+}
+
+func signTransitionPreview(secret string, digest []byte) string {
+	if secret == "" || len(digest) != sha256.Size {
+		return ""
+	}
+	payload := binary.BigEndian.AppendUint64(nil, uint64(clock.Now().Add(transitionTTL).UnixNano()))
+	payload = append(payload, digest...)
+	return base64.RawURLEncoding.EncodeToString(append(payload, transitionMAC(secret, payload)...))
+}
+
+func verifyTransitionPreview(secret string, digest []byte, token string) bool {
+	const n = 8 + sha256.Size
+	enc := base64.RawURLEncoding.Strict()
+	if secret == "" || len(token) != enc.EncodedLen(n+sha256.Size) {
+		return false
+	}
+	b, err := enc.DecodeString(token)
+	if err != nil || len(b) != n+sha256.Size || !hmac.Equal(b[n:], transitionMAC(secret, b[:n])) {
+		return false
+	}
+	exp := time.Unix(0, int64(binary.BigEndian.Uint64(b)))
+	return !clock.Now().After(exp) && hmac.Equal(digest, b[8:n])
+}
+
 // bindCreate materializes lazy pricing once per call. Only the HMAC and
 // the opaque one-use ID survive the call, never the arguments or secrets.
 func (p *Plan) bindCreate(ctx context.Context, session, name string, args map[string]any) error {
@@ -1101,6 +1195,7 @@ type pendingPreviewBinding struct {
 	session   string
 	key       string
 	previewID string
+	implicit  bool
 	verify    func(finalPreview map[string]any) bool
 }
 
@@ -1120,7 +1215,7 @@ func (r *Registry) commitPreviewBinding(next Handler) Handler {
 		if json.Unmarshal([]byte(text), &m) != nil || m["status"] != "confirmation_required" {
 			return text, isErr
 		}
-		if gotID, _ := m["preview_id"].(string); gotID != pending.previewID {
+		if gotID, _ := m["preview_id"].(string); !pending.implicit && gotID != pending.previewID {
 			return text, isErr
 		}
 		if pending.verify != nil && !pending.verify(m) {
@@ -1143,7 +1238,7 @@ func newPreviewID() string {
 
 func declarePreviewID(t Tool) {
 	props := t.InputSchema["properties"].(map[string]any)
-	if t.Decl.BindCreatePreview || t.Decl.External {
+	if t.Decl.BindsPreview() || t.Decl.External {
 		props["preview_id"] = uuidProp("From the approved preview")
 		return
 	}
@@ -1292,7 +1387,7 @@ func (r *Registry) recordPreviewBinding(session, key, previewID string) {
 	}
 	// Replace any older unspent preview for the same (session, transition) binding.
 	for id, e := range r.previews.entries {
-		if e.binding == key {
+		if e.session == session && e.binding == key {
 			delete(r.previews.entries, id)
 		}
 	}
@@ -1320,6 +1415,20 @@ func (r *Registry) hasPreviewBinding(key, previewID string) bool {
 		return false
 	}
 	return e.binding == key
+}
+
+func (r *Registry) acceptSnapshot(id, key string) bool {
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	prior, ok := r.previews.entries[id]
+	if !ok {
+		return true
+	}
+	if prior.binding != key || !prior.expires.After(clock.Now()) {
+		return false
+	}
+	delete(r.previews.entries, id)
+	return true
 }
 
 func (r *Registry) consumePreviewBinding(key, previewID string) bool {

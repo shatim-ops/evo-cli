@@ -180,7 +180,7 @@ func TestFIPCrashRecovery_SinglePOST_ProvisionDeployAndApply(t *testing.T) {
 
 		// Simulate abrupt termination on CreateVM right after FIP 201.
 		runExpectingCrash(t, func() {
-			_, _ = r.handlers["provision"](context.Background(), map[string]any{
+			_, _ = withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 				"name":      "qa-vm",
 				"confirmed": true,
 			})
@@ -195,7 +195,7 @@ func TestFIPCrashRecovery_SinglePOST_ProvisionDeployAndApply(t *testing.T) {
 		// Retry with a prepared 400 VM refusal: must reuse persisted ID (0 new POST FIPs, 0 DELETE).
 		cloud.rejectCreateVM.Store(true)
 		r2, _ := faultToolsRegistryOverDir(t, cloud, dir)
-		_, isErr := r2.handlers["provision"](context.Background(), map[string]any{
+		_, isErr := withTestApproval(r2.handlers["provision"])(context.Background(), map[string]any{
 			"name":      "qa-vm",
 			"confirmed": true,
 		})
@@ -212,7 +212,7 @@ func TestFIPCrashRecovery_SinglePOST_ProvisionDeployAndApply(t *testing.T) {
 		// Second retry succeeds: still 1 total FIP POST, and receipt is cleared on success.
 		cloud.rejectCreateVM.Store(false)
 		r3, _ := faultToolsRegistryOverDir(t, cloud, dir)
-		text, isErr := r3.handlers["provision"](context.Background(), map[string]any{
+		text, isErr := withTestApproval(r3.handlers["provision"])(context.Background(), map[string]any{
 			"name":      "qa-vm",
 			"confirmed": true,
 		})
@@ -1344,7 +1344,7 @@ func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
 		blockStateLock(t, dir)
 		defer unblockStateLock(t, dir)
 
-		text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+		text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 			"name":      "qa-vm",
 			"confirmed": true,
 		})
@@ -1368,7 +1368,7 @@ func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
 			blockStateLock(t, dir)
 		}
 
-		text1, isErr1 := r.handlers["provision"](context.Background(), map[string]any{
+		text1, isErr1 := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 			"name":      "qa-vm",
 			"confirmed": true,
 		})
@@ -1391,7 +1391,7 @@ func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
 		cloud.onBeforeCreateFIPReturn = nil
 		unblockStateLock(t, dir)
 		r2, _ := faultToolsRegistryOverDir(t, cloud, dir)
-		text2, _ := r2.handlers["provision"](context.Background(), map[string]any{
+		text2, _ := withTestApproval(r2.handlers["provision"])(context.Background(), map[string]any{
 			"name":      "qa-vm",
 			"confirmed": true,
 		})

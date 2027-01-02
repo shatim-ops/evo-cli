@@ -129,7 +129,7 @@ func provisionRunIn(t *testing.T, ctx context.Context, dir string, cloud *progre
 	for k, v := range args {
 		call[k] = v
 	}
-	text, isErr := r.handlers["provision"](ctx, call)
+	text, isErr := withTestApproval(r.handlers["provision"])(ctx, call)
 	return text, isErr, seen.String()
 }
 

@@ -113,7 +113,7 @@ func TestPreview_HumanShowsEveryValue(t *testing.T) {
 			}
 			for _, miss := range humanMisses(env.Preview.Details, human) {
 				// The CLI supplies this opaque identifier itself, within this invocation.
-				if c.tool.Decl.BindCreatePreview && miss.path == "preview_id" && miss.value == "<preview-id>" {
+				if c.tool.Decl.BindsPreview() && miss.path == "preview_id" && miss.value == "<preview-id>" {
 					continue
 				}
 				key := c.tool.Name + " " + miss.path

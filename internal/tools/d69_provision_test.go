@@ -37,7 +37,7 @@ func provisionTimings() engine.Timings {
 
 func TestD69_ProvisionAnswersCreatingWithTheNextStep(t *testing.T) {
 	cloud, dir, r := provisionWorld(t)
-	text, isErr := r.handlers["provision"](WithVMAccessMode(context.Background(), VMAccessPersonal), map[string]any{"name": "web", "ports": []any{"80"}, "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(WithVMAccessMode(context.Background(), VMAccessPersonal), map[string]any{"name": "web", "ports": []any{"80"}, "confirmed": true})
 	m := decode(t, text)
 	if isErr || m["status"] != "creating" || m["vm_id"] == nil || m["vm_id"] == "" {
 		t.Fatalf("want creating with vm_id: %s", text)
@@ -87,7 +87,7 @@ func TestD69_ProvisionRepeatAdoptsItsVM(t *testing.T) {
 		cloud.vms[i].Status = "active"
 	}
 	cloud.mu.Unlock()
-	text, isErr := r.handlers["provision"](context.Background(), next)
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), next)
 	m := decode(t, text)
 	if isErr || m["status"] != "ok" || m["vm_id"] != first["vm_id"] {
 		t.Fatalf("the repeat does not finish the same VM: %s", text)
@@ -111,7 +111,7 @@ func TestD69_ProvisionWaitFalseDoesNotWait(t *testing.T) {
 	r := budgetComputeRegistry(t, cloud, t.TempDir(), provisionTimings())
 	done := make(chan string, 1)
 	go func() {
-		text, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true, "wait": false})
+		text, _ := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true, "wait": false})
 		done <- text
 	}()
 	select {
@@ -143,7 +143,11 @@ func TestD69_ProvisionAdoptsOnlyARecordOfItsName(t *testing.T) {
 
 func mustCall(t *testing.T, r *Registry, tool string, args map[string]any) string {
 	t.Helper()
-	text, isErr := r.handlers[tool](context.Background(), args)
+	h := r.handlers[tool]
+	if r.declOf(tool).BindsPreview() {
+		h = withTestApproval(h)
+	}
+	text, isErr := h(context.Background(), args)
 	if isErr {
 		t.Fatalf("%s: %s", tool, text)
 	}
@@ -154,7 +158,11 @@ func mustCall(t *testing.T, r *Registry, tool string, args map[string]any) strin
 // (confirmation_required) is one.
 func mustCallErr(t *testing.T, r *Registry, tool string, args map[string]any) string {
 	t.Helper()
-	text, isErr := r.handlers[tool](context.Background(), args)
+	h := r.handlers[tool]
+	if r.declOf(tool).BindsPreview() {
+		h = withTestApproval(h)
+	}
+	text, isErr := h(context.Background(), args)
 	if !isErr {
 		t.Fatalf("%s: want a preview: %s", tool, text)
 	}
@@ -181,7 +189,7 @@ func TestD69_ProvisionAdoptsByTheRecordedIDNotTheName(t *testing.T) {
 	cloud.vms = append(cloud.vms, foreign)
 	cloud.mu.Unlock()
 
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	m := decode(t, text)
 	if !isErr || m["reason"] != "USAGE" || m["vm_id"] == foreign.ID {
 		t.Fatalf("a VM of the name with another id is adopted, or the taken name is not refused: %s", text)
@@ -213,13 +221,13 @@ func TestD69_ProvisionPreviewTokenExcludedFromNextArgs(t *testing.T) {
 			cloud, _, r := provisionWorld(t)
 			ctxFor := func(step string) context.Context {
 				if tc.stateless {
-					return WithClientScope(context.Background(), "http:stateless:prov-"+tc.name+"-"+step)
+					return WithStatelessConsentSession(WithClientScope(t.Context(), "http:stateless:prov-"+tc.name+"-"+step), "http")
 				}
-				return context.Background()
+				return WithConsentSession(t.Context(), "provision")
 			}
 
 			// 1. Preview provision -> must return confirmation_required + preview_token.
-			previewArgs := map[string]any{}
+			previewArgs := map[string]any{"wait": false}
 			if tc.explicit != "" {
 				previewArgs["name"] = tc.explicit
 			}
@@ -238,6 +246,9 @@ func TestD69_ProvisionPreviewTokenExcludedFromNextArgs(t *testing.T) {
 			}
 			if tc.explicit != "" {
 				confirmArgs["name"] = tc.explicit
+			}
+			if !tc.stateless {
+				confirmArgs["preview_id"] = prev["preview_id"]
 			}
 			createText, createErr := r.handlers["provision"](ctxFor("create"), confirmArgs)
 			created := decode(t, createText)

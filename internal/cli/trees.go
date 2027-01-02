@@ -664,6 +664,9 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 	}
 
 	fs := cmd.Flags()
+	if t.Decl.BindsPreview() {
+		addConfirmPreviewFlag(cmd)
+	}
 	if maxArgs < 0 {
 		// Everything after the fixed arguments belongs to the tool
 		// (kubectl get pods -n x): stop parsing flags at the first argument.
@@ -941,13 +944,18 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		}
 		out[p.Name] = v
 	}
+	if cmd.Flags().Changed("confirm-preview") && flagConfirmPreview == "" {
+		return nil, clerrors.New(clerrors.CodeUsage, i18n.T("Provide a non-empty --confirm-preview value.", "Укажите непустое значение --confirm-preview."), helpHint(cmd))
+	}
 	if flagConfirmPreview != "" {
-		if !hasPreviewToken(t) {
+		if !hasPreviewToken(t) && !t.Decl.BindsPreview() {
 			return nil, clerrors.New(clerrors.CodeUsage,
 				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))
 		}
-		out["preview_token"] = flagConfirmPreview
+		if hasPreviewToken(t) {
+			out["preview_token"] = flagConfirmPreview
+		}
 	}
 	var missing []string
 	for _, p := range schemaParams(t) {

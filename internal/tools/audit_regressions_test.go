@@ -232,7 +232,7 @@ func TestProvision_FipLeftWithRealHTTPAdapterAndSecretSent(t *testing.T) {
 		fip:         &provision.FloatingIP{ID: fipID, IPAddress: fipAddr, State: "available"},
 	}
 	r, _ := fastRegistry(t, cloud, provisionCfg)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 		"name":           "web",
 		"image_metadata": map[string]any{"linux_password": secretCanary},
 		"confirmed":      true,
@@ -303,7 +303,7 @@ func TestQuotaClassification_PreservedOnSecretVMCreateRefusals(t *testing.T) {
 			fip:         &provision.FloatingIP{ID: "fip-q1", IPAddress: "203.0.113.89", State: "available"},
 		}
 		r, _ := fastRegistry(t, cloud, provisionCfg)
-		text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+		text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 			"name":           "web",
 			"image_metadata": map[string]any{"linux_password": secretCanary},
 			"confirmed":      true,
@@ -1264,7 +1264,7 @@ func TestProvision_UnknownCreateOutcomeMatrix_NeverReleasesBootFIP(t *testing.T)
 					},
 				}
 				r, dir := fastRegistry(t, cloud, provisionCfg)
-				text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 					"name":           "web",
 					"image_metadata": map[string]any{"linux_password": secretCanary},
 					"confirmed":      true,

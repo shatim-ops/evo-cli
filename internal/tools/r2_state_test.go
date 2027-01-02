@@ -93,7 +93,7 @@ func TestProvisionThenDestroy_SeveralActiveRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true})
 	if !strings.Contains(text, "vm-made") {
 		t.Fatalf("provision did not record a second VM (isErr=%v): %s", isErr, text)
 	}

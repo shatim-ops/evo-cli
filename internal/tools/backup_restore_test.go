@@ -466,7 +466,7 @@ func TestBackupRestore_LostAnswerAsksAgain(t *testing.T) {
 	if _, text, isErr := backupRestore(t, w, map[string]any{"confirmed": true}); !isErr || w.restores != 1 {
 		t.Fatalf("want the lost answer's error after one restore: %s", text)
 	}
-	m, text, _ := backupRestore(t, w, map[string]any{"confirmed": true})
+	m, text, _ := callWithoutNewApproval(t, restoreRegistry(t, w), "backup_restore", map[string]any{"backup_id": brBackup, "name": "restored", "confirmed": true})
 	if m["status"] != "confirmation_required" || m["interrupted"] == nil || w.restores != 1 {
 		t.Errorf("the same call with its consent: want the question again, nothing sent (sent %d): %s", w.restores, text)
 	}

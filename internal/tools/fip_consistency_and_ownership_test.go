@@ -1134,7 +1134,7 @@ func TestProvisionMCP_PrivateWaitFalse_NextOmitsPublicIP(t *testing.T) {
 			cloud := &creatingPrivateProvisionCloud{faultCloud: &faultCloud{}}
 			r, _ := faultToolsRegistryOver(t, cloud)
 
-			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 				"name":           "priv-wait",
 				"no_public_ip":   true,
 				"wait":           false,

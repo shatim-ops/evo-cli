@@ -87,7 +87,7 @@ func TestProvision_ImageNotInProjectRefusedBeforeAnyMutation(t *testing.T) {
 			cloud := &hiddenImageCloud{cancelCloud: cancelCloud{cancel: func() {}}}
 			r := imageRegistry(t, cloud)
 			args["name"], args["confirmed"] = "web", true
-			text, isErr := r.handlers["provision"](context.Background(), args)
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 			if !isErr {
 				t.Fatalf("ждали отказ: %s", text)
 			}
@@ -168,7 +168,7 @@ func TestProvision_NoSecurityGroupRefused(t *testing.T) {
 		}, nil
 	})
 	r.SetStateDir(dir)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 		"name": "web", "confirmed": true, "no_public_ip": true, "ports": []any{"80", "53/udp"}})
 	if !isErr || !strings.Contains(text, "CONFIG_INVALID") || cloud.creates != 0 {
 		t.Fatalf("ответ %s, creates %d", text, cloud.creates)

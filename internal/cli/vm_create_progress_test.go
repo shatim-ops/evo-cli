@@ -37,7 +37,7 @@ var vmCreateArgs = []string{"vm", "create", "web", "--image", "opensearchdashboa
 func toolAnswer(t *testing.T, cloud *vmCreateCloud) string {
 	t.Helper()
 	tl, _ := newRegistry().Lookup("provision")
-	text, isErr := tl.Handler(context.Background(), map[string]any{"name": "web", "image": "opensearchdashboards",
+	text, isErr := callWithApproval(tl, context.Background(), map[string]any{"name": "web", "image": "opensearchdashboards",
 		"image_metadata": map[string]any{"opensearch_host": "db.internal", "public_key": vmCreateOwnerKey}, "no_public_ip": true, "ports": []any{"80"}, "confirmed": true})
 	if isErr {
 		t.Fatalf("tool: %s", text)
@@ -152,7 +152,7 @@ func TestVMCreate_MCPProgressIsTheStderrStages(t *testing.T) {
 	var mcp []string
 	ctx := tools.WithProgress(context.Background(), func(line string) { mcp = append(mcp, line) })
 	tl, _ := newRegistry().Lookup("provision")
-	if text, isErr := tl.Handler(ctx, map[string]any{"name": "web", "image": "opensearchdashboards",
+	if text, isErr := callWithApproval(tl, ctx, map[string]any{"name": "web", "image": "opensearchdashboards",
 		"image_metadata": map[string]any{"opensearch_host": "db.internal", "public_key": vmCreateOwnerKey}, "no_public_ip": true, "ports": []any{"80"}, "confirmed": true}); isErr {
 		t.Fatalf("tool: %s", text)
 	}

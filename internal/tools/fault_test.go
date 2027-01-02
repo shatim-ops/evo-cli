@@ -147,7 +147,7 @@ func faultJSON(t *testing.T, text string) map[string]any {
 func TestFault_Provision_HappyThenDestroy(t *testing.T) {
 	cloud := &faultCloud{}
 	r, dir := faultToolsRegistry(t, cloud)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if isErr {
 		t.Fatalf("provision: %s\nlog=%v", text, cloud.callLog())
 	}
@@ -251,7 +251,7 @@ func TestFault_Provision_ForeignBootFIPMarksUnconfirmedAndBlocksFirstDestroy(t *
 	}
 	r, dir := faultToolsRegistryOver(t, cloud)
 
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr {
 		t.Fatalf("provision succeeded unexpectedly with foreign boot FIP: %s", text)
 	}
@@ -292,7 +292,7 @@ func TestFault_Provision_ForeignBootFIPMarksUnconfirmedAndBlocksFirstDestroy(t *
 		br, bdir := faultToolsRegistryOver(t, bCloud)
 		br.SetCallBudget(500 * time.Millisecond)
 
-		text1, isErr1 := br.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		text1, isErr1 := withTestApproval(br.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 		if isErr1 {
 			t.Fatalf("initial budgeted provision failed: %s", text1)
 		}
@@ -323,7 +323,7 @@ func TestFault_Provision_ForeignBootFIPMarksUnconfirmedAndBlocksFirstDestroy(t *
 		initialReads := len(bCloud.readDeadlines)
 		ctx := br.withCallStart(t.Context())
 		until := ctx.Value(callUntilKey{}).(time.Time)
-		text2, isErr2 := br.handlers["provision"](ctx, nextArgs)
+		text2, isErr2 := withTestApproval(br.handlers["provision"])(ctx, nextArgs)
 		if initialReads == 0 || len(bCloud.readDeadlines) <= initialReads {
 			t.Fatalf("no floating IP check: %d initial, %d total", initialReads, len(bCloud.readDeadlines))
 		}
@@ -375,7 +375,7 @@ func TestFault_Provision_LostCreateIsRecorded(t *testing.T) {
 	cloud := &faultCloud{}
 	r, dir := faultToolsRegistry(t, cloud)
 	cloud.failNth("CreateVM", 1, faultLost)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr {
 		t.Fatalf("lost create succeeded: %s", text)
 	}
@@ -394,7 +394,7 @@ func TestFault_Provision_LostCreateIsRecorded(t *testing.T) {
 		t.Fatalf("state %+v", sf.Deployments)
 	}
 	cloud.disarm()
-	text2, isErr2 := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text2, isErr2 := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if len(cloud.liveVMs()) != 1 || len(cloud.liveFIPs()) != 1 {
 		t.Fatalf("retry left vms=%d fips=%d\nfirst=%s\nsecond=%s err=%v", len(cloud.liveVMs()), len(cloud.liveFIPs()), text, text2, isErr2)
 	}
@@ -404,7 +404,7 @@ func TestFault_Provision_RejectReleasesBootFIP(t *testing.T) {
 	cloud := &faultCloud{}
 	r, _ := faultToolsRegistry(t, cloud)
 	cloud.failNth("CreateVM", 1, faultReject)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr || len(cloud.liveVMs()) != 0 || len(cloud.liveFIPs()) != 0 {
 		t.Fatalf("err=%v vms=%v fips=%v text=%s", isErr, cloud.liveVMs(), cloud.liveFIPs(), text)
 	}
@@ -415,7 +415,7 @@ func TestFault_Provision_Release500NamesFIP(t *testing.T) {
 	r, _ := faultToolsRegistry(t, cloud)
 	cloud.failNth("CreateVM", 1, faultReject)
 	cloud.deleteFIP = 500
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr || len(cloud.liveFIPs()) != 1 {
 		t.Fatalf("err=%v fips=%v text=%s", isErr, cloud.liveFIPs(), text)
 	}

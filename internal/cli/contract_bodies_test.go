@@ -403,7 +403,7 @@ func extraContractWrites(t *testing.T, w parityWorld, fake *jsonFake) []contract
 			if !ok {
 				t.Fatalf("registry missing %s", call.tool)
 			}
-			text, isErr := tl.Handler(ctx, call.args)
+			text, isErr := callWithApproval(tl, ctx, call.args)
 			if isErr {
 				t.Fatalf("%s failed: %s", call.tool, text)
 			}

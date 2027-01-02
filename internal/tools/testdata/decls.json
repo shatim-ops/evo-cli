@@ -461,10 +461,11 @@
     }
   },
   "disk_resize": {
+    "concurrency": 2,
     "id_args": [
       "disk_id why=\"\" target=true ids=false kind={what:\"disk\" byName:false list:\"disk_list\" check:true project:true card:true}"
     ],
-    "untrusted": "{fields:[disk] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[disk diff] whole:false own:[] workload:false deep:false}"
   },
   "dns_operation": {
     "id_args": [
