@@ -42,8 +42,12 @@ func TestDeleteWaitFalse_TreeEqualsToolsCall(t *testing.T) {
 			args["wait"] = false
 			pc := parityCommandOf(t, g, c, tl, args)
 			extra := []string{"--json", "--yes"}
+			// Compare first calls. A repeat with the same state must resume
+			// the pending operation left by the preceding --wait=false.
+			forgetRun(w)
 			newProcess()
 			treeCode, treeOut, treeErr := runCLI(t, "", append(append([]string{}, pc.tree...), extra...)...)
+			forgetRun(w)
 			newProcess()
 			w.rt.newCall()
 			callCode, callOut, _ := runCLI(t, "", append(append([]string{}, pc.call...), extra...)...)
@@ -66,6 +70,7 @@ func TestDeleteWaitFalse_TreeEqualsToolsCall(t *testing.T) {
 				}
 				flag = append(flag, pc.call[i])
 			}
+			forgetRun(w)
 			newProcess()
 			flagCode, flagOut, flagErr := runCLI(t, "", append(append(flag, "--wait=false"), extra...)...)
 			w.rt.newCall()

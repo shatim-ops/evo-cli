@@ -794,3 +794,70 @@ func TestSettleAcceptedVPCDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestAcceptedDeleteInitialOutcome(t *testing.T) {
+	for _, tool := range []string{"vpc_delete", "dns_zone_delete", "dns_record_delete"} {
+		for _, scenario := range []string{"done", "no_resource", "other_resource", "wait_false", "pending"} {
+			t.Run(tool+"/"+scenario, func(t *testing.T) {
+				faultToolsIsolate(t)
+				writes, polls := 0, 0
+				api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodDelete:
+						writes++
+						op := map[string]any{"id": receiptOperationID, "done": scenario != "pending", "resourceId": resMine}
+						switch scenario {
+						case "no_resource":
+							delete(op, "resourceId")
+						case "other_resource":
+							op["resourceId"] = resOther
+						}
+						json.NewEncoder(w).Encode(op)
+					case strings.Contains(req.URL.Path, "/operations/"):
+						polls++
+						if scenario != "pending" && scenario != "wait_false" {
+							w.WriteHeader(http.StatusNotFound)
+							break
+						}
+						fmt.Fprintf(w, `{"id":%q,"done":false,"resourceId":%q}`, receiptOperationID, resMine)
+					default:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q,"publicZoneId":%q,"name":"www","type":"A","status":"ACTIVE"}`, resMine, raProject, receiptZone)
+					}
+					return true
+				}}
+				r := waitingRegistry(t, api)
+				noWait := scenario == "wait_false" || scenario == "pending"
+				args := map[string]any{decls[tool].Delete.arg: resMine, "confirmed": true}
+				if noWait {
+					args["wait"] = false
+				}
+				if strings.HasPrefix(tool, "dns") {
+					args["type"] = "public"
+				}
+				dir := intent.Dir(r.StateDir())
+				m, answer, bad := callNamed(t, r, tool, args)
+				if bad || writes != 1 || polls != 0 || m["operation_id"] != receiptOperationID {
+					t.Fatal(writes, polls, answer)
+				}
+				left := intent.Pending(dir)
+				if !noWait && scenario != "other_resource" {
+					if m["status"] != "deleted" || len(left) != 0 {
+						t.Fatal(answer)
+					}
+					return
+				}
+				if m["status"] != "deleting" || len(left) != 1 || !left[0].VerificationPending || len(left[0].OperationMAC) == 0 {
+					t.Fatal(answer)
+				}
+				if noWait {
+					fresh := waitingRegistry(t, api)
+					fresh.SetStateDir(r.StateDir())
+					m, answer, bad = callNamed(t, fresh, tool, args)
+					if bad || m["status"] != "deleting" || writes != 1 || polls != 1 || len(intent.Pending(dir)) != 1 {
+						t.Fatal(writes, polls, answer)
+					}
+				}
+			})
+		}
+	}
+}

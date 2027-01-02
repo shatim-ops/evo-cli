@@ -473,13 +473,7 @@ func dnsZoneDeleted(ctx context.Context, args map[string]any, cli *dns.Client, v
 	}
 	w.hintEN = fmt.Sprintf("Check the zone with %s. Remove VPC links with %s. Other links are shown in the console under Evolution DNS → the zone → Links.", get, unlink)
 	w.hintRU = fmt.Sprintf("Проверьте зону с помощью «%s». Для снятия связи с VPC используйте «%s». Остальные связи видны в личном кабинете в разделе Evolution DNS → зона → Связи.", get, unlink)
-	if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-		return deleteOperationRefused(ctx, w, msg, code)
-	}
-	if failure := markAccepted(ctx, op.ID, id); failure != "" {
-		return failure, true
-	}
-	return deleteOutcome(ctx, args, w)
+	return acceptedDeleteOutcome(ctx, args, w, op)
 }
 
 // dnsZoneLinked refuses the delete of a private zone linked to VPCs (D66):
@@ -1152,12 +1146,6 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 			if watch.next == "dns_record_get" {
 				watch.nextArgs["type"] = vis
 			}
-			if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-				return deleteOperationRefused(ctx, watch, msg, code)
-			}
-			if failure := markAccepted(ctx, op.ID, id); failure != "" {
-				return failure, true
-			}
-			return deleteOutcome(ctx, args, watch)
+			return acceptedDeleteOutcome(ctx, args, watch, op)
 		}}, nil
 }

@@ -170,13 +170,8 @@ func (s *Registry) planVpcDelete(ctx context.Context, args map[string]any) (*Pla
 			if err != nil {
 				return s.deleteFailed("vpc_delete", id, fmt.Errorf(i18n.T("delete vpc: %w", "удаление vpc: %w"), err))
 			}
-			if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-				return deleteOperationRefused(ctx, deleteWatch{tool: "vpc_delete", ref: id, opID: op.ID}, msg, code)
-			}
-			if failure := markAccepted(ctx, op.ID, id); failure != "" {
-				return failure, true
-			}
-			return deleteOutcome(ctx, args, opWatch("vpc_delete", id, map[string]any{"id": id}, op.ID, "vpc_operation", cli.GetOperation))
+			watch := opWatch("vpc_delete", id, map[string]any{"id": id}, op.ID, "vpc_operation", cli.GetOperation)
+			return acceptedDeleteOutcome(ctx, args, watch, op)
 		})
 	// Only this plan's card can supply its preview. Leave incomplete
 	// cards to namedProject's usual lookup and warning.

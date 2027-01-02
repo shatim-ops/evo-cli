@@ -53,6 +53,23 @@ type deleteWatch struct {
 // operation. A variable only so that tests can shorten it.
 var deleteOutcomeWait = opWaitMaxSeconds
 
+// acceptedDeleteOutcome saves the receipt before any poll. A completed
+// DELETE response goes through the same resource check as a GET result.
+// With wait=false, deleteOutcome leaves verification to a later call.
+func acceptedDeleteOutcome(ctx context.Context, args map[string]any, w deleteWatch, op any) (string, bool) {
+	initial := opToMap(op)
+	if msg, code, failed := opFailure(initial["error"]); failed {
+		return deleteOperationRefused(ctx, w, msg, code)
+	}
+	if failure := markAccepted(ctx, stringArg(initial, "id"), w.ref); failure != "" {
+		return failure, true
+	}
+	if initial["done"] == true {
+		w.read = func(context.Context) (map[string]any, error) { return initial, nil }
+	}
+	return deleteOutcome(ctx, args, w)
+}
+
 // deleteOutcome is the answer of the delete w after the wait for its end;
 // with wait=false in the call's args it is deleting at once, reading
 // nothing (a script deleting many keeps its speed; the owner's decision
