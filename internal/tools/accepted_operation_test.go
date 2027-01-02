@@ -22,6 +22,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -36,6 +37,9 @@ func checkpointCall(t *testing.T, r *Registry, tool string, args map[string]any,
 	}
 	if _, err := markSent(ctx, nil); err != nil {
 		t.Fatal(err)
+	}
+	if tool == "vpc_route_delete" {
+		noteDeletedTarget(ctx, raProject, nil, parentRef("vpc_id", stringArg(args, "vpc_id")))
 	}
 	if failure := markAccepted(ctx, op, id); failure != "" {
 		t.Fatal(failure)
@@ -272,9 +276,6 @@ func TestAcceptedTypedPoll(t *testing.T) {
 func TestAcceptedDeleteOutcomes(t *testing.T) {
 	for _, name := range []string{"vpc_delete", "dns_zone_delete", "dns_record_delete", "vpc_route_delete"} {
 		for _, op := range []string{receiptOperationID, "", "opaque"} {
-			if name == "vpc_route_delete" && op != receiptOperationID {
-				continue
-			}
 			t.Run(name+"/"+op, func(t *testing.T) {
 				faultToolsIsolate(t)
 				gone := false
@@ -301,8 +302,12 @@ func TestAcceptedDeleteOutcomes(t *testing.T) {
 					case strings.Contains(req.URL.Path, "/operations/"):
 						fmt.Fprintf(w, `{"id":%q,"done":true,"error":{"code":7,"message":"denied"}}`, op)
 					case strings.HasSuffix(req.URL.Path, "/routes/static"):
+						if gone {
+							io.WriteString(w, `{"routes":[]}`)
+							break
+						}
 						fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24","status":"ACTIVE"}]}`, resMine)
-					case gone:
+					case gone && name != "vpc_route_delete":
 						w.WriteHeader(404)
 						io.WriteString(w, `{"code":5,"message":"not found"}`)
 					default:
@@ -321,14 +326,20 @@ func TestAcceptedDeleteOutcomes(t *testing.T) {
 					}
 					return
 				}
-				args["wait"] = false
+				if name != "vpc_route_delete" {
+					args["wait"] = false
+				}
 				if _, text, bad := callNamed(t, r, name, args); bad || writes != 1 {
 					t.Fatal(text)
 				}
 				for _, absent := range []bool{false, true} {
 					gone = absent
 					m, text, bad := callNamed(t, r, name, args)
-					if bad || writes != 1 || (!gone && (m["status"] != "deleting" || m["next_tool"] != strings.TrimSuffix(name, "_delete")+"_get")) || gone && (m["status"] != "already_deleted" || len(intent.Pending(intent.Dir(root))) != 0) {
+					next := strings.TrimSuffix(name, "_delete") + "_get"
+					if name == "vpc_route_delete" {
+						next = "vpc_routes"
+					}
+					if bad || writes != 1 || (!gone && (m["status"] != "deleting" || m["next_tool"] != next)) || gone && (m["status"] != "already_deleted" || len(intent.Pending(intent.Dir(root))) != 0) {
 						t.Fatal(id, text)
 					}
 				}
@@ -422,4 +433,264 @@ func TestAcceptedRetryAfter(t *testing.T) {
 			t.Fatal(result, err, reads, time.Since(start))
 		}
 	})
+}
+
+func rotateTestKey(r *Registry) {
+	build := r.newEngine
+	r.newEngine = func(args map[string]any) (*engine.Engine, error) {
+		eng, err := build(args)
+		if eng != nil {
+			eng.Config.KeyID, eng.Config.Secret = "rotated", "rotated-secret"
+		}
+		return eng, err
+	}
+}
+
+func TestRotatedAbsentDelete(t *testing.T) {
+	for _, name := range []string{"vpc_delete", "dns_zone_delete", "dns_record_delete", "vpc_route_delete"} {
+		for _, mode := range []string{"repeat", "read", "missing_link", "pending", "refused", "bound"} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				faultToolsIsolate(t)
+				id := resMine
+				args := map[string]any{decls[name].Delete.arg: id, "confirmed": true}
+				if name == "vpc_route_delete" {
+					args["vpc_id"] = faultVPC
+				}
+				if strings.HasPrefix(name, "dns") {
+					args["type"] = "public"
+				}
+				writes := 0
+				initial := name != "vpc_route_delete"
+				api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case initial && req.Method == "DELETE":
+						writes++
+						w.WriteHeader(202)
+						fmt.Fprintf(w, `{"id":%q,"done":false}`, receiptOperationID)
+					case initial && req.Method == "GET":
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q,"name":"test","publicZoneId":%q,"type":"A","status":"ACTIVE"}`, id, raProject, receiptZone)
+					case req.Method != "GET":
+						writes++
+						w.WriteHeader(403)
+					case strings.Contains(req.URL.Path, "/operations/"):
+						op := map[string]any{"done": mode != "pending", "id": receiptOperationID, "resourceId": id, "description": "private body"}
+						if mode == "missing_link" {
+							delete(op, "resourceId")
+						}
+						if mode == "refused" {
+							op["error"] = map[string]any{"code": 7, "message": "private body"}
+						}
+						json.NewEncoder(w).Encode(op)
+					case req.URL.Path == "/v1/vpcs/"+faultVPC:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+					case strings.HasSuffix(req.URL.Path, "/routes/static"):
+						io.WriteString(w, `{"routes":[]}`)
+					case req.URL.Path == "/v1/publicZones":
+						fmt.Fprintf(w, `{"zones":[{"id":%q,"projectId":%q}]}`, receiptZone, raProject)
+					case req.URL.Path == "/v1/privateZones":
+						io.WriteString(w, `{"zones":[]}`)
+					default:
+						w.WriteHeader(404)
+						io.WriteString(w, `{"code":5,"message":"not found"}`)
+					}
+					return true
+				}}
+				r := waitingRegistry(t, api)
+				if initial {
+					args["wait"] = false
+					if _, answer, bad := callNamed(t, r, name, args); bad || writes != 1 {
+						t.Fatal(answer)
+					}
+					initial = false
+					writes = 0
+				} else {
+					checkpointCall(t, r, name, args, receiptOperationID, id, `{"status":"deleting"}`)
+				}
+				pending := intent.Pending(intent.Dir(r.StateDir()))
+				if len(pending) != 1 || !pending[0].VerificationPending || pending[0].ProjectID != raProject {
+					t.Fatal("missing accepted delete", pending)
+				}
+				fresh := waitingRegistry(t, api)
+				fresh.SetStateDir(r.StateDir())
+				rotateTestKey(fresh)
+				if mode == "bound" {
+					fresh.SetProjectPolicy(projectscope.New([]string{raProject}))
+				}
+				var answer string
+				var bad bool
+				if mode == "read" {
+					_, answer, bad = callNamed(t, fresh, groupOf(name)+"_operation", map[string]any{"operation_id": receiptOperationID})
+				} else {
+					_, answer, bad = callNamed(t, fresh, name, args)
+				}
+				if mode == "bound" && (!bad || !madeNotFound(answer)) {
+					t.Fatal(answer)
+				}
+				deny := mode == "missing_link" || mode == "pending" || mode == "refused"
+				left := len(intent.Pending(intent.Dir(r.StateDir())))
+				if left > 1 || (left == 1) != deny {
+					t.Fatal(left, answer)
+				}
+				if writes != 0 || mode != "bound" && bad != deny || mode == "repeat" && answerStatus(answer) != "already_deleted" || mode != "read" && strings.Contains(answer, "private body") {
+					t.Fatal(writes, answer)
+				}
+				if _, known := fresh.ops.lookup(groupOf(name), receiptOperationID); known {
+					t.Fatal("private verification admitted public operation")
+				}
+			})
+		}
+	}
+}
+
+func TestAcceptedRouteRestart(t *testing.T) {
+	for _, scenario := range []string{"immediate", "live", "gone", "incomplete", "terminal"} {
+		t.Run(scenario, func(t *testing.T) {
+			faultToolsIsolate(t)
+			writes := 0
+			api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				switch {
+				case req.Method == "DELETE":
+					writes++
+					fmt.Fprintf(w, `{"id":%q,"done":true,"resourceId":%q}`, receiptOperationID, resMine)
+				case strings.Contains(req.URL.Path, "/operations/"):
+					fmt.Fprintf(w, `{"id":%q,"done":true,"resourceId":%q}`, receiptOperationID, resMine)
+				case strings.HasSuffix(req.URL.Path, "/routes/static"):
+					switch scenario {
+					case "gone", "terminal":
+						io.WriteString(w, `{"routes":[]}`)
+					case "incomplete":
+						w.WriteHeader(403)
+					default:
+						fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"192.0.2.0/24","status":"ACTIVE"}]}`, resMine)
+					}
+				default:
+					fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+				}
+				return true
+			}}
+			r := waitingRegistry(t, api)
+			args := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+			if scenario != "immediate" {
+				op := ""
+				if scenario == "terminal" {
+					op = receiptOperationID
+				}
+				checkpointCall(t, r, "vpc_route_delete", args, op, resMine, `{"status":"deleting"}`)
+				fresh := waitingRegistry(t, api)
+				fresh.SetStateDir(r.StateDir())
+				r = fresh
+			}
+			m, answer, bad := callNamed(t, r, "vpc_route_delete", args)
+			left := len(intent.Pending(intent.Dir(r.StateDir())))
+			if scenario == "immediate" {
+				log, err := history.ReadAll(history.DirOf(intent.Dir(r.StateDir())), nil)
+				if err != nil || len(log.Lines) != 1 || log.Lines[0].Outcome != history.Deleted {
+					t.Fatalf("expected deleted: %v %v", log, err)
+				}
+				if bad || writes != 1 || left != 0 {
+					t.Fatal(answer, left)
+				}
+				return
+			}
+			if writes != 0 || bad != (scenario == "incomplete") {
+				t.Fatal(answer)
+			}
+			switch scenario {
+			case "live":
+				if m["status"] != "deleting" || m["next_tool"] != "vpc_routes" || left != 1 {
+					t.Fatal(answer)
+				}
+			case "incomplete":
+				if left != 1 {
+					t.Fatal("lost receipt")
+				}
+			default:
+				if m["status"] != "already_deleted" || left != 0 {
+					t.Fatal(answer)
+				}
+			}
+		})
+	}
+}
+
+func TestPendingMutationBeforeConsent(t *testing.T) {
+	for _, tc := range []struct {
+		pending, tool, arg, parent string
+		resolved                   bool
+	}{
+		{"cert_issue_le", "cert_renew", "certificate_id", "", false},
+		{"cert_issue_le", "cert_delete", "id", "", false},
+		{"dns_zone_delete", "dns_record_delete", "record_id", "zone_id=" + resMine, false},
+		{"dns_record_delete", "dns_zone_delete", "id", "", false},
+		{"vpc_create", "dns_zone_create", "vpc_id", "", false},
+		{"vpc_delete", "dns_zone_unlink", "vpc_id", "", false},
+		{"vpc_delete", "lb_create", "", "", true},
+		{"vpc_delete", "subnet_delete", "subnet_id", "", true},
+		{"vpc_delete", "subnet_create", "", "", true},
+	} {
+		t.Run(tc.pending+"/"+tc.tool, func(t *testing.T) {
+			faultToolsIsolate(t)
+			r := waitingRegistry(t, new(networkOperationAPI))
+			in := intent.Intent{Tool: tc.pending, AcceptedID: resMine, ProjectID: raProject, VerificationPending: true, Sent: true, Ended: true}
+			if tc.pending == "dns_record_delete" {
+				in.Target = "zone_id=" + resMine
+				in.AcceptedID = resOther
+			}
+			if _, err := intent.Open(intent.Dir(r.StateDir()), in); err != nil {
+				t.Fatal(err)
+			}
+			args := map[string]any{}
+			if tc.arg != "" {
+				args[tc.arg] = strings.ToUpper(resMine)
+			}
+			if tc.arg == "record_id" || tc.arg == "subnet_id" {
+				args[tc.arg] = resOther
+			}
+			h := r.gated(tc.tool, func(context.Context, map[string]any) (*Plan, error) {
+				p := &Plan{provenProject: raProject, provenParent: tc.parent, Preview: map[string]any{"message": "preview"}, Execute: func(context.Context) (string, bool) { t.Fatal("executed"); return "", false }}
+				if tc.resolved {
+					p.provenVPCIDs = []string{resOther, resMine}
+				}
+				return p, nil
+			})
+			for _, confirmed := range []bool{false, true} {
+				args["confirmed"] = confirmed
+				answer, bad := h(t.Context(), args)
+				if !bad || answerReason(answer) != clierrors.CodeConfigInvalid || answerStatus(answer) == "confirmation_required" {
+					t.Fatal(answer)
+				}
+			}
+		})
+	}
+}
+
+func TestPendingRecordParent(t *testing.T) {
+	faultToolsIsolate(t)
+	writes := 0
+	api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		switch {
+		case req.Method == "DELETE":
+			writes++
+			fmt.Fprintf(w, `{"id":%q,"done":false}`, receiptOperationID)
+		case strings.HasSuffix(req.URL.Path, "/"+resMine):
+			fmt.Fprintf(w, `{"id":%q,"publicZoneId":%q,"type":"A","name":"www.example.org."}`, resMine, receiptZone)
+		default:
+			fmt.Fprintf(w, `{"id":%q,"projectId":%q,"name":"example.org.","status":"ACTIVE"}`, receiptZone, raProject)
+		}
+		return true
+	}}
+	r := waitingRegistry(t, api)
+	if _, a, bad := callNamed(t, r, "dns_record_delete", map[string]any{"record_id": resMine, "type": "public", "wait": false, "confirmed": true}); bad {
+		t.Fatal(a)
+	}
+	left := intent.Pending(intent.Dir(r.StateDir()))
+	if len(left) != 1 || left[0].Target != "zone_id="+receiptZone {
+		t.Fatal("missing zone")
+	}
+	fresh := waitingRegistry(t, api)
+	fresh.SetStateDir(r.StateDir())
+	_, a, bad := callNamed(t, fresh, "dns_zone_delete", map[string]any{"id": receiptZone, "type": "public"})
+	if !bad || answerReason(a) != clierrors.CodeConfigInvalid || writes != 1 {
+		t.Fatal(a)
+	}
 }

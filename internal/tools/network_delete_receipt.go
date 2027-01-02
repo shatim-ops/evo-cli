@@ -2108,8 +2108,8 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					nextStep(extra, "vpc_routes", map[string]any{"vpc_id": vpcID})
 					return errAnswer(fmt.Errorf(i18n.T("save delete receipt after DELETE: %w", "сохранение квитанции удаления после DELETE: %w"), receiptErr), extra), true
 				}
-				if !failed && st == "deleting" && rooted && (succeededPersisted || madeBoundOp || !p.deleteDone) {
-					handOffDelete(ctx, tool, id)
+				if !failed && st == "deleting" && (p.deleteDone || rooted) {
+					handOffDelete(ctx, tool, id, p.deleteDone)
 				}
 				return answer, failed
 			}
@@ -2154,7 +2154,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			st := answerStatus(answer)
 			if op, ok := validCloudUUID(answerOperationID(answer)); async && ok && (failed || st == "deleting" && !p.deleteDone) {
 				if d.bindDelete(ctx, r, id, op) {
-					handOffDelete(ctx, tool, id)
+					handOffDelete(ctx, tool, id, p.deleteDone)
 					if r.projectBound {
 						r.ops.rememberOwner(groupOf(tool), op, d.made.operationOwner())
 					}
@@ -2176,6 +2176,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				return answer, true
 			}
 			if p.deleteDone || st == "deleted" || st == "already_deleted" {
+				if p.deleteDone {
+					handOffDelete(ctx, tool, id, true)
+				}
 				if d.replace(ctx, nil) {
 					retireReceipt(d)
 				}
@@ -2183,7 +2186,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				next := d.made
 				next.DeleteSender = deleteAcceptedNoOp
 				next.DeleteMAC = next.deleteMAC(d.eng)
-				d.replace(ctx, &next)
+				if d.replace(ctx, &next) {
+					handOffDelete(ctx, tool, id, false)
+				}
 			}
 			return answer, failed
 		}
@@ -2471,6 +2476,33 @@ const (
 	deleteRefused
 )
 
+// A rotated key can settle a child deletion privately after the child
+// disappears. The parent must still belong to the admitted project.
+func (r *Registry) deleteParentMatches(ctx context.Context, mc madeCall, eng *engine.Engine) bool {
+	project := projectscope.Canonical(mc.ProjectID)
+	key, parent, ok := strings.Cut(mc.Target, "=")
+	if !ok || !isUUID(parent) || project == "" || projectscope.Canonical(eng.Config.ProjectID) != project {
+		return false
+	}
+	switch {
+	case mc.Tool == "vpc_route_create" && key == "vpc_id":
+		cli, err := r.vpcClient(ctx)
+		if err != nil {
+			return false
+		}
+		card, err := cli.GetVPC(ctx, parent)
+		return err == nil && sameResourceID(stringArg(card, "id"), parent) && projectscope.Canonical(projectField(card)) == project
+	case mc.Tool == "dns_record_create" && key == "zone_id":
+		cli, err := dnsClientForEngine(ctx, eng)
+		if err != nil {
+			return false
+		}
+		_, zone, err := dnsZoneLookup(ctx, cli, nil, parent)
+		return err == nil && sameResourceID(stringArg(zone, "id"), parent) && (projectField(zone) == "" || projectscope.Canonical(projectField(zone)) == project)
+	}
+	return false
+}
+
 func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteOperationState {
 	opID, ok := validCloudUUID(mc.DeleteOperation)
 	if !ok || opID == strings.TrimSpace(mc.OperationID) {
@@ -2478,6 +2510,24 @@ func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteO
 	}
 	ctx, cancel := context.WithTimeout(httpretry.Once(withCallProject(ctx, mc.ProjectID)), goingOnLimit)
 	defer cancel()
+	if !r.admitRecordProject(mc.ProjectID) {
+		return deleteUnreadable
+	}
+	eng, err := r.engineFor(ctx, nil)
+	if err != nil || eng == nil {
+		return deleteUnreadable
+	}
+	if mc.KeyFingerprint != makerFingerprint(eng) {
+		if !mc.ownsDelete(ctx, eng) {
+			return deleteUnreadable
+		}
+		ctx = pager.InventoryRead(ctx)
+		result := r.boundOperation(ctx, groupOf(mc.Tool), opID, mc.ID)
+		if result == nil || !r.deleteParentMatches(ctx, mc, eng) {
+			return deleteUnreadable
+		}
+		return deleteStateFromOperation(result)
+	}
 	proofs := r.networkOperationProofs(ctx, mc.Tool, mc.DeleteOperation)
 	matched := false
 	for _, proof := range proofs {
@@ -2508,6 +2558,10 @@ func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteO
 	if resource != "" && resource != mc.ID {
 		return deleteUnreadable
 	}
+	return deleteStateFromOperation(result)
+}
+
+func deleteStateFromOperation(result map[string]any) deleteOperationState {
 	done, ok := result["done"].(bool)
 	if !ok {
 		return deleteUnreadable

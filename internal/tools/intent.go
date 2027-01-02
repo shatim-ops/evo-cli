@@ -51,6 +51,9 @@ func markAccepted(ctx context.Context, operation, resource string) string {
 	if own.deletedProject != "" {
 		in.ProjectID = own.deletedProject
 	}
+	if own.deletedParent != "" {
+		in.Target = canonicalParent(own.deletedParent)
+	}
 	if own.deletedVisibility != "" {
 		in.Visibility = own.deletedVisibility
 	}
@@ -190,8 +193,8 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			in.Visibility, in.LinkedVPCID = scopeFn(args)
 		}
 	}
-	if r.pendingMutationConflict(ctx, root, in, args) {
-		return nil, clierrors.New(clierrors.CodeConfigInvalid, i18n.T("An earlier operation on this resource is still awaiting verification.", "Предыдущая операция с этим ресурсом ещё ожидает проверки."), i18n.T("Check the operation before making another change.", "Проверьте операцию перед следующим изменением."))
+	if err := r.pendingMutationConflict(ctx, name, args, &Plan{provenProject: in.ProjectID}); err != nil {
+		return nil, err
 	}
 	dir := intent.Dir(root)
 	rec, err := intent.Open(dir, in)
@@ -260,6 +263,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.Parties = r.partiesOf(ctx, name, args)
 		}
 		out := r.historyOutcome(name, args, answer, isErr)
+		if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own.hasOpen && own.open.ID == rec.ID && own.deleteDone && !isErr {
+			out.Result = history.Deleted
+		}
 		if d.External {
 			// Never infer settlement from a name, another send, or a paired delete.
 			switch {
@@ -5425,9 +5431,10 @@ func embeddedProfile(ctx context.Context) (gateway.ProfileResolver, [16]byte) {
 
 // handOffDelete transfers verification to a durable deletion receipt. The
 // on-disk intent still protects the send until the normal finalizer runs.
-func handOffDelete(ctx context.Context, tool, id string) {
+func handOffDelete(ctx context.Context, tool, id string, done bool) {
 	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
 	if own != nil && own.hasOpen && own.open.Tool == tool && sameResourceID(own.open.AcceptedID, id) {
 		own.open.VerificationPending = false
+		own.deleteDone = done
 	}
 }

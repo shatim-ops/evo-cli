@@ -465,7 +465,7 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	if prefix, err := netip.ParsePrefix(stringArg(route, "subnet")); err == nil {
 		provenNames = []string{prefix.Masked().String()}
 	}
-	p := &Plan{provenProject: projectField(view.parent), provenNames: provenNames, Preview: preview}
+	p := &Plan{provenProject: projectField(view.parent), provenParent: parentRef("vpc_id", vpcID), provenNames: provenNames, Preview: preview}
 	p.Execute = func(ctx context.Context) (string, bool) {
 		op, err := cli.DeleteRoute(ctx, vpcID, routeID)
 		if err != nil {

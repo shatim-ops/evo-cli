@@ -1895,6 +1895,8 @@ type callRecords struct {
 	// durable sent mark is persisted on disk.
 	releaseLock func()
 
+	deleteDone bool // DELETE itself returned a successful terminal operation.
+
 	// deletedProject, deletedNames, and deletedParent carry the cloud-verified
 	// canonical project ID, name(s), and optional parent ("arg=id") read by a
 	// delete planner before deletion, so settleCreatedByDelete and
@@ -2327,7 +2329,8 @@ func (r *Registry) buildUncheckedTool(t Tool, h Handler) Handler {
 		ctx = withCallAuthPin(ctx)
 		if r.projectBound {
 			boundOnce.Do(func() {
-				bound = r.admitCall(t, r.projectAndRefsTool(t, r.boundToProjects(t, r.intended(t, r.decorateTool(t, h)))))
+				checked := r.boundToProjects(t, r.intended(t, r.decorateTool(t, h)))
+				bound = r.admitCall(t, r.projectAndRefsTool(t, r.reconcileBoundDelete(t, checked)))
 			})
 			return bound(ctx, args)
 		}

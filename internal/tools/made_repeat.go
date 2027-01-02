@@ -893,21 +893,6 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 	if r.projectBound && (mc.ProjectID == "" || callProject(ctx) != projectscope.Canonical(mc.ProjectID)) {
 		return safeRetryStop(false), nil, false
 	}
-	var verifiedOwner operationOwner
-	if (r.projectBound || mc.KeyFingerprint != makerFingerprint(eng)) && mc.OperationID != "" {
-		opTool := receiptOperation(mc.Tool)
-		if opTool == "" {
-			if !mc.sameNetworkMaker(ctx, eng) {
-				return safeRetryStop(false), nil, false
-			}
-		} else {
-			var ok bool
-			verifiedOwner, ok = r.verifySignedOperationReceipt(ctx, mc, mc.Tool, groupOf(opTool), mc.OperationID, eng)
-			if !ok {
-				return safeRetryStop(false), nil, false
-			}
-		}
-	}
 	in := intent.Intent{Tool: mc.Tool, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}
 	listErrSlot := &networkListErrSlot{}
 	projectCtx := context.WithValue(pager.InventoryRead(withCallProject(ctx, mc.ProjectID)), networkListErrKey{}, listErrSlot)
@@ -922,6 +907,21 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 			return answer, nil, answer == "" && complete && id == ""
 		}
 		mc = receipt.made
+	}
+	var verifiedOwner operationOwner
+	if (r.projectBound || mc.KeyFingerprint != makerFingerprint(eng)) && mc.OperationID != "" {
+		opTool := receiptOperation(mc.Tool)
+		if opTool == "" {
+			if !mc.sameNetworkMaker(ctx, eng) {
+				return safeRetryStop(false), nil, false
+			}
+		} else {
+			var ok bool
+			verifiedOwner, ok = r.verifySignedOperationReceipt(ctx, mc, mc.Tool, groupOf(opTool), mc.OperationID, eng)
+			if !ok {
+				return safeRetryStop(false), nil, false
+			}
+		}
 	}
 	if id != "" && (mc.ID == "" || sameResourceID(id, mc.ID)) {
 		return "", row, false
@@ -2648,39 +2648,50 @@ func (mc *madeCall) signReceipt(ctx context.Context, eng *engine.Engine) {
 
 // Read privately through the service client. Going through a public handler
 // here would require admitting the operation before proving its provenance.
-func (r *Registry) operationBindsResource(ctx context.Context, group, opID, id string) bool {
+func (r *Registry) boundOperation(ctx context.Context, group, opID, id string) map[string]any {
 	if !isUUID(id) || !isUUID(opID) {
-		return false
+		return nil
 	}
-	var op any
-	var err error
-	switch group {
-	case "vpc":
-		cli, e := r.vpcClient(ctx)
-		if e != nil {
-			return false
+	key := "receipt-operation/" + callProject(ctx) + "/" + group + "/" + opID + "/" + id
+	result, _ := onceACall(ctx, key, func() (map[string]any, error) {
+		var op any
+		var err error
+		switch group {
+		case "vpc":
+			cli, e := r.vpcClient(ctx)
+			if e != nil {
+				return nil, nil
+			}
+			op, err = cli.GetOperation(ctx, opID)
+		case "dns":
+			cli, e := r.dnsClient(ctx)
+			if e != nil {
+				return nil, nil
+			}
+			op, err = cli.GetOperation(ctx, opID)
+		case "cert":
+			cli, e := r.certClient(ctx)
+			if e != nil {
+				return nil, nil
+			}
+			op, err = cli.GetOperation(ctx, opID)
+		default:
+			return nil, nil
 		}
-		op, err = cli.GetOperation(ctx, opID)
-	case "dns":
-		cli, e := r.dnsClient(ctx)
-		if e != nil {
-			return false
+		if err != nil {
+			return nil, nil
 		}
-		op, err = cli.GetOperation(ctx, opID)
-	case "cert":
-		cli, e := r.certClient(ctx)
-		if e != nil {
-			return false
+		m := opToMap(op)
+		if !operationBindsResource(m, opID, id) {
+			return nil, nil
 		}
-		op, err = cli.GetOperation(ctx, opID)
-	default:
-		return false
-	}
-	if err != nil {
-		return false
-	}
-	m := opToMap(op)
-	return !clierrors.HasCloudErrors(m["errors"]) && madeOperationMatches(toJSON(m), opID, id) &&
+		return m, nil
+	})
+	return result
+}
+
+func operationBindsResource(m map[string]any, opID, id string) bool {
+	return isUUID(id) && isUUID(opID) && !clierrors.HasCloudErrors(m["errors"]) && madeOperationMatches(toJSON(m), opID, id) &&
 		sameResourceID(firstNonEmptyStr(stringArg(m, "resource_id"), stringArg(m, "resourceId")), id)
 }
 
@@ -2698,7 +2709,7 @@ func (r *Registry) recoveredOwner(ctx context.Context, mc madeCall, eng *engine.
 		return owner, true
 	}
 	ctx = pager.InventoryRead(withCallProject(ctx, owner.project))
-	if !r.operationBindsResource(ctx, groupOf(mc.Tool), opID, mc.ID) {
+	if r.boundOperation(ctx, groupOf(mc.Tool), opID, mc.ID) == nil {
 		return operationOwner{}, false
 	}
 	id := mc.ID
@@ -2746,44 +2757,56 @@ func (r *Registry) recoveredOwner(ctx context.Context, mc madeCall, eng *engine.
 	return owner, true
 }
 
-// A pending parent deletion protects its children too. Compare exact IDs
-// within the call's project, never a resource name or a substring.
-func (r *Registry) pendingMutationConflict(ctx context.Context, root string, next intent.Intent, args map[string]any) bool {
-	if groupOf(next.Tool) != "vpc" && groupOf(next.Tool) != "dns" {
+// Compare IDs in their resource namespace. Only the parent itself
+// conflicts with an outstanding child, not each of its siblings.
+func (r *Registry) pendingMutationConflict(ctx context.Context, tool string, args map[string]any, p *Plan) error {
+	root, ok := r.stateDir()
+	if !ok {
+		return nil
+	}
+	project := projectscope.Canonical(firstNonEmptyStr(p.provenProject, p.createProject, callProject(ctx), stringArg(args, "project_id")))
+	matches := func(kind *ownerKind, id string) bool {
+		if id == "" {
+			return false
+		}
+		for _, arg := range decls[tool].IDArgs {
+			if arg.kind == kind && slices.ContainsFunc(arg.values(args), func(value string) bool { return sameResourceID(id, value) }) {
+				return true
+			}
+		}
 		return false
 	}
 	for _, in := range r.pendingIn(ctx, root) {
-		if !in.VerificationPending || in.Tool == next.Tool || !acceptedTool(in.Tool) {
+		if !in.VerificationPending || in.Tool == tool || project != "" && in.ProjectID != "" && projectscope.Canonical(in.ProjectID) != project {
 			continue
 		}
-		if next.ProjectID != "" && in.ProjectID != "" && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(next.ProjectID) {
+		id := in.AcceptedID
+		if id == "" {
 			continue
 		}
-		if groupOf(next.Tool) != groupOf(in.Tool) {
-			continue
+		var conflict bool
+		switch in.Tool {
+		case "vpc_create", "vpc_delete":
+			conflict = matches(kindVPC, id) || sameResourceID(id, stringArg(args, "vpc_id")) ||
+				sameCanonicalIntentTarget(parentRef("vpc_id", id), p.provenParent) ||
+				slices.ContainsFunc(p.provenVPCIDs, func(v string) bool { return sameResourceID(id, v) })
+		case "dns_zone_create", "dns_zone_delete":
+			conflict = matches(kindDNSZone, id) || sameResourceID(id, stringArg(args, "zone_id")) ||
+				sameCanonicalIntentTarget(parentRef("zone_id", id), p.provenParent)
+		case "cert_issue_le":
+			conflict = matches(kindCert, id)
+		case "vpc_route_create", "vpc_route_delete":
+			parent, _ := strings.CutPrefix(in.Target, "vpc_id=")
+			conflict = sameResourceID(id, stringArg(args, "route_id")) || tool == "vpc_delete" && matches(kindVPC, parent)
+		case "dns_record_create", "dns_record_delete":
+			parent, _ := strings.CutPrefix(in.Target, "zone_id=")
+			conflict = matches(kindDNSRecord, id) || tool == "dns_zone_delete" && matches(kindDNSZone, parent)
 		}
-		parent := "vpc_id"
-		if groupOf(in.Tool) == "dns" {
-			parent = "zone_id"
-		}
-		if id := stringArg(args, parent); id != "" && sameResourceID(id, in.AcceptedID) {
-			return true
-		}
-		if id := stringArg(args, "id"); id != "" {
-			if prev, ok := strings.CutPrefix(in.Target, parent+"="); ok && sameResourceID(prev, id) {
-				return true
-			}
-			if (in.Tool == "vpc_create" || in.Tool == "dns_zone_create") && sameResourceID(in.AcceptedID, id) {
-				return true
-			}
-		}
-		for _, arg := range []string{"route_id", "record_id"} {
-			if id := stringArg(args, arg); id != "" && strings.Contains(in.Tool, strings.TrimSuffix(arg, "id")) && sameResourceID(id, in.AcceptedID) {
-				return true
-			}
+		if conflict {
+			return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("An earlier operation on this resource is still awaiting verification.", "Предыдущая операция с этим ресурсом ещё ожидает проверки."), i18n.T("Check the operation before making another change.", "Проверьте операцию перед следующим изменением."))
 		}
 	}
-	return false
+	return nil
 }
 
 // A direct operation read and a resumed mutation use identical settlement
@@ -2830,7 +2853,11 @@ func (r *Registry) settleAcceptedOperation(ctx context.Context, opTool, opID str
 			continue
 		}
 		if in.KeyFingerprint != makerFingerprint(eng) {
-			if _, ok := r.recoveredOwner(ctx, networkReceipt(in), eng, opID); !ok {
+			if !r.projectBound && acceptedDelete(in.Tool) {
+				if !operationBindsResource(m, opID, in.AcceptedID) {
+					continue
+				}
+			} else if _, ok := r.recoveredOwner(ctx, networkReceipt(in), eng, opID); !ok {
 				continue
 			}
 		}
@@ -2867,12 +2894,40 @@ func (r *Registry) publishRecoveredCreate(ctx context.Context, root string, in i
 	return r.saveMade(ctx, dir, key, mc, eng)
 }
 
-func (r *Registry) checkAcceptedDelete(ctx context.Context, in intent.Intent, eng *engine.Engine) (string, bool, bool) {
+func (r *Registry) checkAcceptedDelete(ctx context.Context, in intent.Intent, eng *engine.Engine, private bool) (string, bool, bool) {
+	ctx = pager.InventoryRead(ctx)
 	id := in.AcceptedID
 	arg := decls[in.Tool].Delete.arg
 	var card map[string]any
 	var err error
+	var vpcID string
 	switch in.Tool {
+	case "vpc_route_delete":
+		var ok bool
+		vpcID, ok = strings.CutPrefix(in.Target, "vpc_id=")
+		if !ok || !isUUID(vpcID) || !isUUID(id) {
+			return safeRetryStop(false), true, true
+		}
+		cli, e := r.vpcClient(ctx)
+		if e != nil {
+			return errResult(e), true, true
+		}
+		view, e := routeDeletionView(ctx, cli, vpcID)
+		if e != nil {
+			return errResult(e), true, true
+		}
+		if !sameResourceID(stringArg(view.parent, "id"), vpcID) || in.ProjectID == "" || projectscope.Canonical(projectField(view.parent)) != projectscope.Canonical(in.ProjectID) {
+			return safeRetryStop(false), true, true
+		}
+		for _, row := range view.routes {
+			if sameResourceID(stringArg(row, "id"), id) {
+				card = row
+				break
+			}
+		}
+		if card == nil {
+			err = clierrors.New(clierrors.CodeNotFound, i18n.T("Route not found in the VPC.", "Маршрут не найден в VPC."), "")
+		}
 	case "vpc_delete":
 		card, err = kindVPC.card(ctx, &ownerCall{r: r, eng: eng}, id)
 	case "dns_zone_delete", "dns_record_delete":
@@ -2889,11 +2944,14 @@ func (r *Registry) checkAcceptedDelete(ctx context.Context, in intent.Intent, en
 		return safeRetryStop(false), true, true
 	}
 	if text, bad, gone := r.alreadyDeleted(in.Tool, arg, id, err); gone {
-		if !bad && in.AcceptedOperation == "" {
-			intent.Close(in, history.Outcome{Result: history.Deleted, ResourceID: id})
+		if private || in.AcceptedOperation == "" {
+			intent.Close(in, history.Outcome{Result: history.Deleted, ResourceID: id, OperationID: in.AcceptedOperation})
 			forgetPending(ctx)
 		}
 		return text, bad, true
+	}
+	if private {
+		return safeRetryStop(false), true, true
 	}
 	if in.AcceptedOperation != "" {
 		if card != nil && !confirmAttempted(ctx) {
@@ -2919,12 +2977,36 @@ func (r *Registry) checkAcceptedDelete(ctx context.Context, in intent.Intent, en
 		args["type"] = in.Visibility
 	}
 	out := map[string]any{arg: id, "status": "deleting", "already_deleting": true, "note": i18n.T("The cloud accepted deletion without an operation ID. Check the resource before trying again.", "Облако приняло удаление без идентификатора операции. Проверьте ресурс перед повторной попыткой.")}
-	nextStep(out, strings.TrimSuffix(in.Tool, "_delete")+"_get", args)
+	if vpcID != "" {
+		nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
+	} else {
+		nextStep(out, strings.TrimSuffix(in.Tool, "_delete")+"_get", args)
+	}
 	cloudText(out, arg, "next_args")
 	return toJSON(out), false, true
 }
 
+// A bound call may fail ownership lookup before reaching the repeat
+// handler because its target has already disappeared. Preserve the denial
+// verbatim. Only a separate, private read may settle the local receipt.
+func (r *Registry) reconcileBoundDelete(t Tool, next Handler) Handler {
+	if !acceptedDelete(t.Name) {
+		return next
+	}
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		answer, failed := next(ctx, args)
+		if failed && madeNotFound(answer) && !isReadOnlyPreview(ctx) {
+			r.reconcileAcceptedNetwork(ctx, t.Name, args, true)
+		}
+		return answer, failed
+	}
+}
+
 func (r *Registry) resumeAcceptedNetwork(ctx context.Context, tool string, args map[string]any) (string, bool, bool) {
+	return r.reconcileAcceptedNetwork(ctx, tool, args, false)
+}
+
+func (r *Registry) reconcileAcceptedNetwork(ctx context.Context, tool string, args map[string]any, privateOnly bool) (string, bool, bool) {
 	if !acceptedTool(tool) || networkCreate(tool) || reservedMadeCreate(tool) || isDryRun(ctx) {
 		return "", false, false
 	}
@@ -2940,6 +3022,9 @@ func (r *Registry) resumeAcceptedNetwork(ctx context.Context, tool string, args 
 			continue
 		}
 		if deletion != "" {
+			if tool == "vpc_route_delete" && !sameCanonicalIntentTarget(in.Target, parentRef("vpc_id", stringArg(args, "vpc_id"))) {
+				continue
+			}
 			if !sameResourceID(in.AcceptedID, stringArg(args, deletion)) {
 				continue
 			}
@@ -2970,13 +3055,26 @@ func (r *Registry) resumeAcceptedNetwork(ctx context.Context, tool string, args 
 		opID, valid := validCloudUUID(in.AcceptedOperation)
 		if !valid {
 			if deletion != "" {
-				return r.checkAcceptedDelete(ctx, in, eng)
+				return r.checkAcceptedDelete(ctx, in, eng, privateOnly)
 			}
 			return safeRetryStop(false), true, true
 		}
-		if r.projectBound || in.KeyFingerprint != makerFingerprint(eng) {
-			owner, verified := r.verifySignedOperationReceipt(ctx, mc, tool, groupOf(opTool), opID, eng)
+		if privateOnly || r.projectBound || in.KeyFingerprint != makerFingerprint(eng) {
+			var owner operationOwner
+			var verified bool
+			if !privateOnly {
+				owner, verified = r.verifySignedOperationReceipt(ctx, mc, tool, groupOf(opTool), opID, eng)
+			}
 			if !verified {
+				// A deleted object can no longer prove its project for a
+				// public operation read. Only reconcile its absence locally.
+				if deletion != "" && (privateOnly || in.KeyFingerprint != makerFingerprint(eng)) && project != "" && r.admitRecordProject(project) {
+					readCtx := pager.InventoryRead(withCallProject(ctx, project))
+					m := r.boundOperation(readCtx, groupOf(tool), opID, in.AcceptedID)
+					if m["done"] == true && isOpOKError(m["error"]) {
+						return r.checkAcceptedDelete(readCtx, in, eng, true)
+					}
+				}
 				if c, ok := createdOf(tool); ok && c.list != "" {
 					if step, ok := listArgsFromCall(c, args, in.Target); ok {
 						fields := map[string]any{"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired, "message": i18n.T("Cannot verify the operation. Check the resource list before making another change.", "Не удалось проверить операцию. Перед следующим изменением проверьте список ресурсов.")}
@@ -3017,7 +3115,7 @@ func (r *Registry) resumeAcceptedNetwork(ctx context.Context, tool string, args 
 			fields := map[string]any{"operation_id": opID}
 			key := decls[tool].Created.id
 			if deletion != "" {
-				if text, bad, handled := r.checkAcceptedDelete(ctx, in, eng); handled {
+				if text, bad, handled := r.checkAcceptedDelete(ctx, in, eng, false); handled {
 					return text, bad, true
 				}
 				key = deletion
