@@ -11119,7 +11119,8 @@ evo tools describe <name> [flags]
 ### Options
 
 ```
-  -h, --help   Справка по describe
+      --field string   Показать поле по пути через точку, в том числе внутри элемента массива
+  -h, --help           Справка по describe
 ```
 
 ### Options inherited from parent commands
@@ -11161,8 +11162,9 @@ evo tools list [flags]
 ### Options
 
 ```
-      --group string   Только эта группа (ar, audit, auth, backup, billing, ca, cert, cnapp, deploy, disk, dns, iam, image, k8s, kafka, monitoring, nlb, org, pg, redis, repo, s3, secret, snat, stack, vm, vpc, wf)
-  -h, --help           Справка по list
+      --group string    Только эта группа (ar, audit, auth, backup, billing, ca, cert, cnapp, deploy, disk, dns, iam, image, k8s, kafka, monitoring, nlb, org, pg, redis, repo, s3, secret, snat, stack, vm, vpc, wf)
+  -h, --help            Справка по list
+      --search string   Найти все слова в имени, группе или описаниях на русском и английском языках
 ```
 
 ### Options inherited from parent commands
