@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -24,35 +25,65 @@ func WithStepAvailability(ctx context.Context, available func(Tool, map[string]a
 // VerifiedReadStep holds the exact arguments checked before following or
 // publishing a read. Its zero value removes any earlier suggestion.
 type VerifiedReadStep struct {
-	tool Tool
-	args map[string]any
+	tool     Tool
+	args     map[string]any
+	rejected string // the original suggestion may appear only in the prose
+}
+
+func removeSuggestion(out map[string]any, name string) {
+	if name == "" {
+		return
+	}
+	for _, key := range []string{"next", "hint", "note", "resource_status_note", "warning", "message", "error"} {
+		value, _ := out[key].(string)
+		if !strings.Contains(value, name) {
+			continue
+		}
+		switch key {
+		case "message", "error":
+			// Keep the original question, price and diagnostic. Only the
+			// reference to a tool that cannot be called is obsolete.
+			label := i18n.T("an unavailable tool", "недоступный инструмент")
+			if name == "list_floating_ips" {
+				label = i18n.T("the floating IP list", "список плавающих IP")
+			}
+			out[key] = strings.ReplaceAll(value, name, label)
+		default:
+			delete(out, key)
+		}
+	}
 }
 
 func (s VerifiedReadStep) put(out map[string]any) {
 	old := stringArg(out, "next_tool")
+	if s.rejected != old {
+		removeSuggestion(out, s.rejected)
+	}
 	if old != "" && old != s.tool.Name {
 		delete(out, "next")
-		if interrupted, ok := out["interrupted"].(map[string]any); ok && interrupted["read_tool"] == old {
-			delete(interrupted, "read_tool")
-		}
-		for _, k := range []string{"note", "resource_status_note", "hint", "warning"} {
-			if strings.Contains(stringArg(out, k), old) {
-				delete(out, k)
-			}
-		}
-		if strings.Contains(stringArg(out, "message"), old) {
-			out["message"] = i18n.T("The outcome is uncertain. Do not retry the change.", "Исход неизвестен. Не повторяйте изменение.")
-		}
+		removeSuggestion(out, old)
 		if s.tool.Name != "" {
 			out["next"] = i18n.Tf("Check the resource with %s and next_args.", "Проверьте ресурс через %s с next_args.", s.tool.Name)
 		}
 	}
-	if s.tool.Name == "" {
-		delete(out, "next_tool")
-		delete(out, "next_args")
+	if s.tool.Name != "" {
+		out["next_tool"], out["next_args"] = s.tool.Name, s.args
 		return
 	}
-	out["next_tool"], out["next_args"] = s.tool.Name, s.args
+	delete(out, "next_tool")
+	delete(out, "next_args")
+	fields, ok := out["_untrusted"].([]string)
+	if !ok {
+		fields = stringList(out["_untrusted"])
+	}
+	if slices.Contains(fields, "next_args") {
+		fields = slices.DeleteFunc(fields, func(k string) bool { return k == "next_args" })
+		if len(fields) == 0 {
+			delete(out, "_untrusted")
+		} else {
+			out["_untrusted"] = fields
+		}
+	}
 }
 
 func operationRead(t Tool) bool {
@@ -65,6 +96,8 @@ func (r *Registry) canReadOperation(ctx context.Context, group, id string) bool 
 	if !r.projectBound {
 		return true
 	}
+	ctx, cancel := context.WithTimeout(httpretry.Once(ctx), goingOnLimit)
+	defer cancel()
 	c := &ownerCall{r: r, group: group, pin: callAuthPinOf(ctx)}
 	return kindOperation.check(ctx, c, kindOperation, id) == nil
 }
@@ -79,7 +112,8 @@ func (r *Registry) resourceReadStep(ctx context.Context, source string, call map
 	d := from.Decl
 	c := d.Created
 	if d.Delete.arg != "" {
-		for _, made := range allCreated() {
+		for _, tool := range r.tools {
+			made := tool.Decl.Created
 			if made.delete == source && made.list != "" {
 				c = made
 				break
@@ -106,7 +140,25 @@ func (r *Registry) resourceReadStep(ctx context.Context, source string, call map
 	if spec, ok := k8sUpgradeTargetOf(source); ok {
 		read = spec.readTool
 	}
-	if source == "cert_renew" {
+	if d.Embedded && d.Op != nil {
+		read = d.Op.RecoveryRead()
+	}
+	switch source {
+	case "k8s_nodepool_scale":
+		if step := r.resourceStep(ctx, source, call, "k8s_nodepool_get", nil); step.tool.Name != "" {
+			return step
+		}
+		read = "k8s_nodepools"
+	case "dns_zone_unlink":
+		if step := r.resourceStep(ctx, source, call, "dns_zone_get", map[string]any{"id": call["zone_id"]}); step.tool.Name != "" {
+			return step
+		}
+		read = "dns_zones"
+	case "k8s_add_addon":
+		read = "k8s_get"
+	case "vm_resize":
+		read = "vm_get"
+	case "cert_renew":
 		return r.resourceStep(ctx, source, call, "cert_get", map[string]any{"id": call["certificate_id"]})
 	}
 	return r.resourceStep(ctx, source, call, read, nil)
@@ -117,14 +169,24 @@ func (r *Registry) resourceStep(ctx context.Context, source string, call map[str
 	if !ok || operationRead(t) {
 		return VerifiedReadStep{}
 	}
+	props, _ := t.InputSchema["properties"].(map[string]any)
 	if args == nil {
 		args = map[string]any{}
-		props, _ := t.InputSchema["properties"].(map[string]any)
-		for _, key := range []string{"id", "name", "path", "vm_id", "cluster_id", "nodepool_id", "backup_id", "record_id", "zone_id", "vpc_id", "type"} {
+		for _, key := range []string{"id", "name", "path", "vm_id", "disk_id", "image_id", "cluster_id", "nodepool_id", "backup_id", "record_id", "zone_id", "vpc_id", "type"} {
 			if props[key] != nil && stringArg(call, key) != "" {
 				args[key] = call[key]
 			}
 		}
+	}
+	if t.Decl.Embedded && stringArg(call, "id") != "" {
+		for _, parent := range []string{"app_id", "pipeline_id"} {
+			if props[parent] != nil {
+				args[parent] = call["id"]
+			}
+		}
+	}
+	if props["project_id"] != nil && stringArg(call, "project_id") != "" {
+		args["project_id"] = call["project_id"]
 	}
 	return r.verifiedReadStep(ctx, source, call, read, args)
 }
@@ -144,81 +206,136 @@ func (r *Registry) WithResourceRead(ctx context.Context, source string, args map
 // A freshly submitted operation is recorded after the handler returns.
 // The bound registry finalizes its proposed read after recording ownership.
 type pendingOperationKey struct{}
+type pendingOperation struct {
+	tool string
+	sent bool
+}
+
+type operationSourceKey struct{}
+type operationSource struct {
+	name string
+	args map[string]any
+}
 
 func (r *Registry) freshOperationStep(ctx context.Context, out map[string]any, op, id string) {
 	args := map[string]any{"operation_id": id, "wait_seconds": opWaitMaxSeconds}
+	nextStep(out, op, args)
 	if ctx.Value(pendingOperationKey{}) != nil {
-		nextStep(out, op, args)
-		return
+		if t, ok := r.Lookup(op); ok && r.stepServed(ctx, t, args) {
+			return
+		}
 	}
-	r.verifiedReadStep(ctx, op, nil, op, args).put(out)
+	source, _ := ctx.Value(operationSourceKey{}).(operationSource)
+	r.verifiedReadStep(ctx, firstNonEmptyStr(source.name, op), source.args, op, args).put(out)
 }
 
 // VerifyReadAnswer checks reads proposed by service handlers after the
 // operation owner has been recorded. Independent consent workflows (such
 // as attaching a newly created disk) are not read continuations.
 func (r *Registry) VerifyReadAnswer(ctx context.Context, source string, call map[string]any, text string) string {
-	if !strings.Contains(text, `"next_tool"`) && !strings.Contains(text, `"interrupted"`) && !strings.Contains(text, `"going_on"`) {
+	if !strings.Contains(text, `"next_tool"`) && !strings.Contains(text, `"read_tool"`) &&
+		!strings.Contains(text, `"going_on"`) && !strings.Contains(text, "k8s_kubectl") && !strings.Contains(text, "k8s_nodepools") {
 		return text
 	}
 	var out map[string]any
-	if json.Unmarshal([]byte(text), &out) != nil {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	if decoder.Decode(&out) != nil || out == nil || strings.TrimSpace(text[decoder.InputOffset():]) != "" {
 		return text
 	}
 	next := stringArg(out, "next_tool")
-	if next == "" {
-		info, _ := out["interrupted"].(map[string]any)
-		field := "read_tool"
-		if info == nil {
-			info, _ = out["going_on"].(map[string]any)
-			field = "read"
-		}
-		read := stringArg(info, field)
-		if read == "" {
-			return text
+	if next != "" {
+		r.answerStep(ctx, source, call, out, next).put(out)
+	}
+	interrupted, _ := out["interrupted"].(map[string]any)
+	ongoing, _ := out["going_on"].(map[string]any)
+	for _, ref := range []struct {
+		fields map[string]any
+		key    string
+	}{{out, "read_tool"}, {interrupted, "read_tool"}, {ongoing, "read"}} {
+		read := stringArg(ref.fields, ref.key)
+		if read == "" || read == stringArg(out, "next_tool") {
+			continue
 		}
 		step := r.resourceStep(ctx, source, call, read, nil)
-		if step.tool.Name == "" {
-			delete(info, field)
-			out["message"] = i18n.T("An earlier request may still take effect. No verified read is available. Do not retry the change.", "Предыдущий запрос ещё может сработать. Нет доступного чтения для проверки. Не повторяйте изменение.")
-		} else {
+		if read == next || step.tool.Name == "" {
+			delete(ref.fields, ref.key)
+			removeSuggestion(out, read)
+		} else if out["next_tool"] == nil {
 			step.put(out)
 			cloudText(out, "next_args")
 		}
-		return toJSON(out)
 	}
-	raw, _ := out["next_args"].(map[string]any)
-	t, found := r.Lookup(next)
-	if found && t.Mutating && !r.readOnly && out["repeat_of"] == nil && out["interrupted"] == nil &&
-		out["going_on"] == nil && out["verification_pending"] == nil && out["reason"] == nil &&
-		(source == next || source == "disk_create" && next == "disk_attach" ||
-			source == "open_ports" && next == "sg_rule_create" || source == "stack_status" && next == "stack_destroy") {
-		return text
-	}
-	step := r.verifiedReadStep(ctx, source, call, next, raw)
-	if found && t.Mutating && out["reason"] != nil && out["repeat_of"] == nil {
-		step = r.resourceReadStep(ctx, source, call)
-	}
-	if step.tool.Name == "" && liveResourceCard(source, next) && found {
-		// These cards use an ID from the live answer. They are never
-		// eligible for automatic execution from a saved create.
-		if args, ok := cleanReadArgs(t, raw); ok && r.stepAvailable(ctx, t, args) {
-			step = VerifiedReadStep{t, args}
+	// A second read may appear only in the prose of a Kubernetes answer.
+	for _, name := range []string{"k8s_nodepools", "k8s_kubectl"} {
+		if strings.Contains(text, name) && name != stringArg(out, "next_tool") {
+			tool, _ := r.Lookup(name)
+			if !r.stepAvailable(ctx, tool, map[string]any{"args": "get pods"}) {
+				removeSuggestion(out, name)
+			}
 		}
 	}
-	step.put(out)
 	return toJSON(out)
+}
+
+func (r *Registry) answerStep(ctx context.Context, source string, call, out map[string]any, next string) VerifiedReadStep {
+	raw, _ := out["next_args"].(map[string]any)
+	t, found := r.Lookup(next)
+	if found && t.Mutating {
+		if !r.readOnly && liveWriteStep(source, next, out) && r.stepServed(ctx, t, raw) {
+			return VerifiedReadStep{tool: t, args: raw}
+		}
+		if next != "k8s_kubectl" && next != "k8s_helm" && out["reason"] != nil && out["repeat_of"] == nil {
+			return r.resourceReadStep(ctx, source, call)
+		}
+	}
+	step := r.verifiedReadStep(ctx, source, call, next, raw)
+	if step.tool.Name == "" && liveResourceCard(source, next) && found {
+		// IDs from a live answer never expand the saved create allowlist.
+		if args, ok := cleanReadArgs(t, raw); ok && r.stepAvailable(ctx, t, args) {
+			return VerifiedReadStep{tool: t, args: args}
+		}
+	}
+	return step
+}
+
+func liveWriteStep(source, next string, out map[string]any) bool {
+	if out["repeat_of"] != nil || out["interrupted"] != nil || out["going_on"] != nil || out["verification_pending"] != nil {
+		return false
+	}
+	if (source == "vm_resize" || source == "vm_reboot") && next == "vm_start" {
+		return true
+	}
+	if out["reason"] != nil {
+		return false
+	}
+	if source == next {
+		switch next {
+		case "k8s_kubectl":
+			return false
+		case "k8s_helm":
+			// A timeout during repository setup precedes the cluster change.
+			return out["status"] == "stopped_at_limit" && strings.HasPrefix(stringArg(out, "stage"), "repo ")
+		}
+		return true
+	}
+	return source == "disk_create" && next == "disk_attach" ||
+		source == "open_ports" && next == "sg_rule_create" || source == "stack_status" && next == "stack_destroy"
 }
 
 func liveResourceCard(source, next string) bool {
 	switch source {
-	case "ca_deploy":
+	case "k8s_operation":
+		return next == "k8s_get" || next == "k8s_nodepool_get"
+	case "pg_create", "k8s_create", "kafka_create", "redis_create", "lb_create", "tg_create", "ar_create", "disk_create", "secret_create", "backup_create":
+		return next == strings.TrimSuffix(source, "_create")+"_get"
+	case "ca_deploy", "ca_start", "ca_stop":
 		return next == "ca_get"
 	case "image_create":
 		return next == "image_get"
-	case "cert_issue_le":
+	case "cert_issue_le", "cert_import":
 		return next == "cert_get"
-	case "k8s_add_nodepool", "k8s_nodepool_scale":
+	case "k8s_add_nodepool":
 		return next == "k8s_nodepool_get"
 	case "dns_zone_create":
 		return next == "dns_zone_get"
@@ -228,7 +345,7 @@ func liveResourceCard(source, next string) bool {
 		return next == "vpc_get"
 	case "open_ports":
 		return next == "list_security_groups"
-	case "provision", "vm_resize":
+	case "provision":
 		return next == "vm_get"
 	}
 	return false

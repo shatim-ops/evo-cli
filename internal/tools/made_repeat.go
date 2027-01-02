@@ -994,14 +994,16 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 	out["status"] = "waiting"
 	out["message"] = i18n.T("The cloud accepted the earlier create (see repeat_of). Read its progress before making any change.",
 		"Облако приняло предыдущий запрос создания (см. repeat_of). Прежде чем продолжить, проверьте его результат.")
+	step := r.verifiedReadStep(ctx, mc.Tool, createArgs, next, args)
 	if mc.Tool == "snat_create" && listErrSlot.reason == clierrors.CodeNotFound {
-		out["note"] = i18n.Tf("Reading %s returned not found; whether the earlier resource exists is uncertain — check %s again before creating anew.",
-			"Чтение %s вернуло 404 (not found); существование ранее созданного ресурса не подтверждено — проверьте %s снова перед повторным созданием.",
-			next, next)
 		out["resource_status_error"] = clierrors.CodeNotFound
+		if read := step.tool.Name; read != "" {
+			out["note"] = i18n.Tf("Reading %s returned not found. Check %s again before creating anew.",
+				"Чтение %s вернуло 404 (not found). Проверьте %s снова перед повторным созданием.", read, read)
+		}
 	}
 	out["repeat_of"] = ref
-	r.verifiedReadStep(ctx, mc.Tool, createArgs, next, args).put(out)
+	step.put(out)
 	return toJSON(out), nil, false
 }
 
@@ -1035,22 +1037,30 @@ func ownerMadeKey(key, project, fingerprint string) string {
 // madeStepReads limits a receipt to the declared collection, resource
 // read or an operation in the same service.
 func (r *Registry) madeStepReads(create string, step Tool) bool {
-	c, ok := createdOf(create)
-	if !ok || step.Decl.Sensitive || step.Decl.SideEffects != "" {
+	ct, ok := r.Lookup(create)
+	c := ct.Decl.Created
+	if !ok || !c.declared() || step.Decl.Sensitive || step.Decl.SideEffects != "" {
 		return false
 	}
 	if step.Name == c.list || step.Name == c.read {
 		return true
 	}
-	ct, ok := r.Lookup(create)
-	return ok && step.Group == ct.Group && operationRead(step)
+	return step.Group == ct.Group && operationRead(step)
 }
 
 // Keep the policy for following a saved step with the receipt allowlist.
 // Both automatic reads and hints use the same consent and disclosure checks.
 func (r *Registry) stepAvailable(ctx context.Context, t Tool, args map[string]any) bool {
-	if t.Handler == nil || t.Mutating || NeedsConsent(t, args) || IsSensitive(t) || HasSideEffects(t) ||
-		!t.MCPAnnotations().ReadOnlyHint || r.served != nil && !r.served(t.Name) {
+	partial := t.Name == "k8s_kubectl" || t.Name == "k8s_helm"
+	if NeedsConsent(t, args) || IsSensitive(t) || HasSideEffects(t) ||
+		!partial && (t.Mutating || !t.MCPAnnotations().ReadOnlyHint) {
+		return false
+	}
+	return r.stepServed(ctx, t, args)
+}
+
+func (r *Registry) stepServed(ctx context.Context, t Tool, args map[string]any) bool {
+	if t.Handler == nil || r.served != nil && !r.served(t.Name) {
 		return false
 	}
 	available, _ := ctx.Value(stepAvailabilityKey{}).(func(Tool, map[string]any) bool)
@@ -1071,7 +1081,8 @@ func (r *Registry) readsResource(source, step Tool) bool {
 		if base, ok := strings.CutSuffix(source.Name, "_delete"); ok && step.Name == base+"_get" {
 			return true
 		}
-		for _, c := range allCreated() {
+		for _, tool := range r.tools {
+			c := tool.Decl.Created
 			if c.delete == source.Name && (step.Name == c.list || step.Name == c.read) {
 				return true
 			}
@@ -1080,14 +1091,33 @@ func (r *Registry) readsResource(source, step Tool) bool {
 	if spec, ok := k8sUpgradeTargetOf(source.Name); ok {
 		return step.Name == spec.readTool
 	}
-	return source.Name == "cert_renew" && step.Name == "cert_get"
+	if d.Embedded && d.Op != nil && step.Name == d.Op.RecoveryRead() {
+		return true
+	}
+	switch source.Name {
+	case "provision", "deploy", "deploy_apply", "fip_attach", "release_floating_ip":
+		return step.Name == "list_floating_ips"
+	case "logs", "k8s_kubectl", "k8s_helm":
+		return step.Name == source.Name
+	case "vm_resize":
+		return step.Name == "vm_get"
+	case "k8s_nodepool_scale":
+		return step.Name == "k8s_nodepool_get" || step.Name == "k8s_nodepools"
+	case "dns_zone_unlink":
+		return step.Name == "dns_zone_get" || step.Name == "dns_zones"
+	case "k8s_add_addon":
+		return step.Name == "k8s_get"
+	case "cert_renew":
+		return step.Name == "cert_get"
+	}
+	return false
 }
 
 // Resource selectors are scalars or flat arrays. An object in a mixed
 // array could otherwise smuggle arbitrary fields through an array schema.
 func readArgument(value any) bool {
 	switch v := value.(type) {
-	case string, bool, int, int64, float64, []string:
+	case string, bool, int, int64, float64, json.Number, []string:
 		return true
 	case []any:
 		for _, item := range v {
@@ -1126,22 +1156,24 @@ func (r *Registry) verifiedReadStep(ctx context.Context, source string, call map
 	from, known := r.Lookup(source)
 	t, found := r.Lookup(next)
 	if !known || !found || !r.readsResource(from, t) {
-		return VerifiedReadStep{}
+		return VerifiedReadStep{rejected: next}
 	}
 	args, ok := cleanReadArgs(t, raw)
 	if ok && r.stepAvailable(ctx, t, args) {
 		if !operationRead(t) {
-			return VerifiedReadStep{t, args}
+			return VerifiedReadStep{tool: t, args: args}
 		}
 		if id, valid := validCloudID(stringArg(args, "operation_id")); valid && r.canReadOperation(ctx, t.Group, id) {
 			args["operation_id"] = id
-			return VerifiedReadStep{t, args}
+			return VerifiedReadStep{tool: t, args: args}
 		}
 	}
 	if operationRead(t) {
-		return r.resourceReadStep(ctx, source, call)
+		fallback := r.resourceReadStep(ctx, source, call)
+		fallback.rejected = next
+		return fallback
 	}
-	return VerifiedReadStep{}
+	return VerifiedReadStep{rejected: next}
 }
 
 // madeByKey tells that the key cur wrote the file of made/ whose key is m:
@@ -3042,7 +3074,10 @@ func (r *Registry) checkAcceptedDelete(ctx context.Context, in intent.Intent, en
 	} else {
 		r.verifiedReadStep(ctx, in.Tool, args, strings.TrimSuffix(in.Tool, "_delete")+"_get", args).put(out)
 	}
-	cloudText(out, arg, "next_args")
+	cloudText(out, arg)
+	if out["next_args"] != nil {
+		cloudText(out, "next_args")
+	}
 	return toJSON(out), false, true
 }
 

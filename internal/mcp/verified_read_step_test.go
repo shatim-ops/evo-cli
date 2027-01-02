@@ -75,3 +75,90 @@ func TestVerifiedReadStepRefusedWrite(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+func TestVerifiedReadStepFilteredAnswers(t *testing.T) {
+	was := binaryAvailable
+	t.Cleanup(func() { binaryAvailable = was })
+	present := false
+	binaryAvailable = func(string) bool { return present }
+	s := newTestServer(t)
+	s.restrictForHTTP(false)
+	answer := func(name string, out map[string]any) string {
+		t.Helper()
+		text, _ := s.callHandler(t.Context(), func(context.Context, map[string]any) (string, bool) { return mustJSON(t, out), false }, name, nil)
+		return text
+	}
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"k8s_kubectl", map[string]any{"args": "get pods"}},
+		{"k8s_helm", map[string]any{"action": "status", "release": "web"}},
+	} {
+		tc.args["cluster_id"] = "00000000-0000-4000-8000-000000000001"
+		out := map[string]any{"next_tool": tc.name, "next_args": tc.args, "next": "Check " + tc.name + " and k8s_kubectl"}
+		if got := answer(tc.name, out); strings.Contains(got, "k8s_") {
+			t.Fatal(got)
+		}
+	}
+	if got := answer("k8s_add_addon", map[string]any{"note": "Check k8s_kubectl"}); strings.Contains(got, "k8s_kubectl") {
+		t.Fatal(got)
+	}
+	present = true
+	s.SetReadOnly()
+	for _, tc := range []struct {
+		name, key, value string
+		want             bool
+	}{
+		{"k8s_kubectl", "args", "get pods", true},
+		{"k8s_kubectl", "args", "config view", false},
+		{"k8s_kubectl", "args", "get secret db -o yaml", false},
+		{"k8s_helm", "action", "status", true},
+		{"k8s_helm", "action", "uninstall", false},
+	} {
+		args := map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", tc.key: tc.value}
+		if tc.name == "k8s_helm" {
+			args["release"] = "web"
+		}
+		got := answer(tc.name, map[string]any{"next_tool": tc.name, "next_args": args})
+		if strings.Contains(got, tc.name) != tc.want {
+			t.Errorf("%v: %s", tc, got)
+		}
+	}
+	s = newTestServer(t)
+	out := map[string]any{"next_tool": "sg_rule_create", "next_args": map[string]any{}, "note": "Use sg_rule_create"}
+	if err := s.SetToolsets([]string{"deploy"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := answer("open_ports", out); strings.Contains(got, "sg_rule_create") {
+		t.Fatal(got)
+	}
+	if err := s.SetToolsets([]string{"deploy", "vpc"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := answer("open_ports", out); !strings.Contains(got, "sg_rule_create") {
+		t.Fatal(got)
+	}
+}
+
+func TestVerifiedReadStepAddressAndApproval(t *testing.T) {
+	s := newTestServer(t)
+	s.restrictForHTTP(false)
+	for _, groups := range [][]string{nil, {"deploy"}, {"deploy", "vpc"}} {
+		if err := s.SetToolsets(groups); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := s.callHandler(t.Context(), func(context.Context, map[string]any) (string, bool) {
+			return `{"status":"confirmation_required","message":"Check list_floating_ips. Reserve another for 123 ₽?","interrupted":{"calls":1,"floating_ip_monthly_rub":123,"read_tool":"list_floating_ips"}}`, true
+		}, "deploy", nil)
+		if strings.Contains(got, "list_floating_ips") != (len(groups) != 1) || !strings.Contains(got, "Reserve another for 123 ₽?") || !strings.Contains(got, "floating_ip_monthly_rub") {
+			t.Fatal(got)
+		}
+	}
+	for _, field := range []string{`"going_on":{}`, `"interrupted":true`, `"repeat_of":{}`} {
+		got := withApprovalNoteFor("pg_create", nil, `{"status":"confirmation_required",`+field+`}`)
+		if !strings.Contains(got, "Do not retry") || strings.Contains(got, "suggested read") || strings.Contains(got, "listed read_tool") {
+			t.Fatal(got)
+		}
+	}
+}

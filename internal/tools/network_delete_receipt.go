@@ -932,7 +932,7 @@ func (r *Registry) removeStandaloneDeleteIfSnapshot(ctx context.Context, root st
 	r.removeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot)
 }
 
-func deleteSucceededAnswer(mc madeCall, id string) string {
+func deleteSucceededAnswer(eng *engine.Engine, mc madeCall, id string) string {
 	out := map[string]any{
 		"status":   "deleted",
 		"route_id": id,
@@ -941,7 +941,9 @@ func deleteSucceededAnswer(mc madeCall, id string) string {
 			"Предыдущая операция удаления этого маршрута уже завершилась успешно; список маршрутов может ещё отставать, поэтому повторный DELETE не отправлен.",
 		),
 	}
-	if op, ok := validCloudUUID(mc.DeleteOperation); ok {
+	// A matching service account after key rotation does not authenticate
+	// the operation ID in a local receipt.
+	if op, ok := validCloudUUID(mc.DeleteOperation); ok && mc.deleting(eng) {
 		out["operation_id"] = op
 	}
 	return toJSON(out)
@@ -1399,7 +1401,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				if priorAnswer != "" {
 					return "", false, false
 				}
-				return deleteSucceededAnswer(mc, id), false, true
+				return deleteSucceededAnswer(standaloneEng, mc, id), false, true
 			}
 			if strings.TrimSpace(mc.DeleteOperation) == "" && mc.DeleteSender == deleteReturnedUnknown {
 				return "", false, false
@@ -1413,7 +1415,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			state := r.readDeleteOperation(ctx, mc)
 			if state != deleteRefused && !(state == deleteMissing && mc.deleteWaitExpired(state)) {
 				if state == deleteSucceeded && priorAnswer == "" {
-					return deleteSucceededAnswer(mc, id), false, true
+					return deleteSucceededAnswer(standaloneEng, mc, id), false, true
 				}
 				if priorAnswer != "" {
 					return r.deleteProgressWithAnswer(ctx, mc, id, "deleting", priorAnswer), false, true
@@ -1607,7 +1609,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							if stale {
 								return safeRetryStop(false), true
 							}
-							return deleteSucceededAnswer(mc, id), false
+							return deleteSucceededAnswer(standaloneEng, mc, id), false
 						}
 						if _, hasUUIDOp := validCloudUUID(mc.DeleteOperation); !hasUUIDOp {
 							unlockAcquire()
@@ -1632,7 +1634,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								doneMC.signReceipt(ctx, standaloneEng)
 								if _, writeErr := r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot, doneMC); writeErr == nil {
 									unlockAcquire()
-									return deleteSucceededAnswer(mc, id), false
+									return deleteSucceededAnswer(standaloneEng, mc, id), false
 								}
 							}
 							if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
@@ -1643,7 +1645,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							unlockAcquire()
 							if curErr == nil && curActive && curMC.DeleteSender != deleteReturnedUnknown {
 								if curMC.DeleteSender == deleteSucceededMarker {
-									return deleteSucceededAnswer(curMC, id), false
+									return deleteSucceededAnswer(standaloneEng, curMC, id), false
 								}
 								return r.deleteProgress(ctx, curMC, id, "deleting"), false
 							}
@@ -1767,7 +1769,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 									if _, writeErr := r.writeStandaloneDeleteLocked(root, rooted, fileKey, doneMC); writeErr == nil {
 										unlockAcquire()
 										d.replace(ctx, nil)
-										return deleteSucceededAnswer(previous, id), false
+										return deleteSucceededAnswer(standaloneEng, previous, id), false
 									}
 									unlockAcquire()
 									return r.deleteReadProgress(ctx, create, standaloneTarget, id), false
@@ -1782,7 +1784,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 										if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
 											return safeRetryStop(false), true
 										}
-										return deleteSucceededAnswer(curMC, id), false
+										return deleteSucceededAnswer(standaloneEng, curMC, id), false
 									}
 									return r.deleteProgress(ctx, curMC, id, "deleting"), false
 								}
@@ -1798,7 +1800,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 											if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
 												return safeRetryStop(false), true
 											}
-											return deleteSucceededAnswer(nextMade, id), false
+											return deleteSucceededAnswer(standaloneEng, nextMade, id), false
 										}
 										if !madeUnchanged && strings.TrimSpace(nextMade.DeleteOperation) != strings.TrimSpace(previous.DeleteOperation) {
 											unlockAcquire()

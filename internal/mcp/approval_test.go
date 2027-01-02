@@ -95,10 +95,18 @@ func TestD119_MCPStdioWaitApprovalNote(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestServer(t)
-			s.handlers["test_d119_gate"] = func(context.Context, map[string]any) (string, bool) {
+			// Use the registered source and parent of each recovery read.
+			const id = "00000000-0000-4000-8000-000000000001"
+			source := "snat_delete"
+			args := map[string]any{"id": id}
+			if strings.Contains(tc.payload, "dns_records") {
+				source = "dns_record_create"
+				args = map[string]any{"zone_id": id}
+			}
+			s.handlers[source] = func(context.Context, map[string]any) (string, bool) {
 				return tc.payload, true
 			}
-			rpc := roundTrip(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test_d119_gate","arguments":{}}}`)
+			rpc := roundTrip(t, s, mustJSON(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": source, "arguments": args}}))
 			res, _ := rpc["result"].(map[string]any)
 			if isErr, _ := res["isError"].(bool); !isErr {
 				t.Fatalf("D119: expected isError=true on stdio transport, got %v", rpc)

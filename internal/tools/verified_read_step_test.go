@@ -7,8 +7,15 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 func TestVerifiedReadStepPredicate(t *testing.T) {
@@ -65,13 +72,16 @@ func TestVerifiedReadStepRestart(t *testing.T) {
 		{"vpc_route_delete", "vpc_operation", "vpc_routes"},
 		{"pg_backup_create", "pg_operation", "pg_backups"},
 		{"k8s_upgrade", "k8s_operation", "k8s_get"},
+		{"k8s_nodepool_scale", "k8s_operation", "k8s_nodepool_get"},
+		{"k8s_add_addon", "k8s_operation", "k8s_get"},
+		{"dns_zone_unlink", "dns_operation", "dns_zone_get"},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
 			r := New(nil)
 			r.SetProjectBound()
 			r.SetStateDir(t.TempDir())
 			args := map[string]any{"operation_id": dnsDeleteOp, "wait_seconds": 45}
-			call := map[string]any{"cluster_id": faultK8sCluster, "vpc_id": dnsDeleteOp}
+			call := map[string]any{"cluster_id": faultK8sCluster, "vpc_id": dnsDeleteOp, "zone_id": receiptZone, "nodepool_id": resMine}
 			check := func(want string) {
 				t.Helper()
 				out := map[string]any{"next_tool": tc.op, "next_args": args, "next": "Poll " + tc.op, "note": "Call " + tc.op}
@@ -85,6 +95,9 @@ func TestVerifiedReadStepRestart(t *testing.T) {
 				}
 				if want == tc.list {
 					next, _ := m["next_args"].(map[string]any)
+					if tc.list == "dns_zone_get" && next["id"] != receiptZone || tc.list == "k8s_nodepool_get" && next["nodepool_id"] != resMine {
+						t.Fatal(text)
+					}
 					if (tc.list == "pg_backups" || tc.list == "k8s_get") && next["cluster_id"] != faultK8sCluster || tc.list == "vpc_routes" && next["vpc_id"] != dnsDeleteOp {
 						t.Fatalf("missing parent: %s", text)
 					}
@@ -144,5 +157,167 @@ func TestVerifiedReadStepNetworkDeleteReplay(t *testing.T) {
 	args, _ := out["next_args"].(map[string]any)
 	if args["zone_id"] != receiptZone || len(args) != 1 {
 		t.Fatal(got)
+	}
+}
+
+func TestVerifiedReadStepCompletedRouteReceipt(t *testing.T) {
+	for _, forged := range []bool{false, true} {
+		t.Run(map[bool]string{true: "changed key and operation", false: "signed replay"}[forged], func(t *testing.T) {
+			faultToolsIsolate(t)
+			probing := false
+			probes := 0
+			api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method != "GET" {
+					t.Errorf("unexpected write: %s", req.Method)
+				}
+				switch req.URL.Path {
+				case "/v1/vpcs/" + faultVPC:
+					return jsonResponse(200, map[string]any{"id": faultVPC, "projectId": raProject}), nil
+				case "/v1/vpcs/" + faultVPC + "/routes/static":
+					return jsonResponse(200, map[string]any{"routes": []any{map[string]any{"id": resMine, "subnet": "192.0.2.0/24", "status": "ROUTE_STATUS_CREATED", "vpcId": faultVPC}}, "total": 1}), nil
+				case "/v1/vpcs/operations/" + dnsDeleteOp:
+					if probing {
+						probes++
+						until, ok := req.Context().Deadline()
+						if !ok || time.Until(until) > goingOnLimit || !httpretry.IsOnce(req.Context()) {
+							t.Error("unbounded ownership check")
+						}
+					}
+					return jsonResponse(200, map[string]any{"id": dnsDeleteOp, "resourceId": faultVPC, "done": true}), nil
+				}
+				return jsonResponse(404, map[string]any{"code": 5}), nil
+			})
+			r := waitingRegistry(t, api)
+			r.SetProjectPolicy(projectscope.New([]string{raProject}))
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mc := r.newStandaloneDeleteReceipt(t.Context(), eng, raProject, "vpc_route_create", "vpc_id="+faultVPC, resMine, deleteSucceededMarker, receiptOperationID)
+			if forged {
+				rotateTestKey(r)
+				mc.DeleteOperation = dnsDeleteOp
+			}
+			key := standaloneDeleteKey(mc.Tool, mc.ProjectID, mc.Target, mc.ID)
+			if _, err := r.writeStandaloneDeleteLocked(r.StateDir(), true, key, mc); err != nil {
+				t.Fatal(err)
+			}
+			out, text, bad := callNamed(t, r, "vpc_route_delete", map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true})
+			if bad || out["status"] != "deleted" || forged && out["operation_id"] != nil || !forged && out["operation_id"] != receiptOperationID {
+				t.Fatal(text)
+			}
+			if _, ok := r.ops.lookup("vpc", mc.DeleteOperation); ok {
+				t.Fatal("replay registered ownership")
+			}
+			if forged {
+				probing = true
+				allowed := r.canReadOperation(t.Context(), "vpc", mc.DeleteOperation)
+				probing = false
+				if allowed || probes != 1 {
+					t.Fatalf("owner check: allowed=%v probes=%d", allowed, probes)
+				}
+				if _, text, bad := callNamed(t, r, "vpc_operation", map[string]any{"operation_id": mc.DeleteOperation}); !bad {
+					t.Fatal(text)
+				}
+			}
+		})
+	}
+}
+
+func TestVerifiedReadStepAddressQuestion(t *testing.T) {
+	r := New(nil)
+	ask := &floatingip.AskError{}
+	ask.Mark.Name = "public-ip"
+	for _, name := range []string{"provision", "deploy", "deploy_apply", "fip_attach", "release_floating_ip"} {
+		text := addressQuestionReadOnly(t.Context(), name, ask, map[string]any{"message": "Approve another address?"})
+		for _, enabled := range []bool{true, false} {
+			r.SetServed(func(tool string) bool { return enabled || tool != "list_floating_ips" })
+			got := r.VerifyReadAnswer(t.Context(), name, nil, text)
+			var out map[string]any
+			if json.Unmarshal([]byte(got), &out) != nil {
+				t.Fatal(got)
+			}
+			info, _ := out["interrupted"].(map[string]any)
+			if (info["read_tool"] == "list_floating_ips") != enabled || strings.Contains(got, "list_floating_ips") != enabled || info["floating_ip_monthly_rub"] == nil || !strings.Contains(got, "₽") || !strings.Contains(got, "Approve another address?") {
+				t.Fatal(name, got)
+			}
+		}
+	}
+}
+
+func TestVerifiedReadStepEmbedded(t *testing.T) {
+	r := New(nil)
+	for name, args := range gatewayworld.EmbeddedArgs() {
+		tool, _ := r.Lookup(name)
+		if !tool.Mutating {
+			continue
+		}
+		read := tool.Decl.Op.RecoveryRead()
+		if read == "" {
+			t.Fatal(name)
+		}
+		args["project_id"] = raProject
+		text := toJSON(map[string]any{"interrupted": map[string]any{"read_tool": read}})
+		got := r.VerifyReadAnswer(t.Context(), name, args, text)
+		var out map[string]any
+		if json.Unmarshal([]byte(got), &out) != nil || out["next_tool"] != read || !strings.Contains(got, raProject) {
+			t.Errorf("%s -> %s: %s", name, read, got)
+		}
+	}
+}
+
+func TestVerifiedReadStepLiveAnswers(t *testing.T) {
+	r := New(nil)
+	for _, tc := range []struct{ source, next, key string }{
+		{"vm_reboot", "vm_start", "vm_id"}, {"vm_resize", "vm_start", "vm_id"},
+		{"ca_start", "ca_get", "name"}, {"ca_stop", "ca_get", "name"},
+		{"logs", "logs", "service"}, {"k8s_operation", "k8s_get", "cluster_id"}, {"k8s_operation", "k8s_nodepool_get", "nodepool_id"},
+		{"disk_create", "disk_get", "disk_id"}, {"image_create", "image_get", "image_id"},
+		{"pg_create", "pg_get", "id"}, {"k8s_create", "k8s_get", "cluster_id"}, {"kafka_create", "kafka_get", "cluster_id"},
+		{"redis_create", "redis_get", "cluster_id"}, {"lb_create", "lb_get", "id"}, {"tg_create", "tg_get", "id"},
+		{"ar_create", "ar_get", "id"}, {"secret_create", "secret_get", "path"}, {"cert_import", "cert_get", "id"},
+	} {
+		args := map[string]any{tc.key: dnsDeleteOp}
+		text := toJSON(map[string]any{"reason": "unavailable", "next_tool": tc.next, "next_args": args})
+		got := r.VerifyReadAnswer(t.Context(), tc.source, args, text)
+		if !strings.Contains(got, tc.next) || !strings.Contains(got, dnsDeleteOp) {
+			t.Errorf("%v: %s", tc, got)
+		}
+		if tc.next == "vm_start" {
+			r.SetServed(func(tool string) bool { return tool != "vm_start" })
+			got = r.VerifyReadAnswer(t.Context(), tc.source, args, text)
+			if strings.Contains(got, "vm_start") || !strings.Contains(got, "vm_get") {
+				t.Error(tc.source, got)
+			}
+			r.SetServed(nil)
+		}
+	}
+}
+
+func TestVerifiedReadStepScrub(t *testing.T) {
+	r := New(nil)
+	r.SetServed(func(name string) bool { return name == "k8s_list" })
+	out := map[string]any{"interrupted": true, "read_tool": "k8s_nodepool_get", "next_tool": "k8s_nodepool_get", "next_args": map[string]any{"nodepool_id": resMine}, "_untrusted": []string{"next_args", "error"}, "error": "Check k8s_nodepool_get", "hint": "Use k8s_nodepool_get", "warning": "Read k8s_nodepool_get"}
+	note := map[string]any{"note": "Check snat_list", "hint": "Use snat_list", "resource_status_note": "Check snat_list"}
+	r.verifiedReadStep(t.Context(), "snat_create", nil, "snat_list", nil).put(note)
+	if len(note) != 0 {
+		t.Fatal(note)
+	}
+	got := r.VerifyReadAnswer(t.Context(), "k8s_nodepool_upgrade", nil, toJSON(out))
+	if strings.Contains(got, "k8s_nodepool_get") || strings.Contains(got, "next_args") || strings.Contains(got, "read_tool") || !strings.Contains(got, `"error"`) {
+		t.Fatal(got)
+	}
+	got = r.VerifyReadAnswer(t.Context(), "k8s_add_nodepool", nil, `{"note":"Poll k8s_nodepools","error":"Check k8s_nodepools"}`)
+	if strings.Contains(got, "k8s_nodepools") {
+		t.Fatal(got)
+	}
+	tool, _ := r.Lookup("k8s_create")
+	ans := map[string]any{}
+	outer(tool, func(ctx context.Context, _ map[string]any) (string, bool) {
+		r.goingOn(ctx, ans, "k8s_operation", dnsDeleteOp, "", nil)
+		return toJSON(ans), false
+	})(t.Context(), map[string]any{"name": "web"})
+	if ans["next_tool"] != "k8s_list" || strings.Contains(toJSON(ans), "k8s_operation") || ans["resource_status_note"] == nil || ans["resource_status_note"] == noStateRead(true) {
+		t.Fatal(ans)
 	}
 }

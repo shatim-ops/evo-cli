@@ -863,6 +863,17 @@ const waitApprovalNote = "Stop here. Do not retry the write and do not request u
 	"Wait for the visibility window or ongoing operation to finish, or restore read access and re-check the listed read_tool first. " +
 	"Only after a complete check returns a preview (and retry_confirmation when required) may you present it to the user and request explicit approval."
 
+func hasSuggestedRead(obj map[string]any) bool {
+	interrupted, _ := obj["interrupted"].(map[string]any)
+	ongoing, _ := obj["going_on"].(map[string]any)
+	for _, value := range []any{obj["next_tool"], obj["read_tool"], interrupted["read_tool"], ongoing["read"]} {
+		if name, ok := value.(string); ok && name != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func isWaitOrUnverifiedStop(obj map[string]any) bool {
 	if obj["going_on"] != nil {
 		return true
@@ -937,9 +948,15 @@ func withApprovalNoteFor(tool string, args map[string]any, text string, requires
 	note := approvalNote
 	switch {
 	case obj["repeat_of"] != nil && obj["preview"] == nil:
-		note = "Stop here. Do not retry the write or ask for approval. The previous request may have succeeded. Wait and use the suggested read to check its outcome."
+		note = "Stop here. Do not retry the write or ask for approval. The previous request may have succeeded."
+		if hasSuggestedRead(obj) {
+			note += " Wait and use the suggested read to check its outcome."
+		}
 	case isWaitOrUnverifiedStop(obj):
 		note = waitApprovalNote
+		if !hasSuggestedRead(obj) {
+			note = "Stop here. Do not retry the write or request approval until the previous request has been verified. Ask the server operator to check its outcome."
+		}
 	case obj["preview_id"] != nil:
 		note = approvalNote + " Include the returned one-use preview_id in the same session."
 	case hasPreviewToken(obj):

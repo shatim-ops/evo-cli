@@ -386,11 +386,12 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		if c.admittedOp != nil {
 			ctx = withAdmittedK8sOperation(ctx, *c.admittedOp)
 		}
+		pending := &pendingOperation{tool: t.Name}
 		if t.Mutating {
-			ctx = context.WithValue(ctx, pendingOperationKey{}, true)
+			ctx = context.WithValue(ctx, pendingOperationKey{}, pending)
 		}
 		text, isErr := next(ctx, args)
-		if t.Mutating && !isErr {
+		if pending.sent && !isErr {
 			if opID := startedOperationID(text); opID != "" {
 				if c.primary != "" {
 					if eng, err := r.pinnedEngineFor(withCallProject(ctx, c.primary)); err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == c.primary {
@@ -414,7 +415,7 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 					r.ops.remember(t.Group, opID)
 				}
 			}
-		} else if isErr && t.Decl.RememberPendingOp {
+		} else if pending.sent && isErr && t.Decl.RememberPendingOp {
 			// A cancelled wait can return the accepted operation even when
 			// the deleted resource was originally created outside evo.
 			own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
