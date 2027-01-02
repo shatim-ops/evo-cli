@@ -666,13 +666,20 @@ func TestPendingMutationBeforeConsent(t *testing.T) {
 
 func TestPendingRecordParent(t *testing.T) {
 	faultToolsIsolate(t)
-	writes := 0
+	writes, checks := 0, 0
+	gone := false
 	api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
 		switch {
 		case req.Method == "DELETE":
 			writes++
 			fmt.Fprintf(w, `{"id":%q,"done":false}`, receiptOperationID)
 		case strings.HasSuffix(req.URL.Path, "/"+resMine):
+			if gone {
+				checks++
+				w.WriteHeader(http.StatusNotFound)
+				io.WriteString(w, `{"code":5,"message":"not found"}`)
+				break
+			}
 			fmt.Fprintf(w, `{"id":%q,"publicZoneId":%q,"type":"A","name":"www.example.org."}`, resMine, receiptZone)
 		default:
 			fmt.Fprintf(w, `{"id":%q,"projectId":%q,"name":"example.org.","status":"ACTIVE"}`, receiptZone, raProject)
@@ -684,13 +691,106 @@ func TestPendingRecordParent(t *testing.T) {
 		t.Fatal(a)
 	}
 	left := intent.Pending(intent.Dir(r.StateDir()))
-	if len(left) != 1 || left[0].Target != "zone_id="+receiptZone {
-		t.Fatal("missing zone")
+	target := "record_id=" + resMine
+	if len(left) != 1 || left[0].Target != target || left[0].AcceptedParent != "zone_id="+receiptZone || !strings.Contains(strings.Join(r.PendingNotes(r.StateDir()), " "), target) {
+		t.Error("missing record target")
 	}
 	fresh := waitingRegistry(t, api)
 	fresh.SetStateDir(r.StateDir())
 	_, a, bad := callNamed(t, fresh, "dns_zone_delete", map[string]any{"id": receiptZone, "type": "public"})
 	if !bad || answerReason(a) != clierrors.CodeConfigInvalid || writes != 1 {
 		t.Fatal(a)
+	}
+
+	gone = true
+	text := doctorOnFake(t, fresh)
+	dir := intent.Dir(r.StateDir())
+	if checks == 0 || writes != 1 || len(intent.Pending(dir)) != 0 {
+		t.Fatal(checks, writes, text)
+	}
+	log, err := history.ReadAll(history.DirOf(dir), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	for _, line := range log.Lines {
+		if line.Tool == "dns_record_delete" {
+			if line.Target != target {
+				t.Fatal(line.Target)
+			}
+			closed = closed || line.Outcome == history.Deleted
+		}
+	}
+	if !closed {
+		t.Fatal("missing terminal record deletion in history")
+	}
+}
+
+func TestPendingCertificateAllowsSensitiveRead(t *testing.T) {
+	faultToolsIsolate(t)
+	api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method != "GET" || strings.Contains(req.URL.Path, "private_key") {
+			t.Error("unexpected request before consent")
+		}
+		fmt.Fprintf(w, `{"id":%q,"name":"web"}`, resMine)
+		return true
+	}}
+	r := waitingRegistry(t, api)
+	checkpointCall(t, r, "cert_issue_le", map[string]any{"name": "web"}, receiptOperationID, resMine, `{"status":"issuing"}`)
+	m, answer, bad := callNamed(t, r, "cert_private_key", map[string]any{"certificate_id": resMine})
+	if !bad || m["status"] != "confirmation_required" || len(intent.Pending(intent.Dir(r.StateDir()))) != 1 {
+		t.Fatal(answer)
+	}
+}
+
+func TestSettleAcceptedVPCDelete(t *testing.T) {
+	for _, scoped := range []bool{false, true} {
+		t.Run(fmt.Sprint(scoped), func(t *testing.T) {
+			faultToolsIsolate(t)
+			writes := 0
+			api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				switch {
+				case req.Method == "DELETE":
+					writes++
+					fmt.Fprintf(w, `{"id":%q,"done":true,"resourceId":%q}`, receiptOperationID, faultVPC)
+				case strings.Contains(req.URL.Path, "/operations/"):
+					fmt.Fprintf(w, `{"id":%q,"done":true,"resourceId":%q}`, receiptOperationID, faultVPC)
+				default:
+					fmt.Fprintf(w, `{"id":%q,"projectId":%q,"status":"ACTIVE"}`, faultVPC, raProject)
+				}
+				return true
+			}}
+			r := waitingRegistry(t, api)
+			args := map[string]any{"id": faultVPC, "confirmed": true}
+			own := &callRecords{}
+			ctx := withCallAuthPin(context.WithValue(t.Context(), callRecordsKey{}, own))
+			if scoped {
+				r.SetProjectPolicy(projectscope.New([]string{raProject}))
+				ctx = withCallProject(ctx, raProject)
+			}
+			if _, err := r.beginIntent(ctx, "vpc_delete", args); err != nil {
+				t.Fatal(err)
+			}
+			noteDeletedTarget(ctx, raProject, nil, "")
+			if marked, err := markSent(ctx, nil); err != nil || !marked {
+				t.Fatal(err)
+			}
+			intent.End(own.open, history.Outcome{Result: history.Unknown})
+			dir := intent.Dir(r.StateDir())
+			if left := intent.Pending(dir); len(left) != 1 || left[0].AcceptedID != "" || !left[0].Sent {
+				t.Fatal("missing interrupted request")
+			}
+			// A terminal result for a different maker cannot settle this send.
+			other := own.open
+			other.ID, other.AcceptedID, other.ProjectID = "another", faultVPC, raProject
+			other.Key, other.KeyFingerprint = nil, ""
+			if settled := r.settleCall(ctx, dir, other, history.Outcome{Result: history.AlreadyDeleted}); len(settled) != 0 || len(intent.Pending(dir)) != 1 {
+				t.Fatal("settled without a verified owner")
+			}
+			m, answer, bad := callNamed(t, r, "vpc_delete", args)
+			if bad || m["status"] != "deleted" || writes != 1 || len(intent.Pending(dir)) != 0 {
+				t.Fatal(writes, answer)
+			}
+		})
 	}
 }

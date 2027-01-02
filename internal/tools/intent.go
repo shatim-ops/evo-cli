@@ -52,7 +52,7 @@ func markAccepted(ctx context.Context, operation, resource string) string {
 		in.ProjectID = own.deletedProject
 	}
 	if own.deletedParent != "" {
-		in.Target = canonicalParent(own.deletedParent)
+		in.AcceptedParent = canonicalParent(own.deletedParent)
 	}
 	if own.deletedVisibility != "" {
 		in.Visibility = own.deletedVisibility
@@ -237,6 +237,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.Visibility = firstNonEmptyStr(own.open.Visibility, rec.Visibility)
 			rec.LinkedVPCID = firstNonEmptyStr(rec.LinkedVPCID, own.open.LinkedVPCID)
 			rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, own.open.AcceptedID)
+			rec.AcceptedParent = firstNonEmptyStr(own.open.AcceptedParent, rec.AcceptedParent)
 			rec.AcceptedOperation = firstNonEmptyStr(own.open.AcceptedOperation, rec.AcceptedOperation)
 			if len(own.open.OperationMAC) > 0 {
 				rec.OperationMAC = own.open.OperationMAC
@@ -620,6 +621,14 @@ func (r *Registry) settleCall(ctx context.Context, dir string, done intent.Inten
 			return journalIDs[in.ID]
 		})
 		return settled
+	}
+	// An unbound delete by ID learns its project only on acceptance.
+	// The earlier send may lack it. A predicate also requires SameMaker.
+	if sameProject == nil && !r.projectBound && done.ProjectID != "" && acceptedDelete(done.Tool) &&
+		(out.Result == history.Deleted || out.Result == history.AlreadyDeleted) {
+		if _, _, id, ok := deleteByID(done); ok && sameResourceID(id, done.AcceptedID) {
+			sameProject = func(p string) bool { return p == "" || p == done.ProjectID }
+		}
 	}
 	settled, _ := intent.SettleRecords(dir, done, out, sameProject)
 	return settled

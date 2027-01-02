@@ -32,6 +32,7 @@ func TestAcceptedCheckpoints(t *testing.T) {
 				t.Fatal(before)
 			}
 			accepted := before[0]
+			accepted.AcceptedParent = "vpc_id=parent"
 			accepted.AcceptedID, accepted.AcceptedOperation, accepted.OperationMAC = "target", "op", []byte("proof")
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
@@ -44,7 +45,7 @@ func TestAcceptedCheckpoints(t *testing.T) {
 			done.StartedAt = time.Now().Add(time.Hour)
 			SettleRecordsWithIDs(dir, done, history.Outcome{Result: history.Created}, nil, false, nil)
 			left := Pending(dir)
-			if len(left) != 1 || !left[0].VerificationPending || !left[0].Sent || left[0].SentAt.IsZero() || left[0].AcceptedID != "target" || left[0].AcceptedOperation != "op" || string(left[0].OperationMAC) != "proof" {
+			if len(left) != 1 || !left[0].VerificationPending || !left[0].Sent || left[0].SentAt.IsZero() || left[0].AcceptedParent != accepted.AcceptedParent || left[0].AcceptedID != "target" || left[0].AcceptedOperation != "op" || string(left[0].OperationMAC) != "proof" {
 				t.Fatal(left)
 			}
 		})

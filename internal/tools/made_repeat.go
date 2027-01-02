@@ -2760,6 +2760,9 @@ func (r *Registry) recoveredOwner(ctx context.Context, mc madeCall, eng *engine.
 // Compare IDs in their resource namespace. Only the parent itself
 // conflicts with an outstanding child, not each of its siblings.
 func (r *Registry) pendingMutationConflict(ctx context.Context, tool string, args map[string]any, p *Plan) error {
+	if decls[tool].Sensitive {
+		return nil
+	}
 	root, ok := r.stateDir()
 	if !ok {
 		return nil
@@ -2799,7 +2802,7 @@ func (r *Registry) pendingMutationConflict(ctx context.Context, tool string, arg
 			parent, _ := strings.CutPrefix(in.Target, "vpc_id=")
 			conflict = sameResourceID(id, stringArg(args, "route_id")) || tool == "vpc_delete" && matches(kindVPC, parent)
 		case "dns_record_create", "dns_record_delete":
-			parent, _ := strings.CutPrefix(in.Target, "zone_id=")
+			parent, _ := strings.CutPrefix(firstNonEmptyStr(in.AcceptedParent, in.Target), "zone_id=")
 			conflict = matches(kindDNSRecord, id) || tool == "dns_zone_delete" && matches(kindDNSZone, parent)
 		}
 		if conflict {

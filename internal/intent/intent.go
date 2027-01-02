@@ -136,9 +136,10 @@ type Intent struct {
 	// S3VersionID records the object version returned by a versioned S3 upload,
 	// so an unversioned delete (or delete marker) does not settle that version.
 	S3VersionID string `json:"s3_version_id,omitempty"`
-	// Evidence retained when a network create was accepted but its progress
-	// receipt could not be saved or the call was interrupted after acceptance.
+	// Evidence for an accepted operation. Keep its verified parent separate
+	// from Target, which identifies the resource for recovery and history.
 	AcceptedID          string `json:"accepted_id,omitempty"`
+	AcceptedParent      string `json:"accepted_parent,omitempty"`
 	AcceptedOperation   string `json:"accepted_operation,omitempty"`
 	VerificationPending bool   `json:"verification_pending,omitempty"`
 	OperationMAC        []byte `json:"operation_mac,omitempty"`
@@ -504,6 +505,7 @@ func checkpoint(in Intent) error {
 	}
 	if cur.VerificationPending {
 		in.VerificationPending = true
+		in.AcceptedParent = cur.AcceptedParent
 		in.Name, in.Target, in.ProjectID = cur.Name, cur.Target, cur.ProjectID
 		in.Key, in.KeyFingerprint = cur.Key, cur.KeyFingerprint
 	}
@@ -1530,11 +1532,11 @@ func SettleRecordsWithIDs(dir string, done Intent, out history.Outcome, sameProj
 	if out.CleanupPending || (namelessByID && done.AcceptedID == "") {
 		return nil, nil
 	}
-	// A nameless create (such as deploy, with or without --image-id) or any
-	// create carrying an AcceptedID may settle an earlier record only on a
-	// confirmed terminal non-error outcome, never on a failure (e.g.
-	// COMPOSE_FAILED) or an in-progress update.
-	if (namelessByID || done.AcceptedID != "") && (out.Reason != "" || (out.Result != history.Found && out.Result != history.Changed && out.Result != history.Created)) {
+	// A terminal delete can settle a prior send to the same target.
+	// Nameless creates still require a confirmed create or lookup by ID.
+	deleted := !namelessByID && (out.Result == history.Deleted || out.Result == history.AlreadyDeleted)
+	terminal := deleted || out.Result == history.Found || out.Result == history.Changed || out.Result == history.Created
+	if (namelessByID || done.AcceptedID != "") && (out.Reason != "" || !terminal) {
 		return nil, nil
 	}
 	for _, in := range PendingFor(dir, sameProject) {
