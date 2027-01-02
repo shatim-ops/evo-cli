@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -108,7 +107,6 @@ func temporaryOpRead(err error) bool {
 	if errors.As(err, &transport) {
 		return true
 	}
-	var ne net.Error
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
 		switch errno {
@@ -120,6 +118,5 @@ func temporaryOpRead(err error) bool {
 	if strings.Contains(err.Error(), "GOAWAY") || strings.Contains(err.Error(), "INTERNAL_ERROR") {
 		return true
 	}
-	return isTypedLocalTimeout(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.As(err, &ne) && ne.Temporary()
+	return isTypedLocalTimeout(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
