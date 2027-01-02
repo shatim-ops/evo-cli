@@ -396,7 +396,10 @@ func TestListSpecs_CloudParametersAreProbed(t *testing.T) {
 func TestListFilters_NarrowsTheCloudRead(t *testing.T) {
 	cloud := &manyCloud{n: 4}
 	r, _ := targetRegistry(t, cloud)
-	callList(t, r, "vm_list", map[string]any{"zone": "ru.AZ-2", "state": "RUNNING", "name": "vm"})
+	m, text, failed := callList(t, r, "vm_list", map[string]any{"zone": "ru.AZ-2", "state": "RUNNING", "name": "vm"})
+	if failed || m["filtered_by"] != "cloud, evo" || m["count"] != float64(2) {
+		t.Fatalf("unexpected user selection: %s", text)
+	}
 	callList(t, r, "vm_list", map[string]any{"name": "vm"})
 	callList(t, r, "vm_list", map[string]any{})
 	want := []map[string]string{

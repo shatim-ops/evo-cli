@@ -21,6 +21,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
@@ -2389,7 +2390,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 	var unknownIfaceFIPs []*provision.FloatingIP
 	var ifaceListErr error
 	if cloud != nil && targetID != "" {
-		ifaces, ifErr := cloud.ListInterfaces(provision.WithCompleteList(ctx), projectID)
+		ifaces, ifErr := cloud.ListInterfaces(pager.InventoryRead(ctx), projectID)
 		if ifErr != nil {
 			ifaceListErr = ifErr
 		} else {
@@ -2833,7 +2834,7 @@ func (e *Engine) reconcileDestroyFloatingIPs(ctx context.Context, sf *state.File
 	}
 	plan.checked = true
 	lost := floatingip.Of(sf, e.projectOf(active), active.VMName, active.VMID)
-	fips, listErr := e.Cloud.ListFloatingIPs(provision.WithCompleteList(callCtx), e.projectOf(active))
+	fips, listErr := e.Cloud.ListFloatingIPs(pager.InventoryRead(callCtx), e.projectOf(active))
 	plan.fips = fips
 	plan.listErr = listErr
 	if needsLegacyFloatingIPLookup(&plan.probe, lost) {

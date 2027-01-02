@@ -170,9 +170,8 @@ func (c *Client) apiError(status int, body []byte) error {
 // (dns/openapi.yaml), the next request sends it back as pageToken. A list
 // without that field is one page.
 func (c *Client) getList(ctx context.Context, path string, query url.Values, field string) ([]map[string]any, error) {
-	var items []map[string]any
 	var progress pager.ItemProgress
-	err := pager.All("dns: "+field, func(token string) (string, error) {
+	fetch := func(ctx context.Context, token string) ([]map[string]any, string, error) {
 		q := url.Values{}
 		for k, v := range query {
 			q[k] = v
@@ -182,20 +181,33 @@ func (c *Client) getList(ctx context.Context, path string, query url.Values, fie
 		}
 		data, status, err := c.do(ctx, http.MethodGet, path, q, nil)
 		if err != nil {
-			return "", err
+			return nil, "", err
 		}
 		if err := pager.PageStatus(status, data, token != "", c.apiError); err != nil {
-			return "", err
+			return nil, "", err
 		}
 		page, next, err := pager.ObjectPageCtx[map[string]any](ctx, data, field, "nextPageToken", pager.PageFields{Token: "next_page_token"})
 		if err != nil {
-			return "", err
+			return nil, "", err
 		}
 		if err := pager.CheckProgress(&progress, page, next, pager.ObjectID); err != nil {
-			return "", err
+			return nil, "", err
 		}
+		return page, next, nil
+	}
+	if pager.IsInventoryRead(ctx) {
+		list, err := pager.CollectInventory(ctx, pager.MaxPages, fetch)
+		if err != nil {
+			return nil, pager.Named("dns: "+field, err)
+		}
+		return list.Items, nil
+	}
+	// A user list can follow a continuation through an empty page.
+	var items []map[string]any
+	err := pager.All("dns: "+field, func(token string) (string, error) {
+		page, next, err := fetch(ctx, token)
 		items = append(items, page...)
-		return next, nil
+		return next, err
 	})
 	if err != nil {
 		return nil, err

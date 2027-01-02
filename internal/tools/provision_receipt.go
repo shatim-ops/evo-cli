@@ -18,6 +18,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -274,7 +275,7 @@ func listProvisionVMs(ctx context.Context, r *Registry, project string) (vms []p
 	if !ok || t.Handler == nil {
 		return nil, false, false
 	}
-	listCtx := provision.WithCompleteList(ctx)
+	listCtx := pager.InventoryRead(ctx)
 	if project != "" {
 		listCtx = withCallProject(listCtx, project)
 	}

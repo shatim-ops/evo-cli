@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -231,39 +232,23 @@ func (s *Registry) handleVMHistory(ctx context.Context, args map[string]any) (st
 		return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("This Compute client cannot read VM tasks.", "Этот клиент Compute не поддерживает чтение задач ВМ."), "")), true
 	}
 	const pageSize = 100
-	const maxPages = 32
-	rows := make([]map[string]any, 0)
+	const historyDepth = 32
 	seen := make(map[string]bool)
 	total := -1
-	result := func() map[string]any {
-		return map[string]any{"source": "Compute Tasks", "tasks": rows, "count": len(rows), "partial": false}
-	}
-	failed := func(err error) (string, bool) {
-		if len(rows) == 0 {
-			return errResult(err), true
-		}
-		out := result()
-		out["partial"] = true
-		out["status"] = "partial"
-		return errAnswer(err, out), true
-	}
-	for range maxPages {
-		if err := readCtx.Err(); err != nil {
-			return failed(vmHistoryCtxErr(ctx, readCtx, err))
-		}
-		offset := len(rows)
-		p, err := api.VMTasks(readCtx, eng.Config.ProjectID, vm, offset, pageSize)
+	history, err := pager.CollectHistory(readCtx, historyDepth, func(pageCtx context.Context, offset int) ([]map[string]any, int, error) {
+		p, err := api.VMTasks(pageCtx, eng.Config.ProjectID, vm, offset, pageSize)
 		if err != nil {
-			return failed(vmHistoryCtxErr(ctx, readCtx, err))
+			return nil, 0, err
 		}
 		if !validTaskPage(p, offset, pageSize, total) {
-			return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Inconsistent Compute Tasks pagination.", "Нарушена последовательность страниц задач Compute."), ""))
+			return nil, 0, clierrors.New(clierrors.CodeAPIError, i18n.T("Inconsistent Compute Tasks pagination.", "Нарушена последовательность страниц задач Compute."), "")
 		}
 		total = *p.Total
+		rows := make([]map[string]any, 0, len(p.Items))
 		for _, t := range p.Items {
 			key := strings.ToLower(t.ID)
 			if !strings.EqualFold(t.EntityID, vm) || t.EntityType != "vm" || !isUUID(key) || seen[key] || t.Created.IsZero() || strings.TrimSpace(t.Name) == "" || strings.TrimSpace(t.Status) == "" {
-				return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Compute Tasks returned an incomplete, unrelated or repeated task.", "Compute вернул неполную, постороннюю или повторную запись задачи."), ""))
+				return rows, 0, clierrors.New(clierrors.CodeAPIError, i18n.T("Compute Tasks returned an incomplete, unrelated or repeated task.", "Compute вернул неполную, постороннюю или повторную запись задачи."), "")
 			}
 			seen[key] = true
 			row := map[string]any{"id": t.ID, "action": t.Name, "state": t.Status, "created_time": t.Created}
@@ -272,11 +257,26 @@ func (s *Registry) handleVMHistory(ctx context.Context, args map[string]any) (st
 			}
 			rows = append(rows, row)
 		}
-		if len(rows) == total {
-			return toJSON(result()), false
+		next := offset + len(rows)
+		if next == total {
+			next = 0
 		}
+		return rows, next, nil
+	})
+	if err != nil {
+		err = vmHistoryCtxErr(ctx, readCtx, err)
+	} else if history.LimitHit {
+		err = clierrors.New(clierrors.CodeAPIError, i18n.T("Compute Tasks page limit reached.", "Достигнут предел числа страниц задач Compute."), "")
 	}
-	return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Compute Tasks page limit reached.", "Достигнут предел числа страниц задач Compute."), ""))
+	if err != nil && len(history.Items) == 0 {
+		return errResult(err), true
+	}
+	out := map[string]any{"source": "Compute Tasks", "tasks": history.Items, "count": len(history.Items), "partial": history.Truncated}
+	if err != nil {
+		out["status"] = "partial"
+		return errAnswer(err, out), true
+	}
+	return toJSON(out), false
 }
 
 func vmHistoryCtxErr(caller, read context.Context, err error) error {

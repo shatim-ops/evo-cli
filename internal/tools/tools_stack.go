@@ -795,7 +795,7 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 	if !ok {
 		return "", nil
 	}
-	res, err := s.callTool(provision.WithCompleteList(ctx), f.list, f.args)
+	res, err := s.callTool(pager.InventoryRead(ctx), f.list, f.args)
 	if err != nil {
 		return "", err
 	}
@@ -1040,7 +1040,7 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 	if st.AmbiguousOutcome && st.ResourceID == "" {
 		return "", ""
 	}
-	res, err := s.callTool(provision.WithCompleteList(ctx), f.list, f.args)
+	res, err := s.callTool(pager.InventoryRead(ctx), f.list, f.args)
 	if err != nil {
 		if st.ResourceID == "" {
 			st.UnknownOutcome = true
@@ -3287,7 +3287,7 @@ func (s *Registry) stackVMGone(ctx context.Context, project, id string) bool {
 	if err != nil || authorize(ctx, eng) != nil {
 		return false
 	}
-	vms, err := eng.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), project)
+	vms, err := eng.Cloud.ListVMsInProject(pager.InventoryRead(ctx), project)
 	if err != nil {
 		return false
 	}

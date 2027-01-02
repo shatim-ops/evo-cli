@@ -30,8 +30,8 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
-	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/s3"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -1355,7 +1355,7 @@ func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Inten
 	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && activeProject != "" {
 		listArgs["project_id"] = activeProject
 	}
-	listCtx := provision.WithCompleteList(ctx)
+	listCtx := pager.InventoryRead(ctx)
 	if activeProject != "" {
 		listCtx = withCallProject(listCtx, activeProject)
 	}
@@ -4624,7 +4624,7 @@ func (r *Registry) checkListedResourceDetailExt(ctx context.Context, in intent.I
 			ctx = withCallProject(ctx, active)
 		}
 		var complete bool
-		row, complete = observe(ctx, r, in)
+		row, complete = observe(pager.InventoryRead(ctx), r, in)
 		id := stringArg(row, "id")
 		if id == "" || in.AcceptedID != "" && !sameResourceID(id, in.AcceptedID) || recordedVMID != "" && !sameResourceID(id, recordedVMID) {
 			return "", false, "", "", nil, complete && id == "", false
@@ -4698,7 +4698,7 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 	for k, v := range listedCheckArgs(in.Tool) {
 		listArgs[k] = v
 	}
-	listCtx := provision.WithCompleteList(ctx)
+	listCtx := pager.InventoryRead(ctx)
 	text, isErr := h(listCtx, listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
@@ -4896,7 +4896,7 @@ func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (
 	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && in.ProjectID != "" {
 		listArgs["project_id"] = in.ProjectID
 	}
-	text, isErr := t.Handler(provision.WithCompleteList(ctx), listArgs)
+	text, isErr := t.Handler(pager.InventoryRead(ctx), listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
 		return "", false, ""

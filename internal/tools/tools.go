@@ -36,6 +36,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
@@ -4928,7 +4929,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 	}
 	eng.Cloud.SetToken(tok.Value)
-	vms, err := eng.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
+	vms, err := eng.Cloud.ListVMsInProject(pager.InventoryRead(ctx), projectID)
 	if err != nil {
 		return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 	}
@@ -5035,7 +5036,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// (404), so the record, its FIP and port rules are cleaned up as after
 	// a delete; "no VM matching" left the record for status to show forever.
 	// When the target VM is absent from the project list, require both a
-	// complete list envelope (enforced above via WithCompleteList) and valid
+	// complete list envelope (enforced above via InventoryRead) and valid
 	// unique row IDs before treating the target as absent.
 	if target == nil && !s.projectBound {
 		if vmID != "" && !idScan.canConfirmAbsence() {
@@ -5473,7 +5474,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	fipsLoaded := false
 	listFIPs := func() ([]*provision.FloatingIP, error) {
 		if !fipsLoaded {
-			cachedFIPs, cachedFIPErr = eng.Cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+			cachedFIPs, cachedFIPErr = eng.Cloud.ListFloatingIPs(pager.InventoryRead(ctx), projectID)
 			fipsLoaded = true
 		}
 		return cachedFIPs, cachedFIPErr
@@ -6327,7 +6328,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			if ferr == nil && s.projectBound && alreadyGone && fipRec.FloatingIPID != "" {
 				// Under --allow-project, verify the recorded floating IP belongs
 				// to the allowed project before issuing DELETE /floating-ips/{id}.
-				fips, lerr := eng.Cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+				fips, lerr := eng.Cloud.ListFloatingIPs(pager.InventoryRead(ctx), projectID)
 				postListFIPS, postListErr, postListChecked = fips, lerr, true
 				if lerr != nil {
 					ferr = lerr

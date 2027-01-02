@@ -15,6 +15,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
@@ -57,7 +58,7 @@ func FindCreatedVMChecked(ctx context.Context, cloud CloudAPI, projectID, name s
 }
 
 func findCreatedVM(ctx context.Context, cloud CloudAPI, projectID, name string, since time.Time, description ...string) (*VM, error) {
-	vms, err := cloud.ListVMsInProject(WithCompleteList(ctx), projectID)
+	vms, err := cloud.ListVMsInProject(pager.InventoryRead(ctx), projectID)
 	if err != nil {
 		return nil, err
 	}

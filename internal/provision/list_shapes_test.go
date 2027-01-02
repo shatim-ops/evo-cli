@@ -11,7 +11,23 @@ import (
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
+
+func TestInventoryReadBackupsKeepsShortArray(t *testing.T) {
+	srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/backups" || r.URL.Query().Has("statuses") {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		io.WriteString(w, `[{"id":"one"}]`)
+	})
+	defer srv.Close()
+	ctx := Narrowed(t.Context(), "/api/v1/backups", "statuses", "running")
+	rows, err := adapter.ListBackups(pager.InventoryRead(ctx), "proj")
+	if err != nil || len(rows) != 1 || rows[0]["id"] != "one" {
+		t.Fatalf("short backup array: rows=%v err=%v", rows, err)
+	}
+}
 
 func TestComputeLists_PageShapesAndNullPaginationFields(t *testing.T) {
 	endpoints := []struct {

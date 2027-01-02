@@ -2406,7 +2406,7 @@ func TestDeployApply_ApprovedCreatesEmptyBlocksNewFIPUntilReconfirmed(t *testing
 							// Alive VM without any attached floating IP.
 							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-recovery","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created"}]}`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
-							return consentJSON(http.StatusOK, `{"items":[]}`), nil
+							return consentJSON(http.StatusOK, `{"items":[],"total":0}`), nil
 						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
 							mu.Lock()
 							fipCreates++

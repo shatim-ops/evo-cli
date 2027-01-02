@@ -204,7 +204,7 @@ func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active 
 	if active != "" {
 		ctx = withCallProject(ctx, active)
 	}
-	row, complete = observe(pager.WithStrictEmpty(ctx), r, in)
+	row, complete = observe(pager.InventoryRead(ctx), r, in)
 	if !complete {
 		return "", nil, false
 	}

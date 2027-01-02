@@ -21,6 +21,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -554,7 +555,7 @@ func resolveDeployApplyTargetVM(ctx context.Context, eng *engine.Engine, plan *d
 		}
 		eng.Cloud.SetToken(tok.Value)
 	}
-	vms, verr := eng.Cloud.ListVMsInProject(provision.WithCompleteList(lctx), plan.ProjectID)
+	vms, verr := eng.Cloud.ListVMsInProject(pager.InventoryRead(lctx), plan.ProjectID)
 	if verr != nil {
 		return "", false
 	}
@@ -646,7 +647,7 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	if targetVMID == "" && (len(pendingAttempts) > 0 || forExecute || hasLocalCandidate || len(allMarks) > 0) {
 		// Read the project's VM list at most once under the caller-bounded
 		// context, then match pending deploy attempts and adoptable VMs in memory.
-		vms, verr := eng.Cloud.ListVMsInProject(provision.WithCompleteList(lctx), plan.ProjectID)
+		vms, verr := eng.Cloud.ListVMsInProject(pager.InventoryRead(lctx), plan.ProjectID)
 		if verr == nil {
 			vmListChecked = true
 			for _, a := range pendingAttempts {
@@ -699,7 +700,7 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	fipsLoaded := false
 	loadFIPs := func() ([]*provision.FloatingIP, error) {
 		if !fipsLoaded {
-			fips, listErr = eng.Cloud.ListFloatingIPs(lctx, plan.ProjectID)
+			fips, listErr = eng.Cloud.ListFloatingIPs(pager.InventoryRead(lctx), plan.ProjectID)
 			fipsLoaded = true
 		}
 		if listErr != nil {
