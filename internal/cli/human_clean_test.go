@@ -143,6 +143,7 @@ var humanLocalCommands = map[string]struct {
 	"evo init":                  {true, "interactive menus of zones and images: the world runs no stdin menus. Closes by 1.10"},
 	"evo verify":                {true, "prints what the ports of the deployed app answer: text of the app, not of the cloud, of the same class. Closes by 1.10"},
 	"evo tools call":            {true, "prints the tool's answer as JSON — machine output, as --json, not the human one this test reads"},
+	"evo configure context":     {false, "local settings only, sanitized in both text and JSON by TestConfigureContextSources"},
 	"evo configure list":        {false, "profiles on the disk"},
 	"evo configure delete":      {false, "a profile on the disk"},
 	"evo cleanup":               {false, "a group"},

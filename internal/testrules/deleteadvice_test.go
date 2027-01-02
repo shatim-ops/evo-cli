@@ -32,6 +32,7 @@ var localCommandFiles = map[string][]string{
 	"evo configure":             {"internal/cli/configure.go", "internal/cli/credentials.go"},
 	"evo intent":                {"internal/cli/history_view.go"},
 	"evo intent close":          {"internal/cli/history_view.go", "internal/intent/manual.go", "internal/intent/manual_unix.go", "internal/intent/manual_windows.go", "internal/tools/intent_targets.go"},
+	"evo configure context":     {"internal/cli/configure_context.go"},
 	"evo configure list":        {"internal/cli/configure.go"},
 	"evo configure delete":      {"internal/cli/configure.go"},
 	"evo configure s3":          {"internal/cli/configure_s3.go"},

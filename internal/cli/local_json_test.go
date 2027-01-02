@@ -31,9 +31,10 @@ type localJSONCase struct {
 // localJSONCases: one case for each command of localCommands that answers
 // a call, in the order they run (diag on before diag status).
 var localJSONCases = map[string]localJSONCase{
-	"evo configure":        {args: []string{"--key-id", fakeKeyID, "--secret-stdin", "--project-id", localJSONProject}, stdin: fakeSecret, ok: true},
-	"evo configure list":   {ok: true},
-	"evo configure delete": {args: []string{"other"}, ok: true},
+	"evo configure":         {args: []string{"--key-id", fakeKeyID, "--secret-stdin", "--project-id", localJSONProject}, stdin: fakeSecret, ok: true},
+	"evo configure context": {ok: true},
+	"evo configure list":    {ok: true},
+	"evo configure delete":  {args: []string{"other"}, ok: true},
 	// The profile the test saves first (saveProfile): the S3 keys from its
 	// access key.
 	"evo configure s3": {args: []string{"--tenant-id", "t-1"}, ok: true},

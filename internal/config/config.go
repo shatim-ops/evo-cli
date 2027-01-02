@@ -25,6 +25,8 @@ import (
 type Config struct {
 	// Profile is the name of the profile the values were read from.
 	Profile string `yaml:"-" json:"profile"`
+	// ProfileSettingsFound distinguishes an empty section from a missing one.
+	ProfileSettingsFound bool `yaml:"-" json:"-"`
 
 	// Auth. Never read from the project file: secrets live in
 	// credentials.yaml or the environment only.
@@ -138,9 +140,13 @@ type Options struct {
 	ProjectFile string
 	// Flags maps Config field names to values set via CLI flags.
 	Flags map[string]any
-	// SkipCredentials resolves local module targets without opening
+	// SkipCredentials resolves local settings without opening
 	// credentials.yaml or reading access keys from the environment.
 	SkipCredentials bool
+	// AllowMissingSettings lets a local inspection report a missing profile
+	// and still resolve project, environment and flag overrides. Only used
+	// with SkipCredentials. Module target selection remains strict.
+	AllowMissingSettings bool
 }
 
 // DefaultTimeout is how many seconds deploy, evo vm create and MCP
@@ -252,7 +258,8 @@ func resolve(opts Options) (Config, map[string]string, error) {
 	cfg.Profile = name
 
 	// Layer 1: profile from $CONFIG/evo.
-	if err := applyProfile(&cfg, name, explicit, opts.SkipCredentials, origins); err != nil {
+	requireProfile := explicit && !(opts.SkipCredentials && opts.AllowMissingSettings)
+	if err := applyProfile(&cfg, name, requireProfile, opts.SkipCredentials, origins); err != nil {
 		return Config{}, nil, err
 	}
 
@@ -477,7 +484,7 @@ var ErrProfileSettings = i18n.Err(
 	"Для выбранного профиля нужен раздел в config.yaml. Создайте его через evo configure или evo login.")
 
 // applyProfile merges config.yaml and credentials.yaml entries of profile.
-func applyProfile(cfg *Config, name string, explicit, skipCredentials bool, origins map[string]string) error {
+func applyProfile(cfg *Config, name string, required, skipCredentials bool, origins map[string]string) error {
 	settings, err := readSettingsFile()
 	if err != nil {
 		return err
@@ -493,9 +500,10 @@ func applyProfile(cfg *Config, name string, explicit, skipCredentials bool, orig
 	}
 
 	p, hasSettings := settings.Profiles[name]
+	cfg.ProfileSettingsFound = hasSettings
 	c, hasCreds := creds.Profiles[name]
 	if !hasSettings && !hasCreds {
-		if explicit {
+		if required {
 			if Dir() == "" {
 				return NoConfigDir()
 			}

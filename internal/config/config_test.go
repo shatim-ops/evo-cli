@@ -387,6 +387,24 @@ func TestResolve_UnknownExplicitProfile(t *testing.T) {
 	}
 }
 
+func TestResolve_MissingSettingsForInspectionOnly(t *testing.T) {
+	isolate(t)
+	opts := Options{Profile: "work", SkipCredentials: true}
+	if _, err := resolveConfig(opts); !stderrors.Is(err, ErrProfileSettings) {
+		t.Fatalf("module target: %v", err)
+	}
+	opts.AllowMissingSettings = true
+	t.Setenv("CLOUDRU_PROJECT_ID", "env-project")
+	cfg, err := resolveConfig(opts)
+	if err != nil || cfg.ProfileSettingsFound || cfg.Profile != "work" || cfg.ProjectID != "env-project" {
+		t.Fatalf("local inspection: %+v, %v", cfg, err)
+	}
+	opts.SkipCredentials = false
+	if _, err := resolveConfig(opts); err == nil {
+		t.Fatal("missing explicit profile accepted for a credentialed call")
+	}
+}
+
 func TestResolve_ProjectFileSecretsIgnored(t *testing.T) {
 	isolate(t)
 	project := filepath.Join(t.TempDir(), ".evo.yaml")

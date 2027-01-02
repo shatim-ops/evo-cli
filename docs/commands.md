@@ -72,6 +72,7 @@
     - [evo completion powershell](#evo-completion-powershell)
     - [evo completion zsh](#evo-completion-zsh)
   - [evo configure](#evo-configure)
+    - [evo configure context](#evo-configure-context)
     - [evo configure delete](#evo-configure-delete)
     - [evo configure list](#evo-configure-list)
     - [evo configure s3](#evo-configure-s3)
@@ -3220,9 +3221,63 @@ evo configure [flags]
 ### SEE ALSO
 
 * [evo](#evo)	 - evo CMCP: консольная утилита и MCP-сервер для ВМ, сетей, k8s, PostgreSQL и deploy compose-проектов
+* [evo configure context](#evo-configure-context)	 - Показать профиль, проект и зону без чтения ключей и обращения к облаку
 * [evo configure delete](#evo-configure-delete)	 - Удалить сохранённый профиль и его токен из кэша
 * [evo configure list](#evo-configure-list)	 - Сохранённые профили
 * [evo configure s3](#evo-configure-s3)	 - Ключи S3 профиля из его ключа доступа и tenant ID
+
+## evo configure context
+
+> Локальная команда: показывает настройки и их источники на этой машине без чтения ключей и обращения к облаку.
+
+Показать профиль, проект и зону без чтения ключей и обращения к облаку
+
+### Synopsis
+
+```text
+Показать выбранный профиль, проект и зону доступности (region).
+Значения флагов имеют приоритет над переменными окружения, затем идут
+настройки из файла проекта и профиля в config.yaml. Команда не меняет
+файлы, не читает ключи и не обращается к облаку.
+```
+
+```
+evo configure context [flags]
+```
+
+### Examples
+
+```
+  evo configure context
+  evo configure context --profile work --json
+```
+
+### Options
+
+```
+  -h, --help          Справка по context
+      --lang string   Язык текстового вывода (ru или en)
+      --zone string   Зона доступности (синоним --region)
+```
+
+### Options inherited from parent commands
+
+```
+      --dry-run                      Показать, что будет создано или удалено (с оценкой цены), и выйти
+      --json                         Вывод в формате JSON
+      --module-token-source string   Источник токена модуля: profile (evo login), file или env (CI) (по умолчанию "profile")
+      --modules string               Экспериментальный каталог подписанных модулей (консольная утилита и MCP stdio)
+      --no-color                     Без цвета
+      --profile string               Профиль с ключом доступа (по умолчанию $CLOUDRU_PROFILE или "default")
+      --project-id string            UUID проекта Cloud.ru (по умолчанию из профиля или $CLOUDRU_PROJECT_ID)
+      --region string                UUID зоны доступности (по умолчанию из профиля или $CLOUDRU_REGION)
+      --verbose                      Подробный журнал
+  -y, --yes                          Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит
+```
+
+### SEE ALSO
+
+* [evo configure](#evo-configure)	 - Ключ доступа, проект и зона по умолчанию для профиля
 
 ## evo configure delete
 
