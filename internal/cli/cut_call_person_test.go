@@ -86,7 +86,7 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 			newProcess()
 			flagJSON, flagDryRun, flagYes = false, false, false
 			tl, _ := newRegistry().Lookup(c.tool.Name)
-			text, _ := tl.Handler(context.Background(), args)
+			text, _ := callWithApproval(tl, context.Background(), args)
 			return text
 		}
 		isNetworkCreate := c.tool.Name == "dns_record_create" || c.tool.Name == "vpc_route_create" || c.tool.Name == "snat_create"

@@ -129,11 +129,12 @@ func TestClusterListAndCreateRequireCompleteHTTPBody(t *testing.T) {
 							return dbaasCreateOK(w, r)
 						}
 						pages++
+						page := (pages-1)%tc.pages + 1
 						token := r.URL.Query().Get("page_token")
 						switch {
-						case pages == 1 && tc.pages == 2 && token == "":
+						case page == 1 && tc.pages == 2 && token == "":
 							io.WriteString(w, `{"clusters":[{"id":"existing-id","name":"existing"}],"next_page_token":"second"}`)
-						case pages == 1 && tc.pages == 1 && token == "", pages == 2 && token == "second":
+						case page == 1 && tc.pages == 1 && token == "", page == 2 && token == "second":
 							body := tc.lastBody
 							if body == "" {
 								body = `{"clusters":[]}`
@@ -166,8 +167,12 @@ func TestClusterListAndCreateRequireCompleteHTTPBody(t *testing.T) {
 						}
 					}
 					result, raw, failed := callNamed(t, reg, service+"_"+action, args)
-					if pages != tc.pages {
-						t.Errorf("read %d cluster pages, want %d", pages, tc.pages)
+					wantPages := tc.pages
+					if action == "create" && !tc.invalid {
+						wantPages *= 2 // Preview and confirmation each check the complete list.
+					}
+					if pages != wantPages {
+						t.Errorf("read %d cluster pages, want %d", pages, wantPages)
 					}
 					if tc.invalid {
 						if !failed || result["reason"] != "API_ERROR" || result["clusters"] != nil || writes != 0 {
@@ -268,10 +273,11 @@ func TestClusterListContract_AllServicesAllForms(t *testing.T) {
 							return dbaasCreateOK(w, r)
 						}
 						pages++
-						if pages > len(tc.pages) {
+						page := (pages-1)%len(tc.pages) + 1
+						if pages > 2*len(tc.pages) {
 							t.Fatalf("extra page %d", pages)
 						}
-						if pages == 2 {
+						if page == 2 {
 							if tok := r.URL.Query().Get("page_token"); tok != "p2" {
 								t.Errorf("page 2 token = %q, want p2", tok)
 							}
@@ -279,7 +285,7 @@ func TestClusterListContract_AllServicesAllForms(t *testing.T) {
 								w.WriteHeader(tc.stat2)
 							}
 						}
-						io.WriteString(w, tc.pages[pages-1])
+						io.WriteString(w, tc.pages[page-1])
 						return true
 					}}
 					args := map[string]any{}
@@ -290,8 +296,12 @@ func TestClusterListContract_AllServicesAllForms(t *testing.T) {
 						}
 					}
 					got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), service+"_"+action, args)
-					if pages != len(tc.pages) {
-						t.Errorf("pages=%d, want %d", pages, len(tc.pages))
+					wantPages := len(tc.pages)
+					if action == "create" && tc.wantErr == "" {
+						wantPages *= 2 // Recheck the name after consent.
+					}
+					if pages != wantPages {
+						t.Errorf("pages=%d, want %d", pages, wantPages)
 					}
 					wantWrites := 0
 					if action == "create" && tc.wantErr == "" {

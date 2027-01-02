@@ -664,6 +664,12 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 	}
 
 	fs := cmd.Flags()
+	if supportsConfirmPreview(t) {
+		addConfirmPreviewFlag(cmd)
+		if hasPreviewToken(t) {
+			_ = fs.MarkHidden("confirm-preview")
+		}
+	}
 	if maxArgs < 0 {
 		// Everything after the fixed arguments belongs to the tool
 		// (kubectl get pods -n x): stop parsing flags at the first argument.
@@ -941,13 +947,18 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		}
 		out[p.Name] = v
 	}
+	if cmd.Flags().Changed("confirm-preview") && flagConfirmPreview == "" {
+		return nil, clerrors.New(clerrors.CodeUsage, i18n.T("Provide a non-empty --confirm-preview value.", "Укажите непустое значение --confirm-preview."), helpHint(cmd))
+	}
 	if flagConfirmPreview != "" {
-		if !hasPreviewToken(t) {
+		if !supportsConfirmPreview(t) {
 			return nil, clerrors.New(clerrors.CodeUsage,
 				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))
 		}
-		out["preview_token"] = flagConfirmPreview
+		if hasPreviewToken(t) {
+			out["preview_token"] = flagConfirmPreview
+		}
 	}
 	var missing []string
 	for _, p := range schemaParams(t) {
@@ -1121,6 +1132,12 @@ func externalFlag(cmd *cobra.Command, p param, name string, secret bool) (any, b
 	}
 	v, err := externalArg(p, flags.Lookup(name).Value.String())
 	return v, true, err
+}
+
+// Process-local create IDs and the provision token cannot be used by a
+// second CLI invocation. Only deploy and deploy_apply persist their tokens.
+func supportsConfirmPreview(t tools.Tool) bool {
+	return t.Decl.RequiresConfirmPreview() || (hasPreviewToken(t) && (t.Name == "deploy" || t.Name == "deploy_apply"))
 }
 
 func hasPreviewToken(t tools.Tool) bool {

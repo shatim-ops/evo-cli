@@ -279,7 +279,7 @@ func TestStates_VMLifecycle_EveryStateOfTheSpecHasAWorld(t *testing.T) {
 				r, _ := faultToolsRegistry(t, cloud)
 				beforeCreates := countCloudCalls(cloud, "CreateVM")
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				text, isErr := r.handlers["provision"](ctx, map[string]any{
+				text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{
 					"name":         "web",
 					"no_public_ip": true,
 					"confirmed":    confirmed,

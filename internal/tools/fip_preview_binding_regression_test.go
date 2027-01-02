@@ -330,7 +330,7 @@ func TestProvisionResume_ExistingPrimaryIfaceFIPWithoutVMRef_NoNewFIPPost(t *tes
 		// Step 1: resume with confirmed=true (against saved PlannedFloatingIP)
 		// detects that the choice changed to reusing existing-iface-fip and
 		// stops with confirmation_required and 0 POST /floating-ips.
-		text1, isErr1 := r.handlers["provision"](context.Background(), map[string]any{
+		text1, isErr1 := r.handlers["provision"](WithConsentSession(t.Context(), "test"), map[string]any{
 			"name":      vmName,
 			"vm_id":     vmID,
 			"confirmed": true,
@@ -348,7 +348,7 @@ func TestProvisionResume_ExistingPrimaryIfaceFIPWithoutVMRef_NoNewFIPPost(t *tes
 		}
 
 		// Step 2: confirm updated preview -> reuses existing IP with 0 POST /floating-ips.
-		text2, isErr2 := r.handlers["provision"](context.Background(), map[string]any{
+		text2, isErr2 := r.handlers["provision"](WithConsentSession(t.Context(), "test"), map[string]any{
 			"name":          vmName,
 			"vm_id":         vmID,
 			"confirmed":     true,
@@ -423,7 +423,7 @@ func TestProvisionResume_ExistingPrimaryIfaceFIPWithoutVMRef_NoNewFIPPost(t *tes
 
 		// Even with confirmed=true, a matching receipt, and non-empty ports,
 		// ambiguous bindings must stop with an error: 0 POST FIP, 0 AttachFIP, 0 SG.
-		text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+		text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 			"name":      vmName,
 			"vm_id":     vmID,
 			"ports":     []any{"80", "443"},
@@ -741,7 +741,7 @@ func TestProvision_InterruptedThenCompletedWithNewPreviewToken_SettlesOldIntent(
 
 	// Step 2: confirmed call #1 is interrupted after POST /vms (leaving an open intent).
 	cloud.failNth("CreateVM", 1, faultLost)
-	_, isErr1 := r.handlers["provision"](context.Background(), map[string]any{
+	_, isErr1 := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 		"name":          "intent-web",
 		"confirmed":     true,
 		"preview_token": tok1,
@@ -773,7 +773,7 @@ func TestProvision_InterruptedThenCompletedWithNewPreviewToken_SettlesOldIntent(
 		t.Fatalf("expected a retry question with the original receipt still open: %s", p2Text)
 	}
 	r2.CutCallAnswered(context.Background(), "provision", map[string]any{"name": "intent-web"}, interrupted)
-	okText, okErr := r2.handlers["provision"](context.Background(), map[string]any{
+	okText, okErr := withTestApproval(r2.handlers["provision"])(context.Background(), map[string]any{
 		"name":               "intent-web",
 		"confirmed":          true,
 		"preview_token":      tok2,
@@ -1333,7 +1333,7 @@ func TestProvision_PinnedAdoptDisappearsBeforeExecute_ZeroCreates(t *testing.T) 
 				t.Fatal(err)
 			}
 
-			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			text, isErr := r.handlers["provision"](WithConsentSession(t.Context(), "test"), map[string]any{
 				"name":           vmName,
 				"no_public_ip":   noPublicIP,
 				"image_metadata": map[string]any{"ssh_key": provisionOwnerKey},
@@ -1655,7 +1655,7 @@ func TestProvision_TwoCallsSameSession_AdoptVMDisappearsBetweenCalls_ZeroCreates
 
 			// Call 1: unconfirmed preview observes the creating VM (adopt action).
 			ownerKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example"
-			t1, isErr1 := r.handlers["provision"](context.Background(), map[string]any{
+			t1, isErr1 := r.handlers["provision"](WithConsentSession(t.Context(), "test"), map[string]any{
 				"name":           vmName,
 				"no_public_ip":   noPublicIP,
 				"image_metadata": map[string]any{"ssh_key": ownerKey},
@@ -1671,7 +1671,7 @@ func TestProvision_TwoCallsSameSession_AdoptVMDisappearsBetweenCalls_ZeroCreates
 			base.mu.Lock()
 			base.vms = nil
 			base.mu.Unlock()
-			t2, isErr2 := r.handlers["provision"](context.Background(), map[string]any{
+			t2, isErr2 := r.handlers["provision"](WithConsentSession(t.Context(), "test"), map[string]any{
 				"name":           vmName,
 				"no_public_ip":   noPublicIP,
 				"image_metadata": map[string]any{"ssh_key": ownerKey},
@@ -2143,7 +2143,7 @@ func TestProvision_PrivateAdoptPreview_HasAdoptingVMIDAndNoPublicIPPromise(t *te
 				t.Fatal(err)
 			}
 
-			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			text, isErr := r.handlers["provision"](WithConsentSession(t.Context(), "test"), map[string]any{
 				"name":           vmName,
 				"no_public_ip":   true,
 				"image_metadata": map[string]any{"ssh_key": provisionOwnerKey},

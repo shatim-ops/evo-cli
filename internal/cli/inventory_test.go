@@ -111,6 +111,9 @@ func positionalNames(args []string) map[string]bool {
 func wantFlags(c specCmd, t tools.Tool) map[string]string {
 	pos := positionalNames(c.Args)
 	want := map[string]string{} // flag → argument
+	if t.Decl.RequiresConfirmPreview() || t.Name == "deploy_apply" {
+		want["confirm-preview"] = "" // CLI consent metadata
+	}
 	for name := range schemaProps(t) {
 		if pos[name] || c.Omit[name] || (rootArgs[name] && c.Rename[name] == "") {
 			continue
@@ -365,7 +368,7 @@ func genInventory() (doc []byte, counts string) {
 	// --- 4. Flags of the commands against the schema ---
 	fmt.Fprintf(&w, "\n## 4. Флаги команд деревьев против схемы инструмента\n\nОжидаемый набор флагов выводится из схемы "+
 		"(snake_case → kebab-case, минус позиционные, Omit и rootArgs, плюс Rename) и сравнивается с флагами команды в дереве cobra. "+
-		"Пусто — расхождений нет.\n\n")
+		"Для команд с межпроцессным подтверждением превью дополнительно проверяется флаг CLI `--confirm-preview`.\n\n")
 	drift, engine := 0, 0
 	for _, c := range specs {
 		if c.Engine {
@@ -402,7 +405,7 @@ func genInventory() (doc []byte, counts string) {
 	}
 	if drift == 0 {
 		counts += fmt.Sprintf("; flags: %d tree commands derived from the schema, %d engine commands", len(specs)-engine, engine)
-		fmt.Fprintf(&w, "Расхождений нет: флаги всех команд деревьев выведены из схемы; флаги команд движка сверяет со схемой TestParity_EngineCommands.\n")
+		fmt.Fprintf(&w, "Расхождений нет. Флаги команд движка сверяет со схемой TestParity_EngineCommands.\n")
 	}
 
 	// --- 5. Russian help ---

@@ -25,7 +25,9 @@ type Decl struct {
 	// StrictVMRef rejects ambiguous VM names and reports VM_NOT_FOUND.
 	StrictVMRef bool
 	// BindCreatePreview pins the resolved placement, settings and price in a consent session.
-	BindCreatePreview bool
+	BindCreatePreview     bool
+	BindTransitionPreview bool
+	Concurrency           Concurrency
 	// Admission selects the source of the project before resolving resources.
 	Admission projectAdmission
 	PlanArg   string
@@ -276,6 +278,31 @@ func (d Decl) ProjectScopedIDs() bool {
 	return true
 }
 
+// BindsPreview requires approval of the resolved plan before execution.
+func (d Decl) BindsPreview() bool { return d.BindCreatePreview || d.BindTransitionPreview }
+
+// RequiresConfirmPreview excludes existing creates and disk_resize from
+// the two-invocation requirement for unattended CLI updates.
+func (d Decl) RequiresConfirmPreview() bool { return d.BindTransitionPreview }
+
+// Derived fields must survive restoration of the original declaration in
+// staticToolTemplates. Also apply them when binding instance declarations.
+func (d Decl) withTransitionFields() Decl {
+	if (d.RequiresConfirmPreview() || d.Concurrency != ConcurrencyNone) && !slices.Contains(d.Untrusted.fields, "diff") {
+		d.Untrusted.fields = append(slices.Clone(d.Untrusted.fields), "diff")
+	}
+	return d
+}
+
+type Concurrency uint8
+
+const (
+	ConcurrencyNone Concurrency = iota
+	ConcurrencyServerCAS
+	ConcurrencySnapshotGuard
+	ConcurrencyUnsafeReplacement
+)
+
 var decls map[string]Decl
 
 // Some planners consult the registry at execution time. Build the table
@@ -284,6 +311,9 @@ func init() {
 	decls = builtinDecls()
 	declareEmbedded(cliSpecs, toolsRU)
 	declareTexts()
+	for name, d := range decls {
+		decls[name] = d.withTransitionFields()
+	}
 	everySendIsAChange = changeIndex(decls)
 }
 
@@ -294,13 +324,13 @@ func declareTexts() {
 		d := decls[name]
 		// Consent fields are handled by the CLI, not generated flags.
 		token := supportsPreviewToken(name)
-		if (d.BindCreatePreview || token) && c.Omit == nil {
+		if (d.BindsPreview() || token) && c.Omit == nil {
 			c.Omit = map[string]bool{}
 		}
 		if token {
 			c.Omit["preview_token"] = true
 		}
-		if d.BindCreatePreview {
+		if d.BindsPreview() && !d.RequiresConfirmPreview() {
 			c.Omit["preview_id"] = true
 			const why = "one-use consent token returned by confirmation_required, not a listable cloud resource"
 			d.IDArgs = append(d.IDArgs, idArg{name: "preview_id", why: why})
@@ -543,7 +573,7 @@ func builtinDecls() map[string]Decl {
 		// as the cloud names them.
 		"disk_attach": {IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}, {name: "vm", why: whyListed, party: partyVM}}, Untrusted: untrustedAnswer{fields: []string{"will_attach", "attached_vms", "result", "disk_state"}}},
 		"disk_detach": {Destructive: true, IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}, {name: "vm", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"will_detach", "attached_vms", "result"}}},
-		"disk_resize": {IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}}, Untrusted: untrustedAnswer{fields: []string{"disk"}}},
+		"disk_resize": {Concurrency: ConcurrencySnapshotGuard, IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}}, Untrusted: untrustedAnswer{fields: []string{"disk"}}},
 		// The VMs a disk is attached to, as the cloud names them: the refusal
 		// of disk_delete (D59) names them for the way out. Names, not the
 		// output of a workload: no note.

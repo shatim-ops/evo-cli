@@ -69,7 +69,7 @@ func TestMCP_NetworkCreateSymlinkReceiptFailsClosed(t *testing.T) {
 				switch loc {
 				case "made_receipt":
 					seedArgs := maps.Clone(tc.args)
-					if tl, _ := s.reg.Lookup(tc.tool); tl.Decl.BindCreatePreview {
+					if tl, _ := s.reg.Lookup(tc.tool); tl.Decl.BindsPreview() {
 						preview, _, _ := callMCPTool(t, s, tc.tool, tc.args)
 						seedArgs["preview_id"] = preview["preview_id"]
 					}

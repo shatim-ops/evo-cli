@@ -164,7 +164,7 @@ func TestBackupCreate_IncompleteSourceRejectedPreCreateAndAfter408(t *testing.T)
 		t.Run(tc.name+"/post_408_repeat_zero_extra_posts", func(t *testing.T) {
 			root := t.TempDir()
 			var posts atomic.Int32
-			var listCalls atomic.Int32
+
 			rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				rec := httptest.NewRecorder()
 				rec.Header().Set("Content-Type", "application/json")
@@ -172,7 +172,7 @@ func TestBackupCreate_IncompleteSourceRejectedPreCreateAndAfter408(t *testing.T)
 				case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/api/v1/disks/"):
 					_, _ = rec.WriteString(`{"id":"` + diskUUIDLower + `","name":"data","size":10,"state":"available","project_id":"` + raProject + `","availability_zone":{"name":"ru.AZ-1"}}`)
 				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/backups":
-					if listCalls.Add(1) == 1 {
+					if posts.Load() == 0 {
 						_, _ = rec.WriteString(`{"items":[],"total":0}`)
 					} else {
 						_, _ = rec.WriteString(`{"items":[` + tc.itemJSON + `],"total":1}`)
@@ -223,7 +223,7 @@ func TestBackupCreate_IncompleteSourceRejectedPreCreateAndAfter408(t *testing.T)
 			// 3. First confirmed repeat after 408 must return interrupted
 			// confirmation_required without will_create, retire the asked intent,
 			// and send 0 new POSTs.
-			m3, text3, isErr3 := callNamed(t, r, "backup_create", map[string]any{
+			m3, text3, isErr3 := callWithoutNewApproval(t, r, "backup_create", map[string]any{
 				"disk_id":   diskUUIDUpper,
 				"name":      "mycopy",
 				"confirmed": true,

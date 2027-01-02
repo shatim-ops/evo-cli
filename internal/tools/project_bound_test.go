@@ -259,6 +259,9 @@ func (f *ownerFake) serve(w http.ResponseWriter, r *http.Request) {
 					"resource_state": map[string]any{"name": "data", "size": 10, "disk_type": map[string]any{"name": "SSD"},
 						"availability_zone": map[string]any{"id": "00000000-0000-4000-8000-0000000000a1", "name": "ru.AZ-1"}}}
 			}
+			if strings.HasPrefix(r.URL.Path, "/api/v1/disks/") {
+				o["size"] = 10
+			}
 			if f.diskOn != "" && strings.HasPrefix(r.URL.Path, "/api/v1/disks/") {
 				o["state"] = "in_use"
 				o["vms"] = []any{map[string]any{"id": f.diskOn, "name": "vm"}}

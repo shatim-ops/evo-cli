@@ -211,6 +211,11 @@ func (a *CloudRuAdapter) ResizeDisk(ctx context.Context, diskID string, sizeGB i
 	if err != nil {
 		return nil, err
 	}
+	return a.ResizeDiskBody(ctx, diskID, body, projectID)
+}
+
+// ResizeDiskBody sends the exact JSON frozen by the consent gate.
+func (a *CloudRuAdapter) ResizeDiskBody(ctx context.Context, diskID string, body []byte, projectID string) (map[string]any, error) {
 	path := fmt.Sprintf("/api/v1/disks/%s", seg(diskID))
 	if projectID != "" {
 		path += "?project_id=" + url.QueryEscape(projectID)

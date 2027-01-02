@@ -11,15 +11,9 @@ import (
 	"testing"
 )
 
-// What disk_create's preview reads beyond the planner's checks (the disk
-// type's limits and the price) is read for the question only
-// (Plan.PreviewOf): the call without consent makes the planner's reads and
-// then the preview's; the call with confirmed=true — which shows no
-// preview — makes the planner's reads and the create, and none of the
-// preview's. Before the gate the preview stood in the branch without
-// confirmed; a planner that built it at once would make its requests on
-// every consented create.
-func TestDiskCreate_PreviewReadsAreForTheQuestionOnly(t *testing.T) {
+// A bound create rechecks the price once on confirmation. The write
+// must see the same reads as the preview, including its lazy pricing.
+func TestDiskCreate_RechecksPreviewReadsOnApproval(t *testing.T) {
 	args := func(confirmed bool) map[string]any {
 		// A type the call names: the preview prices it (a disk of no
 		// known type has no price to read, #2430).
@@ -39,7 +33,7 @@ func TestDiskCreate_PreviewReadsAreForTheQuestionOnly(t *testing.T) {
 
 	made := &faultAPI{}
 	r = budgetAPIRegistry(t, made)
-	text, isErr = r.handlers["disk_create"](context.Background(), args(true))
+	text, isErr = withTestApproval(r.handlers["disk_create"])(context.Background(), args(true))
 	if isErr {
 		t.Fatalf("with consent: %s", text)
 	}
@@ -50,7 +44,7 @@ func TestDiskCreate_PreviewReadsAreForTheQuestionOnly(t *testing.T) {
 		}
 		planned = append(planned, op)
 	}
-	if len(planned) == 0 || len(planned) >= len(previewed) || !slices.Equal(planned, previewed[:len(planned)]) {
-		t.Errorf("the consented create read %v before its write;\nthe preview read %v:\nwant the planner's reads alone — the preview's own reads are not made with consent", planned, previewed)
+	if len(previewed) == 0 || !slices.Equal(planned, append(slices.Clone(previewed), previewed...)) {
+		t.Errorf("reads before write %v, want preview and recheck of %v", planned, previewed)
 	}
 }

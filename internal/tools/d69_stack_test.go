@@ -90,7 +90,7 @@ func TestD69_ProvisionFIPWaitIsInTheBudget(t *testing.T) {
 	r := progressed(budgetComputeRegistry(t, cloud, dir, timings))
 	done := make(chan string, 1)
 	go func() {
-		text, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		text, _ := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 		done <- text
 	}()
 	select {

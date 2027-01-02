@@ -110,11 +110,11 @@ func TestCancel_ProvisionRepeatAfterCancelMakesNoSecondVM(t *testing.T) {
 	defer cancel()
 	cloud := &listingCancelCloud{cancelCloud: &cancelCloud{cancel: cancel}}
 	r, _ := cancelRegistry(t, cloud)
-	if _, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true}); !isErr {
+	if _, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true}); !isErr {
 		t.Fatal("первый вызов не прерван")
 	}
 	cloud.cancel = func() {}
-	text, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, _ := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if cloud.creates != 1 {
 		t.Fatalf("повтор после отмены создал ВМ ещё раз: CreateVM вызван %d раз; ответ: %s", cloud.creates, text)
 	}

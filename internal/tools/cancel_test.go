@@ -165,7 +165,7 @@ func TestCancel_ProvisionAfterCreateNamesAndRecordsVM(t *testing.T) {
 	defer cancel()
 	cloud := &cancelCloud{cancel: cancel}
 	r, dir := cancelRegistry(t, cloud)
-	text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true})
 	if !isErr || !strings.Contains(text, "vm-made") || !strings.Contains(text, `"vm_id": "vm-made"`) {
 		t.Fatalf("ответ не называет ВМ: %s", text)
 	}
@@ -187,7 +187,7 @@ func TestCancel_ProvisionAfterCreateNamesAndRecordsVM(t *testing.T) {
 func TestProvision_CreateFails_ReleasesBootFIP(t *testing.T) {
 	cloud := &cancelCloud{cancel: func() {}, createErr: &provision.StatusError{Status: 422, Body: "quota"}}
 	r, _ := cancelRegistry(t, cloud)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr || !strings.Contains(text, "422") {
 		t.Fatalf("ответ: %s", text)
 	}
@@ -292,7 +292,7 @@ func TestCancel_StackStepInterruptedReconcilesByName(t *testing.T) {
 func TestProvision_FIPQuota_CreatesNothing(t *testing.T) {
 	cloud := &cancelCloud{cancel: func() {}, fipErr: errors.New("403 quota exceeded")}
 	r, _ := cancelRegistry(t, cloud)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr || !strings.Contains(text, "quota") {
 		t.Fatalf("ответ: %s", text)
 	}
@@ -327,7 +327,7 @@ func TestProvision_StateNotWritable_Warns(t *testing.T) {
 		mu.Unlock()
 		cancel()
 	}
-	text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true})
 	mu.Lock()
 	err := setupErr
 	didRun := ran
@@ -389,7 +389,7 @@ func testProvisionErrorState(t *testing.T, status string) {
 		}, nil
 	})
 	r.SetStateDir(dir)
-	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr || !strings.Contains(text, "vm-err") || !strings.Contains(text, "fip-boot") || !strings.Contains(text, "destroy") {
 		t.Fatalf("answer must name the VM, its FIP and destroy: %s", text)
 	}

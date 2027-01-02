@@ -19,7 +19,7 @@ func TestGate_PreviewOfIsBuiltForTheQuestionOnly(t *testing.T) {
 	r := New(nil)
 	built, ran := 0, 0
 	var fail error
-	h := r.gated("k8s_create", func(context.Context, map[string]any) (*Plan, error) {
+	h := r.gated("tg_delete", func(context.Context, map[string]any) (*Plan, error) {
 		return &Plan{
 			PreviewOf: func(context.Context) (map[string]any, error) {
 				built++

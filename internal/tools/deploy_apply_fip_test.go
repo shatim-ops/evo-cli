@@ -801,7 +801,7 @@ func TestPostFallbackFIPDrift_StopsBeforePOST(t *testing.T) {
 			t.Fatalf("initial preview = (%q, %q), want (confirmation_required, %q)", st1, fip1, baseName)
 		}
 
-		driftText, driftErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		driftText, driftErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 		if !driftErr {
 			t.Fatalf("provision proceeded past post-fallback FIP drift: %s", driftText)
 		}
@@ -884,8 +884,8 @@ func TestPreviewSig_EvictedEntryReconfirmsWhileDirectCLIYesProceeds(t *testing.T
 	r, _ := faultToolsRegistry(t, cloud)
 	r.previewMax = 1
 
-	ctxA := WithClientScope(context.Background(), "http:sess-a")
-	ctxB := WithClientScope(context.Background(), "http:sess-b")
+	ctxA := WithConsentSession(WithClientScope(t.Context(), "http:sess-a"), "a")
+	ctxB := WithConsentSession(WithClientScope(t.Context(), "http:sess-b"), "b")
 
 	// Session A previews "web".
 	prevA, _ := r.handlers["provision"](ctxA, map[string]any{"name": "web"})
@@ -899,7 +899,7 @@ func TestPreviewSig_EvictedEntryReconfirmsWhileDirectCLIYesProceeds(t *testing.T
 	}
 
 	// Session A confirms after eviction -> must re-confirm, 0 writes.
-	evictedAns, evictedErr := r.handlers["provision"](ctxA, map[string]any{"name": "web", "confirmed": true})
+	evictedAns, evictedErr := r.handlers["provision"](ctxA, map[string]any{"name": "web", "confirmed": true, "preview_id": decode(t, prevA)["preview_id"]})
 	if !evictedErr || !strings.Contains(evictedAns, "confirmation_required") {
 		t.Fatalf("evicted confirm = (err=%v, %s), want confirmation_required", evictedErr, evictedAns)
 	}
@@ -915,7 +915,7 @@ func TestPreviewSig_EvictedEntryReconfirmsWhileDirectCLIYesProceeds(t *testing.T
 		Yes:     true,
 		Printer: output.NewWithWriter(&buf, output.ModeText, false),
 	})
-	cliAns, cliErr := r.handlers["provision"](cliCtx, map[string]any{"name": "web", "confirmed": true})
+	cliAns, cliErr := withTestApproval(r.handlers["provision"])(cliCtx, map[string]any{"name": "web", "confirmed": true})
 	if cliErr || strings.Contains(cliAns, "confirmation_required") {
 		t.Fatalf("direct CLI --yes failed: (err=%v, %s)", cliErr, cliAns)
 	}
@@ -1421,7 +1421,7 @@ func TestProvisionAndDeploy_ListFloatingIPsFailure_StopsBeforePaidPOST(t *testin
 		if !strings.Contains(prevText, "confirmation_required") {
 			t.Fatalf("provision preview = %s, want confirmation_required", prevText)
 		}
-		errText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+		errText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 		if !isErr {
 			t.Fatalf("confirmed provision with failing ListFloatingIPs unexpectedly succeeded: %s", errText)
 		}

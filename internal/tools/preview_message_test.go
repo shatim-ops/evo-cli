@@ -145,6 +145,11 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 	},
 	// disk_attach and disk_detach find the VM and read the disk's state
 	// before the question (D53): a VM and a settled disk.
+	"disk_resize": func(t *testing.T) string {
+		r := transientDiskRegistry(t, &transientDiskCloud{faultCloud: &faultCloud{}, from: "available"})
+		_, text, _ := callNamed(t, r, "disk_resize", map[string]any{"disk_id": faultDisk, "size_gb": 40})
+		return text
+	},
 	"disk_attach": func(t *testing.T) string {
 		r := transientDiskRegistry(t, &transientDiskCloud{faultCloud: &faultCloud{}, from: "available"})
 		_, text, _ := callNamed(t, r, "disk_attach", diskChanges["disk_attach"])

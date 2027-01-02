@@ -1010,7 +1010,7 @@ func TestBackupRestore_ProvenProjectSettledOnlyInSameProject(t *testing.T) {
 			r.SetStateDir(root)
 
 			// Cut backup_restore: API returns 502 after accepting; noteIntentProject saved projA.
-			_, _ = r.handlers["backup_restore"](context.Background(), map[string]any{
+			_, _ = withTestApproval(r.handlers["backup_restore"])(context.Background(), map[string]any{
 				"backup_id": brBackup, "name": "restored", "wait": false, "confirmed": true,
 			})
 			pending := intent.Pending(dir)

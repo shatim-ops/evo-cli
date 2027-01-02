@@ -86,13 +86,63 @@ func catalogRegistryWithDetail(t testing.TB, detail *provision.ImageDetail) *Reg
 	return r
 }
 
+func testToolHandler(r *Registry, name string) Handler {
+	h := r.handlers[name]
+	if r.declOf(name).BindsPreview() {
+		if name == "provision" {
+			return func(ctx context.Context, args map[string]any) (string, bool) {
+				if args["vm_id"] != nil {
+					return h(ctx, args)
+				}
+				return withTestApproval(h)(ctx, args)
+			}
+		}
+		return withTestApproval(h)
+	}
+	return h
+}
+
+func callWithoutNewApproval(t *testing.T, r *Registry, name string, args map[string]any) (map[string]any, string, bool) {
+	t.Helper()
+	text, failed := r.handlers[name](WithConsentSession(t.Context(), NewEphemeralConsentSession("test")), args)
+	return decode(t, text), text, failed
+}
+
+// withTestApproval models the preview and approval in a single MCP session
+// for tests of execution. Consent tests call the actual handler directly.
+func withTestApproval(h Handler) Handler {
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if args["confirmed"] != true || HasConsentSession(ctx) || args["preview_id"] != nil {
+			return h(ctx, args)
+		}
+		ctx = WithConsentSession(ctx, NewEphemeralConsentSession("test"))
+		text, failed := h(ctx, withoutConsent(args))
+		var preview map[string]any
+		if json.Unmarshal([]byte(text), &preview) != nil || preview["status"] != "confirmation_required" {
+			return text, failed
+		}
+		confirmed := make(map[string]any, len(args)+1)
+		for k, v := range args {
+			confirmed[k] = v
+		}
+		if id, ok := preview["preview_id"].(string); ok {
+			confirmed["preview_id"] = id
+		}
+		return h(ctx, confirmed)
+	}
+}
+
 func callNamed(t *testing.T, r *Registry, name string, args map[string]any) (map[string]any, string, bool) {
 	t.Helper()
 	tl, ok := r.Lookup(name)
 	if !ok {
 		t.Fatalf("no tool %s", name)
 	}
-	text, isErr := tl.Handler(context.Background(), args)
+	h := tl.Handler
+	if tl.Decl.BindsPreview() {
+		h = withTestApproval(h)
+	}
+	text, isErr := h(context.Background(), args)
 	var m map[string]any
 	if err := json.Unmarshal([]byte(text), &m); err != nil {
 		t.Fatalf("not JSON: %s", text)

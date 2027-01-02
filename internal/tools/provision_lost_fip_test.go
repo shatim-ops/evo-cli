@@ -65,7 +65,7 @@ func TestProvision_LostFloatingIP_StopsThenAsks(t *testing.T) {
 	}
 	// The create of the boot address, its answer lost.
 	w.failAt(firstWrite(t, c, "CreateFloatingIP"), faultLost)
-	first, _ := r.handlers["provision"](ctx, c.args)
+	first, _ := withTestApproval(r.handlers["provision"])(ctx, c.args)
 	w.disarm()
 	var a map[string]any
 	_ = json.Unmarshal([]byte(first), &a)
@@ -78,7 +78,7 @@ func TestProvision_LostFloatingIP_StopsThenAsks(t *testing.T) {
 		t.Fatalf("marks %+v (%v), want the mark of %s", sf.LostFloatingIPs, err, name)
 	}
 
-	again, _ := r.handlers["provision"](context.Background(), c.args)
+	again, _ := r.handlers["provision"](WithConsentSession(t.Context(), "retry"), c.args)
 	var q map[string]any
 	_ = json.Unmarshal([]byte(again), &q)
 	in, _ := q["interrupted"].(map[string]any)
@@ -93,7 +93,7 @@ func TestProvision_LostFloatingIP_StopsThenAsks(t *testing.T) {
 	}
 
 	// The question went to the model: with the person's yes the call goes.
-	done, _ := r.handlers["provision"](context.Background(), c.args)
+	done, _ := withTestApproval(r.handlers["provision"])(context.Background(), c.args)
 	var d map[string]any
 	_ = json.Unmarshal([]byte(done), &d)
 	if d["status"] != "ok" || fipCreates() != 2 || vmCreates() != 1 {
@@ -175,6 +175,7 @@ func TestPreviewFloatingIPName_MatchesConfirmedCreateAcrossSeconds(t *testing.T)
 
 			t1 := time.Unix(1792000300, 0)
 			clock.Now = func() time.Time { return t1 }
+			ctx = WithConsentSession(ctx, "test")
 			prevText, _ := r.handlers[tc.tool](ctx, previewArgs)
 			var prev struct {
 				Status  string `json:"status"`
@@ -203,7 +204,11 @@ func TestPreviewFloatingIPName_MatchesConfirmedCreateAcrossSeconds(t *testing.T)
 			}
 
 			clock.Now = func() time.Time { return t1.Add(time.Second) }
-			doneText, isErr := r.handlers[tc.tool](ctx, c.args)
+			approved := maps.Clone(c.args)
+			if id := decode(t, prevText)["preview_id"]; id != nil {
+				approved["preview_id"] = id
+			}
+			doneText, isErr := r.handlers[tc.tool](ctx, approved)
 			if isErr {
 				t.Fatalf("confirmed call error: %s", doneText)
 			}
@@ -321,7 +326,7 @@ func TestPreviewFloatingIPName_ReusesLeftBootFIP(t *testing.T) {
 		t.Fatalf("preview = (status=%q, floating_ip_name=%q), want confirmation_required and %q (%s)", status, fipName, legacyName, prevText)
 	}
 
-	doneText, isErr := r.handlers["provision"](ctx, c.args)
+	doneText, isErr := withTestApproval(r.handlers["provision"])(ctx, c.args)
 	if isErr {
 		t.Fatalf("confirmed provision failed: %s", doneText)
 	}
@@ -414,6 +419,7 @@ func TestPreviewFloatingIPName_ReusesSettledReceipt(t *testing.T) {
 
 			previewArgs := maps.Clone(c.args)
 			delete(previewArgs, "confirmed")
+			ctx = WithConsentSession(ctx, "test")
 			prevText, _ := r.handlers[tc.tool](ctx, previewArgs)
 			if strings.Contains(prevText, `"interrupted"`) {
 				t.Fatalf("preview asked lost-address question although receipt FIP is in cloud: %s", prevText)
@@ -423,7 +429,11 @@ func TestPreviewFloatingIPName_ReusesSettledReceipt(t *testing.T) {
 				t.Fatalf("preview = (status=%q, floating_ip_name=%q), want confirmation_required and %q (%s)", status, gotName, tc.fipName, prevText)
 			}
 
-			doneText, isErr := r.handlers[tc.tool](ctx, c.args)
+			approved := maps.Clone(c.args)
+			if id := decode(t, prevText)["preview_id"]; id != nil {
+				approved["preview_id"] = id
+			}
+			doneText, isErr := r.handlers[tc.tool](ctx, approved)
 			if isErr {
 				t.Fatalf("confirmed %s failed: %s", tc.tool, doneText)
 			}
@@ -486,7 +496,7 @@ func TestProvision_OccupiedBootFIPName_AndUnlisted409StopsBeforeVM(t *testing.T)
 			t.Fatalf("preview = (status=%q, floating_ip_name=%q), want confirmation_required and %q (%s)", status, gotName, wantNext, prevText)
 		}
 
-		doneText, isErr := r.handlers["provision"](ctx, c.args)
+		doneText, isErr := withTestApproval(r.handlers["provision"])(ctx, c.args)
 		if isErr {
 			t.Fatalf("confirmed provision failed: %s", doneText)
 		}
@@ -506,7 +516,7 @@ func TestProvision_OccupiedBootFIPName_AndUnlisted409StopsBeforeVM(t *testing.T)
 		cloud := w.(computeWorld)
 		cloud.failNth("CreateFloatingIP", 1, faultReject)
 
-		text, isErr := r.handlers["provision"](ctx, c.args)
+		text, isErr := withTestApproval(r.handlers["provision"])(ctx, c.args)
 		if !isErr || !strings.Contains(text, "409") {
 			t.Fatalf("provision after 409 FIP conflict: isErr=%v text=%s; want explicit 409 error", isErr, text)
 		}
@@ -568,7 +578,7 @@ func TestProvision_UnnamedPreviewMatchesConfirmedAcrossSeconds(t *testing.T) {
 			}
 
 			clock.Now = func() time.Time { return t1.Add(time.Second) }
-			doneText, isErr := r.handlers["provision"](ctx, args)
+			doneText, isErr := withTestApproval(r.handlers["provision"])(ctx, args)
 			if isErr {
 				t.Fatalf("confirmed unnamed provision failed: %s", doneText)
 			}
@@ -710,7 +720,9 @@ func TestProvision_UnnamedConfirmBindsToPreviewedName(t *testing.T) {
 	previewArgs := maps.Clone(args)
 	delete(previewArgs, "confirmed")
 
+	ctx = WithConsentSession(ctx, "test")
 	prevText, _ := r.handlers["provision"](ctx, previewArgs)
+	args["preview_id"] = decode(t, prevText)["preview_id"]
 	status, prevVM, prevFIP := previewFloatingIPName(t, prevText)
 	if status != "confirmation_required" || prevVM != "evo-vm" || prevFIP != "fip-evo-vm-boot" {
 		t.Fatalf("initial preview = (%q, %q, %q), want (confirmation_required, evo-vm, fip-evo-vm-boot)", status, prevVM, prevFIP)
@@ -736,6 +748,7 @@ func TestProvision_UnnamedConfirmBindsToPreviewedName(t *testing.T) {
 	}
 
 	// Approving the updated preview succeeds with the updated names.
+	args["preview_id"] = decode(t, staleText)["preview_id"]
 	doneText, doneErr := r.handlers["provision"](ctx, args)
 	if doneErr {
 		t.Fatalf("confirmed call after updated preview failed: %s", doneText)
@@ -791,7 +804,7 @@ func TestProvision_ContinueCreatingVM_PreviewMatchesPostFloatingIPName(t *testin
 		t.Fatalf("expected adopts in preview: %s", prevText)
 	}
 
-	doneText, isErr := r.handlers["provision"](ctx, c.args)
+	doneText, isErr := withTestApproval(r.handlers["provision"])(ctx, c.args)
 	if isErr {
 		t.Fatalf("confirmed continued provision failed: %s", doneText)
 	}
@@ -1099,7 +1112,7 @@ func TestProvision_UnnamedSkipsCreatingVMInOtherZone(t *testing.T) {
 		t.Fatalf("preview in zone2 = (%q, %q, %q), want (confirmation_required, evo-vm-2, fip-evo-vm-2-boot): %s", status, prevVM, prevFIP, prevText)
 	}
 
-	doneText, isErr := r.handlers["provision"](context.Background(), map[string]any{"region": zone2ID, "confirmed": true})
+	doneText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"region": zone2ID, "confirmed": true})
 	if isErr {
 		t.Fatalf("confirmed unnamed provision in zone2 failed: %s", doneText)
 	}
@@ -1158,7 +1171,8 @@ func TestPreview_ListFloatingIPsTimeoutMarksUncheckedAndReconfirmsOnDrift(t *tes
 	})
 	r.SetStateDir(dir)
 
-	prevText, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web"})
+	ctx := WithConsentSession(t.Context(), "test")
+	prevText, _ := r.handlers["provision"](ctx, map[string]any{"name": "web"})
 	if checked, ok := previewFloatingIPNameChecked(t, prevText); !ok || checked {
 		t.Fatalf("preview floating_ip_name_checked = (val=%v, present=%v), want (false, true): %s", checked, ok, prevText)
 	}
@@ -1168,7 +1182,7 @@ func TestPreview_ListFloatingIPsTimeoutMarksUncheckedAndReconfirmsOnDrift(t *tes
 	}
 
 	// Second call has confirmed=true, but ListFloatingIPs now shows base taken.
-	driftText, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	driftText, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true, "preview_id": decode(t, prevText)["preview_id"]})
 	if !isErr {
 		t.Fatalf("confirmed call proceeded on drifted floating IP name: %s", driftText)
 	}
@@ -1183,7 +1197,7 @@ func TestPreview_ListFloatingIPsTimeoutMarksUncheckedAndReconfirmsOnDrift(t *tes
 	}
 
 	// Approving the updated preview succeeds with wantNext.
-	doneText, doneErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	doneText, doneErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if doneErr {
 		t.Fatalf("confirmed call after updated preview failed: %s", doneText)
 	}
@@ -1347,7 +1361,8 @@ func TestProvision_UpfrontFIPRefused400_WaitFalse_ContinuePreservesAgreedFIP(t *
 		r, dir := faultToolsRegistryOver(t, cloud)
 
 		// 1. Initial preview agrees on "fip-web-boot".
-		prevText, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web"})
+		ctx := WithConsentSession(t.Context(), "test")
+		prevText, _ := r.handlers["provision"](ctx, map[string]any{"name": "web"})
 		st, _, prevFIP := previewFloatingIPName(t, prevText)
 		if st != "confirmation_required" || prevFIP != "fip-web-boot" {
 			t.Fatalf("initial preview = (%q, %q), want (confirmation_required, fip-web-boot): %s", st, prevFIP, prevText)
@@ -1363,7 +1378,7 @@ func TestProvision_UpfrontFIPRefused400_WaitFalse_ContinuePreservesAgreedFIP(t *
 
 		// 2. Confirmed call with wait=false: upfront FIP gets HTTP 400, VM is created,
 		// returns creating with next_args (without preview_token or FloatingIPID).
-		createText, isErr := r.handlers["provision"](context.Background(), map[string]any{
+		createText, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 			"name":          "web",
 			"confirmed":     true,
 			"preview_token": tok1,

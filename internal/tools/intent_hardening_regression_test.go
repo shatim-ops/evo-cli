@@ -311,7 +311,7 @@ func TestK8sCreate_HTTP202_ValidAndUnsupportedShapes(t *testing.T) {
 			t.Fatalf("expected 1 open intent preserving protection, got %d", len(intent.Pending(intent.Dir(root))))
 		}
 		// Repeat without explicit fresh approval must not send a second POST.
-		_, text2, isErr2 := callNamed(t, r, "k8s_create", args)
+		_, text2, isErr2 := callWithoutNewApproval(t, r, "k8s_create", args)
 		if posts.Load() != 1 {
 			t.Fatalf("unsupported 202 repeat sent %d POSTs, want 1 (err=%v text=%s)", posts.Load(), isErr2, text2)
 		}
@@ -1620,7 +1620,7 @@ func TestK8sHTTP202_StrictDoneAndInvalidResourceID(t *testing.T) {
 				if len(intent.Pending(intent.Dir(root))) != 1 {
 					t.Fatalf("expected 1 open intent, got %d", len(intent.Pending(intent.Dir(root))))
 				}
-				m2, text2, isErr2 := callNamed(t, r, tool, argsFor())
+				m2, text2, isErr2 := callWithoutNewApproval(t, r, tool, argsFor())
 				if !isErr2 || m2["status"] != "confirmation_required" || posts.Load() != 1 {
 					t.Fatalf("call 2 want confirmation_required with 1 POST, got posts=%d err=%v text=%s", posts.Load(), isErr2, text2)
 				}
@@ -1659,7 +1659,7 @@ func TestK8sHTTP202_StrictDoneAndInvalidResourceID(t *testing.T) {
 					t.Fatalf("invalid resourceId was persisted into journal: %+v", line)
 				}
 			}
-			m2, text2, isErr2 := callNamed(t, r, tool, argsFor())
+			m2, text2, isErr2 := callWithoutNewApproval(t, r, tool, argsFor())
 			if isErr2 || m2["status"] != "waiting" || m2["repeat_of"] == nil || posts.Load() != 1 || opGets.Load() != 1 {
 				t.Fatalf("repeat want waiting+repeat_of with 1 POST and 1 op GET, got posts=%d opGets=%d err=%v text=%s", posts.Load(), opGets.Load(), isErr2, text2)
 			}

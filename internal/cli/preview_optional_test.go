@@ -196,6 +196,7 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			}
 			end = done
 		}
+		ctx := tools.WithConsentSession(context.Background(), tools.NewEphemeralConsentSession("test"))
 		call := func(confirmed bool) (string, []string) {
 			args := copyArgs(full)
 			if confirmed {
@@ -204,7 +205,7 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			fake.reset()
 			newProcess()
 			flagJSON, flagDryRun, flagYes = false, false, false
-			text, _ := tl.Handler(context.Background(), args)
+			text, _ := tl.Handler(ctx, args)
 			return text, fake.takeWrites()
 		}
 		preview, before := call(false)

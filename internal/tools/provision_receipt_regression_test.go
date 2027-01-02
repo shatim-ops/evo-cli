@@ -339,7 +339,7 @@ func TestProvisionRetry_BlocksDuplicateCreateWhileListEmpty(t *testing.T) {
 	}
 
 	// Step 1: initial create loses the POST response; VM is accepted but hidden in vm_list.
-	text1, isErr1 := r.handlers["provision"](context.Background(), baseArgs(projA, "vm-lost"))
+	text1, isErr1 := withTestApproval(r.handlers["provision"])(context.Background(), baseArgs(projA, "vm-lost"))
 	if !isErr1 || answerReason(text1) != clierrors.CodeAPIUnreachable {
 		t.Fatalf("initial lost create: err=%v %s", isErr1, text1)
 	}
@@ -358,7 +358,7 @@ func TestProvisionRetry_BlocksDuplicateCreateWhileListEmpty(t *testing.T) {
 	cloud.mu.Unlock()
 
 	// Step 2: repeat with original confirmed=true while vm_list is still empty -> MUST stop, POST stays 1.
-	text2, isErr2 := r.handlers["provision"](context.Background(), baseArgs(projA, "vm-lost"))
+	text2, isErr2 := withTestApproval(r.handlers["provision"])(context.Background(), baseArgs(projA, "vm-lost"))
 	var m2 map[string]any
 	_ = json.Unmarshal([]byte(text2), &m2)
 	interrupted, _ := m2["interrupted"].(map[string]any)
@@ -372,7 +372,7 @@ func TestProvisionRetry_BlocksDuplicateCreateWhileListEmpty(t *testing.T) {
 	}
 
 	// Step 3: a second blind replay with confirmed=true (still no retry_confirmation) must ALSO stop, POST stays 1.
-	text3, isErr3 := r.handlers["provision"](context.Background(), baseArgs(projA, "vm-lost"))
+	text3, isErr3 := withTestApproval(r.handlers["provision"])(context.Background(), baseArgs(projA, "vm-lost"))
 	if !isErr3 || answerStatus(text3) != "confirmation_required" || cloud.posts() != 1 {
 		t.Fatalf("second blind retry must still stop with posts=1, got err=%v posts=%d %s", isErr3, cloud.posts(), text3)
 	}
@@ -381,7 +381,7 @@ func TestProvisionRetry_BlocksDuplicateCreateWhileListEmpty(t *testing.T) {
 	}
 
 	// Step 4: same VM name in another project is NOT blocked by project A's receipt.
-	textOtherProj, isErrOtherProj := r.handlers["provision"](context.Background(), baseArgs(projB, "vm-lost"))
+	textOtherProj, isErrOtherProj := withTestApproval(r.handlers["provision"])(context.Background(), baseArgs(projB, "vm-lost"))
 	if isErrOtherProj || answerStatus(textOtherProj) != "creating" {
 		t.Fatalf("same VM name in project B should not be blocked by project A receipt: err=%v %s", isErrOtherProj, textOtherProj)
 	}
@@ -392,7 +392,7 @@ func TestProvisionRetry_BlocksDuplicateCreateWhileListEmpty(t *testing.T) {
 	// Step 5: explicit one-use retry_confirmation authorizes one new create in project A and retires the old receipt.
 	retryArgs := baseArgs(projA, "vm-lost")
 	retryArgs["retry_confirmation"] = token
-	textApproved, isErrApproved := r.handlers["provision"](context.Background(), retryArgs)
+	textApproved, isErrApproved := withTestApproval(r.handlers["provision"])(context.Background(), retryArgs)
 	if isErrApproved || answerStatus(textApproved) != "creating" {
 		t.Fatalf("explicitly approved retry failed: err=%v %s", isErrApproved, textApproved)
 	}
@@ -404,7 +404,7 @@ func TestProvisionRetry_BlocksDuplicateCreateWhileListEmpty(t *testing.T) {
 	}
 
 	// Step 6: replaying the already-spent retry_confirmation token is rejected.
-	replayed, isErrReplayed := r.handlers["provision"](context.Background(), retryArgs)
+	replayed, isErrReplayed := withTestApproval(r.handlers["provision"])(context.Background(), retryArgs)
 	if !isErrReplayed || answerStatus(replayed) != "confirmation_required" || cloud.posts() != 3 {
 		t.Fatalf("replayed spent token must be refused without sending POST: err=%v posts=%d %s", isErrReplayed, cloud.posts(), replayed)
 	}
@@ -433,7 +433,7 @@ func TestProvisionRetry_SettlesWhenVMAppearsInList(t *testing.T) {
 		"confirmed": true,
 	}
 
-	_, isErr := r.handlers["provision"](context.Background(), args)
+	_, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	if !isErr || cloud.posts() != 1 || len(intent.Pending(dir)) != 1 {
 		t.Fatalf("expected 1 open receipt and 1 POST, got err=%v posts=%d pending=%+v", isErr, cloud.posts(), intent.Pending(dir))
 	}
@@ -447,7 +447,7 @@ func TestProvisionRetry_SettlesWhenVMAppearsInList(t *testing.T) {
 	}
 	cloud.mu.Unlock()
 
-	text, isErr := r.handlers["provision"](context.Background(), args)
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	if !isErr || answerReason(text) != clierrors.CodeUsage || cloud.posts() != 1 {
 		t.Fatalf("expected USAGE refusal once VM is listed with posts=1, got err=%v posts=%d %s", isErr, cloud.posts(), text)
 	}
@@ -554,7 +554,7 @@ func TestProvisionPollTimeout_PreservesAcceptedIDReceipt(t *testing.T) {
 		"confirmed": true,
 	}
 
-	text, isErr := r.handlers["provision"](context.Background(), args)
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	var m map[string]any
 	_ = json.Unmarshal([]byte(text), &m)
 	vmID := stringArg(m, "vm_id")
@@ -584,7 +584,7 @@ func TestProvisionPollTimeout_PreservesAcceptedIDReceipt(t *testing.T) {
 	cloud.mu.Lock()
 	cloud.hideInList[vmID] = true
 	cloud.mu.Unlock()
-	retryText, retryErr := r.handlers["provision"](context.Background(), args)
+	retryText, retryErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	if !retryErr || cloud.posts() != 1 {
 		t.Fatalf("retry after poll timeout while hidden must stop with posts=1: err=%v posts=%d %s", retryErr, cloud.posts(), retryText)
 	}
@@ -622,7 +622,7 @@ func TestProvisionHeldContinuationPollTimeout_PreservesReceipt(t *testing.T) {
 	})
 	dir := intent.Dir(root)
 
-	firstText, firstErr := r.handlers["provision"](context.Background(), map[string]any{
+	firstText, firstErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 		"name":         "vm-held-timeout",
 		"project_id":   projA,
 		"no_public_ip": true,
@@ -1030,7 +1030,7 @@ func TestProvisionRetry_FailClosedOnCorruptedOrUnreadableReceipt(t *testing.T) {
 				}
 			}
 
-			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{
 				"name":           "new-vm",
 				"no_public_ip":   true,
 				"image_metadata": map[string]any{"public_key": testProvisionReceiptPubKey},
@@ -2751,7 +2751,7 @@ func TestProvisionRetry_UUIDCaseMatrixAndDoctorJournalFoundAndIncompleteList(t *
 		// keep recNameless open (never attributing VM "app" to recNameless), refuse to
 		// create a duplicate VM, and send 0 CreateVM calls.
 		r2, _ := newReg(t, cloud, root, cfg)
-		text, isErr := r2.handlers["provision"](context.Background(), map[string]any{"name": "app", "confirmed": true})
+		text, isErr := withTestApproval(r2.handlers["provision"])(context.Background(), map[string]any{"name": "app", "confirmed": true})
 		if !isErr {
 			t.Fatalf("provision after doctor must refuse duplicate create, got err=%v text=%s", isErr, text)
 		}
@@ -2827,7 +2827,7 @@ func TestProvisionRetry_UUIDCaseMatrixAndDoctorJournalFoundAndIncompleteList(t *
 		}); err != nil {
 			t.Fatal(err)
 		}
-		text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "app-adopt", "confirmed": true})
+		text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "app-adopt", "confirmed": true})
 		if !isErr || !strings.Contains(text, vmUpper) {
 			t.Fatalf("expected existing-VM refusal for mixed-case UUID receipt, got err=%v text=%s", isErr, text)
 		}
@@ -2912,7 +2912,7 @@ func TestProvisionRetry_UUIDCaseMatrixAndDoctorJournalFoundAndIncompleteList(t *
 					t.Fatal(err)
 				}
 
-				text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "app-inc", "confirmed": true})
+				text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "app-inc", "confirmed": true})
 				left := intent.Pending(dir)
 				if tc.wantSettled {
 					if !isErr || len(left) != 0 {

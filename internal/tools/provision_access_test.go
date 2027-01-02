@@ -264,7 +264,7 @@ func TestProvision_AccessFileFollowsTheCreateOutcome(t *testing.T) {
 			}
 			var progress []string
 			ctx := WithProgress(context.Background(), func(line string) { progress = append(progress, line) })
-			text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
+			text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true})
 			res := answerOf(t, text)
 			if fipCalls != 1 || (cloud.creates == 1) != !tc.fipRefused || isErr != (tc.name != "active") {
 				t.Fatalf("unexpected exit: FIP requests %d, VM requests %d, status %v, reason %v", fipCalls, cloud.creates, res["status"], res["reason"])
@@ -316,7 +316,7 @@ func TestProvision_PersonalPasswordWaitsForProofOfCreation(t *testing.T) {
 	cloud := &vmAccessCloud{progressCloud: progressCloud{fields: keyImageFields[2:3], id: faultID(0x41)}, postStatus: 504}
 	r, _ := fastRegistry(t, cloud, provisionCfg)
 	ctx := WithVMAccessMode(context.Background(), VMAccessPersonal)
-	text, failed := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true, "no_public_ip": true})
+	text, failed := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true, "no_public_ip": true})
 	res := answerOf(t, text)
 	pw := cloud.createReq.ImageMetadata["linux_password"]
 	if !failed || pw == "" || strings.Contains(text, pw) || res["vm_id"] != nil || res["access_file"] != nil || res["password"] != nil {
@@ -334,7 +334,7 @@ func TestProvision_ContinuationDiscardsCloudEcho(t *testing.T) {
 			cloud := &vmAccessCloud{progressCloud: progressCloud{fields: keyImageFields[2:3], id: faultID(0x41)}}
 			r, _ := fastRegistry(t, cloud, provisionCfg)
 			args := map[string]any{"name": "web", "confirmed": true, "no_public_ip": true, "wait": false}
-			first, failed := r.handlers["provision"](context.Background(), args)
+			first, failed := withTestApproval(r.handlers["provision"])(context.Background(), args)
 			m := answerOf(t, first)
 			pw := cloud.createReq.ImageMetadata["linux_password"]
 			if failed || pw == "" || m["access_file"] == nil {
@@ -349,7 +349,7 @@ func TestProvision_ContinuationDiscardsCloudEcho(t *testing.T) {
 			}
 			var progress []string
 			ctx := WithProgress(context.Background(), func(line string) { progress = append(progress, line) })
-			response, failed := r.handlers["provision"](ctx, next)
+			response, failed := withTestApproval(r.handlers["provision"])(ctx, next)
 			m = answerOf(t, response)
 			for _, content := range []string{response, strings.Join(progress, "\n")} {
 				if strings.Contains(content, pw) || strings.Contains(content, vmResponseMarker) {
@@ -392,7 +392,7 @@ func TestProvision_RejectsInvalidOwnerKeyBeforeConsent(t *testing.T) {
 					cloud.atFIP = func() { t.Fatal("invalid key reached a floating IP reservation") }
 					r, _ := fastRegistry(t, cloud, provisionCfg)
 					args := map[string]any{"name": "web", "confirmed": confirmed, "image_metadata": map[string]any{"public_key": key}}
-					text, failed := r.handlers["provision"](WithVMAccessMode(context.Background(), mode), args)
+					text, failed := withTestApproval(r.handlers["provision"])(WithVMAccessMode(context.Background(), mode), args)
 					res := answerOf(t, text)
 					hint, _ := res["hint"].(string)
 					if !failed || res["reason"] != "CONFIG_INVALID" || !strings.Contains(hint, "OpenSSH") || cloud.creates != 0 || strings.Contains(text, marker) {
@@ -407,7 +407,7 @@ func TestProvision_RejectsInvalidOwnerKeyBeforeConsent(t *testing.T) {
 			r, _ := fastRegistry(t, cloud, provisionCfg)
 			key := "restrict " + provisionOwnerKey + " " + marker
 			args := map[string]any{"name": "web", "confirmed": false, "image_metadata": map[string]any{"public_key": key}}
-			text, failed := r.handlers["provision"](WithVMAccessMode(context.Background(), mode), args)
+			text, failed := withTestApproval(r.handlers["provision"])(WithVMAccessMode(context.Background(), mode), args)
 			res := answerOf(t, text)
 			if !failed || res["status"] != "confirmation_required" || cloud.creates != 0 {
 				t.Fatalf("modern key with restrict option: refused %t, status %v, reason %v, creates %d", failed, res["status"], res["reason"], cloud.creates)
@@ -447,7 +447,7 @@ func TestProvision_AccessMethodsBeforeConsent(t *testing.T) {
 					meta["linux_password"] = "custom-fixture-password"
 				}
 				args := map[string]any{"name": "web", "confirmed": confirmed, "no_public_ip": tc.private, "image_metadata": meta}
-				text, failed := r.handlers["provision"](WithVMAccessMode(context.Background(), tc.mode), args)
+				text, failed := withTestApproval(r.handlers["provision"])(WithVMAccessMode(context.Background(), tc.mode), args)
 				res := answerOf(t, text)
 				if tc.reject {
 					if !failed || res["reason"] != "CONFIG_INVALID" || fipCalls != 0 || cloud.creates != 0 {
@@ -488,7 +488,7 @@ func TestProvision_NetworkResponsesKeepTheOwnerFile(t *testing.T) {
 			r, dir := fastRegistry(t, cloud, provisionCfg)
 			var progress []string
 			ctx := WithProgress(context.Background(), func(line string) { progress = append(progress, line) })
-			text, failed := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true, "ports": []any{"80"}})
+			text, failed := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true, "ports": []any{"80"}})
 			res := answerOf(t, text)
 			if cloud.creates != 1 || failed != (outcome != "echo") || res["vm_id"] != cloud.vmID() || len(progress) == 0 {
 				t.Fatalf("unexpected result on %s: reason %v, status %v", outcome, res["reason"], res["status"])

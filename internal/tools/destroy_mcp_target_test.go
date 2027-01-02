@@ -24,7 +24,7 @@ import (
 func TestDestroy_ConfirmedWithoutTargetOverMCPIsUsage(t *testing.T) {
 	cloud := &faultCloud{}
 	r, _ := faultToolsRegistry(t, cloud)
-	if text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
+	if text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": true}); isErr {
 		t.Fatalf("provision: %s", text)
 	}
 	if n := len(cloud.liveVMs()); n != 1 {

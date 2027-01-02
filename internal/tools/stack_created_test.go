@@ -84,7 +84,7 @@ func TestStack_DestroyOldOKOutput(t *testing.T) {
 			a := &faultAPI{}
 			r := faultAPIRegistry(t, a)
 			if tc.there {
-				if out, _ := stackCall(t, r, "snat_create", map[string]any{"name": "evo-n", "zone": "ru.AZ-1", "confirmed": true}); out["status"] != "created" {
+				if out, _, _ := callNamed(t, r, "snat_create", map[string]any{"name": "evo-n", "zone": "ru.AZ-1", "confirmed": true}); out["status"] != "created" {
 					t.Fatalf("snat_create: %v", out)
 				}
 			}

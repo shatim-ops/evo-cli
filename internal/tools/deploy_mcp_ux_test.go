@@ -665,7 +665,7 @@ func TestAccessFileExits_AlwaysCarryNote(t *testing.T) {
 					onPoll: func(int) { cancel() },
 				}
 				r, _ := fastRegistry(t, cloud, provisionCfg)
-				text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true, "no_public_ip": true})
+				text, isErr := withTestApproval(r.handlers["provision"])(ctx, map[string]any{"name": "web", "confirmed": true, "no_public_ip": true})
 				if !isErr {
 					t.Fatalf("provision cancel succeeded, want error: %s", text)
 				}
@@ -731,13 +731,13 @@ func TestUntrusted_ProvisionNoPublicIPAndDestroyResources(t *testing.T) {
 		if !config.VMAccessSupported() {
 			// Verify fail-closed refusal without user-supplied password, then
 			// exercise the partial-answer _untrusted contract with an explicit password.
-			refText, refErr := r.handlers["provision"](context.Background(), args)
+			refText, refErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 			if refM := decode(t, refText); !refErr || refM["reason"] != clierrors.CodeConfigInvalid || cloud.createReq.Name != "" {
 				t.Fatalf("Windows must refuse password-file provision with CONFIG_INVALID: err=%v text=%s", refErr, refText)
 			}
 			args["image_metadata"] = map[string]any{"linux_password": "Win-Explicit-Password-1!"}
 		}
-		text, isErr := r.handlers["provision"](context.Background(), args)
+		text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 		if !isErr {
 			t.Fatalf("expected partial error when floating IP attach fails: %s", text)
 		}
@@ -1462,13 +1462,13 @@ func TestProvision_FipLeftAnswerMarksFloatingIPUntrusted(t *testing.T) {
 	r, _ := fastRegistry(t, cloud, provisionCfg)
 	args := map[string]any{"name": "web", "confirmed": true}
 	if !config.VMAccessSupported() {
-		refText, refErr := r.handlers["provision"](context.Background(), args)
+		refText, refErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 		if refM := decode(t, refText); !refErr || refM["reason"] != clierrors.CodeConfigInvalid || cloud.createReq.Name != "" {
 			t.Fatalf("Windows must refuse password-file provision with CONFIG_INVALID: err=%v text=%s", refErr, refText)
 		}
 		args["image_metadata"] = map[string]any{"linux_password": "Win-Explicit-Password-2!"}
 	}
-	text, isErr := r.handlers["provision"](context.Background(), args)
+	text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), args)
 	if !isErr {
 		t.Fatalf("expected error from provision when CreateVM outcome is unknown: %s", text)
 	}

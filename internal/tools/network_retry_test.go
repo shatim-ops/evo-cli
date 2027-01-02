@@ -418,7 +418,7 @@ func TestGatewayChecksInterruptedRecordsUnderTheCreateLock(t *testing.T) {
 		eng.Cloud = provision.NewCloudRuAdapter(&http.Client{Transport: f}, "")
 		return eng, err
 	}
-	out, text, _ := callNamed(t, r, "snat_create", map[string]any{"name": "egress", "confirmed": true})
+	out, text, _ := callWithoutNewApproval(t, r, "snat_create", map[string]any{"name": "egress", "confirmed": true})
 	if !verified || out["interrupted"] == nil {
 		t.Fatalf("missing locked lookup or warning: %s", text)
 	}
@@ -441,7 +441,7 @@ func TestGatewayMarkedButUndelivered(t *testing.T) {
 	r.newEngine = func(over map[string]any) (*engine.Engine, error) {
 		eng, err := build(over)
 		eng.Cloud = provision.NewCloudRuAdapter(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if req.URL.Path == "/api/v1/nat-gateways" && !marked {
+			if req.URL.Path == "/api/v1/nat-gateways" && !marked && confirmAttempted(req.Context()) {
 				// Try the reservation once at the last list and at the first send.
 				probe, cancel := context.WithCancel(req.Context())
 				cancel()
@@ -1167,7 +1167,7 @@ func TestD119_EmptyReadStartingBeforeWindowDoesNotAuthorize(t *testing.T) {
 	now = now.Add(59 * time.Second)
 	mu.Unlock()
 	listStage.Store("crossing")
-	out, text, failed := callNamed(t, r, "snat_create", args)
+	out, text, failed := callWithoutNewApproval(t, r, "snat_create", args)
 	cut, _ := out["interrupted"].(map[string]any)
 	if !failed || out["status"] != "confirmation_required" || out["reason"] != "CONFIRMATION_REQUIRED" ||
 		cut["read_tool"] != "snat_list" || cut["wait_seconds"] != nil || out["preview"] != nil ||
@@ -1177,7 +1177,7 @@ func TestD119_EmptyReadStartingBeforeWindowDoesNotAuthorize(t *testing.T) {
 
 	// Subsequent retry started at 61s sees the live SNAT, persists it in observed/, closes intent, and refuses duplicate creation.
 	listStage.Store("live")
-	out, text, failed = callNamed(t, r, "snat_create", args)
+	out, text, failed = callWithoutNewApproval(t, r, "snat_create", args)
 	if !failed || out["existing_id"] != "00000000-0000-4000-8000-000000000099" || posts.Load() != 1 {
 		t.Fatalf("D119: post-window read should observe live SNAT, posts=%d: %s", posts.Load(), text)
 	}
@@ -1224,7 +1224,7 @@ func TestD119_EmptyReadStartingBeforeWindowDoesNotAuthorize(t *testing.T) {
 	now = now.Add(10 * time.Second)
 	mu.Unlock()
 	listStage.Store("live")
-	out, text, failed = callNamed(t, rEarly, "snat_create", args)
+	out, text, failed = callWithoutNewApproval(t, rEarly, "snat_create", args)
 	if !failed || out["existing_id"] != "00000000-0000-4000-8000-000000000099" || posts.Load() != 3 {
 		t.Fatalf("D119: early read observing live SNAT must settle immediately, posts=%d: %s", posts.Load(), text)
 	}
@@ -2491,7 +2491,7 @@ func TestD119_SNATReadyStateAndStatusForms(t *testing.T) {
 			}
 
 			listed.Store(true)
-			out, text, failed := callNamed(t, r, "snat_create", args)
+			out, text, failed := callWithoutNewApproval(t, r, "snat_create", args)
 			if !failed || out["existing_id"] != gwID || posts.Load() != 1 {
 				t.Fatalf("D119 repeat with %s: posts=%d %s", tc.name, posts.Load(), text)
 			}
@@ -3696,7 +3696,7 @@ func TestNetworkRetryWaitSecondsReflectsSlowListRead(t *testing.T) {
 				i18n.SetLang(lang.code)
 				setNow(baseTime)
 				setListDelay(5 * time.Second)
-				out, text, failed := callNamed(t, r, sc.tool, args)
+				out, text, failed := callWithoutNewApproval(t, r, sc.tool, args)
 				cut, _ := out["interrupted"].(map[string]any)
 				wait, _ := cut["wait_seconds"].(float64)
 				msg := stringArg(out, "message")
@@ -3722,7 +3722,7 @@ func TestNetworkRetryWaitSecondsReflectsSlowListRead(t *testing.T) {
 				i18n.SetLang(lang.code)
 				setNow(baseTime.Add(58 * time.Second))
 				setListDelay(3 * time.Second)
-				out, text, failed := callNamed(t, r, sc.tool, args)
+				out, text, failed := callWithoutNewApproval(t, r, sc.tool, args)
 				cut, _ := out["interrupted"].(map[string]any)
 				msg := stringArg(out, "message")
 				if !failed || out["status"] != "confirmation_required" || out["reason"] != "CONFIRMATION_REQUIRED" ||

@@ -2131,7 +2131,7 @@ func prepareTemplate(t *Tool) {
 	if supportsPreviewToken(t.Name) {
 		declarePreviewToken(*t)
 	}
-	if t.Decl.BindCreatePreview || t.Decl.Irreversible || (t.Decl.External && takesConsent(*t)) {
+	if (t.Decl.BindsPreview() && !t.Decl.RequiresConfirmPreview()) || t.Decl.Irreversible || (t.Decl.External && takesConsent(*t)) {
 		declarePreviewID(*t)
 	}
 	if takesConsent(*t) && t.Decl.PartialConsent == nil {
@@ -2271,6 +2271,7 @@ func (t *Tool) bindDecl() {
 	if reflect.ValueOf(t.Decl).IsZero() {
 		t.Decl = decls[t.Name]
 	}
+	t.Decl = t.Decl.withTransitionFields()
 	t.Group = t.Decl.group(t.Name)
 	t.CLI = t.Decl.CLI
 }

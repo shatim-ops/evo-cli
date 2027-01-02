@@ -133,6 +133,9 @@ func TestCreate_NeverTakesWhatWasThereBefore(t *testing.T) {
 		}
 		args := copyArgsMap(a)
 		args["confirmed"] = true
+		if tl.Decl.BindsPreview() {
+			tl.Handler = withTestApproval(tl.Handler)
+		}
 		text, isErr, pan := contractCall(tl, args, contractCallLimit)
 		writes := contractWrites(rt.take())
 		if pan != "" {

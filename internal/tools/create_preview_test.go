@@ -69,7 +69,7 @@ func TestProvisionPreview_NoProjectRefused(t *testing.T) {
 	r := New(func(map[string]any) (*engine.Engine, error) { return &engine.Engine{}, nil })
 	r.SetStateDir(t.TempDir())
 	for _, confirmed := range []bool{false, true} {
-		text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": confirmed})
+		text, isErr := withTestApproval(r.handlers["provision"])(context.Background(), map[string]any{"name": "web", "confirmed": confirmed})
 		var resp map[string]any
 		if err := json.Unmarshal([]byte(text), &resp); err != nil {
 			t.Fatal(err)

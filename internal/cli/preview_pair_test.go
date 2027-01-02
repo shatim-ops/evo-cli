@@ -55,7 +55,7 @@ func TestPreview_AnotherWriteIsAnotherPreview(t *testing.T) {
 			fake.reset()
 			newProcess()
 			flagJSON, flagDryRun, flagYes = false, false, false
-			text, _ := tl.Handler(context.Background(), args)
+			text, _ := callWithApproval(tl, context.Background(), args)
 			writes := fake.takeWrites()
 			for i := range writes {
 				writes[i] = markers.comparableWrite(t, c.tool.Name, writes[i])
