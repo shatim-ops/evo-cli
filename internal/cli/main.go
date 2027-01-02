@@ -51,7 +51,7 @@ var sshDial = engine.DialSSH
 var isStderrTTY = func() bool { return output.IsTTY(int(os.Stderr.Fd())) }
 
 func isUpdateNoticeExcluded(cmd *cobra.Command) bool {
-	if cmd == nil || cmd.Hidden {
+	if cmd == nil || cmd.Hidden || localReadOnlyCommand(cmd) {
 		return true
 	}
 	// Strip the root binary name ("evo" or "cloudru-vm") and compare full path.
@@ -62,7 +62,7 @@ func isUpdateNoticeExcluded(cmd *cobra.Command) bool {
 	}
 	sub = strings.TrimSpace(sub)
 	switch sub {
-	case "", "mcp", "doctor", "completion", "__complete", "__completeNoDesc",
+	case "", "mcp", "doctor", "completion",
 		"version", "help", "login", "agent setup", "tools call":
 		return true
 	}
@@ -204,7 +204,7 @@ func runContext(ctx context.Context, args []string) int {
 	// refusals, and cancellations before consent never modify legacy files.
 	var migration string
 	var migrationErr error
-	if !isIntentCloseCommand(rootCmd, args) {
+	if !localReadOnly(args) && !isIntentCloseCommand(rootCmd, args) {
 		migration, migrationErr = config.MigrateLegacyDir()
 	}
 	reportMigration := func(cmd *cobra.Command, parseFailed bool) {
@@ -593,7 +593,11 @@ func buildRootCmd(argv []string, builtin func() *tools.Registry) *cobra.Command 
 			}
 			mcp := inMCPCommandTree(cmd)
 			bounded := mcp && cmd.Flags().Changed("allow-project")
+			readOnly := localReadOnlyCommand(cmd)
 			config.SetWarnFunc(func(msg string) {
+				if readOnly {
+					msg = output.SanitizeCell(msg)
+				}
 				if bounded {
 					msg = i18n.T("Ask the operator to check the local configuration.", "Попросите оператора проверить локальные настройки.")
 				}
@@ -606,7 +610,7 @@ func buildRootCmd(argv []string, builtin func() *tools.Registry) *cobra.Command 
 			}
 			// The MCP registry reports pending operations in a tool response
 			// using its own project policy. The CLI scan can also clean up files.
-			if mcp {
+			if mcp || readOnly {
 				return nil
 			}
 			// Manual close must not reconcile unrelated receipts during preflight.

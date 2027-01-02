@@ -106,14 +106,14 @@ func selectsEmbedded(groups []string) bool {
 // can select modules for MCP stdio.
 func earlyModules(root *cobra.Command, args []string) moduleOptions {
 	opts := moduleOptions{source: "profile"}
-	if len(args) > 0 && (args[0] == "__complete" || args[0] == "__completeNoDesc") {
-		args = args[1:]
+	if cmd, rest := probeLocal(args); cmd != nil && cmd.Name() == cobra.ShellCompRequestCmd {
+		args = rest
 	}
 	target, _, _ := root.Find(args)
 	if target == nil {
 		target = root
 	}
-	if inMCPCommandTree(target) || target.CommandPath() == "evo agent setup" || gateway.IsEmbeddedTool(target.Annotations[toolAnnotation]) {
+	if localReadOnlyCommand(target) || inMCPCommandTree(target) || target.CommandPath() == "evo agent setup" || gateway.IsEmbeddedTool(target.Annotations[toolAnnotation]) {
 		return moduleOptions{}
 	}
 	target.InitDefaultHelpFlag()
