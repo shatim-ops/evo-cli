@@ -265,7 +265,7 @@ func (r *Registry) VerifyReadAnswer(ctx context.Context, source string, call map
 		return text
 	}
 	next := stringArg(out, "next_tool")
-	if next != "" {
+	if next != "" && !r.liveModuleFollowUp(ctx, source, call, out, next) {
 		r.answerStep(ctx, source, call, out, next).put(out)
 	}
 	interrupted, _ := out["interrupted"].(map[string]any)
@@ -322,6 +322,37 @@ func (r *Registry) answerStep(ctx context.Context, source string, call, out map[
 		return r.liveCardStep(ctx, next, raw)
 	}
 	return step
+}
+
+// A directory module's declared follow-up is a suggestion for the caller
+// after a confirmed write. It never authorizes an automatic receipt read.
+func (r *Registry) liveModuleFollowUp(ctx context.Context, source string, call, out map[string]any, next string) bool {
+	if out["module_answer"] == nil || r.readOnly {
+		return false
+	}
+	from, ok := r.Lookup(source)
+	op := from.Decl.Op
+	if !ok || !from.Mutating || !from.Decl.External || from.Decl.Embedded || op == nil || op.Kind != "mutation" || op.ReadAfter != next {
+		return false
+	}
+	t, ok := r.Lookup(next)
+	read := t.Decl.Op
+	if !ok || !t.Decl.External || t.Decl.Embedded || t.Mutating || read == nil || (read.Kind != "get" && read.Kind != "list") ||
+		read.Module != op.Module || read.ManifestSHA256 != op.ManifestSHA256 || t.Group != from.Group {
+		return false
+	}
+	status := map[string]string{"create": "created", "update": "updated", "action": "accepted", "delete": "deletion_requested"}
+	if out["status"] != status[op.MutationKind] || out["error"] != nil || out["reason"] != nil ||
+		out["repeat_of"] != nil || out["interrupted"] != nil || out["going_on"] != nil || out["verification_pending"] != nil {
+		return false
+	}
+	raw, _ := out["next_args"].(map[string]any)
+	if stringArg(raw, "project_id") == "" || stringArg(raw, "project_id") != stringArg(call, "project_id") ||
+		read.Kind == "get" && stringArg(raw, "id") != stringArg(out, "id") {
+		return false
+	}
+	args, ok := cleanReadArgs(t, raw)
+	return ok && len(args) == len(raw) && read.ValidateArgs(args) == nil && r.readStepServed(ctx, t, args)
 }
 
 // IDs from a live answer never expand the saved create allowlist.

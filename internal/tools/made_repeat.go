@@ -1052,11 +1052,14 @@ func (r *Registry) madeStepReads(create string, step Tool) bool {
 // Both automatic reads and hints use the same consent and disclosure checks.
 func (r *Registry) stepAvailable(ctx context.Context, t Tool, args map[string]any) bool {
 	partial := t.Name == "k8s_kubectl" || t.Name == "k8s_helm"
-	if NeedsConsent(t, args) || IsSensitive(t) || HasSideEffects(t) ||
-		!partial && (t.Mutating || !t.MCPAnnotations().ReadOnlyHint) {
+	if !partial && (t.Mutating || !t.MCPAnnotations().ReadOnlyHint) {
 		return false
 	}
-	return r.stepServed(ctx, t, args)
+	return r.readStepServed(ctx, t, args)
+}
+
+func (r *Registry) readStepServed(ctx context.Context, t Tool, args map[string]any) bool {
+	return !NeedsConsent(t, args) && !IsSensitive(t) && !HasSideEffects(t) && r.stepServed(ctx, t, args)
 }
 
 func (r *Registry) stepServed(ctx context.Context, t Tool, args map[string]any) bool {
@@ -2106,7 +2109,11 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	t := verified.tool
 	reads := t.Name != ""
 	nextTool, step = t.Name, verified.args
-	if refField == "operation_id" && !operationRead(t) {
+	// A backup receipt can identify the original request by UUID even when
+	// only the cluster's backup list is readable. Keep it in repeat_of alone.
+	backupRef := name == "pg_backup_create" && mc.Next == "pg_operation" && nextTool == "pg_backups" &&
+		ref == stringArg(mc.NextArgs, "operation_id")
+	if refField == "operation_id" && !operationRead(t) && !backupRef {
 		ref = ""
 	}
 	expiredUnknown := expired && !reads

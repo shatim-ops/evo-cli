@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -263,6 +264,12 @@ func TestVerifiedReadStepEmbedded(t *testing.T) {
 		if json.Unmarshal([]byte(got), &out) != nil || out["next_tool"] != read || !strings.Contains(got, raProject) {
 			t.Errorf("%s -> %s: %s", name, read, got)
 		}
+		if tool.Decl.Created.list == read {
+			step, _ := out["next_args"].(map[string]any)
+			if step["project_id"] != raProject || step["name"] != nil {
+				t.Errorf("%s list scope: %s", name, got)
+			}
+		}
 	}
 }
 
@@ -329,7 +336,6 @@ func TestVerifiedReadStepRecoverySelectors(t *testing.T) {
 		call, want   map[string]any
 	}{
 		{"provision", "list_floating_ips", map[string]any{"name": "web-1"}, map[string]any{}},
-		{"wf_app_create", "wf_app_list", map[string]any{"name": "web-1", "project_id": raProject}, map[string]any{"project_id": raProject}},
 		{"dns_record_create", "dns_records", map[string]any{"zone_id": receiptZone, "name": "@"}, map[string]any{"zone_id": receiptZone}},
 		{"k8s_add_nodepool", "k8s_nodepools", map[string]any{"cluster_id": faultK8sCluster, "name": "pool"}, map[string]any{"cluster_id": faultK8sCluster}},
 		{"vm_stop", "vm_get", map[string]any{"name": "web-1"}, map[string]any{"name": "web-1"}},
@@ -380,5 +386,53 @@ func TestVerifiedReadStepDeploymentVM(t *testing.T) {
 		check("vm_stopped", "vm_start", "vm_get", args, "")
 		r.SetServed(func(string) bool { return false })
 		check("vm_stopped", "vm_start", "", args, "")
+	}
+}
+
+func TestVerifiedReadStepModuleFollowUp(t *testing.T) {
+	create, get := sampleMutation("create"), sampleExternalRead()
+	get.Kind, get.Module, get.ManifestSHA256 = "get", create.Module, create.ManifestSHA256
+	r, err := NewWithExternal(nil, []ExternalOp{create, get})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	call := map[string]any{"project_id": sampleProject, "confirmed": true}
+	args := map[string]any{"project_id": sampleProject, "id": "a"}
+	out := map[string]any{"status": "created", "id": "a", "module_answer": map[string]any{"id": "a"}, "next_tool": get.Name, "next_args": args}
+	check := func(ctx context.Context, want bool) {
+		t.Helper()
+		text := r.VerifyReadAnswer(ctx, create.Name, call, toJSON(out))
+		var got map[string]any
+		if json.Unmarshal([]byte(text), &got) != nil || (got["next_tool"] == get.Name) != want || (got["next_args"] != nil) != want {
+			t.Fatal(text)
+		}
+	}
+	check(ctx, true)
+	if step := r.verifiedReadStep(ctx, create.Name, call, get.Name, args); step.tool.Name != "" {
+		t.Fatal("automatic receipt read allowed")
+	}
+	check(WithStepAvailability(ctx, func(Tool, map[string]any) bool { return false }), false)
+	args["project_id"] = raProject
+	check(ctx, false)
+	args["project_id"] = sampleProject
+	out["repeat_of"] = map[string]any{"id": "a"}
+	check(ctx, false)
+	delete(out, "repeat_of")
+	r.SetServed(func(name string) bool { return name != get.Name })
+	check(ctx, false)
+}
+
+func TestVerifiedReadStepRedisFallback(t *testing.T) {
+	for _, served := range []bool{true, false} {
+		r := apiFakeRegistry(t, &apiFake{own: dbaasCreateOK})
+		r.SetServed(func(name string) bool { return served || name != "redis_list" })
+		out, text, failed := callNamed(t, r, "redis_create", map[string]any{"name": "cache", "cpu": 2, "ram": 4, "confirmed": true})
+		args, ok := out["next_args"].(map[string]any)
+		if failed || out["note"] == nil || strings.Contains(text, "redis_operation") ||
+			(out["next_tool"] == "redis_list") != served || ok != served || len(args) != 0 ||
+			slices.Contains(stringList(out["_untrusted"]), "next_args") != served {
+			t.Fatal(text)
+		}
 	}
 }

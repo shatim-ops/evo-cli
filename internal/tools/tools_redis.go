@@ -265,9 +265,16 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 			return lostCreate(ctx, "redis_create", list, i18n.T("Redis cluster", "кластер Redis"), name, willCreate, "redis_get cluster_id", fmt.Errorf(i18n.T("create cluster: %w", "создание кластера: %w"), err))
 		}
 		out := map[string]any{"status": "creating", "operation_id": op.ID, "cluster_id": op.ResourceID,
-			"created": willCreate, "note": i18n.T(fmt.Sprintf("Async (~minutes). Poll redis_operation(operation_id); then redis_get for status READY + redis_hosts. redis_get and redis_list report replicas as hosts per shard, the master included (%d here).", replicas+1),
-				fmt.Sprintf("Асинхронно (несколько минут). %s; %s — до статуса READY и redis_hosts. evo redis get и evo redis list считают реплики хостами шарда вместе с мастером (здесь %d).", cliOpHintRU("redis", op.ID), clusterReadRU("redis", op.ResourceID), replicas+1))}
+			"created": willCreate, "note": i18n.Tf("Redis reports replicas as hosts per shard, including the master (%d here).",
+				"Redis считает реплики хостами шарда вместе с мастером (здесь %d).", replicas+1)}
 		s.goingOn(ctx, out, "redis_operation", op.ID, op.ResourceID, nil)
+		if out["next_tool"] == "redis_operation" {
+			out["next"] = i18n.T("Async (~minutes). Poll redis_operation(operation_id); then redis_get for status READY + redis_hosts.",
+				fmt.Sprintf("Асинхронно (несколько минут). %s; %s — до статуса READY и redis_hosts.", cliOpHintRU("redis", op.ID), clusterReadRU("redis", op.ResourceID)))
+		}
+		if out["next_args"] != nil {
+			cloudText(out, "next_args")
+		}
 		return toJSON(out), false
 	}}, nil
 }
