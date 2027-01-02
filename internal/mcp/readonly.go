@@ -52,7 +52,7 @@ func (s *Server) SetReadOnly() {
 			gated[t.Name] = inner
 			return func(ctx context.Context, args map[string]any) (string, bool) {
 				if tools.NeedsConsent(t, args) {
-					return readOnlyRefusal(t.Name), true
+					return s.reg.WithResourceRead(ctx, t.Name, args, readOnlyRefusal(t.Name)), true
 				}
 				return (*inner)(ctx, args)
 			}

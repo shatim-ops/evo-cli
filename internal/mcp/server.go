@@ -93,6 +93,7 @@ type Server struct {
 	// httpModulesDisabled is monotonic. Relisting or selecting a new
 	// toolset must never re-enable a gateway tool over HTTP.
 	httpModulesDisabled bool
+	httpSecretExport    bool
 
 	// readOnly: SetReadOnly was called. gated holds, per tool, the handler
 	// under its H11 gate: a restriction applied after SetReadOnly (those of
@@ -1046,7 +1047,12 @@ func (s *Server) callHandler(ctx context.Context, h toolHandler, name string, ar
 			text, isErr = tools.ErrResult(err), true
 		}
 	}()
-	return h(ctx, args)
+	ctx = tools.WithStepAvailability(ctx, s.stepAvailable)
+	text, isErr = h(ctx, args)
+	if s.enabled != nil || s.readOnly || s.httpModulesDisabled || isErr {
+		text = s.reg.VerifyReadAnswer(ctx, name, args, text)
+	}
+	return text, isErr
 }
 
 // toolResult wraps a tool's textual output in the MCP tools/call result shape.

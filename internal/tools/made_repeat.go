@@ -34,6 +34,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/secretsent"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -919,7 +920,7 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 			var ok bool
 			verifiedOwner, ok = r.verifySignedOperationReceipt(ctx, mc, mc.Tool, groupOf(opTool), mc.OperationID, eng)
 			if !ok {
-				return safeRetryStop(false), nil, false
+				return r.WithResourceRead(ctx, mc.Tool, createArgs, safeRetryStop(false)), nil, false
 			}
 		}
 	}
@@ -958,6 +959,9 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 		ref["operation_id"] = opID
 		next, args = opTool, map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds}
 		op, _ := r.Lookup(opTool)
+		if !r.canReadOperation(ctx, op.Group, opID) {
+			return r.WithResourceRead(ctx, mc.Tool, createArgs, safeRetryStop(false)), nil, false
+		}
 		// One GET under the interprocess reservation. Waiting for the
 		// operation remains a separate read step.
 		read, bad := op.Handler(context.WithValue(ctx, createReceiptRead{}, true), map[string]any{"operation_id": opID})
@@ -973,7 +977,7 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 				return read, nil, false
 			}
 			result["repeat_of"] = ref
-			nextStep(result, next, args)
+			r.verifiedReadStep(ctx, mc.Tool, createArgs, next, args).put(result)
 			return toJSON(result), nil, false
 		case !bad && stringArg(result, "id") == opID:
 			_, _, failed := opFailure(result["error"])
@@ -997,7 +1001,7 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 		out["resource_status_error"] = clierrors.CodeNotFound
 	}
 	out["repeat_of"] = ref
-	nextStep(out, next, args)
+	r.verifiedReadStep(ctx, mc.Tool, createArgs, next, args).put(out)
 	return toJSON(out), nil, false
 }
 
@@ -1028,13 +1032,8 @@ func ownerMadeKey(key, project, fingerprint string) string {
 	return madeKey(key, []byte(projectscope.Canonical(project)), fingerprint, "")
 }
 
-// madeStepReads tells that step, a read, is one the repeat of create runs
-// from a file of made/: a closed list per create — its declared list, its
-// declared read by id (created.read), or an operation of its group — and
-// none that holds a secret or does something besides (Sensitive,
-// SideEffects: k8s_kubeconfig mints a token). A file of the key of the
-// call still names any tool: another is named, not run, and its answer
-// does not stand for the repeat's (A19-42, #2470; «Риск», 393).
+// madeStepReads limits a receipt to the declared collection, resource
+// read or an operation in the same service.
 func (r *Registry) madeStepReads(create string, step Tool) bool {
 	c, ok := createdOf(create)
 	if !ok || step.Decl.Sensitive || step.Decl.SideEffects != "" {
@@ -1044,7 +1043,105 @@ func (r *Registry) madeStepReads(create string, step Tool) bool {
 		return true
 	}
 	ct, ok := r.Lookup(create)
-	return ok && step.Group == ct.Group && slices.ContainsFunc(step.Decl.IDArgs, func(a idArg) bool { return a.kind == kindOperation })
+	return ok && step.Group == ct.Group && operationRead(step)
+}
+
+// Keep the policy for following a saved step with the receipt allowlist.
+// Both automatic reads and hints use the same consent and disclosure checks.
+func (r *Registry) stepAvailable(ctx context.Context, t Tool, args map[string]any) bool {
+	if t.Handler == nil || t.Mutating || NeedsConsent(t, args) || IsSensitive(t) || HasSideEffects(t) ||
+		!t.MCPAnnotations().ReadOnlyHint || r.served != nil && !r.served(t.Name) {
+		return false
+	}
+	available, _ := ctx.Value(stepAvailabilityKey{}).(func(Tool, map[string]any) bool)
+	return available == nil || available(t, args)
+}
+
+// The declaration of the original call, never a name from a receipt,
+// determines which reads can describe this resource.
+func (r *Registry) readsResource(source, step Tool) bool {
+	d := source.Decl
+	if d.Created.declared() && r.madeStepReads(source.Name, step) || step.Name == d.changeRule().read {
+		return true
+	}
+	if operationRead(step) {
+		return source.Group == step.Group && (source.Mutating || source.Name == step.Name)
+	}
+	if d.Delete.arg != "" {
+		if base, ok := strings.CutSuffix(source.Name, "_delete"); ok && step.Name == base+"_get" {
+			return true
+		}
+		for _, c := range allCreated() {
+			if c.delete == source.Name && (step.Name == c.list || step.Name == c.read) {
+				return true
+			}
+		}
+	}
+	if spec, ok := k8sUpgradeTargetOf(source.Name); ok {
+		return step.Name == spec.readTool
+	}
+	return source.Name == "cert_renew" && step.Name == "cert_get"
+}
+
+// Resource selectors are scalars or flat arrays. An object in a mixed
+// array could otherwise smuggle arbitrary fields through an array schema.
+func readArgument(value any) bool {
+	switch v := value.(type) {
+	case string, bool, int, int64, float64, []string:
+		return true
+	case []any:
+		for _, item := range v {
+			if _, ok := item.(string); !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func cleanReadArgs(t Tool, raw map[string]any) (map[string]any, bool) {
+	args := stepArgs(withoutConsent(raw))
+	delete(args, "retry_confirmation")
+	for key, value := range args {
+		if secretsent.HasRoot(key) && !secretsent.NonSecret(t.Name, key, value) || !readArgument(value) {
+			return nil, false
+		}
+	}
+	required, _ := t.InputSchema["required"].([]string)
+	for _, key := range required {
+		if args[key] == nil || args[key] == "" {
+			return nil, false
+		}
+	}
+	for _, group := range t.Decl.RequiredOneOf {
+		if !slices.ContainsFunc(group, func(k string) bool { return args[k] != nil && args[k] != "" }) {
+			return nil, false
+		}
+	}
+	return args, CheckArgs(t, args) == nil && checkExclusiveStringArgs(t, args) == nil
+}
+
+func (r *Registry) verifiedReadStep(ctx context.Context, source string, call map[string]any, next string, raw map[string]any) VerifiedReadStep {
+	from, known := r.Lookup(source)
+	t, found := r.Lookup(next)
+	if !known || !found || !r.readsResource(from, t) {
+		return VerifiedReadStep{}
+	}
+	args, ok := cleanReadArgs(t, raw)
+	if ok && r.stepAvailable(ctx, t, args) {
+		if !operationRead(t) {
+			return VerifiedReadStep{t, args}
+		}
+		if id, valid := validCloudID(stringArg(args, "operation_id")); valid && r.canReadOperation(ctx, t.Group, id) {
+			args["operation_id"] = id
+			return VerifiedReadStep{t, args}
+		}
+	}
+	if operationRead(t) {
+		return r.resourceReadStep(ctx, source, call)
+	}
+	return VerifiedReadStep{}
 }
 
 // madeByKey tells that the key cur wrote the file of made/ whose key is m:
@@ -1949,79 +2046,36 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		"Предыдущий вызов %s для %s принят платформой (см. repeat_of), его исход ещё неизвестен: второе создание не отправлено; ниже — его ход.",
 		name, quoteCloud(resource))
 	out := map[string]any{"message": said}
-	// The step runs only as a read: the call that repeats has not
-	// consented to anything, whatever the file holds. A step that changes
-	// the resource (disk_attach of disk_create with attach_to) is named,
-	// with no consent, for the caller to take (A19-1, #2418).
+	// Use exactly the same verified step for the one progress read and
+	// the answer. A local file cannot supply a write or an unrelated read.
 	nextTool := mc.Next
 	step := withoutConsent(mc.NextArgs)
-	if strings.HasSuffix(nextTool, "_operation") {
-		if opID, ok := validCloudUUID(firstNonEmptyStr(stringArg(step, "operation_id"), mc.OperationID)); ok {
-			if step == nil {
-				step = map[string]any{}
-			}
-			step["operation_id"] = opID
-		} else if name == "cert_issue_le" {
-			nextTool = "cert_list"
-			step = map[string]any{"name": resource}
-		} else if c, ok := createdOf(name); ok && c.list != "" {
-			if listArgs, ok := listArgsFromCall(c, args, mc.Target); ok {
-				nextTool, step = c.list, listArgs
-			}
-		}
+	if nextTool == "pg_backups" && name == "pg_backup_create" {
+		step = map[string]any{"cluster_id": stringArg(args, "cluster_id")}
 	}
-	if name == "cert_issue_le" && nextTool == "cert_list" && strings.TrimSpace(stringArg(step, "name")) == "" && strings.TrimSpace(resource) != "" {
+	if name == "cert_issue_le" && nextTool == "cert_list" && strings.TrimSpace(stringArg(step, "name")) == "" {
 		step = map[string]any{"name": strings.TrimSpace(resource)}
 	}
-	// A local backup receipt cannot authorize a project-bound server to
-	// poll an operation after restart. Follow the verified parent instead.
-	if name == "pg_backup_create" {
-		if r.projectBound && nextTool == "pg_operation" {
-			owner, known := r.ops.lookup("pg", stringArg(step, "operation_id"))
-			if !known || owner.conflict || owner.project != "" && !owner.matchesContext(ctx, eng, false) {
-				nextTool = "pg_backups"
-			}
+	if strings.HasSuffix(nextTool, "_operation") {
+		opID, _ := validCloudUUID(firstNonEmptyStr(stringArg(step, "operation_id"), mc.OperationID))
+		if step == nil {
+			step = map[string]any{}
 		}
-		if nextTool == "pg_backups" {
-			step = map[string]any{"cluster_id": stringArg(args, "cluster_id")}
-		}
-	}
-	if acceptedCreate(name) && nextTool == asyncCreateOperation(name) && (r.projectBound || mc.KeyFingerprint != makerFingerprint(eng)) {
-		opID := strings.TrimSpace(stringArg(step, "operation_id"))
-		grp := groupOf(nextTool)
-		if owner, ok := r.verifySignedOperationReceipt(ctx, mc, name, grp, opID, eng); ok && projectscope.SameResourceID(mc.OperationID, opID) {
-			if r.projectBound {
-				r.ops.rememberOwner(grp, opID, owner)
-			}
-		} else if _, known := r.ops.lookup(grp, opID); !known || !r.projectBound {
-			if refField == "operation_id" {
-				ref = ""
-			}
-			// A receipt that fails type, group, project, or MAC validation
-			// cannot authorize *_operation after restart in project-bound
-			// mode; fall back to the permitted list read.
-			if name == "cert_issue_le" {
-				nextTool = "cert_list"
-				step = map[string]any{"name": resource}
-			} else if c, ok := createdOf(name); ok && c.list != "" {
-				if listArgs, ok := listArgsFromCall(c, args, mc.Target); ok {
-					nextTool, step = c.list, listArgs
-				}
+		step["operation_id"] = opID
+		// Outside a bound registry a rotated key still needs the signed
+		// receipt before polling an operation recorded under its predecessor.
+		if !r.projectBound && acceptedCreate(name) && nextTool == asyncCreateOperation(name) && mc.KeyFingerprint != makerFingerprint(eng) {
+			if _, valid := r.verifySignedOperationReceipt(ctx, mc, name, groupOf(nextTool), opID, eng); !valid || !sameResourceID(mc.OperationID, opID) {
+				delete(step, "operation_id")
 			}
 		}
 	}
-	t, found := r.Lookup(nextTool)
-	writes := found && (t.Mutating || NeedsConsent(t, step))
-	reads := found && t.Handler != nil && !writes && r.madeStepReads(name, t)
-	switch {
-	case writes:
-		// No consent is told here: the step asks for it with its own
-		// preview («Риск», conclusion 379).
-		out["message"] = said + " " + i18n.Tf("Its next step, %s, needs its own consent: it was not run.",
-			"Его следующему шагу, %s, нужно своё согласие: он не выполнен.", nextTool)
-	case found && !reads:
-		out["message"] = said + " " + i18n.Tf("Its next step, %s, does not read this resource: it was not run.",
-			"Его следующий шаг, %s, не читает этот ресурс: он не выполнен.", nextTool)
+	verified := r.verifiedReadStep(ctx, name, args, nextTool, step)
+	t := verified.tool
+	reads := t.Name != ""
+	nextTool, step = t.Name, verified.args
+	if refField == "operation_id" && !operationRead(t) {
+		ref = ""
 	}
 	expiredUnknown := expired && !reads
 	if reads {
@@ -2154,6 +2208,9 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		out["message"] = i18n.Tf("An earlier %s of %s was taken by the platform (see repeat_of) and exceeded the wait window, but its outcome is still unknown: no second create was sent. Check %s and ask the person whether to create anew.",
 			"Предыдущий вызов %s для %s принят платформой (см. repeat_of) и превысил окно ожидания, но его исход всё ещё неизвестен: второе создание не отправлено. Проверьте %s и спросите человека, создавать ли заново.",
 			name, quoteCloud(resource), nextTool)
+		if !reads {
+			out["message"] = said + " " + i18n.T("No verified read is available. Do not retry the change.", "Нет доступного чтения для проверки. Не повторяйте изменение.")
+		}
 		isErr = true
 	} else if out["status"] == nil {
 		out["status"] = "waiting"
@@ -2163,7 +2220,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		repeatOf[refField] = ref
 	}
 	out["repeat_of"] = repeatOf
-	nextStep(out, nextTool, step)
+	verified.put(out)
 	return toJSON(out), isErr, true
 }
 
@@ -2981,9 +3038,9 @@ func (r *Registry) checkAcceptedDelete(ctx context.Context, in intent.Intent, en
 	}
 	out := map[string]any{arg: id, "status": "deleting", "already_deleting": true, "note": i18n.T("The cloud accepted deletion without an operation ID. Check the resource before trying again.", "Облако приняло удаление без идентификатора операции. Проверьте ресурс перед повторной попыткой.")}
 	if vpcID != "" {
-		nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
+		r.verifiedReadStep(ctx, in.Tool, args, "vpc_routes", map[string]any{"vpc_id": vpcID}).put(out)
 	} else {
-		nextStep(out, strings.TrimSuffix(in.Tool, "_delete")+"_get", args)
+		r.verifiedReadStep(ctx, in.Tool, args, strings.TrimSuffix(in.Tool, "_delete")+"_get", args).put(out)
 	}
 	cloudText(out, arg, "next_args")
 	return toJSON(out), false, true
@@ -3078,12 +3135,8 @@ func (r *Registry) reconcileAcceptedNetwork(ctx context.Context, tool string, ar
 						return r.checkAcceptedDelete(readCtx, in, eng, true)
 					}
 				}
-				if c, ok := createdOf(tool); ok && c.list != "" {
-					if step, ok := listArgsFromCall(c, args, in.Target); ok {
-						fields := map[string]any{"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired, "message": i18n.T("Cannot verify the operation. Check the resource list before making another change.", "Не удалось проверить операцию. Перед следующим изменением проверьте список ресурсов.")}
-						nextStep(fields, c.list, step)
-						return toJSON(fields), true, true
-					}
+				if !privateOnly {
+					return r.WithResourceRead(ctx, tool, args, safeRetryStop(false)), true, true
 				}
 				return safeRetryStop(false), true, true
 			}
@@ -3092,8 +3145,8 @@ func (r *Registry) reconcileAcceptedNetwork(ctx context.Context, tool string, ar
 			}
 		}
 		op, found := r.Lookup(opTool)
-		if !found {
-			return safeRetryStop(false), true, true
+		if !found || !r.canReadOperation(ctx, op.Group, opID) {
+			return r.WithResourceRead(ctx, tool, args, safeRetryStop(false)), true, true
 		}
 		answer, bad := op.Handler(context.WithValue(ctx, createReceiptRead{}, true), map[string]any{"operation_id": opID})
 		if bad {
@@ -3130,7 +3183,7 @@ func (r *Registry) reconcileAcceptedNetwork(ctx context.Context, tool string, ar
 				fields[key] = out.ResourceID
 				cloudText(fields, key)
 			} else {
-				nextStep(fields, decls[tool].Created.list, map[string]any{})
+				r.resourceReadStep(ctx, tool, args).put(fields)
 			}
 			cloudText(fields, "operation_id")
 			return toJSON(fields), false, true
@@ -3140,7 +3193,7 @@ func (r *Registry) reconcileAcceptedNetwork(ctx context.Context, tool string, ar
 			progress["status"] = "deleting"
 			progress["already_deleting"] = true
 		}
-		nextStep(progress, opTool, map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		r.verifiedReadStep(ctx, tool, args, opTool, map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds}).put(progress)
 		return toJSON(progress), false, true
 	}
 	return "", false, false

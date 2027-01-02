@@ -66,7 +66,8 @@ func shortGoingOnLimit(t *testing.T) {
 func TestGoingOn_TheReadOfTheStateIsBounded(t *testing.T) {
 	shortGoingOnLimit(t)
 	g := &goingOnReads{}
-	s := &Registry{handlers: map[string]Handler{
+	s := New(nil)
+	s.handlers = map[string]Handler{
 		"k8s_get": func(ctx context.Context, _ map[string]any) (string, bool) {
 			g.saw(ctx)
 			return `{"error":"not found","reason":"NOT_FOUND"}`, true
@@ -76,9 +77,9 @@ func TestGoingOn_TheReadOfTheStateIsBounded(t *testing.T) {
 			err := g.hang(ctx)
 			return `{"error":"` + err.Error() + `","reason":"` + clierrors.Reason(err) + `"}`, true
 		},
-	}}
-	ans := map[string]any{"id": "pool-1", "operation_id": "op-1"}
-	s.goingOn(context.Background(), ans, "k8s_operation", "op-1", "pool-1", nil)
+	}
+	ans := map[string]any{"id": "pool-1", "operation_id": dnsDeleteOp}
+	s.goingOn(context.Background(), ans, "k8s_operation", dnsDeleteOp, "pool-1", nil)
 	if g.hung {
 		t.Fatal("the read of the state hung past its limit: the answer with the id waited for it")
 	}
@@ -91,8 +92,8 @@ func TestGoingOn_TheReadOfTheStateIsBounded(t *testing.T) {
 
 	// A resource with no read of its own: the read of the list, the same.
 	g = &goingOnReads{}
-	ans = map[string]any{"id": "addon-1", "operation_id": "op-2"}
-	s.goingOn(context.Background(), ans, "k8s_operation", "op-2", "addon-1", func(ctx context.Context) (map[string]any, error) {
+	ans = map[string]any{"id": "addon-1", "operation_id": dnsDeleteOp}
+	s.goingOn(context.Background(), ans, "k8s_operation", dnsDeleteOp, "addon-1", func(ctx context.Context) (map[string]any, error) {
 		g.saw(ctx)
 		return nil, g.hang(ctx)
 	})
@@ -134,20 +135,21 @@ func TestGoingOn_NotFoundAfterACreateIsNotDeleted(t *testing.T) {
 // (Астра, #1924).
 func TestGoingOn_AStateItCannotNameIsSaid(t *testing.T) {
 	stateless := func(context.Context, map[string]any) (string, bool) { return `{"id":"cluster-1","name":"db"}`, false }
-	s := &Registry{handlers: map[string]Handler{"pg_get": stateless}}
+	s := New(nil)
+	s.handlers["pg_get"] = stateless
 	cases := map[string]func(map[string]any){
 		"a read with no state": func(ans map[string]any) {
-			s.goingOn(context.Background(), ans, "pg_operation", "op-1", "cluster-1", nil)
+			s.goingOn(context.Background(), ans, "pg_operation", dnsDeleteOp, "cluster-1", nil)
 		},
 		"a list with no state": func(ans map[string]any) {
-			s.goingOn(context.Background(), ans, "pg_operation", "op-1", "backup-1", func(context.Context) (map[string]any, error) {
+			s.goingOn(context.Background(), ans, "pg_operation", dnsDeleteOp, "backup-1", func(context.Context) (map[string]any, error) {
 				return map[string]any{"id": "backup-1", "name": "b"}, nil
 			})
 		},
-		"no resource id": func(ans map[string]any) { s.goingOn(context.Background(), ans, "pg_operation", "op-1", "", nil) },
+		"no resource id": func(ans map[string]any) { s.goingOn(context.Background(), ans, "pg_operation", dnsDeleteOp, "", nil) },
 	}
 	for name, run := range cases {
-		ans := map[string]any{"operation_id": "op-1"}
+		ans := map[string]any{"operation_id": dnsDeleteOp}
 		run(ans)
 		note, _ := ans["resource_status_note"].(string)
 		low := strings.ToLower(note)

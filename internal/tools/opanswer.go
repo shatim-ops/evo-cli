@@ -247,7 +247,7 @@ func (s *Registry) goingOn(ctx context.Context, ans map[string]any, opTool, opID
 	if _, has := ans["operation_id"]; has {
 		ans["operation_id"] = clean
 	}
-	nextStep(ans, opTool, map[string]any{"operation_id": clean, "wait_seconds": opWaitMaxSeconds})
+	s.freshOperationStep(ctx, ans, opTool, clean)
 	s.goingOnResourceStatus(ctx, ans, opTool, id, listed)
 }
 

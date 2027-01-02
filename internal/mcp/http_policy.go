@@ -195,6 +195,40 @@ func (s *Server) DisableHTTPModules() {
 	s.relist()
 }
 
+var httpBinaries = map[string]string{
+	"k8s_kubectl": "kubectl",
+	"k8s_apply":   "kubectl",
+	"k8s_helm":    "helm",
+}
+
+// stepAvailable checks restrictions that do not remove the entire tool
+// from tools/list. It never calls a handler to test availability.
+func (s *Server) stepAvailable(t tools.Tool, args map[string]any) bool {
+	http := s.vmAccessMode == tools.VMAccessHTTP
+	if s.readOnly && tools.NeedsConsent(t, args) || s.httpModulesDisabled && gatewayTool(t) {
+		return false
+	}
+	if http {
+		if t.Name == "doctor" {
+			return false
+		}
+		if bin := httpBinaries[t.Name]; bin != "" && !binaryAvailable(bin) {
+			return false
+		}
+	}
+	export := !s.readOnly && (!http || s.httpSecretExport)
+	if !export && (t.Name == "secret_value" || t.Name == "cert_private_key" ||
+		t.Name == "k8s_kubeconfig" && tools.BoolArg(args, "embed_token", true)) {
+		return false
+	}
+	if t.Name == "k8s_kubectl" && (http || s.readOnly) {
+		cmd, _ := args["args"].(string)
+		fields := strings.Fields(cmd)
+		return (export || !slices.Contains(fields, "config")) && kubectlCheck(fields, export, httpWording) == nil
+	}
+	return true
+}
+
 // restrictForHTTP adjusts tool handlers for the HTTP transport, as
 // HTTPRestrictions lists (H1–H7, H10; H8 and H12 are in the HTTP handler, H9 in the
 // CLI). A --read-only server has its H3, H6 and H7 already (SetReadOnly)
@@ -207,14 +241,10 @@ func (s *Server) DisableHTTPModules() {
 func (s *Server) restrictForHTTP(allowSecretExport bool) {
 	s.DisableHTTPModules()
 	s.vmAccessMode = tools.VMAccessHTTP
+	s.httpSecretExport = allowSecretExport
 	// H1: kubectl/helm must be installed on the server.
-	needsBinary := map[string]string{
-		"k8s_kubectl": "kubectl",
-		"k8s_apply":   "kubectl",
-		"k8s_helm":    "helm",
-	}
 	for _, tool := range restriction("H1").Tools {
-		bin := needsBinary[tool]
+		bin := httpBinaries[tool]
 		s.restrict("H1", tool, func(next tools.Handler) tools.Handler {
 			return func(ctx context.Context, args map[string]any) (string, bool) {
 				if !binaryAvailable(bin) {

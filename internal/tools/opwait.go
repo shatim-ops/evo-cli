@@ -264,6 +264,11 @@ func stillRunning(m map[string]any, note string) map[string]any {
 // is left out: the next call would be refused for it (D100), and an agent
 // follows next_args to the letter.
 func nextStep(answer map[string]any, tool string, args map[string]any) {
+	answer["next_tool"] = tool
+	answer["next_args"] = stepArgs(args)
+}
+
+func stepArgs(args map[string]any) map[string]any {
 	next := make(map[string]any, len(args))
 	for k, v := range args {
 		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" && slices.Contains(scopeArgs, k) {
@@ -271,8 +276,7 @@ func nextStep(answer map[string]any, tool string, args map[string]any) {
 		}
 		next[k] = v
 	}
-	answer["next_tool"] = tool
-	answer["next_args"] = next
+	return next
 }
 
 // waitReads is what a wait knows of its reads of the resource: when one

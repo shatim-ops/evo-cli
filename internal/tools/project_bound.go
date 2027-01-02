@@ -386,9 +386,12 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		if c.admittedOp != nil {
 			ctx = withAdmittedK8sOperation(ctx, *c.admittedOp)
 		}
+		if t.Mutating {
+			ctx = context.WithValue(ctx, pendingOperationKey{}, true)
+		}
 		text, isErr := next(ctx, args)
 		if t.Mutating && !isErr {
-			if opID := answerOperationID(text); opID != "" {
+			if opID := startedOperationID(text); opID != "" {
 				if c.primary != "" {
 					if eng, err := r.pinnedEngineFor(withCallProject(ctx, c.primary)); err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == c.primary {
 						var saID string
@@ -420,8 +423,11 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 				if own.open.Key != nil {
 					saID = own.open.Key.ServiceAccountID
 				}
-				r.ops.rememberOwner(t.Group, answerOperationID(text), operationOwner{project: c.primary, fingerprint: own.open.KeyFingerprint, saID: saID})
+				r.ops.rememberOwner(t.Group, startedOperationID(text), operationOwner{project: c.primary, fingerprint: own.open.KeyFingerprint, saID: saID})
 			}
+		}
+		if t.Mutating && strings.Contains(text, `_operation"`) {
+			text = r.VerifyReadAnswer(ctx, t.Name, args, text)
 		}
 		return text, isErr
 	}
@@ -1355,6 +1361,16 @@ func (o *operationSet) lookup(group, id string) (operationOwner, bool) {
 	return owner, ok
 }
 
+// A replay reports an earlier operation. Merely returning its diagnostic
+// ID must not establish ownership for a later poll.
+func startedOperationID(text string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(text), &m) != nil || m["repeat_of"] != nil || m["already_deleting"] == true || m["status"] == "waiting" {
+		return ""
+	}
+	return operationIDFromAnswer(m)
+}
+
 // answerOperationID is the operation a tool's answer names: operation_id,
 // or the id of operation (cert_issue_le, cert_renew).
 func answerOperationID(text string) string {
@@ -1362,6 +1378,10 @@ func answerOperationID(text string) string {
 	if json.Unmarshal([]byte(text), &m) != nil {
 		return ""
 	}
+	return operationIDFromAnswer(m)
+}
+
+func operationIDFromAnswer(m map[string]any) string {
 	if id, ok := validCloudID(stringArg(m, "operation_id")); ok {
 		return id
 	}
