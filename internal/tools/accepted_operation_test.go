@@ -329,7 +329,27 @@ func TestAcceptedDeleteOutcomes(t *testing.T) {
 				if name != "vpc_route_delete" {
 					args["wait"] = false
 				}
-				if _, text, bad := callNamed(t, r, name, args); bad || writes != 1 {
+				m, text, bad := callNamed(t, r, name, args)
+				if op == "" && strings.HasPrefix(name, "vpc_") {
+					// A blank ID is an unknown outcome at the VPC client boundary.
+					if !bad || writes != 1 || m["reason"] != clierrors.CodeAPIError || !answerOutcomeUnknown(text) || m["operation_id"] != nil {
+						t.Fatal(writes, text)
+					}
+					if name == "vpc_delete" {
+						for _, absent := range []bool{false, true} {
+							gone = absent
+							report := doctorOnFake(t, r)
+							left := intent.Pending(intent.Dir(root))
+							if writes != 1 || len(left) > 1 || (len(left) == 0) != gone {
+								t.Fatal(len(left), report)
+							}
+						}
+						return
+					}
+					if m["next_tool"] != "vpc_routes" {
+						t.Fatal(text)
+					}
+				} else if bad || writes != 1 {
 					t.Fatal(text)
 				}
 				for _, absent := range []bool{false, true} {
@@ -797,7 +817,7 @@ func TestSettleAcceptedVPCDelete(t *testing.T) {
 
 func TestAcceptedDeleteInitialOutcome(t *testing.T) {
 	for _, tool := range []string{"vpc_delete", "dns_zone_delete", "dns_record_delete"} {
-		for _, scenario := range []string{"done", "no_resource", "other_resource", "wait_false", "pending"} {
+		for _, scenario := range []string{"done", "no_op_id", "placeholder_op_id", "no_resource", "other_resource", "wait_false", "pending"} {
 			t.Run(tool+"/"+scenario, func(t *testing.T) {
 				faultToolsIsolate(t)
 				writes, polls := 0, 0
@@ -807,6 +827,10 @@ func TestAcceptedDeleteInitialOutcome(t *testing.T) {
 						writes++
 						op := map[string]any{"id": receiptOperationID, "done": scenario != "pending", "resourceId": resMine}
 						switch scenario {
+						case "no_op_id":
+							op = map[string]any{"done": true}
+						case "placeholder_op_id":
+							op["id"] = "null"
 						case "no_resource":
 							delete(op, "resourceId")
 						case "other_resource":
@@ -836,10 +860,29 @@ func TestAcceptedDeleteInitialOutcome(t *testing.T) {
 				}
 				dir := intent.Dir(r.StateDir())
 				m, answer, bad := callNamed(t, r, tool, args)
-				if bad || writes != 1 || polls != 0 || m["operation_id"] != receiptOperationID {
+				left := intent.Pending(dir)
+				if writes != 1 || polls != 0 {
 					t.Fatal(writes, polls, answer)
 				}
-				left := intent.Pending(dir)
+				if scenario == "no_op_id" && tool == "vpc_delete" {
+					// The VPC client rejects a missing ID before acceptance.
+					if !bad || m["reason"] != clierrors.CodeAPIError || !answerOutcomeUnknown(answer) || len(left) != 1 || !left[0].Sent || left[0].VerificationPending {
+						t.Fatal(len(left), answer)
+					}
+					return
+				}
+				if bad {
+					t.Fatal(answer)
+				}
+				if scenario == "no_op_id" || scenario == "placeholder_op_id" {
+					if m["status"] != "deleting" || m["operation_id"] != nil || len(left) != 1 || !left[0].VerificationPending || left[0].AcceptedOperation != "" || left[0].AcceptedID != resMine {
+						t.Fatal(len(left), answer)
+					}
+					return
+				}
+				if m["operation_id"] != receiptOperationID {
+					t.Fatal(answer)
+				}
 				if !noWait && scenario != "other_resource" {
 					if m["status"] != "deleted" || len(left) != 0 {
 						t.Fatal(answer)

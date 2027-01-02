@@ -64,7 +64,7 @@ func acceptedDeleteOutcome(ctx context.Context, args map[string]any, w deleteWat
 	if failure := markAccepted(ctx, stringArg(initial, "id"), w.ref); failure != "" {
 		return failure, true
 	}
-	if initial["done"] == true {
+	if _, ok := validCloudUUID(w.opID); ok && w.read != nil && initial["done"] == true {
 		w.read = func(context.Context) (map[string]any, error) { return initial, nil }
 	}
 	return deleteOutcome(ctx, args, w)
