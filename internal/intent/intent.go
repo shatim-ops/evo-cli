@@ -18,6 +18,7 @@
 package intent
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -495,7 +496,10 @@ func checkpoint(in Intent) error {
 	if cur.AcceptedOperation != "" {
 		in.AcceptedOperation = cur.AcceptedOperation
 	}
-	if len(cur.OperationMAC) > 0 {
+	// Enriching a receipt with a newly discovered ID changes the signed
+	// message. A stale snapshot may not pair the new ID with the old MAC.
+	if len(cur.OperationMAC) > 0 && (in.AcceptedID == cur.AcceptedID || len(in.OperationMAC) == 0 || bytes.Equal(in.OperationMAC, cur.OperationMAC)) {
+		in.AcceptedID = cur.AcceptedID
 		in.OperationMAC = cur.OperationMAC
 	}
 	if cur.VerificationPending {
@@ -508,7 +512,11 @@ func checkpoint(in Intent) error {
 
 // LeaveSent releases the owner after a local storage error. Rename may
 // already have succeeded, so neither retry the write nor remove the file.
-func LeaveSent(in Intent) { releaseOwner(in) }
+func LeaveSent(in Intent, out history.Outcome) {
+	defer releaseOwner(in)
+	out.Result = history.Unknown
+	journal(in, out)
+}
 
 const maxReceiptLockAttempts = 16
 

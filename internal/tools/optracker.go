@@ -9,9 +9,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"slices"
+	"strings"
 	"syscall"
 
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -58,30 +61,65 @@ type OpTracker struct {
 	Verify opVerify
 }
 
-func (tracker OpTracker) poll(ctx context.Context) (map[string]any, verificationState, error) {
-	m, err := tracker.Read(ctx)
+// readOperation recovers the wire presence of done before classifying a
+// typed result. An omitted done is not an explicit running state.
+func (read OpReader) readOperation(ctx context.Context) (map[string]any, httpretry.PollResponse, error) {
+	ctx, meta := httpretry.ObservePoll(ctx)
+	m, err := read(ctx)
+	if meta.DoneAbsent && m["done"] == false {
+		delete(m, "done")
+	}
+	return m, *meta, err
+}
+
+func (tracker OpTracker) poll(ctx context.Context, resourceRead bool) (map[string]any, verificationState, httpretry.PollResponse, error) {
+	var m map[string]any
+	var err error
+	var retryAfter httpretry.PollResponse
+	if resourceRead {
+		m, err = tracker.Read(ctx)
+	} else {
+		m, retryAfter, err = tracker.Read.readOperation(ctx)
+	}
 	if err != nil || !opTerminal(m) {
-		return m, Previous, err
+		return m, Previous, retryAfter, err
 	}
 	if tracker.Verify == nil {
-		return m, Desired, nil
+		return m, Desired, retryAfter, nil
 	}
 	if _, _, failed := opFailure(m["error"]); failed {
-		return m, Desired, nil
+		return m, Desired, retryAfter, nil
 	}
 	state, err := tracker.Verify(ctx, m)
 	if err == nil && state == ForeignEdit {
 		err = errVerificationConflict
 	}
-	return m, state, err
+	return m, state, retryAfter, err
 }
 
 func temporaryOpRead(err error) bool {
 	if status := apiStatus(err); status != 0 {
 		return status == 429 || status >= 500 && status < 600
 	}
+	if !httpretry.RetryableTransport(err) {
+		return false
+	}
+	var transport *url.Error
+	if errors.As(err, &transport) {
+		return true
+	}
 	var ne net.Error
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ECONNABORTED, syscall.ECONNRESET, syscall.ECONNREFUSED, syscall.EPIPE, 10054:
+			return true
+		}
+	}
+	// The standard library's HTTP/2 stream errors have no exported type.
+	if strings.Contains(err.Error(), "GOAWAY") || strings.Contains(err.Error(), "INTERNAL_ERROR") {
+		return true
+	}
 	return isTypedLocalTimeout(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) ||
 		errors.As(err, &ne) && ne.Temporary()
 }

@@ -133,7 +133,7 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 // error leaves the earlier create protected while the outcome is unknown.
 func deleteOperationRefused(ctx context.Context, w deleteWatch, msg, code any) (string, bool) {
 	err := deleteRefusal(ctx, w, msg, code)
-	if w.tool == "dns_record_delete" || w.tool == "vpc_route_delete" {
+	if acceptedDelete(w.tool) {
 		return errAnswer(err, map[string]any{apiRefusedField: true}), true
 	}
 	return errResult(err), true

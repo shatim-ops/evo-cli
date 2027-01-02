@@ -15,6 +15,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 )
 
@@ -140,6 +141,12 @@ func TestPendingNetworkAcceptance(t *testing.T) {
 				t.Fatal(pending)
 			}
 			in := pending[0]
+			if fault != "updating" {
+				log, err := history.ReadAll(history.DirOf(intent.Dir(root)), nil)
+				if err != nil || len(log.Lines) != 1 || log.Lines[0].Outcome != history.Unknown || log.Lines[0].OperationID != receiptOperationID {
+					t.Fatal(err, log)
+				}
+			}
 			if fault == "file" {
 				if in.VerificationPending || in.AcceptedOperation != "" {
 					t.Fatal(in)
@@ -170,10 +177,10 @@ func TestNetworkReceiptRotation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			faultToolsIsolate(t)
-			api := new(networkOperationAPI)
+			api := &networkOperationAPI{visibleRoute: resOther, operation: map[string]any{"id": receiptOperationID, "resourceId": resOther, "done": false}}
 			reg := waitingRegistry(t, api)
 			root, _ := reg.stateDir()
-			old := &engine.Engine{Config: config.Config{ProjectID: raProject, ServiceAccountID: resMine, KeyID: "old", Secret: "s"}}
+			old := &engine.Engine{Auth: subToken{sub: resMine}, Config: config.Config{ProjectID: raProject, ServiceAccountID: resMine, KeyID: "old", Secret: "s"}}
 			build := reg.newEngine
 			reg.newEngine = func(over map[string]any) (*engine.Engine, error) {
 				eng, err := build(over)

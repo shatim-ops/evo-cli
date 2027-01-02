@@ -409,9 +409,16 @@ func (mc madeCall) withoutDelete() madeCall {
 
 // Publish the resource seen by the delete before sending it. A concurrent
 // create may inspect the resource while the service still handles the DELETE.
-func (d *networkDeletion) bindDelete(ctx context.Context, id, op string) bool {
+func (d *networkDeletion) bindDelete(ctx context.Context, r *Registry, id, op string) bool {
 	op = strings.TrimSpace(op)
 	mc := d.made
+	// A fresh DELETE proves only its own operation. Do not sign an
+	// inherited create ID with the new key without a live binding.
+	if mc.OperationID != "" && mc.KeyFingerprint != makerFingerprint(d.eng) {
+		if _, ok := r.recoveredOwner(ctx, mc, d.eng, mc.OperationID); !ok || !sameResourceID(mc.ID, id) {
+			mc.OperationID, mc.CreateDoneAt = "", 0
+		}
+	}
 	mc.DeleteSender = ""
 	if op == "" {
 		started := clock.Now().UnixNano()
@@ -424,9 +431,8 @@ func (d *networkDeletion) bindDelete(ctx context.Context, id, op string) bool {
 		}
 	}
 	mc.ID = id
-	mc.OperationMAC = mc.operationMAC(d.eng)
 	mc.DeleteOperation = op
-	mc.DeleteMAC = mc.deleteMAC(d.eng)
+	mc.signReceipt(ctx, d.eng)
 	return len(mc.DeleteMAC) > 0 && d.replace(ctx, &mc)
 }
 
@@ -612,7 +618,7 @@ func (r *Registry) newStandaloneDeleteReceipt(ctx context.Context, eng *engine.E
 		Tool:            create,
 		Target:          target,
 		ProjectID:       projectID,
-		Key:             pinnedMaker(ctx, eng),
+		Key:             receiptMaker(ctx, eng),
 		KeyFingerprint:  makerFingerprint(eng),
 		ID:              id,
 		DeleteOperation: cleanOp,
@@ -664,7 +670,7 @@ func (r *Registry) standaloneDeletionReceipts(ctx context.Context, create string
 		if err != nil || eng == nil {
 			continue
 		}
-		if _, ok := r.recoveredOwner(ctx, mc, eng); !ok || len(mc.DeleteMAC) == 0 {
+		if _, ok := r.recoveredOwner(ctx, mc, eng, mc.DeleteOperation); !ok || len(mc.DeleteMAC) == 0 {
 			continue
 		}
 		receipts = append(receipts, networkDeletion{
@@ -1189,7 +1195,9 @@ func (r *Registry) snapshotStandaloneRouteDeletes(ctx context.Context, vpcID str
 		if err != nil || eng == nil {
 			continue
 		}
-		if _, ok := r.recoveredOwner(ctx, mc, eng); !ok || len(mc.DeleteMAC) == 0 {
+		// A local marker can have no operation at all. The fresh routes
+		// inventory is its proof of absence, not permission to poll an ID.
+		if !mc.ownsDelete(ctx, eng) {
 			continue
 		}
 		candidates = append(candidates, standaloneRouteSnapshot{
@@ -1621,7 +1629,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							if genUnchanged {
 								doneMC := mc
 								doneMC.DeleteSender = deleteSucceededMarker
-								doneMC.DeleteMAC = doneMC.deleteMAC(standaloneEng)
+								doneMC.signReceipt(ctx, standaloneEng)
 								if _, writeErr := r.writeStandaloneDeleteIfMatchLocked(root, rooted, fileKey, snapshot, doneMC); writeErr == nil {
 									unlockAcquire()
 									return deleteSucceededAnswer(mc, id), false
@@ -1876,7 +1884,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				var madePrevious madeCall
 				if d != nil {
 					madePrevious = d.made
-					if !d.bindDelete(ctx, id, "") {
+					if !d.bindDelete(ctx, r, id, "") {
 						if err := lockAcquire(); err == nil {
 							if cur, ok := r.standaloneDeletes[flightKey]; ok && cur.token == token {
 								delete(r.standaloneDeletes, flightKey)
@@ -1961,7 +1969,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				if d != nil {
 					switch {
 					case hasOpAccepted:
-						madeBoundOp = d.bindDelete(updateCtx, id, op)
+						madeBoundOp = d.bindDelete(updateCtx, r, id, op)
 					case failed && !definitelyUnsent && answerOutcomeUnknown(answer):
 						next := d.made
 						next.DeleteSender = deleteReturnedUnknown
@@ -2134,7 +2142,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					return safeRetryStop(false), true
 				}
 			}
-			if async && !d.bindDelete(ctx, id, "") {
+			if async && !d.bindDelete(ctx, r, id, "") {
 				return safeRetryStop(false), true
 			}
 			writesBefore, _ := httpretry.Writes(ctx)
@@ -2145,7 +2153,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			defer cancel()
 			st := answerStatus(answer)
 			if op, ok := validCloudUUID(answerOperationID(answer)); async && ok && (failed || st == "deleting" && !p.deleteDone) {
-				if d.bindDelete(ctx, id, op) {
+				if d.bindDelete(ctx, r, id, op) {
 					handOffDelete(ctx, tool, id)
 					if r.projectBound {
 						r.ops.rememberOwner(groupOf(tool), op, d.made.operationOwner())
@@ -2643,6 +2651,11 @@ func (r *Registry) networkOperationProofs(ctx context.Context, create, id string
 		if created && deleted {
 			return nil
 		}
+		if d.made.KeyFingerprint != makerFingerprint(d.eng) {
+			if _, ok := r.recoveredOwner(ctx, d.made, d.eng, id); !ok {
+				continue
+			}
+		}
 		if len(proofs) > 0 {
 			return nil
 		}
@@ -2727,7 +2740,7 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 				// second DELETE.
 				if mc.DeleteSender != deleteSucceededMarker {
 					mc.DeleteSender = deleteSucceededMarker
-					mc.DeleteMAC = mc.deleteMAC(proof.eng)
+					mc.signReceipt(ctx, proof.eng)
 					proof.replace(ctx, &mc)
 				}
 			} else {
@@ -2747,8 +2760,7 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 			}
 			mc.CreateDoneAt = clock.Now().UnixNano()
 			mc.ID = res
-			mc.OperationMAC = mc.operationMAC(proof.eng)
-			mc.CreateDoneMAC = mc.createDoneMAC(proof.eng)
+			mc.signReceipt(ctx, proof.eng)
 			proof.replace(ctx, &mc)
 		}
 	}

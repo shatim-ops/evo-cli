@@ -170,6 +170,9 @@ func (s *Registry) planVpcDelete(ctx context.Context, args map[string]any) (*Pla
 			if err != nil {
 				return s.deleteFailed("vpc_delete", id, fmt.Errorf(i18n.T("delete vpc: %w", "удаление vpc: %w"), err))
 			}
+			if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
+				return deleteOperationRefused(ctx, deleteWatch{tool: "vpc_delete", ref: id, opID: op.ID}, msg, code)
+			}
 			if failure := markAccepted(ctx, op.ID, id); failure != "" {
 				return failure, true
 			}
@@ -462,7 +465,7 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	if prefix, err := netip.ParsePrefix(stringArg(route, "subnet")); err == nil {
 		provenNames = []string{prefix.Masked().String()}
 	}
-	p := &Plan{provenNames: provenNames, Preview: preview}
+	p := &Plan{provenProject: projectField(view.parent), provenNames: provenNames, Preview: preview}
 	p.Execute = func(ctx context.Context) (string, bool) {
 		op, err := cli.DeleteRoute(ctx, vpcID, routeID)
 		if err != nil {
@@ -474,7 +477,6 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: diagOpID}
 			return deleteOperationRefused(ctx, watch, msg, code)
 		}
-		noteIntentProject(ctx, projectField(view.parent))
 		if failure := markAccepted(ctx, opID, routeID); failure != "" {
 			return failure, true
 		}

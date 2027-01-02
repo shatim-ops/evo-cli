@@ -53,6 +53,8 @@ func TestOperationID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 			if !tl.Mutating {
 				continue
 			}
+			// A pending parent delete belongs to a different case.
+			r.SetStateDir(t.TempDir())
 			for _, args := range requiredCalls(tl) {
 				args = maps.Clone(args)
 				args["confirmed"] = true

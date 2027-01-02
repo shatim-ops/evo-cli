@@ -456,9 +456,6 @@ func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (
 			if err != nil {
 				return s.deleteFailed("dns_zone_delete", id, fmt.Errorf(i18n.T("delete zone: %w", "удаление зоны: %w"), err))
 			}
-			if failure := markAccepted(ctx, op.ID, id); failure != "" {
-				return failure, true
-			}
 			return dnsZoneDeleted(ctx, args, cli, vis, id, op)
 		}}, nil
 }
@@ -476,6 +473,12 @@ func dnsZoneDeleted(ctx context.Context, args map[string]any, cli *dns.Client, v
 	}
 	w.hintEN = fmt.Sprintf("Check the zone with %s. Remove VPC links with %s. Other links are shown in the console under Evolution DNS → the zone → Links.", get, unlink)
 	w.hintRU = fmt.Sprintf("Проверьте зону с помощью «%s». Для снятия связи с VPC используйте «%s». Остальные связи видны в личном кабинете в разделе Evolution DNS → зона → Связи.", get, unlink)
+	if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
+		return deleteOperationRefused(ctx, w, msg, code)
+	}
+	if failure := markAccepted(ctx, op.ID, id); failure != "" {
+		return failure, true
+	}
 	return deleteOutcome(ctx, args, w)
 }
 
@@ -1126,19 +1129,17 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 	if rName, rType := stringArg(rec, "name"), strings.ToLower(firstNonEmptyStr(stringArg(rec, "type"), stringArg(rec, "record_type"))); rName != "" && rType != "" {
 		provenNames = []string{strings.ToLower(rName) + "\x00" + rType}
 	}
-	provenParent := parentRef("zone_id", firstNonEmptyStr(stringArg(rec, "zoneId"), stringArg(rec, "zone_id")))
+	provenParent := parentRef("zone_id", firstNonEmptyStr(stringArg(rec, vis+"ZoneId"), stringArg(rec, vis+"_zone_id"), stringArg(rec, "zoneId"), stringArg(rec, "zone_id")))
 	return &Plan{
-		provenProject: firstNonEmptyStr(stringArg(rec, "projectId"), stringArg(rec, "project_id")),
-		provenNames:   provenNames,
-		provenParent:  provenParent,
-		Preview:       preview,
+		provenProject:    firstNonEmptyStr(projectField(rec), cli.ProjectID()),
+		provenVisibility: vis,
+		provenNames:      provenNames,
+		provenParent:     provenParent,
+		Preview:          preview,
 		Execute: func(ctx context.Context) (string, bool) {
 			op, err := dnsDeleteRecord(ctx, cli, vis, id)
 			if err != nil {
 				return s.deleteFailed("dns_record_delete", id, fmt.Errorf(i18n.T("delete record: %w", "удаление записи: %w"), err))
-			}
-			if failure := markAccepted(ctx, op.ID, id); failure != "" {
-				return failure, true
 			}
 			read := func(ctx context.Context, operation string) (*dns.Operation, error) {
 				result, err := cli.GetOperation(ctx, operation)
@@ -1153,6 +1154,9 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 			}
 			if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
 				return deleteOperationRefused(ctx, watch, msg, code)
+			}
+			if failure := markAccepted(ctx, op.ID, id); failure != "" {
+				return failure, true
 			}
 			return deleteOutcome(ctx, args, watch)
 		}}, nil

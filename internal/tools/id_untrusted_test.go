@@ -39,6 +39,9 @@ func TestResourceID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 		r := raRegistry(t, api, cloud, nil)
 		r.SetCallBudget(containerBudget)
 		for _, tl := range r.Tools() {
+			// Each independent fixture reuses the same UUID. An earlier
+			// deletion must not block this tool's write to its test parent.
+			r.SetStateDir(t.TempDir())
 			for _, args := range requiredCalls(tl) {
 				args = maps.Clone(args)
 				if !tl.Mutating && !NeedsConsent(tl, args) {

@@ -118,6 +118,7 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch OpReader, wording
 	if until, bounded := pollCtx.Deadline(); bounded && until.Before(deadline) {
 		deadline = until
 	}
+	firstRead := pollCtx
 	if waitSeconds > 0 {
 		var stop context.CancelFunc
 		pollCtx, stop = context.WithDeadlineCause(pollCtx, deadline, errOperationWaitExpired)
@@ -147,8 +148,14 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch OpReader, wording
 			}
 			return last, err
 		}
-		m, verification, err := tracker.poll(pollCtx)
-		remaining := time.Until(deadline)
+		readCtx := pollCtx
+		if firstRead != nil {
+			readCtx = firstRead
+			firstRead = nil
+		}
+		m, verification, meta, err := tracker.poll(readCtx, options.resourceRead)
+		now := time.Now()
+		remaining := deadline.Sub(now)
 		if err != nil {
 			if cut() {
 				if last != nil {
@@ -165,7 +172,12 @@ func waitForOpJSON(ctx context.Context, waitSeconds int, fetch OpReader, wording
 				return last, err
 			}
 			backoff := min(opWaitFirstDelay, 250*time.Millisecond) << (failures - 1)
+			retryAfter := max(meta.RetryAfter, meta.RetryAt.Sub(now))
+			backoff = max(backoff, retryAfter)
 			if remaining <= backoff {
+				if last != nil && retryAfter > 0 {
+					return stillRunning(last, note), nil
+				}
 				return last, err
 			}
 			if sleepErr := sleepShowing(pollCtx, backoff, wait); sleepErr != nil {

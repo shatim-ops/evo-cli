@@ -37,7 +37,6 @@ func (r *Registry) networkPreflightError(ctx context.Context, tool string, args 
 		return errResult(cause)
 	}
 	project := projectscope.Canonical(eng.Config.ProjectID)
-
 	for _, dir := range intent.Dirs(root) {
 		if ctx.Err() != nil {
 			return errResult(cause)

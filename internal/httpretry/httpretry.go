@@ -20,6 +20,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -722,7 +723,7 @@ func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatu
 		if err != nil {
 			// A certificate the system does not trust stays untrusted.
 			resend := readMethod(req.Method) || slices.Contains(t.Policy.DropMethods, req.Method)
-			if last || !resend || !replayable || clerrors.TLSUntrusted(err) {
+			if last || !resend || !replayable || !RetryableTransport(err) {
 				return nil, err
 			}
 			if !readMethod(req.Method) {
@@ -805,6 +806,18 @@ func readComplete(resp *http.Response, limit int64) ([]byte, error) {
 func ReadAPIResponse(req *http.Request, resp *http.Response, limit int64) ([]byte, int, error) {
 	data, err := readComplete(resp, limit)
 	status := resp.StatusCode
+	if poll, ok := req.Context().Value(pollKey{}).(*PollResponse); ok && req.Method == http.MethodGet {
+		if status == http.StatusTooManyRequests {
+			if seconds, e := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("Retry-After")), 10, 63); e == nil {
+				poll.RetryAfter = time.Duration(min(seconds, uint64(math.MaxInt64/int64(time.Second)))) * time.Second
+			} else if until, err := http.ParseTime(resp.Header.Get("Retry-After")); err == nil {
+				poll.RetryAt = until
+			}
+		} else if err == nil && status >= 200 && status < 300 {
+			var fields struct{ Done json.RawMessage }
+			poll.DoneAbsent = json.Unmarshal(data, &fields) == nil && fields.Done == nil
+		}
+	}
 	if err == nil {
 		return data, status, nil
 	}
@@ -822,4 +835,33 @@ func ReadAPIResponse(req *http.Request, resp *http.Response, limit int64) ([]byt
 	}
 	return nil, status, clerrors.Wrap(clerrors.CodeAPIError,
 		i18n.T("Could not read the complete API response.", "Не удалось полностью прочитать ответ API."), "", err)
+}
+
+// PollResponse preserves only the information lost by typed operation
+// clients. A single synchronous GET owns the value for its lifetime.
+type PollResponse struct {
+	DoneAbsent bool
+	RetryAfter time.Duration
+	RetryAt    time.Time
+}
+type pollKey struct{}
+
+// ObservePoll captures the response metadata of one synchronous operation GET.
+func ObservePoll(ctx context.Context) (context.Context, *PollResponse) {
+	p := new(PollResponse)
+	return context.WithValue(ctx, pollKey{}, p), p
+}
+
+// RetryableTransport excludes caller cancellation, certificate errors and
+// invalid service addresses. Callers still decide whether replay is safe.
+func RetryableTransport(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || clerrors.TLSUntrusted(err) {
+		return false
+	}
+	var addr *url.Error
+	if errors.As(err, &addr) && addr.Op == "parse" {
+		return false
+	}
+	var dns *net.DNSError
+	return !errors.As(err, &dns) || !dns.IsNotFound
 }
