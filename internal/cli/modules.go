@@ -109,6 +109,14 @@ func earlyModules(root *cobra.Command, args []string) moduleOptions {
 	if cmd, rest := probeLocal(args); cmd != nil && cmd.Name() == cobra.ShellCompRequestCmd {
 		args = rest
 	}
+	// Find runs before help localization. Both the root and its groups
+	// must recognize -h and --help before the next command word.
+	if slices.ContainsFunc(args, isHelpValue) {
+		root.InitDefaultHelpFlag()
+		for _, group := range root.Commands() {
+			group.InitDefaultHelpFlag()
+		}
+	}
 	target, _, _ := root.Find(args)
 	if target == nil {
 		target = root

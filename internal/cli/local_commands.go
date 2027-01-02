@@ -21,6 +21,9 @@ func probeLocal(args []string) (*cobra.Command, []string) {
 	root := &cobra.Command{Use: "evo"}
 	probeRootFlags(root)
 	configure := &cobra.Command{Use: "configure"}
+	// Find would otherwise consume "context" as the flag's value.
+	configure.Flags().Bool("secret-stdin", false, "")
+	configure.InitDefaultHelpFlag()
 	configure.AddCommand(&cobra.Command{Use: "context"})
 	root.AddCommand(configure, &cobra.Command{
 		Use:     cobra.ShellCompRequestCmd,

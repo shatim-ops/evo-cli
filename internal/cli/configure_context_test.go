@@ -21,6 +21,7 @@ import (
 )
 
 func TestLocalReadOnly(t *testing.T) {
+	russianCLI(t)
 	for _, tc := range []struct {
 		line string
 		want bool
@@ -29,6 +30,12 @@ func TestLocalReadOnly(t *testing.T) {
 		{"--profile=configure --region=r configure --verbose context", true},
 		{"--no-color --lang=en --zone=z --project-id=p __complete configure context", true},
 		{"--profile context -y __completeNoDesc", true},
+		{"configure -h context", true},
+		{"configure --help context", true},
+		{"configure --secret-stdin context", true},
+		{"--modules=catalog -h configure context", true},
+		{"--modules=catalog configure -h context", true},
+		{"__complete --modules=catalog -h configure context", true},
 		{"--profile __complete configure list", false},
 		{"--profile configure context", false},
 		{"configure --profile context", false},
@@ -105,6 +112,49 @@ func TestConfigureContextOffline(t *testing.T) {
 				writeContextFile(t, config.CredentialsPath(), creds)
 				writeContextFile(t, config.SettingsPath(), "profiles: {other: {}}\n")
 			}
+			runOffline := func(t *testing.T, args ...string) (int, string, string) {
+				t.Helper()
+				loads := fixture.loads.Load()
+				newProcess()
+				before := snapshotDirTreeBytes(t, home)
+				builds := tools.RegistryBuilds.Load()
+				code, out, diag := runCLI(t, "", args...)
+				assertTreeUnchanged(t, "HOME", before, snapshotDirTreeBytes(t, home))
+				if tools.RegistryBuilds.Load()-builds != 1 || fixture.loads.Load() != loads || len(recorder.snapshot()) != 0 {
+					t.Fatal("unexpected registry build, module load or HTTP request")
+				}
+
+				return code, out, diag
+			}
+			t.Run("ru", func(t *testing.T) {
+				russianCLI(t)
+				for _, args := range [][]string{
+					{"configure", "-h", "context"},
+					{"configure", "--help", "context"},
+					{"--modules=catalog", "-h", "configure", "context"},
+					{"--modules=catalog", "configure", "-h", "context"},
+				} {
+					t.Run(strings.Join(args, " "), func(t *testing.T) {
+						code, out, diag := runOffline(t, args...)
+						if code != 0 || !strings.Contains(out, "evo configure context [флаги]") || diag != "" {
+							t.Fatalf("exit %d, stdout %q, stderr %q", code, out, diag)
+						}
+					})
+				}
+				t.Run("secret-stdin", func(t *testing.T) {
+					// This flag belongs to configure only. Even a usage error must not migrate profiles.
+					code, out, diag := runOffline(t, "configure", "--secret-stdin", "context")
+					if code != 1 || out != "" || !strings.Contains(diag, "evo configure context --help") {
+						t.Fatalf("exit %d, stdout %q, stderr %q", code, out, diag)
+					}
+				})
+				t.Run("completion", func(t *testing.T) {
+					code, out, diag := runOffline(t, "__complete", "--modules=catalog", "-h", "configure", "context", "")
+					if code != 0 || strings.TrimSpace(out) != ":4" || strings.Contains(diag, "Error") {
+						t.Fatalf("exit %d, stdout %q, stderr %q", code, out, diag)
+					}
+				})
+			})
 			const en = "profile settings not found, credentials were not checked"
 			const ru = "настройки профиля не найдены, ключ не проверялся"
 			for _, tc := range []struct {
@@ -120,26 +170,21 @@ func TestConfigureContextOffline(t *testing.T) {
 				{[]string{"__complete", "configure", "context", "--project-id", ""}, ":4"},
 				{[]string{"__complete", "configure", "context", "--region", ""}, ":4"},
 				{[]string{"__complete", "configure", "context", ""}, ":4"},
+				{[]string{"__complete", "configure", "context", "--zone", ""}, ":4"},
+				{[]string{"__complete", "configure", "context", "--lang", ""}, "en\nru\n:4"},
 				{[]string{"--no-color", "--profile=work", "__completeNoDesc", "--modules", "catalog", "configure", "context", "--region", ""}, ":4"},
 			} {
 				t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
-					newProcess()
-					before := snapshotDirTreeBytes(t, home)
-					builds := tools.RegistryBuilds.Load()
-					code, out, diag := runCLI(t, "", tc.args...)
-					assertTreeUnchanged(t, "HOME", before, snapshotDirTreeBytes(t, home))
+					code, out, diag := runOffline(t, tc.args...)
 					if code != 0 || !strings.Contains(out, tc.want) || strings.Contains(out+diag, fakeSecret) || strings.Contains(out+diag, fakeKeyID) {
 						t.Fatalf("exit %d, stdout %q, stderr %q", code, out, diag)
 					}
-					if tc.want == ":4" {
-						if strings.TrimSpace(out) != ":4" || strings.Contains(diag, "Error") || strings.Contains(diag, "Warning") {
+					if tc.args[len(tc.args)-1] == "" {
+						if strings.TrimSpace(out) != tc.want || strings.Contains(diag, "Error") || strings.Contains(diag, "Warning") {
 							t.Errorf("completion %q, stderr %q", out, diag)
 						}
 					} else if diag != "" || (jsonRequested(tc.args) && !json.Valid([]byte(out))) {
 						t.Errorf("stdout %q, stderr %q", out, diag)
-					}
-					if tools.RegistryBuilds.Load()-builds != 1 || fixture.loads.Load() != 0 || len(recorder.snapshot()) != 0 {
-						t.Fatal("unexpected registry build, module load or HTTP request")
 					}
 				})
 			}

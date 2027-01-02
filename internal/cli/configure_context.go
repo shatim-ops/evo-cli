@@ -57,6 +57,8 @@ credentials or cloud resources are checked.`, `Показать выбранны
 	cmd.Flags().StringVar(&zone, "zone", "", i18n.T("Availability zone (alias for --region)", "Зона доступности (синоним --region)"))
 	cmd.Flags().StringVar(&lang, "lang", "", i18n.T("Text output language (ru or en)", "Язык текстового вывода (ru или en)"))
 	noEmptyValue(cmd.Flags(), "zone", "lang")
+	_ = cmd.RegisterFlagCompletionFunc("zone", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("lang", cobra.FixedCompletions([]string{"en", "ru"}, cobra.ShellCompDirectiveNoFileComp))
 	return cmd
 }
 
