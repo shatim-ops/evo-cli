@@ -640,6 +640,72 @@ func TestK8sAddAddon_ConfirmationAndConfigFile(t *testing.T) {
 	}
 }
 
+func TestK8sAddAddon_ConfigRefusal(t *testing.T) {
+	prev := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prev) })
+	const marker = "SYNTHETIC-SECRET-MARKER-ADDON-9991"
+	// The decoder can quote an entire out-of-range number, or one bad byte.
+	const number = "27183650904512e999"
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		i18n.SetLang(lang)
+		for _, tc := range []struct{ name, config, en, ru string }{
+			{"null", "null", "not an object", "не объект"},
+			{"array", "[1,2]", "at byte 1", "байт 1"},
+			{"string", `"` + marker + `"`, "at byte ", "байт "},
+			{"syntax", "{" + marker, "not valid JSON (at byte 2)", "не JSON (байт 2)"},
+			{"overflow", `{"` + marker + `":` + number + `}`, "number out of range", "число вне диапазона"},
+		} {
+			t.Run(lang+"/"+tc.name, func(t *testing.T) {
+				isolateHome(t)
+				api := withAddonAPI(t)
+				check := func(source, raw string) {
+					t.Helper()
+					for _, leak := range []string{marker, number, tc.config, "'S'"} {
+						if strings.Contains(raw, leak) {
+							t.Errorf("%s repeats config data: %s", source, raw)
+						}
+					}
+				}
+				want := i18n.T(tc.en, tc.ru)
+				// Keep config a string through the outer JSON decoder.
+				args := map[string]any{"cluster_id": addonClusterID, "name": "cert-manager", "config": tc.config}
+				data, err := json.Marshal(args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				argv := []string{"tools", "call", "k8s_add_addon", "--args-json", string(data)}
+				code, out, stderr := runCLI(t, "", argv...)
+				check("CLI", out+stderr)
+				result := decodeObject(t, out)
+				if code != clerrors.ExitGeneral || result["reason"] != clerrors.CodeUsage || !strings.Contains(stderr, want) {
+					t.Errorf("CLI exit %d: %s%s", code, out, stderr)
+				}
+
+				code, out, stderr = runCLI(t, "", append([]string{"--json"}, argv...)...)
+				check("CLI --json", out+stderr)
+				env, ok := errorEnvelope(stderr)
+				if code != clerrors.ExitGeneral || !ok || env.Reason != clerrors.CodeUsage || !strings.Contains(env.Message, tc.en) {
+					t.Errorf("CLI --json exit %d: %s%s", code, out, stderr)
+				}
+
+				srv := mcp.New(toolEngine, "test")
+				declareStateDir(srv)
+				raw := runStdio(t, srv, roRequest("tools/call", map[string]any{"name": "k8s_add_addon", "arguments": args}))
+				check("MCP", string(raw))
+				ans, _ := roDecode(t, raw)
+				doc := decodeObject(t, ans.text)
+				msg, _ := doc["error"].(string)
+				if !ans.isErr || doc["reason"] != clerrors.CodeUsage || !strings.Contains(msg, want) {
+					t.Errorf("MCP: %s", raw)
+				}
+				if len(api.reqs) != 0 {
+					t.Errorf("bad config reached the API: %v", api.reqs)
+				}
+			})
+		}
+	}
+}
+
 func TestK8sAddAddon_ResolveModeNormalization(t *testing.T) {
 	prev := i18n.Lang()
 	i18n.SetLang(i18n.EN)

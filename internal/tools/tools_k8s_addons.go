@@ -236,7 +236,12 @@ func addonConfig(v any) (string, []string, error) {
 			return "", nil, nil
 		}
 		if err := json.Unmarshal([]byte(x), &obj); err != nil || obj == nil {
-			return "", nil, fmt.Errorf(i18n.T("config must be a JSON object (or a string holding one): %v", "config должен быть объектом JSON (или строкой с ним): %v"), firstErr(err, i18n.T("not an object", "не объект")))
+			problem := i18n.T("not an object", "не объект")
+			if err != nil {
+				problem = JSONProblem(err)
+			}
+			return "", nil, fmt.Errorf(i18n.T("config must be a JSON object (or a string holding one): %s",
+				"config должен быть объектом JSON (или строкой с ним): %s"), problem)
 		}
 	default:
 		return "", nil, fmt.Errorf(i18n.T("config must be a JSON object (or a string holding one), got %T", "config должен быть объектом JSON (или строкой с ним), передано %T"), v)
@@ -251,13 +256,6 @@ func addonConfig(v any) (string, []string, error) {
 	}
 	sort.Strings(keys)
 	return string(b), keys, nil
-}
-
-func firstErr(err error, def string) string {
-	if err != nil {
-		return err.Error()
-	}
-	return def
 }
 
 // addonPlan is what k8s_add_addon is about to install and what it found

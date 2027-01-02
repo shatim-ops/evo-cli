@@ -18,6 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -220,7 +221,7 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 	// A name taken before the call: refused before the question, so a lost
 	// answer's disk found by the name is the call's own (D49).
 	list := func(ctx context.Context) ([]map[string]any, error) {
-		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
+		return namedResources(eng.Cloud.ListDisks(pager.InventoryRead(ctx), pid))
 	}
 	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, commandForCaller(ctx, "disk_list")); refused {
 		return answered(ans, true), nil

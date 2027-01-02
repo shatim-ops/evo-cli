@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
@@ -2574,7 +2575,7 @@ func findVMByID(ctx context.Context, cloud provision.CloudAPI, projectID, vmID s
 // the same name return an error so deploy_apply never picks an arbitrary first
 // match or creates a duplicate.
 func findVMByName(ctx context.Context, cloud provision.CloudAPI, projectID, name string) (*provision.VM, error) {
-	vms, err := cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
+	vms, err := cloud.ListVMsInProject(pager.InventoryRead(ctx), projectID)
 	if err != nil {
 		return nil, err
 	}

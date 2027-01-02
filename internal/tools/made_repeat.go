@@ -913,7 +913,7 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 	}
 	in := intent.Intent{Tool: mc.Tool, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}
 	listErrSlot := &networkListErrSlot{}
-	projectCtx := context.WithValue(pager.WithStrictEmpty(withCallProject(ctx, mc.ProjectID)), networkListErrKey{}, listErrSlot)
+	projectCtx := context.WithValue(pager.InventoryRead(withCallProject(ctx, mc.ProjectID)), networkListErrKey{}, listErrSlot)
 	readStarted := clock.Now()
 	row, complete := r.declOf(mc.Tool).changeRule().observe(projectCtx, r, in)
 	id := stringArg(row, "id")
@@ -2026,7 +2026,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		if !isOp {
 			// A list read used to decide whether an accepted create ended
 			// must enforce complete paginated envelopes (D113).
-			readCtx = provision.WithCompleteList(readCtx)
+			readCtx = pager.InventoryRead(readCtx)
 		}
 		if name == "dns_zone_create" {
 			readCtx = withDNSZoneVisibility(readCtx, wantVis)

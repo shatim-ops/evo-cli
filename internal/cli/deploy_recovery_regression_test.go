@@ -2901,7 +2901,7 @@ func TestDeployApply_PublicRecordedFIP_UnavailablePrimary_CLIAndMCP(t *testing.T
 							}
 							return consentJSON(http.StatusOK, vmCard), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
-							return consentJSON(http.StatusOK, `{"items":[]}`), nil
+							return consentJSON(http.StatusOK, `{"items":[],"total":0}`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
 							mu.Lock()
 							getFIPCalls++
@@ -3688,7 +3688,7 @@ func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t
 						}
 						return consentJSON(http.StatusOK, healthyVMCard), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
-						return consentJSON(http.StatusOK, `{"items":[]}`), nil
+						return consentJSON(http.StatusOK, `{"items":[],"total":0}`), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
 						mu.Lock()
 						getFIPCalls++

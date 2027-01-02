@@ -5,11 +5,13 @@
 package provision
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 func TestListVMsInProject_WithCompleteListMatrix(t *testing.T) {
@@ -188,5 +190,40 @@ func TestListVMsInProject_FiltersForeignProjectID(t *testing.T) {
 		if len(wantIDs) != 0 {
 			t.Fatalf("strict=%v: missing expected VMs: %v", strict, wantIDs)
 		}
+	}
+}
+
+func TestInventoryReadOnlySuppressesOptionalNarrowing(t *testing.T) {
+	const project = "00000000-0000-4000-8000-0000000000aa"
+	narrow := func(ctx context.Context) context.Context {
+		return Narrowed(ctx, "/api/v1/vms", "statuses", "running")
+	}
+	for _, tc := range []struct {
+		name      string
+		ctx       context.Context
+		inventory bool
+	}{
+		{"user", narrow(t.Context()), false},
+		{"strict decoding alone", pager.WithStrictEmpty(narrow(t.Context())), false},
+		{"inherited filter", pager.InventoryRead(narrow(t.Context())), true},
+		{"nested filter", narrow(pager.InventoryRead(t.Context())), true},
+		{"compatibility", WithCompleteList(narrow(t.Context())), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if completeListRequested(tc.ctx) != tc.inventory || pager.IsInventoryRead(tc.ctx) != tc.inventory {
+				t.Fatal("inconsistent inventory mode")
+			}
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if q.Get("project_id") != project || q.Get("limit") != "100" || q.Has("statuses") == tc.inventory || !tc.inventory && q.Get("statuses") != "running" {
+					t.Errorf("unexpected query %s", r.URL.RawQuery)
+				}
+				io.WriteString(w, `{"items":[],"total":0}`)
+			})
+			defer srv.Close()
+			if _, err := adapter.ListVMsInProject(tc.ctx, project); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

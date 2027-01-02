@@ -17,6 +17,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 // An operation says it is done or not; an agent waiting for a cluster wants
@@ -381,7 +382,7 @@ func cloudText(m map[string]any, fields ...string) {
 // list whose id is id or, without one, whose name is name; nil when none.
 func listedBy(list func(context.Context) ([]map[string]any, error), id, name string) func(context.Context) (map[string]any, error) {
 	return func(ctx context.Context) (map[string]any, error) {
-		items, err := list(ctx)
+		items, err := list(pager.InventoryRead(ctx))
 		if err != nil {
 			return nil, err
 		}

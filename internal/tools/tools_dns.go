@@ -782,17 +782,27 @@ func (r *Registry) dnsRecordZone(ctx context.Context, zoneID, visibility string)
 		return recordZone{}, err
 	}
 	zoneID = projectscope.Canonical(zoneID)
+	mode := ""
+	if pager.IsInventoryRead(ctx) {
+		mode = "\x00inventory"
+	}
 	key := "dns-zone\x00" + projectscope.Canonical(eng.Config.ProjectID) + "\x00" + zoneID + "\x00"
 	if visibility == "" {
-		// A list check after a cut may know only the parent ID. Reuse the
-		// visibility already proved by this call, including private-only access.
+		// An explicit visibility selects the API even after a cut (the
+		// other API may be forbidden). Reuse only that choice across modes.
 		for _, vis := range []string{"public", "private"} {
-			if z, err := onceACall[recordZone](resolvedOnly(ctx), key+vis, nil); err == nil {
+			if z, err := onceACall[recordZone](resolvedOnly(ctx), key+vis+mode, nil); err == nil {
 				return z, nil
+			}
+			if mode != "" {
+				if _, err := onceACall[recordZone](resolvedOnly(ctx), key+vis, nil); err == nil {
+					visibility = vis
+					break
+				}
 			}
 		}
 	}
-	return onceACall(ctx, key+visibility, func() (recordZone, error) {
+	return onceACall(ctx, key+visibility+mode, func() (recordZone, error) {
 		cli, err := dnsClientForEngine(ctx, eng)
 		if err != nil {
 			return recordZone{}, err
@@ -802,7 +812,8 @@ func (r *Registry) dnsRecordZone(ctx context.Context, zoneID, visibility string)
 			visibilities = []string{visibility}
 		}
 		for _, vis := range visibilities {
-			zones, err := onceACall(ctx, "dns-zone-catalogue\x00"+cli.ProjectID()+"\x00"+vis, func() ([]map[string]any, error) { return cli.ListZones(ctx, vis) })
+			catalogueKey := "dns-zone-catalogue\x00" + cli.ProjectID() + "\x00" + vis + mode
+			zones, err := onceACall(ctx, catalogueKey, func() ([]map[string]any, error) { return cli.ListZones(ctx, vis) })
 			if err != nil {
 				return recordZone{}, err
 			}

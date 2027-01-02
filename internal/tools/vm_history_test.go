@@ -413,6 +413,9 @@ func TestVMHistoryPageLimitAndBodyBoundary(t *testing.T) {
 			})
 			reg.SetStateDir(dir)
 			m, body, isErr := callNamed(t, reg, "vm_history", map[string]any{"vm_id": vm})
+			if m["source"] != "Compute Tasks" || m["truncated"] != nil || m["limit_hit"] != nil || m["pages"] != nil {
+				t.Fatalf("unexpected history response: %s", body)
+			}
 			if gets.Load() != 32 {
 				t.Fatalf("total=%d: GETs=%d, want 32", total, gets.Load())
 			}
@@ -421,7 +424,7 @@ func TestVMHistoryPageLimitAndBodyBoundary(t *testing.T) {
 					t.Fatalf("32 pages must succeed: isErr=%v body=%s", isErr, body)
 				}
 			} else {
-				if !isErr || m["partial"] != true || m["count"] != float64(32) || m["reason"] != clierrors.CodeAPIError {
+				if !isErr || m["partial"] != true || m["status"] != "partial" || m["count"] != float64(32) || m["reason"] != clierrors.CodeAPIError {
 					t.Fatalf("33rd page needed must fail partial with 32 rows: isErr=%v body=%s", isErr, body)
 				}
 			}

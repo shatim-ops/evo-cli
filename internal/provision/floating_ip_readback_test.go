@@ -179,6 +179,20 @@ func TestListFloatingIPs_WithCompleteListEnvelopeMatrix(t *testing.T) {
 		wantCompatRows int // -1 means error
 	}{
 		{
+			name:           "empty page without total",
+			pages:          []string{`{"items":[]}`},
+			lastStatus:     http.StatusOK,
+			wantStrictRows: -1,
+			wantCompatRows: 0,
+		},
+		{
+			name:           "confirmed empty list",
+			pages:          []string{`{"items":[],"total":0}`},
+			lastStatus:     http.StatusOK,
+			wantStrictRows: 0,
+			wantCompatRows: 0,
+		},
+		{
 			name:           "short page without total",
 			pages:          []string{`{"items":[` + fip1 + `]}`},
 			lastStatus:     http.StatusOK,
