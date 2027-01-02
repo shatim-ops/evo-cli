@@ -16,6 +16,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/gatewayworld"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
@@ -486,5 +487,32 @@ func TestVerifiedReadStepRedisFallback(t *testing.T) {
 			slices.Contains(stringList(out["_untrusted"]), "next_args") != served {
 			t.Fatal(text)
 		}
+	}
+}
+
+func TestVerifiedReadStepRedisRussianFallback(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	i18n.SetLang(i18n.RU)
+	for _, mode := range []string{"filtered", "project", "transport"} {
+		t.Run(mode, func(t *testing.T) {
+			r := apiFakeRegistry(t, &apiFake{own: dbaasCreateOK})
+			ctx := t.Context()
+			switch mode {
+			case "filtered":
+				r.SetServed(func(name string) bool { return name != "redis_operation" })
+			case "project":
+				r.SetProjectBound()
+			case "transport":
+				ctx = WithStepAvailability(ctx, func(tool Tool, _ map[string]any) bool { return tool.Name != "redis_operation" })
+			}
+			create, _ := r.Lookup("redis_create")
+			text, failed := create.Handler(ctx, map[string]any{"name": "cache", "cpu": 2, "ram": 4, "confirmed": true})
+			var out map[string]any
+			if failed || json.Unmarshal([]byte(text), &out) != nil || out["next_tool"] != "redis_list" ||
+				strings.Contains(text, "evo redis operation") || strings.Contains(text, "redis_operation") ||
+				!strings.Contains(stringArg(out, "note"), "хостами шарда") {
+				t.Fatal(text)
+			}
+		})
 	}
 }

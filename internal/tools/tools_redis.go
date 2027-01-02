@@ -268,9 +268,19 @@ func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*P
 			"created": willCreate, "note": i18n.Tf("Redis reports replicas as hosts per shard, including the master (%d here).",
 				"Redis считает реплики хостами шарда вместе с мастером (здесь %d).", replicas+1)}
 		s.goingOn(ctx, out, "redis_operation", op.ID, op.ResourceID, nil)
-		if out["next_tool"] == "redis_operation" {
-			out["next"] = i18n.T("Async (~minutes). Poll redis_operation(operation_id); then redis_get for status READY + redis_hosts.",
-				fmt.Sprintf("Асинхронно (несколько минут). %s; %s — до статуса READY и redis_hosts.", cliOpHintRU("redis", op.ID), clusterReadRU("redis", op.ResourceID)))
+		// The unrestricted CLI also shows opaque operation IDs in the note.
+		// On a server keep polling instructions in next so a later ownership
+		// check can replace them without losing the replica count.
+		cliNote := i18n.Lang() == i18n.RU && !s.projectBound && s.served == nil && ctx.Value(stepAvailabilityKey{}) == nil
+		if id, ok := validCloudID(op.ID); ok && (cliNote || out["next_tool"] == "redis_operation") {
+			hint := i18n.T("Async (~minutes). Poll redis_operation(operation_id); then redis_get for status READY + redis_hosts.",
+				fmt.Sprintf("Асинхронно (несколько минут). %s; %s — до статуса READY и redis_hosts.", cliOpHintRU("redis", id), clusterReadRU("redis", op.ResourceID)))
+			if cliNote {
+				out["note"] = hint + " " + stringArg(out, "note")
+				cloudText(out, "note")
+			} else {
+				out["next"] = hint
+			}
 		}
 		if out["next_args"] != nil {
 			cloudText(out, "next_args")
