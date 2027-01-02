@@ -464,7 +464,16 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	p.Execute = func(ctx context.Context) (string, bool) {
 		op, err := cli.DeleteRoute(ctx, vpcID, routeID)
 		if err != nil {
-			return s.deleteFailed("vpc_route_delete", routeID, fmt.Errorf(i18n.T("delete route: %w", "удаление маршрута: %w"), err))
+			err = fmt.Errorf(i18n.T("delete route: %w", "удаление маршрута: %w"), err)
+			var unknown *clierrors.UnknownResponseError
+			if errors.As(err, &unknown) && (unknown.Status == 200 || unknown.Status == 202) {
+				// Keep the read-only next step and the duplicate DELETE guard even
+				// when the reply does not identify an operation we can follow.
+				out := map[string]any{apiStatusField: unknown.Status}
+				nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
+				return errAnswer(err, out), true
+			}
+			return s.deleteFailed("vpc_route_delete", routeID, err)
 		}
 		opID, _ := validCloudUUID(op.ID)
 		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {

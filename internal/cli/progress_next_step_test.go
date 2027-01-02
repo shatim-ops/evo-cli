@@ -23,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
@@ -1287,8 +1288,14 @@ func TestNextStep_InvalidIDsAcrossCLIAndMCP(t *testing.T) {
 		}
 
 		for _, tc := range toolCases {
-			for _, badID := range placeholders {
+			ids := placeholders
+			if tc.tool == "vpc_route_delete" {
+				ids = append(slices.Clone(ids), "")
+			}
+			for _, badID := range ids {
 				t.Run(fmt.Sprintf("%s_%q", tc.tool, badID), func(t *testing.T) {
+					blankRouteOp := tc.tool == "vpc_route_delete" && strings.TrimSpace(badID) == ""
+					wantErr := tc.wantErr || blankRouteOp
 					w, _ := withJSONWorld(t)
 					origExtra := w.rt.extra
 					w.rt.extra = func(r *http.Request) (*http.Response, error) {
@@ -1312,15 +1319,27 @@ func TestNextStep_InvalidIDsAcrossCLIAndMCP(t *testing.T) {
 					mcpArgs := maps.Clone(tc.args)
 					mcpArgs["confirmed"] = true
 					payload, isErr, rawText := callMCPJSON(t, srv, tc.tool, mcpArgs)
-					if isErr != tc.wantErr {
-						t.Fatalf("MCP %s(%q): isErr=%v, want %v\n%s", tc.tool, badID, isErr, tc.wantErr, rawText)
+					if isErr != wantErr {
+						t.Fatalf("MCP %s(%q): isErr=%v, want %v\n%s", tc.tool, badID, isErr, wantErr, rawText)
+					}
+					if blankRouteOp {
+						reason, _ := payload["reason"].(string)
+						if reason != clerrors.CodeAPIError || !intent.OutcomeUnknown(reason, 0) || payload["next_tool"] != "vpc_routes" || payload["operation_id"] != nil {
+							t.Fatalf("expected unknown route deletion and a route lookup: %s", rawText)
+						}
 					}
 					verifyNoInvalidIDAndCallableNextStep(t, srv, tc.tool, badID, payload, isErr, rawText)
 
 					// 2. CLI --json
 					forgetRun(w)
 					code, out, errOut := runCLI(t, "", tc.cliArgs...)
-					if tc.wantErr {
+					if wantErr {
+						if blankRouteOp {
+							env, ok := errorEnvelope(errOut)
+							if !ok || env.Reason != clerrors.CodeAPIError || code != clerrors.ExitAPI {
+								t.Fatalf("CLI %s(%q): expected API_ERROR, exit=%d (stdout=%s stderr=%s)", tc.tool, badID, code, out, errOut)
+							}
+						}
 						if code == 0 {
 							t.Fatalf("CLI %s(%q): expected non-zero exit, got 0 (stdout=%s stderr=%s)", tc.tool, badID, out, errOut)
 						}

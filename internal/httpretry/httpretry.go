@@ -338,11 +338,11 @@ func (t uaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if base == nil {
 		base = DefaultBase
 	}
-	req, err := noteWrite(withHeaders(req))
+	req, err := noteWrite(singleRequest(withHeaders(req)))
 	if err != nil {
 		return nil, err
 	}
-	resp, err := base.RoundTrip(req)
+	resp, err := send(base, req)
 	if err != nil {
 		traced(req, nil, err)
 		return nil, err
@@ -360,13 +360,16 @@ var tokenRejected atomic.Pointer[func(token string)]
 // Cloud.ru API answers 401 to, whichever client sent it: the token
 // provider drops that token, so the next call exchanges the key again
 // instead of sending a token the services reject until its deadline
-// (G140-3). nil stops it.
-func OnTokenRejected(f func(token string)) {
-	if f == nil {
-		tokenRejected.Store(nil)
-		return
+// (G140-3). nil stops it. The previous hook is returned for restoration.
+func OnTokenRejected(f func(token string)) func(string) {
+	var next *func(string)
+	if f != nil {
+		next = &f
 	}
-	tokenRejected.Store(&f)
+	if prev := tokenRejected.Swap(next); prev != nil {
+		return *prev
+	}
+	return nil
 }
 
 // tokenRenewed is asked for the token that replaces a refused one
@@ -414,6 +417,15 @@ func renewedToken(req *http.Request) *http.Request {
 // (HTMLAsBadGateway), and a 401 to a bearer token reported to
 // OnTokenRejected.
 func answer(req *http.Request, resp *http.Response) *http.Response {
+	// SingleSend reports a 401 at the innermost transport, before it
+	// can discard a proxy response. Compute stacks both transports.
+	if !IsSingleSend(req) {
+		reportRejectedToken(req, resp)
+	}
+	return HTMLAsBadGateway(resp)
+}
+
+func reportRejectedToken(req *http.Request, resp *http.Response) {
 	if resp.StatusCode == http.StatusUnauthorized {
 		if tok, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer "); ok {
 			if f := tokenRejected.Load(); f != nil {
@@ -421,7 +433,6 @@ func answer(req *http.Request, resp *http.Response) *http.Response {
 			}
 		}
 	}
-	return HTMLAsBadGateway(resp)
 }
 
 // HTMLAsBadGateway turns a 2xx answer with an HTML page into a 502: the
@@ -640,7 +651,7 @@ func withHeaders(req *http.Request) *http.Request {
 // RoundTrip implements http.RoundTripper.
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// One id for every attempt of the request: support sees them as one.
-	req = withHeaders(req)
+	req = singleRequest(withHeaders(req))
 	var reads *readAttempts
 	if readMethod(req.Method) {
 		reads, _ = req.Context().Value(readAttemptsKey{}).(*readAttempts)
@@ -713,7 +724,7 @@ func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatu
 			}
 			return nil, errors.New(i18n.T("read attempt limit reached", "достигнут предел попыток чтения"))
 		}
-		resp, err := t.base().RoundTrip(r)
+		resp, err := send(t.base(), r)
 		if err == nil && !*below {
 			// The API's answer, before the transport reads it: each
 			// attempt is one (EnvRecordAnswers).

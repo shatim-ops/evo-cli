@@ -138,7 +138,7 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
 	})
 
-	t.Run("vpc_route_delete_no_operation_id_fallback", func(t *testing.T) {
+	t.Run("vpc_route_delete_no_operation_id_unknown", func(t *testing.T) {
 		faultToolsIsolate(t)
 		routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
 		r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
@@ -157,10 +157,10 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		m, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
 			"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
 		})
-		if isErr {
-			t.Fatalf("vpc_route_delete returned error: %s", text)
+		if !isErr || m["reason"] != "API_ERROR" || !answerOutcomeUnknown(text) || m["operation_id"] != nil {
+			t.Fatalf("unconfirmed deletion reported as accepted: %s", text)
 		}
-		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "error", "vpc_routes", "vpc_id", faultVPC, true)
 	})
 }
 
@@ -689,6 +689,25 @@ func TestCertIssueLE_LostCreateRepeatUsesCertListWithoutContradiction(t *testing
 	}
 }
 
+// A blank ID leaves the sender with an unknown outcome. Other callers
+// see the pending delete and can read the routes without sending it again.
+func assertRouteDeleteFallback(t *testing.T, r *Registry, m map[string]any, text string, failed, unknown bool) {
+	t.Helper()
+	status := "deleting"
+	if unknown {
+		status = "error"
+		if !failed || m["reason"] != "API_ERROR" || !answerOutcomeUnknown(text) {
+			t.Fatalf("want unknown delete outcome: %s", text)
+		}
+	} else if failed {
+		t.Fatalf("unexpected route delete failure: %s", text)
+	}
+	if id, _ := m["operation_id"].(string); id != "" {
+		t.Fatalf("unexpected operation id: %s", text)
+	}
+	assertNextStepAnswer(t, r, "vpc_route_delete", m, text, status, "vpc_routes", "vpc_id", faultVPC, true)
+}
+
 // TestVpcRouteDelete_WhitespaceOperationIDRepeatUsesVpcRoutes verifies that
 // when DELETE returns a whitespace-only operation_id for a route that has a
 // creation receipt, both the first response and a repeat suggest vpc_routes
@@ -731,16 +750,11 @@ func TestVpcRouteDelete_WhitespaceOperationIDRepeatUsesVpcRoutes(t *testing.T) {
 	delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
 	for attempt := 1; attempt <= 2; attempt++ {
 		m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
-		if isErr {
-			t.Fatalf("attempt %d: vpc_route_delete returned error: %s", attempt, text)
-		}
+		assertRouteDeleteFallback(t, r, m, text, isErr, attempt == 1)
 		if deletes != 1 {
 			t.Fatalf("attempt %d: sent %d DELETEs, want strictly 1\n%s", attempt, deletes, text)
 		}
-		if opID, _ := m["operation_id"].(string); strings.TrimSpace(opID) != "" || opID != "" {
-			t.Errorf("attempt %d: unexpected operation_id %q\n%s", attempt, opID, text)
-		}
-		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+
 	}
 
 	// Once the route disappears from vpc_routes, another delete retires the
@@ -1006,19 +1020,14 @@ func TestVpcRouteDelete_WhitespaceOperationIDWithoutCreateReceiptRepeat(t *testi
 	delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
 	for attempt := 1; attempt <= 2; attempt++ {
 		m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
-		if isErr {
-			t.Fatalf("attempt %d: vpc_route_delete returned error: %s", attempt, text)
-		}
+		assertRouteDeleteFallback(t, r, m, text, isErr, attempt == 1)
 		if deletes != 1 {
 			t.Fatalf("attempt %d: sent %d DELETEs, want strictly 1\n%s", attempt, deletes, text)
 		}
 		if madeFiles(t, r) != 0 {
 			t.Fatalf("attempt %d: standalone delete polluted made/ (%d files)", attempt, madeFiles(t, r))
 		}
-		if opID, _ := m["operation_id"].(string); strings.TrimSpace(opID) != "" || opID != "" {
-			t.Errorf("attempt %d: unexpected operation_id %q\n%s", attempt, opID, text)
-		}
-		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+
 	}
 
 	// Once the route disappears from vpc_routes, another delete retires the
@@ -1316,16 +1325,14 @@ func TestVpcRouteDelete_EmptyConfigProjectIDResolvesParentProject(t *testing.T) 
 	delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
 	for attempt := 1; attempt <= 2; attempt++ {
 		m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
-		if isErr {
-			t.Fatalf("attempt %d: vpc_route_delete returned error: %s", attempt, text)
-		}
+		assertRouteDeleteFallback(t, r, m, text, isErr, attempt == 1)
 		mu.Lock()
 		gotDeletes := deletes
 		mu.Unlock()
 		if gotDeletes != 1 {
 			t.Fatalf("attempt %d: sent %d DELETEs, want strictly 1\n%s", attempt, gotDeletes, text)
 		}
-		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+
 	}
 
 	// Once the route disappears, already_deleted cleans up the standalone receipt.
@@ -1412,14 +1419,11 @@ func TestVpcRouteDelete_ConcurrentDelayedRepeatSendsOneDelete(t *testing.T) {
 		"first":  first,
 		"second": {text: secondText, isErr: secondErr},
 	} {
-		if res.isErr {
-			t.Fatalf("%s call failed: %s", label, res.text)
-		}
 		var m map[string]any
 		if err := json.Unmarshal([]byte(res.text), &m); err != nil {
 			t.Fatalf("%s invalid JSON: %v\n%s", label, err, res.text)
 		}
-		assertNextStepAnswer(t, r, "vpc_route_delete", m, res.text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertRouteDeleteFallback(t, r, m, res.text, res.isErr, label == "first")
 	}
 
 	// A third sequential call after the delayed first DELETE completes still
@@ -1883,15 +1887,19 @@ func TestVpcRouteDelete_ConcurrentMultipleRegistriesSendOneDelete(t *testing.T) 
 		t.Fatalf("%d independent Registries sent %d DELETEs, want strictly 1", workers, got)
 	}
 	checkReg := newReg()
+	unknownCount := 0
 	for i, res := range results {
 		if res.isErr {
-			t.Fatalf("registry %d failed: %s", i, res.text)
+			unknownCount++
 		}
 		var m map[string]any
 		if err := json.Unmarshal([]byte(res.text), &m); err != nil {
 			t.Fatalf("registry %d invalid JSON: %v\n%s", i, err, res.text)
 		}
-		assertNextStepAnswer(t, checkReg, "vpc_route_delete", m, res.text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertRouteDeleteFallback(t, checkReg, m, res.text, res.isErr, res.isErr)
+	}
+	if unknownCount != 1 {
+		t.Fatalf("got %d unknown outcomes for one DELETE", unknownCount)
 	}
 }
 
@@ -1974,7 +1982,7 @@ func TestVpcRouteDelete_DeletingPathOccupiedByFileRefusesBeforeDelete(t *testing
 		if !isErr || deletes.Load() != 1 {
 			t.Fatalf("first call: expected explicit error after receipt write failure (isErr=%v deletes=%d)\n%s", isErr, deletes.Load(), text)
 		}
-		if m["warning"] == nil || m["next_tool"] != "vpc_routes" {
+		if m["warning"] == nil || m["next_tool"] != "vpc_routes" || m["reason"] != "API_ERROR" || !answerOutcomeUnknown(text) {
 			t.Errorf("first call missing warning or vpc_routes next_tool: %s", text)
 		}
 
@@ -2020,8 +2028,10 @@ func TestVpcRouteDelete_VpcRoutesEmptyCleansStandaloneReceipt(t *testing.T) {
 	r := waitingRegistry(t, api)
 	root, _ := r.stateDir()
 	delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
-	if _, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs); isErr || deletes != 1 {
-		t.Fatalf("vpc_route_delete: isErr=%v deletes=%d\n%s", isErr, deletes, text)
+	m, text, isErr := callNamed(t, r, "vpc_route_delete", delArgs)
+	assertRouteDeleteFallback(t, r, m, text, isErr, true)
+	if deletes != 1 {
+		t.Fatalf("DELETE count=%d", deletes)
 	}
 	files, _ := filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
 	if len(files) != 1 {
@@ -2775,13 +2785,7 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 				m, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
 					"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
 				})
-				if isErr {
-					t.Fatalf("vpc_route_delete(%q) returned error: %s", badID, text)
-				}
-				assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
-				if opID, _ := m["operation_id"].(string); opID != "" {
-					t.Fatalf("vpc_route_delete(%q) kept operation_id=%q: %s", badID, opID, text)
-				}
+				assertRouteDeleteFallback(t, r, m, text, isErr, strings.TrimSpace(badID) == "")
 				tl, _ := r.Lookup("vpc_routes")
 				if err := CheckArgs(tl, maps.Clone(m["next_args"].(map[string]any))); err != nil {
 					t.Fatalf("vpc_route_delete(%q) next_args fail vpc_routes CheckArgs: %v", badID, err)
@@ -3151,8 +3155,8 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 						}
 					})
 
-					t.Run("vpc_route_delete_op_123_and_empty_fall_back_to_vpc_routes_across_restart", func(t *testing.T) {
-						for _, rawOp := range []string{nonUUIDOp, "", "null"} {
+					t.Run("vpc_route_delete_checks_operation_id_across_restart", func(t *testing.T) {
+						for _, rawOp := range []string{nonUUIDOp, "", "   ", "null"} {
 							t.Run(fmt.Sprintf("%q", rawOp), func(t *testing.T) {
 								var mu sync.Mutex
 								deletes := 0
@@ -3187,13 +3191,20 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 								delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
 								r1 := newReg(t, stateDir, bound, api)
 								m1, text1, err1 := callNamed(t, r1, "vpc_route_delete", delArgs)
-								if err1 {
+								wantStatus := "deleting"
+								if strings.TrimSpace(rawOp) == "" {
+									wantStatus = "error"
+									pending := intent.Pending(intent.Dir(stateDir))
+									if !err1 || m1["reason"] != "API_ERROR" || !answerOutcomeUnknown(text1) || len(pending) != 1 || !pending[0].Sent {
+										t.Fatalf("expected unknown outcome with a sent receipt: %s", text1)
+									}
+								} else if err1 {
 									t.Fatalf("vpc_route_delete(%q) failed: %s", rawOp, text1)
 								}
 								if opID, _ := m1["operation_id"].(string); opID != "" {
 									t.Fatalf("vpc_route_delete(%q) leaked operation_id=%q: %s", rawOp, opID, text1)
 								}
-								assertNextStepAnswer(t, r1, "vpc_route_delete", m1, text1, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+								assertNextStepAnswer(t, r1, "vpc_route_delete", m1, text1, wantStatus, "vpc_routes", "vpc_id", faultVPC, true)
 								invokeNextStep(t, r1, "vpc_route_delete", m1)
 								if deletes != 1 || opGets != 0 {
 									t.Fatalf("after first call + next_step: deletes=%d opGets=%d, want 1 and 0", deletes, opGets)
